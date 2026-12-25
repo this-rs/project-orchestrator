@@ -3791,35 +3791,38 @@ impl Neo4jClient {
         Ok(files)
     }
 
-    /// Get aggregated symbol names for a file (functions, structs, traits, enums)
+    /// The names of what a file declares, by kind, once each.
+    ///
+    /// Each kind is collected apart: matched one after the other, a file of 500 functions, 100 structs and 30 enums made a
+    /// million and a half rows to say 630 names.
     pub async fn get_file_symbol_names(&self, path: &str) -> Result<FileSymbolNamesNode> {
         let q = query(
             r#"
             MATCH (f:File {path: $path})
-            OPTIONAL MATCH (f)-[:CONTAINS]->(func:Function)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(st:Struct)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(tr:Trait)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(en:Enum)
-            RETURN
-                collect(DISTINCT func.name) AS functions,
-                collect(DISTINCT st.name) AS structs,
-                collect(DISTINCT tr.name) AS traits,
-                collect(DISTINCT en.name) AS enums
+            RETURN [(f)-[:CONTAINS]->(s:Function) | s.name] AS functions,
+                   [(f)-[:CONTAINS]->(s:Struct) | s.name] AS structs,
+                   [(f)-[:CONTAINS]->(s:Trait) | s.name] AS traits,
+                   [(f)-[:CONTAINS]->(s:Enum) | s.name] AS enums
             "#,
         )
         .param("path", path);
 
         let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            Ok(FileSymbolNamesNode {
-                functions: row.get("functions").unwrap_or_default(),
-                structs: row.get("structs").unwrap_or_default(),
-                traits: row.get("traits").unwrap_or_default(),
-                enums: row.get("enums").unwrap_or_default(),
-            })
-        } else {
-            anyhow::bail!("File not found: {}", path)
-        }
+        let Some(row) = result.next().await? else {
+            return Ok(FileSymbolNamesNode::default());
+        };
+        let names = |kind: &str| -> Result<Vec<String>> {
+            let mut names: Vec<String> = row.get(kind)?;
+            names.sort_unstable();
+            names.dedup();
+            Ok(names)
+        };
+        Ok(FileSymbolNamesNode {
+            functions: names("functions")?,
+            structs: names("structs")?,
+            traits: names("traits")?,
+            enums: names("enums")?,
+        })
     }
 
     /// Get the number of callers for a function by name.

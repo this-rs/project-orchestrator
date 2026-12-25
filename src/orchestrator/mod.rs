@@ -2,6 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+pub mod brief;
 pub mod context;
 pub mod features;
 mod indexing;

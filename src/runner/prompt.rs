@@ -24,6 +24,10 @@ pub enum PromptSection {
     Steps(String),
     /// Plan constraints
     Constraints(String),
+    /// What to do about a task that keeps failing
+    PreviousAttempts(String),
+    /// Decisions already made for the task
+    DecisionsMade(String),
     /// Knowledge notes (guidelines, gotchas, patterns)
     KnowledgeNotes(String),
     /// Persona context (knowledge subgraph from PersonaStack)
@@ -32,34 +36,45 @@ pub enum PromptSection {
     SkillContext(String),
     /// File context (symbols, dependencies)
     FileContext(String),
+    /// Code that looks like what the task asks
+    SimilarCode(String),
+    /// Past decisions about something close
+    RelatedDecisions(String),
     /// Runner execution constraints
     RunnerConstraints(String),
     /// Enrichment pipeline output (injected by EnrichmentPipeline)
     Enrichment(String),
     /// Propagated notes from Knowledge Fabric
     PropagatedNotes(String),
-    /// Custom section (lowest priority)
+    /// Custom section
     Custom(String),
+    /// What an agent that works by itself does at the end (always last)
+    WhenDone(String),
 }
 
 impl PromptSection {
     /// Priority order for sorting (lower = rendered first).
     fn priority(&self) -> u8 {
-        // Enrichment is placed right after Constraints (priority 3) because it contains
+        // Enrichment comes right after what the task itself says, because it contains
         // the most contextually relevant content (freshly searched knowledge, active skills,
         // propagated notes). FileContext is demoted below it.
         match self {
             Self::TaskDescription(_) => 0,
             Self::Steps(_) => 1,
             Self::Constraints(_) => 2,
-            Self::Enrichment(_) => 3,
-            Self::SkillContext(_) => 4,
-            Self::KnowledgeNotes(_) => 5,
-            Self::PropagatedNotes(_) => 6,
-            Self::PersonaContext(_) => 7,
-            Self::FileContext(_) => 8,
-            Self::RunnerConstraints(_) => 9,
-            Self::Custom(_) => 10,
+            Self::PreviousAttempts(_) => 3,
+            Self::DecisionsMade(_) => 4,
+            Self::Enrichment(_) => 5,
+            Self::SkillContext(_) => 6,
+            Self::KnowledgeNotes(_) => 7,
+            Self::PropagatedNotes(_) => 8,
+            Self::PersonaContext(_) => 9,
+            Self::FileContext(_) => 10,
+            Self::SimilarCode(_) => 11,
+            Self::RelatedDecisions(_) => 12,
+            Self::RunnerConstraints(_) => 13,
+            Self::Custom(_) => 14,
+            Self::WhenDone(_) => 15,
         }
     }
 
@@ -69,14 +84,19 @@ impl PromptSection {
             Self::TaskDescription(_) => "Task",
             Self::Steps(_) => "Steps",
             Self::Constraints(_) => "Constraints",
+            Self::PreviousAttempts(_) => "Previous Attempts",
+            Self::DecisionsMade(_) => "Decisions Already Made",
             Self::KnowledgeNotes(_) => "Knowledge Notes",
             Self::PropagatedNotes(_) => "Propagated Knowledge",
             Self::PersonaContext(_) => "Persona Context",
             Self::SkillContext(_) => "Skill Context",
             Self::FileContext(_) => "Files to Modify",
+            Self::SimilarCode(_) => "Similar Code (for reference)",
+            Self::RelatedDecisions(_) => "Related Past Decisions",
             Self::Enrichment(_) => "Enrichment Context",
             Self::RunnerConstraints(_) => "Runner Constraints",
             Self::Custom(_) => "Additional Context",
+            Self::WhenDone(_) => "When Done",
         }
     }
 
@@ -86,14 +106,19 @@ impl PromptSection {
             Self::TaskDescription(s)
             | Self::Steps(s)
             | Self::Constraints(s)
+            | Self::PreviousAttempts(s)
+            | Self::DecisionsMade(s)
             | Self::KnowledgeNotes(s)
             | Self::PropagatedNotes(s)
             | Self::PersonaContext(s)
             | Self::SkillContext(s)
             | Self::FileContext(s)
+            | Self::SimilarCode(s)
+            | Self::RelatedDecisions(s)
             | Self::Enrichment(s)
             | Self::RunnerConstraints(s)
-            | Self::Custom(s) => s,
+            | Self::Custom(s)
+            | Self::WhenDone(s) => s,
         }
     }
 }
@@ -122,9 +147,11 @@ impl PromptBuilder {
         }
     }
 
-    /// Add an arbitrary section.
+    /// Add an arbitrary section. One that says nothing is not one.
     pub fn add_section(mut self, section: PromptSection) -> Self {
-        self.sections.push(section);
+        if !section.content().trim().is_empty() {
+            self.sections.push(section);
+        }
         self
     }
 
@@ -141,6 +168,16 @@ impl PromptBuilder {
     /// Add a constraints section.
     pub fn with_constraints(self, constraints: impl Into<String>) -> Self {
         self.add_section(PromptSection::Constraints(constraints.into()))
+    }
+
+    /// Add what to do about a task that keeps failing.
+    pub fn with_previous_attempts(self, advice: impl Into<String>) -> Self {
+        self.add_section(PromptSection::PreviousAttempts(advice.into()))
+    }
+
+    /// Add the decisions already made for the task.
+    pub fn with_decisions(self, decisions: impl Into<String>) -> Self {
+        self.add_section(PromptSection::DecisionsMade(decisions.into()))
     }
 
     /// Add a knowledge notes section.
@@ -163,6 +200,16 @@ impl PromptBuilder {
         self.add_section(PromptSection::FileContext(context.into()))
     }
 
+    /// Add code that looks like what the task asks.
+    pub fn with_similar_code(self, code: impl Into<String>) -> Self {
+        self.add_section(PromptSection::SimilarCode(code.into()))
+    }
+
+    /// Add past decisions about something close.
+    pub fn with_related_decisions(self, decisions: impl Into<String>) -> Self {
+        self.add_section(PromptSection::RelatedDecisions(decisions.into()))
+    }
+
     /// Add runner constraints section.
     pub fn with_runner_constraints(self, constraints: impl Into<String>) -> Self {
         self.add_section(PromptSection::RunnerConstraints(constraints.into()))
@@ -183,6 +230,11 @@ impl PromptBuilder {
         self.add_section(PromptSection::Custom(content.into()))
     }
 
+    /// Add what an agent that works by itself does at the end.
+    pub fn with_when_done(self, closing: impl Into<String>) -> Self {
+        self.add_section(PromptSection::WhenDone(closing.into()))
+    }
+
     /// Get the sections (for JSON inspection).
     pub fn sections(&self) -> &[PromptSection] {
         &self.sections
@@ -195,9 +247,6 @@ impl PromptBuilder {
         let mut prompt = String::new();
         for section in &self.sections {
             let content = section.content();
-            if content.is_empty() {
-                continue;
-            }
             // TaskDescription gets # heading, others get ##
             match section {
                 PromptSection::TaskDescription(_) => {
@@ -401,7 +450,10 @@ pub fn build_runner_system_prompt(ctx: &RunnerPromptContext) -> String {
 
     // Activated skill knowledge
     if let Some(ref skill_ctx) = ctx.skill_context {
-        out.push_str(&format!("\n## Activated Knowledge\n{}\n", skill_ctx));
+        // A skill is made of notes and decisions, that anyone may have written.
+        let told = crate::chat::untrusted::wrap_graph(skill_ctx, "skill", None);
+        let rule = crate::chat::untrusted::UNTRUSTED_PREAMBLE;
+        out.push_str(&format!("\n## Activated Knowledge\n{told}\n\n{rule}\n"));
     }
 
     // High frustration warning
@@ -865,13 +917,6 @@ mod tests {
     // ========================================================================
 
     #[test]
-    fn test_persona_context_section_priority() {
-        let section = PromptSection::PersonaContext("test".to_string());
-        // PersonaContext priority = 7 (after PropagatedNotes=6, before FileContext=8)
-        assert_eq!(section.priority(), 7);
-    }
-
-    #[test]
     fn test_persona_context_section_title() {
         let section = PromptSection::PersonaContext("test".to_string());
         assert_eq!(section.title(), "Persona Context");
@@ -905,7 +950,7 @@ mod tests {
         let persona_pos = prompt.find("## Persona Context").unwrap();
         assert!(
             knowledge_pos < persona_pos,
-            "KnowledgeNotes (priority 3) should render before PersonaContext (priority 5)"
+            "KnowledgeNotes should render before PersonaContext"
         );
     }
 
@@ -920,7 +965,7 @@ mod tests {
         let skill_pos = prompt.find("## Skill Context").unwrap();
         assert!(
             skill_pos < persona_pos,
-            "SkillContext (priority 4) should render before PersonaContext (priority 7)"
+            "SkillContext should render before PersonaContext"
         );
     }
 
@@ -935,7 +980,7 @@ mod tests {
         let persona_pos = prompt.find("## Persona Context").unwrap();
         assert!(
             propagated_pos < persona_pos,
-            "PropagatedNotes (priority 6) should render before PersonaContext (priority 7)"
+            "PropagatedNotes should render before PersonaContext"
         );
     }
 
@@ -952,7 +997,7 @@ mod tests {
     #[test]
     fn test_persona_context_in_full_prompt() {
         // Simulate a full runner prompt with persona context included.
-        // New priority order: Task(0), Steps(1), Constraints(2), Enrichment(3),
+        // In order: Task, Steps, Constraints, Enrichment,
         // SkillContext(4), KnowledgeNotes(5), PropagatedNotes(6),
         // PersonaContext(7), FileContext(8), RunnerConstraints(9), Custom(10).
         let prompt = PromptBuilder::new()
@@ -1046,14 +1091,34 @@ mod tests {
         let knowledge_pos = prompt.find("## Knowledge Notes").unwrap();
         assert!(
             enrichment_pos < knowledge_pos,
-            "Enrichment (priority 3) should render before KnowledgeNotes (priority 5)"
+            "Enrichment should render before KnowledgeNotes"
         );
     }
 
     #[test]
-    fn test_enrichment_priority_is_3() {
-        let section = PromptSection::Enrichment("test".to_string());
-        assert_eq!(section.priority(), 3, "Enrichment should have priority 3");
+    fn test_enrichment_comes_right_after_what_the_task_says() {
+        let order = |section: fn(String) -> PromptSection| section(String::new()).priority();
+        let enrichment = order(PromptSection::Enrichment);
+        for before in [
+            PromptSection::TaskDescription,
+            PromptSection::Steps,
+            PromptSection::Constraints,
+            PromptSection::PreviousAttempts,
+            PromptSection::DecisionsMade,
+        ] {
+            assert!(order(before) < enrichment);
+        }
+        for after in [
+            PromptSection::SkillContext,
+            PromptSection::KnowledgeNotes,
+            PromptSection::FileContext,
+            PromptSection::SimilarCode,
+            PromptSection::RelatedDecisions,
+            PromptSection::Custom,
+            PromptSection::WhenDone,
+        ] {
+            assert!(order(after) > enrichment);
+        }
     }
 
     // ========================================================================

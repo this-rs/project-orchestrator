@@ -8,11 +8,12 @@ use crate::neo4j::traits::*;
 use crate::chat::manager::ChatManager;
 use crate::chat::provider::cognitive::signature::{ContextHints, TaskSignature};
 use crate::chat::types::{ChatEvent, ChatRequest};
+use crate::chat::untrusted;
 use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
 use crate::neo4j::agent_execution::{AgentExecutionNode, AgentExecutionStatus};
 use crate::neo4j::models::{PlanStatus, TaskStatus};
 use crate::neo4j::traits::GraphStore;
-use crate::orchestrator::context::ContextBuilder;
+use crate::orchestrator::context::{directories, ContextBuilder, NamedFile};
 use crate::runner::enricher::TaskEnricher;
 use crate::runner::git;
 use crate::runner::guard::{AgentGuard, ChatManagerHintSender, GuardConfig, GuardVerdict};
@@ -3359,6 +3360,26 @@ impl PlanRunner {
         Ok(())
     }
 
+    /// The files that a task names: as an agent finds them from the directory that it works in, and where the graph has
+    /// them. When the graph cannot be asked, as the task names them.
+    async fn files_of(&self, names: Vec<String>, plan_id: Uuid) -> (Vec<String>, Vec<String>) {
+        let known = &self.context_builder;
+        let found = async {
+            let projects = known.projects_of(plan_id).await?;
+            let files = known.files_named(&names, &projects).await?;
+            let directories = directories(&projects);
+            let of_the_agent = |file: &NamedFile| {
+                crate::plan::models::from_its_directory(&file.path, &directories).to_string()
+            };
+            let told: Vec<String> = files.iter().map(of_the_agent).collect();
+            anyhow::Ok((told, files.into_iter().map(|file| file.path).collect()))
+        };
+        found.await.unwrap_or_else(|error| {
+            warn!("The files of the task are told as it names them: {error:#}");
+            (names.clone(), names.clone())
+        })
+    }
+
     /// Execute a single task by spawning a Claude Code agent.
     #[allow(clippy::too_many_arguments)]
     async fn execute_task(
@@ -3495,25 +3516,12 @@ impl PlanRunner {
             .map(|ps| ps.render_for_prompt(ps.max_context_tokens))
             .filter(|s| !s.is_empty());
 
-        // Build the prompt — use prompt_cache if available (pre-enrichment), else build from scratch
-        let cached_prompt = task_node.as_ref().and_then(|t| t.prompt_cache.clone());
-        let (mut prompt, affected_files_for_ctx) = if let Some(ref cached) = cached_prompt {
-            info!(task_id = %task_id, "Using pre-enriched prompt_cache (skipping build_context)");
-            let af = task_node
-                .as_ref()
-                .map(|t| t.affected_files.clone())
-                .unwrap_or_default();
-            (cached.clone(), af)
-        } else {
-            let context = self.context_builder.build_context(task_id, plan_id).await?;
-            let p = self.context_builder.generate_prompt(&context);
-            let af = context
-                .target_files
-                .iter()
-                .map(|f| f.path.clone())
-                .collect();
-            (p, af)
-        };
+        // What is known of the task now, and not when somebody prepared it: a constraint or a decision may have come since.
+        let context = self.context_builder.build_context(task_id, plan_id).await?;
+        let mut prompt = crate::orchestrator::brief::of(&context).build();
+        let names = task_node.as_ref().map(|t| t.affected_files.clone());
+        let (affected_files, in_the_graph) =
+            self.files_of(names.unwrap_or_default(), plan_id).await;
 
         // Build dynamic runner constraints with git branch, wave info, skills, and profile
         let git_branch = git::current_branch(cwd).await.unwrap_or_default();
@@ -3544,7 +3552,7 @@ impl PlanRunner {
         let runner_context = crate::chat::types::RunnerContext {
             git_branch,
             task_tags,
-            affected_files: affected_files_for_ctx,
+            affected_files,
             forbidden_files: vec![], // populated by execute_wave for parallel tasks
             skill_context,
             frustration_level,
@@ -3589,77 +3597,14 @@ impl PlanRunner {
 
         // --- Step 2c: Inject persona context ---
         if let Some(ref pc) = persona_context {
-            prompt.push_str(&format!("\n## Persona Context\n{}\n", pc));
-        }
-
-        // --- Step 2d: Inject knowledge context (notes + decisions) for affected files ---
-        {
-            use crate::notes::EntityType as NoteEntityType;
-            let mut knowledge_parts: Vec<String> = Vec::new();
-            // Cap at 5 files to avoid prompt bloat
-            for file_path in runner_context.affected_files.iter().take(5) {
-                let mut file_notes = Vec::new();
-                // Fetch notes linked to this file
-                if let Ok(notes) = self
-                    .graph
-                    .get_notes_for_entity(&NoteEntityType::File, file_path)
-                    .await
-                {
-                    for note in notes.iter().take(3) {
-                        // Truncate content to ~200 chars
-                        let excerpt = if note.content.len() > 200 {
-                            format!(
-                                "{}…",
-                                &note.content
-                                    [..crate::utils::floor_char_boundary(&note.content, 200)]
-                            )
-                        } else {
-                            note.content.clone()
-                        };
-                        file_notes.push(format!(
-                            "  - **[{:?}]** ({:?}): {}",
-                            note.note_type, note.importance, excerpt
-                        ));
-                    }
-                }
-                // Fetch decisions affecting this file
-                if let Ok(decisions) = self
-                    .graph
-                    .get_decisions_affecting("File", file_path, Some("accepted"))
-                    .await
-                {
-                    for dec in decisions.iter().take(2) {
-                        let rationale_excerpt = if dec.rationale.len() > 150 {
-                            format!(
-                                "{}…",
-                                &dec.rationale
-                                    [..crate::utils::floor_char_boundary(&dec.rationale, 150)]
-                            )
-                        } else {
-                            dec.rationale.clone()
-                        };
-                        file_notes.push(format!(
-                            "  - **[Decision]** {}: {}",
-                            dec.description, rationale_excerpt
-                        ));
-                    }
-                }
-                if !file_notes.is_empty() {
-                    knowledge_parts.push(format!("### `{}`\n{}", file_path, file_notes.join("\n")));
-                }
-            }
-            if !knowledge_parts.is_empty() {
-                prompt.push_str("\n## Knowledge Context\n");
-                prompt.push_str("The following notes and decisions are relevant to the files you will modify:\n\n");
-                prompt.push_str(&knowledge_parts.join("\n\n"));
-                prompt.push('\n');
-            }
+            let told = untrusted::wrap_graph(pc, "persona", project_slug);
+            prompt.push_str(&format!("\n## Persona Context\n{told}\n"));
         }
 
         // --- Step 2e: Inject learned reflexes (scars, co-change, episode recall) ---
         if let Some(pid) = project_id_for_skills {
             let ref_ctx = crate::reflex::RefContext {
-                affected_files: runner_context.affected_files.clone(),
+                affected_files: in_the_graph,
                 task_title: Some(task_title.to_string()),
                 step_description: None,
                 embedding: None,
@@ -3669,9 +3614,8 @@ impl PlanRunner {
             let suggestions = engine.suggest(&ref_ctx).await;
             let reflex_block = crate::reflex::ReflexEngine::format_markdown(&suggestions);
             if !reflex_block.is_empty() {
-                prompt.push_str("\n## Learned Reflexes\n");
-                prompt.push_str(&reflex_block);
-                prompt.push('\n');
+                let told = untrusted::wrap_graph(&reflex_block, "reflex", project_slug);
+                prompt.push_str(&format!("\n## Learned Reflexes\n{told}\n"));
             }
         }
 
@@ -3697,6 +3641,11 @@ impl PlanRunner {
             full_prompt.push_str("\n---\n\n");
             full_prompt.push_str(&prompt);
             prompt = full_prompt;
+            // Said once, wherever the first container is.
+            let said = prompt.contains(untrusted::UNTRUSTED_PREAMBLE);
+            if untrusted::contains_container(&prompt) && !said {
+                prompt.push_str(&format!("\n\n{}\n", untrusted::UNTRUSTED_PREAMBLE));
+            }
         }
 
         // Spawn agent: create_session → subscribe → send_message → listen
@@ -4940,7 +4889,12 @@ impl PlanRunner {
             );
         }
 
-        let plan_id = self.graph.get_task_plan_id(task_id).await.ok().flatten();
+        let plan_id = self
+            .graph
+            .get_plan_id_for_task(task_id)
+            .await
+            .ok()
+            .flatten();
 
         for step in &remaining {
             let new_status = match outcome {
@@ -6983,7 +6937,7 @@ mod tests {
     #[tokio::test]
     async fn a_retried_task_with_steps_already_skipped_in_the_store_is_not_forbidden_them() {
         use crate::neo4j::models::{StepStatus, TaskStatus};
-        use crate::orchestrator::context::SKIPPED_STEPS_LEGEND;
+        use crate::orchestrator::brief::SKIPPED_STEPS_LEGEND;
         use crate::test_helpers::{test_plan, test_step, test_task};
 
         let (runner, graph) = test_plan_runner_with_graph();
@@ -7007,12 +6961,9 @@ mod tests {
             .build_context(task.id, plan.id)
             .await
             .unwrap();
-        let plain = runner.context_builder.generate_prompt(&context);
-        let enriched = runner
-            .context_builder
-            .build_prompt_builder(&context)
-            .build();
-        for prompt in [&plain, &enriched] {
+        let alone = crate::orchestrator::brief::alone(&context).build();
+        let told = crate::orchestrator::brief::of(&context).build();
+        for prompt in [&alone, &told] {
             for name in ["Write code", "Run tests", "Update docs"] {
                 assert!(prompt.contains(name), "{prompt}");
             }
@@ -7027,6 +6978,39 @@ mod tests {
                 "{prompt}"
             );
         }
+    }
+
+    /// An agent finds the files of its task from the directory that it works in, which may be a copy of the project's; the
+    /// graph has them by their whole path.
+    #[tokio::test]
+    async fn the_files_of_a_task_are_named_for_the_agent_and_for_the_graph() {
+        use crate::test_helpers::{test_plan, test_project};
+
+        let (runner, graph) = test_plan_runner_with_graph();
+        let mut project = test_project();
+        project.root_path = "/code/app".into();
+        graph.create_project(&project).await.unwrap();
+        let mut plan = test_plan();
+        plan.project_id = None;
+        graph.create_plan(&plan).await.unwrap();
+        let of_it = graph.link_plan_to_project(plan.id, project.id);
+        of_it.await.unwrap();
+        for name in ["lib", "main"] {
+            let file = crate::neo4j::models::FileNode {
+                path: format!("/code/app/src/{name}.rs"),
+                language: "rust".into(),
+                hash: "h".into(),
+                last_parsed: chrono::Utc::now(),
+                project_id: Some(project.id),
+            };
+            graph.upsert_file(&file).await.unwrap();
+        }
+        let names = ["src/lib.rs", "/code/app/src/main.rs", "src/new.rs"];
+        let names = names.map(String::from).to_vec();
+        let (told, known) = runner.files_of(names, plan.id).await;
+        assert_eq!(told, ["src/lib.rs", "src/main.rs", "src/new.rs"]);
+        let there = ["/code/app/src/lib.rs", "/code/app/src/main.rs"];
+        assert_eq!(known, [there[0], there[1], "src/new.rs"]);
     }
 
     /// A failed run leaves its unreached steps to do, and the retry of the task
@@ -7081,12 +7065,9 @@ mod tests {
             .build_context(task.id, plan.id)
             .await
             .unwrap();
-        let plain = runner.context_builder.generate_prompt(&context);
-        let enriched = runner
-            .context_builder
-            .build_prompt_builder(&context)
-            .build();
-        for prompt in [&plain, &enriched] {
+        let alone = crate::orchestrator::brief::alone(&context).build();
+        let told = crate::orchestrator::brief::of(&context).build();
+        for prompt in [&alone, &told] {
             assert!(prompt.contains("[ ] 1. Write code"), "{prompt}");
             assert!(prompt.contains("[ ] 2. Run tests"), "{prompt}");
             assert!(!prompt.contains("[-]"), "{prompt}");

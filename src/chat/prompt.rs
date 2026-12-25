@@ -720,7 +720,7 @@ Manage plans.
 | get_run | `run_id` (req) | Get a specific plan run by UUID |
 | compare_runs | `plan_id` (req), `run_ids` (array) | Compare multiple plan runs (diff metrics) |
 | predict_run | `plan_id` (req) | Predict next run outcome based on history |
-| enrich | `plan_id` (req) | Enrich plan with auto-generated context (affected files, dependencies) |
+| enrich | `plan_id` (req) | The same for each task of the plan that is to do |
 | delegate_task | `plan_id` (req), `task_id` (req) | Delegate a task to a sub-agent for autonomous execution |
 | get_sessions | `plan_id` (req) | Sessions linked to this plan |
 
@@ -739,10 +739,10 @@ Manage tasks.
 | remove_dependency | `task_id` (req), `dependency_id` (req) | Remove one dependency |
 | get_blockers | `task_id` (req) | Get tasks blocking this task |
 | get_blocked_by | `task_id` (req) | Get tasks blocked by this task |
-| get_context | `plan_id` (req), `task_id` (req) | Get full task context |
-| get_prompt | `plan_id` (req), `task_id` (req) | Generate implementation prompt |
-| build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | Build implementation prompt with custom sections appended |
-| enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Enrich task with auto-generated context (affected files, code references) |
+| get_context | `plan_id` (req), `task_id` (req) | Get all that is known of a task: steps, constraints, decisions, notes, and of each of its `affected_files` the symbols, what depends on it, notes, decisions |
+| get_prompt | `plan_id` (req), `task_id` (req) | The same in words, for an agent that works by itself |
+| build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | The same section by section, with your own sections |
+| enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Keep the prompt that a run would send now on the task (`prompt_cache`), to look at it before the run |
 | get_sessions | `task_id` (req) | Sessions linked to this task |
 | list_execution_places | `task_id` (req) | READ-ONLY audit of a task's execution places (T5), oldest first: each event carries its `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), the exact resolved `path`, and, for a `confirmed`, the `actor` and `detail` (whether a person answered or the harness auto-confirmed `auto:bypassPermissions`). Proxies GET /api/tasks/{id}/execution-places; mutates nothing |
 

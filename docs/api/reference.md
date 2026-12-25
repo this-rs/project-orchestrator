@@ -1526,7 +1526,7 @@ curl -X POST http://localhost:8080/api/plans/{plan_id}/tasks \
 | `priority` | integer | No | Priority (higher = more important) |
 | `tags` | string[] | No | Categorization tags |
 | `acceptance_criteria` | string[] | No | Completion conditions |
-| `affected_files` | string[] | No | Files to be modified |
+| `affected_files` | string[] | No | Files that the task touches, from the directory of its project: its agent is told what is known of them |
 | `dependencies` | uuid[] | No | Task UUIDs this depends on |
 
 ### GET /api/tasks/{task_id} -- Protected
@@ -1622,21 +1622,56 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/plans/{plan_id}/tasks/{task_id}/context -- Protected
 
-Get full context for a task (for agent execution).
+All that is known of a task, for the agent that does it: the task, its steps, the constraints of its plan, the decisions
+already made, its notes and those of its plan, code that looks like it, past decisions about something close. And of each
+file that the task names (`affected_files`), where the graph has it, what it declares, what depends on it, its notes and
+the decisions in force that affect it. A file that the graph does not have is told as the task names it, with no language.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
   http://localhost:8080/api/plans/{plan_id}/tasks/{task_id}/context
 ```
 
+**Response** (`task` and lists shortened):
+```json
+{
+  "task": {"title": "Take one lock"},
+  "steps": [], "constraints": [], "decisions": [], "notes": [],
+  "target_files": [
+    {
+      "path": "/home/me/app/src/lock.rs", "language": "rust",
+      "symbols": ["until_free", "Lock"],
+      "dependent_files": ["/home/me/app/src/start.rs"], "dependencies": [],
+      "notes": [{"note_type": "gotcha", "content": "The lock is not fair", "relevance_score": 1.0}],
+      "decisions": []
+    }
+  ],
+  "similar_code": [], "related_decisions": []
+}
+```
+
+A task that keeps failing (`frustration_score` of 0.3 and more) is looked around further, and `frustration_signals` says
+what to do about it. A task that the plan does not have is a 404, here and below.
+
 ### GET /api/plans/{plan_id}/tasks/{task_id}/prompt -- Protected
 
-Get generated prompt for a task.
+The same in words (`{"prompt": "..."}`), for an agent that works by itself: it ends with what to do when the task is done.
+Files are told from the directory of the project: an agent may work in a copy of it.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
   http://localhost:8080/api/plans/{plan_id}/tasks/{task_id}/prompt
 ```
+
+`POST /api/plans/{plan_id}/tasks/{task_id}/build_prompt` (`{"custom_sections": ["..."]}`) gives it section by section
+(`sections`: a `type` and its `content`) and whole (`rendered`), with your own sections.
+
+### POST /api/plans/{plan_id}/tasks/{task_id}/enrich -- Protected
+
+Keeps the prompt that a run would send now on the task (`prompt_cache`), to be looked at before the run. The run builds it
+again, with what was learnt since. It goes when the task or its steps change.
+`POST /api/plans/{plan_id}/enrich` does it for all the tasks of a plan that are not done, and says how many it prepared
+(`total_tasks`, `already_done`, `enriched`, `failed`, `errors`).
 
 ---
 

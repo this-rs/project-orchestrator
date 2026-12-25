@@ -589,7 +589,7 @@ async fn an_end_that_could_not_be_read_is_missed_by_name() {
                 refused(store.get_sessions_for_task(chosen).await, "quarantaine");
                 refused(store.get_sessions_for_plan(plan).await, "partie");
                 refused(store.get_plans_task_graph(&[plan]).await, "partie");
-                refused(store.get_task_plan_id(chosen).await, "quarantaine");
+                refused(store.get_plan_id_for_task(chosen).await, "quarantaine");
                 refused(associate(store, "Task", chosen).await, "quarantaine");
             }
             "Plan" => {

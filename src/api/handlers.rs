@@ -10,7 +10,6 @@ use crate::neo4j::StoreCapabilities;
 
 #[allow(unused_imports)]
 use crate::orchestrator::{FileWatcher, Orchestrator};
-use crate::plan::models::*;
 use crate::AuthConfig;
 use axum::{
     extract::{Path, Query, State},
@@ -458,77 +457,6 @@ pub async fn setup_status(State(state): State<OrchestratorState>) -> Json<SetupS
     Json(SetupStatusResponse {
         configured: state.setup_completed,
     })
-}
-
-// ============================================================================
-// Context
-// ============================================================================
-
-/// Get context for a task
-pub async fn get_task_context(
-    State(state): State<OrchestratorState>,
-    Path((plan_id, task_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<AgentContext>, AppError> {
-    let context = state
-        .orchestrator
-        .context_builder()
-        .build_context(task_id, plan_id)
-        .await?;
-    Ok(Json(context))
-}
-
-/// Get generated prompt for a task
-#[derive(Serialize)]
-pub struct PromptResponse {
-    pub prompt: String,
-}
-
-pub async fn get_task_prompt(
-    State(state): State<OrchestratorState>,
-    Path((plan_id, task_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<PromptResponse>, AppError> {
-    let context = state
-        .orchestrator
-        .context_builder()
-        .build_context(task_id, plan_id)
-        .await?;
-    let prompt = state
-        .orchestrator
-        .context_builder()
-        .generate_prompt(&context);
-    Ok(Json(PromptResponse { prompt }))
-}
-
-/// Request body for build_prompt
-#[derive(Debug, Deserialize)]
-pub struct BuildPromptRequest {
-    /// Optional custom sections to append
-    #[serde(default)]
-    pub custom_sections: Vec<String>,
-}
-
-/// Build an enriched prompt for a task via PromptBuilder + EnrichmentPipeline.
-///
-/// Returns a structured prompt with individual sections (for review) and
-/// the fully rendered prompt string.
-pub async fn build_task_prompt(
-    State(state): State<OrchestratorState>,
-    Path((plan_id, task_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<BuildPromptRequest>,
-) -> Result<Json<crate::runner::prompt::StructuredPrompt>, AppError> {
-    let structured = state
-        .orchestrator
-        .context_builder()
-        .build_enriched_context(
-            task_id,
-            plan_id,
-            None, // no pipeline in HTTP context (stages require DI)
-            None, // project_slug
-            None, // project_id
-            req.custom_sections,
-        )
-        .await?;
-    Ok(Json(structured))
 }
 
 // ============================================================================
@@ -2501,32 +2429,6 @@ async fn write_closed_execution(
     if let Err(e) = graph.update_agent_execution(closed).await {
         tracing::warn!(error = %e, "Delegation: failed to close its AgentExecution");
     }
-}
-
-/// Enrich all tasks in a plan (pre-build context, profile persona, cache prompts).
-pub async fn enrich_plan(
-    State(state): State<OrchestratorState>,
-    Path(plan_id): Path<Uuid>,
-) -> Result<Json<crate::orchestrator::context::PlanEnrichmentResult>, AppError> {
-    let result = state
-        .orchestrator
-        .context_builder()
-        .enrich_plan(plan_id)
-        .await?;
-    Ok(Json(result))
-}
-
-/// Enrich a single task (pre-build context, profile persona, cache prompt).
-pub async fn enrich_task(
-    State(state): State<OrchestratorState>,
-    Path((plan_id, task_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<crate::orchestrator::context::EnrichmentResult>, AppError> {
-    let result = state
-        .orchestrator
-        .context_builder()
-        .enrich_task(task_id, plan_id)
-        .await?;
-    Ok(Json(result))
 }
 
 // ============================================================================

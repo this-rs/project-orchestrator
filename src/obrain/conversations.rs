@@ -374,10 +374,6 @@ impl ObrainGraphStore {
         self.lire(|_, etat| lignes(etat, sessions))
     }
 
-    pub(super) fn plan_de_la_tache(&self, tache: Uuid) -> Result<Option<Uuid>> {
-        self.lire(|_, etat| Ok(etat.taches.tache(tache)?.map(|e| e.plan)))
-    }
-
     /// The tasks of these plans, in the order of a plan's tasks whatever the plan, and the
     /// dependencies that have both ends in one of them.
     pub(super) fn graphe_des_plans(&self, plans: &[Uuid]) -> Result<PlansTaskGraph> {

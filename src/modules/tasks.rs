@@ -313,10 +313,13 @@ async fn judged(store: Arc<dyn GraphStore>, task: Uuid, score: f64) {
 
 /// A conversation that starts a task is linked to it, and to its plan. The task is started all the same without.
 async fn works_on(store: Arc<dyn GraphStore>, conversation: Uuid, task: Uuid) {
-    let plan = store.get_task_plan_id(task).await.unwrap_or_else(|error| {
-        tracing::warn!(%task, %error, "Auto-link: the plan of a task could not be read");
-        None
-    });
+    let plan = store
+        .get_plan_id_for_task(task)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%task, %error, "Auto-link: the plan of a task could not be read");
+            None
+        });
     for (kind, id) in [("Task", Some(task)), ("Plan", plan)] {
         let Some(id) = id else { continue };
         let linked = store.create_associated_with(conversation, kind, id, "auto");
@@ -362,6 +365,16 @@ impl Act for Task {
     }
 }
 
+/// That a plan has the task that a request names in it.
+pub(super) async fn in_its_plan(store: &dyn GraphStore, plan: Uuid, task: Uuid) -> Result<()> {
+    match store.get_plan_id_for_task(task).await? {
+        Some(its) if its == plan => Ok(()),
+        _ => Err(AppError::NotFound(format!(
+            "Task {task} not found in plan {plan}"
+        ))),
+    }
+}
+
 struct ItsPlan(Arc<dyn GraphStore>);
 
 impl Resource for ItsPlan {
@@ -376,7 +389,7 @@ impl Read for ItsPlan {
 
     async fn read(&self, task: Uuid, _: NoFilter) -> Result<Value> {
         let none = || AppError::NotFound(format!("Task {task} belongs to no plan"));
-        let plan = self.0.get_task_plan_id(task).await?.ok_or_else(none)?;
+        let plan = self.0.get_plan_id_for_task(task).await?.ok_or_else(none)?;
         Ok(json!({ "task_id": task, "plan_id": plan }))
     }
 }

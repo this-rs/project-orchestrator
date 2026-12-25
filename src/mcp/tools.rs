@@ -468,7 +468,7 @@ fn task_tool() -> ToolDefinition {
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags (create/update)"},
                 "assigned_to": {"type": "string", "description": "Assignee (update)"},
                 "acceptance_criteria": {"type": "array", "items": {"type": "string"}, "description": "Criteria (create/update: replaces the list; [] clears it)"},
-                "affected_files": {"type": "array", "items": {"type": "string"}, "description": "Files (create/update: replaces the list; [] clears it)"},
+                "affected_files": {"type": "array", "items": {"type": "string"}, "description": "Files that the task touches, from the directory of its project: its agent is told what is known of them (create/update: replaces the list; [] clears it)"},
                 "dependency_ids": {"type": "array", "items": {"type": "string"}, "description": "Task UUIDs to depend on (add_dependencies)"},
                 "dependency_id": {"type": "string", "description": "Dependency task UUID to remove (remove_dependency)"},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Task UUIDs this task depends on (create)"},

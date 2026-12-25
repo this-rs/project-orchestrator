@@ -20,6 +20,7 @@ use crate::neo4j::traits::*;
 mod analyses;
 mod analysis_profiles;
 mod backfills;
+mod briefs;
 mod code;
 mod commits;
 pub mod components;
@@ -133,6 +134,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         analyses::domain(state),
         topology::domain(state),
         structure::domain(state),
+        briefs::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")

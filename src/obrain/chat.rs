@@ -3440,10 +3440,6 @@ impl ChatStore for ObrainGraphStore {
         self.sessions_de_la_tache(task_id)
     }
 
-    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
-        self.plan_de_la_tache(task_id)
-    }
-
     async fn get_plans_task_graph(&self, plan_ids: &[Uuid]) -> Result<PlansTaskGraph> {
         self.graphe_des_plans(plan_ids)
     }
