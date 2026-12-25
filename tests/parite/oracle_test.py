@@ -188,6 +188,15 @@ class Oracle(unittest.TestCase):
         sans = {"id": 1, "liste": lue["liste"][:1]}
         self.assertEqual(list(ecarts(lue, sans)), ['.liste : 2 éléments / 1 éléments, dont {"nom": "b", "tags": []} / rien'])
 
+    def test_deux_elements_qui_different_sont_montres_chacun_ou_il_differe(self):
+        source = {"items": [{"id": "a", "n": 1, "total": 3}, {"id": "b", "n": 2, "total": 3}]}
+        copie = {"items": [{"id": "b", "n": 5, "total": 3}, {"id": "a", "n": 4, "total": 3}]}
+        self.assertEqual(list(ecarts(source, copie)), [".items[].n : 1 / 4", ".items[].n : 2 / 5"])
+        # Sans identité commune, ils sont montrés en entier.
+        copie["items"][0]["id"] = "c"
+        (dit,) = ecarts(source, copie)
+        self.assertIn(".items : 2 éléments / 2 éléments, dont", dit)
+
     def test_une_force_est_rapprochee_de_celle_du_meme_lien(self):
         route, proches = "/api/graph/neighborhood", admis.PROCHES["/api/graph/neighborhood"]
         source, usee, autre = (

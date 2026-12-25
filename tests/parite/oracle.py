@@ -19,6 +19,8 @@ ARRONDI = 0.01
 # Une route est dite plus lente quand la copie met plus du double, et au moins tant de millisecondes.
 LENTE_MS = 20
 PAGE = {"limit", "offset", "page", "page_size"}
+# Ce qui dit d'un élément d'une liste lequel il est, dans l'ordre où on le cherche.
+IDENTITES = ("id", "project_id", "path", "slug", "name")
 
 
 def dit(valeur):
@@ -46,6 +48,16 @@ def lignes(reponse, textes):
     return {cle: v.split("\n") if cle in textes else v for cle, v in reponse.items()} if textes else reponse
 
 
+def deux_a_deux(a, b):
+    """Les éléments de deux listes que leur identité rapproche ; aucun, si l'un d'eux n'a pas le sien en face."""
+    for cle in IDENTITES:
+        identites = [[v.get(cle) if isinstance(v, dict) else None for v in cote] for cote in (a, b)]
+        if None not in identites[0] and len(set(identites[0])) == len(a) and sorted(identites[0], key=str) == sorted(identites[1], key=str):
+            en_face = dict(zip(identites[1], b))
+            return [(v, en_face[identite]) for identite, v in zip(identites[0], a)]
+    return []
+
+
 def rapprocher(a, b, proches, ou=""):
     """La seconde réponse, avec les nombres de la première là où ils sont dits proches et le sont."""
     if ou in proches and isinstance(a, float) and isinstance(b, float):
@@ -70,8 +82,11 @@ def ecarts(a, b, ou=""):
     elif isinstance(a, list) and isinstance(b, list):
         comptes = [Counter(json.dumps(v, ensure_ascii=False, sort_keys=True) for v in liste) for liste in (a, b)]
         seuls = [list((x - y).elements()) for x, y in (comptes, comptes[::-1])]
-        if len(seuls[0]) == len(seuls[1]) == 1:
-            yield from ecarts(json.loads(seuls[0][0]), json.loads(seuls[1][0]), f"{ou}[]")
+        lus = [[json.loads(v) for v in cote] for cote in seuls]
+        paires = [(lus[0][0], lus[1][0])] if len(lus[0]) == len(lus[1]) == 1 else deux_a_deux(*lus)
+        if paires:
+            for x, y in paires:
+                yield from ecarts(x, y, f"{ou}[]")
         elif seuls[0] or seuls[1]:
             dits = [" ".join(v[:160] for v in cote[:3]) or "rien" for cote in seuls]
             yield f"{ou or 'la réponse'} : {len(a)} éléments / {len(b)} éléments, dont {dits[0]} / {dits[1]}"
