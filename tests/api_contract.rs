@@ -52,7 +52,7 @@ use project_orchestrator::runner::{
 use project_orchestrator::skills::package::sign_package;
 use project_orchestrator::skills::{SkillNode, SkillPackage};
 use test_helpers::{
-    alone_with_the_runner, mock_app_state_with_graph, router_over, router_running,
+    agent_bearer, alone_with_the_runner, mock_app_state_with_graph, router_over, router_running,
     test_bearer_token, test_chat_session, test_commit, test_constraint, test_decision, test_note,
     test_plan, test_project, test_project_named, test_step, test_task, test_workspace,
 };
@@ -12519,4 +12519,173 @@ async fn an_alert_waits_until_somebody_sees_it() {
     let missing = error(StatusCode::NOT_FOUND, &format!("Alert not found: {nobody}"));
     let lost = api.ask("POST", &see(&json!(nobody)), by("ada")).await;
     assert_eq!(lost, missing);
+}
+
+// ============================================================================
+// What comes back once the work is done
+// ============================================================================
+
+#[tokio::test]
+async fn an_agent_says_that_its_task_is_over() {
+    let (dir, project, graph, mut api) = a_project_to_explore().await;
+    let (_, task) = a_task_to_do(&api, project.id).await;
+    let of_task = format!("/api/tasks/{}", task.as_str().unwrap());
+    let whole = |file: &str| format!("{}/{file}", project.root_path);
+    // One that it changed, one that it made, and one that is nowhere.
+    let changed = "pub struct Lock;\npub struct Fair;\n";
+    std::fs::write(dir.path().join("src/lock.rs"), changed).unwrap();
+    std::fs::write(dir.path().join("src/fair.rs"), "pub fn turns() {}\n").unwrap();
+    api.since();
+    let says = json!({"task_id": task, "success": true, "summary": "Nobody waits",
+        "files_modified": ["src/lock.rs", "./src/fair.rs", whole("src/start.rs"), "src/gone.rs"]});
+    let heard = api.ask("POST", "/api/wake", Some(says)).await;
+    let known = json!({"acknowledged": true, "unknown_files": ["src/gone.rs"]});
+    assert_eq!(heard, (200, known));
+    let turned =
+        json!({"old_status": "pending", "new_status": "completed", "summary": "Nobody waits"});
+    api.told("task", "status_changed", &task, turned, None);
+
+    let (_, now) = api.get(&of_task).await;
+    assert_eq!(now["task"]["status"], "completed");
+    let mut linked: Vec<_> = now["modifies_files"].as_array().unwrap().to_vec();
+    linked.sort_by_key(Value::to_string);
+    let files = ["src/fair.rs", "src/lock.rs", "src/start.rs"].map(whole);
+    assert_eq!(linked, files.clone().map(Value::from));
+    // They are read for their project: they stay its own, and are found by what they say now.
+    for file in &files {
+        let known = graph.get_file(file).await.unwrap().unwrap();
+        assert_eq!(known.project_id, Some(project.id), "{file}");
+    }
+    let find = format!("/api/projects/{}/code/search?q=turns", project.slug);
+    let (_, found) = api.get(&find).await;
+    assert_eq!(each(&found, "path"), [&json!(whole("src/fair.rs"))]);
+
+    // It did not go well, and it says nothing of its files.
+    let failed = json!({"task_id": task, "success": false, "summary": "Somebody waits"});
+    let heard = api.ask("POST", "/hooks/wake", Some(failed)).await;
+    assert_eq!(heard, (200, json!({"acknowledged": true})));
+    let turned =
+        json!({"old_status": "completed", "new_status": "failed", "summary": "Somebody waits"});
+    api.told("task", "status_changed", &task, turned, None);
+    let (_, now) = api.get(&of_task).await;
+    assert_eq!(now["task"]["status"], "failed");
+
+    let nobody = Uuid::new_v4();
+    let of_nobody = json!({"task_id": nobody, "success": true, "summary": ""});
+    let missing = error(StatusCode::NOT_FOUND, &format!("Task not found: {nobody}"));
+    let heard = api.ask("POST", "/api/wake", Some(of_nobody)).await;
+    assert_eq!(heard, missing);
+}
+
+/// What was thought of the results is of the whole process: the test asks for what it said itself.
+#[tokio::test]
+async fn somebody_thinks_something_of_a_result() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let conversation = test_chat_session(Some(&project.slug));
+    graph.create_chat_session(&conversation).await.unwrap();
+    let note = test_note(project.id, NoteType::Tip, "One lock is enough");
+    graph.create_note(&note).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let (plan, task) = a_task_to_do(&api, project.id).await;
+    let judge = async |api: &Api, what: &str, id: &Value, score: f64| {
+        let said = json!({"target_type": what, "target_id": id, "score": score, "comment": "Seen",
+            "project_id": project.id});
+        api.ask("POST", "/api/feedback", Some(said)).await
+    };
+    let (status, first) = judge(&api, "task", &task, 1.0).await;
+    let says = [
+        "target_type",
+        "target_id",
+        "score",
+        "comment",
+        "submitted_by",
+    ];
+    let expected = [
+        json!("task"),
+        task.clone(),
+        json!(1.0),
+        json!("Seen"),
+        json!("api"),
+    ];
+    assert_eq!((status, of(&first, says)), (201, expected));
+    let (_, second) = judge(&api, "task", &task, -0.5).await;
+    let of_task = format!("target_type=task&target_id={}", task.as_str().unwrap());
+    let (_, said) = api.get(&format!("/api/feedback?{of_task}")).await;
+    assert_eq!(said, json!([second, first]), "the last first");
+    let (_, said) = api
+        .get(&format!("/api/feedback?{of_task}&limit=1&offset=1"))
+        .await;
+    assert_eq!(said, json!([first]));
+
+    // An agent signs what it thinks of a note, which moves with it; what a delivery is worth is not for it to say.
+    let person = std::mem::replace(&mut api.who, agent_bearer(conversation.id));
+    let (status, said) = judge(&api, "note", &json!(note.id), -1.0).await;
+    assert_eq!(status, 201, "{said}");
+    let who = said["submitted_by"].as_str().unwrap();
+    assert!(who.starts_with("agent:"), "{said}");
+    for (what, id) in [("task", &task), ("plan", &plan)] {
+        let why = format!("What a {what} is worth is for a person to say, not for an agent");
+        let refused = judge(&api, what, id, 1.0).await;
+        assert_eq!(refused, error(StatusCode::FORBIDDEN, &why));
+    }
+    let done = Some(json!({"status": "completed"}));
+    let to = format!("/api/tasks/{}", task.as_str().unwrap());
+    assert!(api.ask("PATCH", &to, done.clone()).await.0 < 300);
+    let count = async |api: &Api, query: &str| {
+        let (status, counted) = api.get(&format!("/api/feedback/stats?{query}")).await;
+        assert_eq!(status, 200, "{counted}");
+        counted
+    };
+    assert_eq!(count(&api, &of_task).await["total_feedback_count"], 2);
+    api.who = person;
+    assert!(api.ask("PATCH", &to, done).await.0 < 300);
+    let counted = count(&api, &of_task).await;
+    assert_eq!(counted["total_feedback_count"], 3, "a person ended it");
+    let says = ["count", "avg_score", "min_score", "max_score"];
+    let expected = [json!(3), json!(0.5), json!(-0.5), json!(1.0)];
+    assert_eq!(of(&counted["stats"][0], says), expected);
+    let counted = count(&api, &format!("project_id={}", project.id)).await;
+    assert_eq!(counted["total_feedback_count"], 3);
+    let ids = each(&counted["stats"], "target_id");
+    assert_eq!(ids, [&json!(note.id), &task], "the last judged first");
+    let nobody = json!(Uuid::new_v4());
+    let of_nobody = count(&api, &format!("target_id={}", nobody.as_str().unwrap())).await;
+    let nothing = json!({"stats": [], "total_feedback_count": 0, "avg_score": 0.0});
+    assert_eq!(of_nobody, nothing);
+
+    let why = "Score must be in [-1.0, +1.0], got 1.5";
+    let refused = judge(&api, "task", &task, 1.5).await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    for what in ["note", "decision", "plan", "task"] {
+        let why = format!("No {what} is {}", nobody.as_str().unwrap());
+        let refused = judge(&api, what, &nobody, 1.0).await;
+        assert_eq!(refused, error(StatusCode::NOT_FOUND, &why));
+    }
+    assert_eq!(api.get("/api/feedback?target_type=opinion").await.0, 400);
+}
+
+#[tokio::test]
+async fn what_happened_elsewhere_is_heard_here() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut api = Api::new(graph.clone()).await;
+    let id = json!(Uuid::new_v4());
+    let elsewhere = json!({"entity_type": "note", "action": "created", "entity_id": id,
+        "payload": {"by": "another process"}, "timestamp": "2026-12-25T00:00:00Z"});
+    let heard = api.ask("POST", "/internal/events", Some(elsewhere)).await;
+    assert_eq!(heard, (200, Value::Null));
+    let says = json!({"by": "another process"});
+    api.told("note", "created", &id, says, None);
+
+    let not_started = json!({"running": false, "error": "reactor not initialized"});
+    assert_eq!(api.get("/api/reactor/status").await, (200, not_started));
+    let of = Uuid::new_v4();
+    let (status, looked) = api
+        .get(&format!("/api/retrieval-ledger?session_id={of}"))
+        .await;
+    assert_eq!((status, &looked["snapshot"]["calls"]), (200, &json!(0)));
+    let unknown = ["calls_per_nonempty", "mean_latency_ms", "cost_per_correct"];
+    let nothing = unknown.map(|_| Value::Null);
+    assert_eq!(self::of(&looked["derived"], unknown), nothing);
 }

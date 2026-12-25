@@ -48,6 +48,7 @@ mod protocol_runs;
 mod protocols;
 mod registry;
 mod releases;
+mod reports;
 pub mod resources;
 mod rfcs;
 mod roadmap;
@@ -137,6 +138,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         structure::domain(state),
         briefs::domain(state),
         cockpit::domain(state),
+        reports::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -346,6 +348,12 @@ impl Caller {
     fn identity(&self) -> Result<Claims> {
         let nobody = || AppError::Unauthorized("who asks is not known".into());
         self.claims.clone().ok_or_else(nobody)
+    }
+
+    /// Whether an agent asks: its token says so, or the conversation that it asks for.
+    fn is_an_agent(&self) -> bool {
+        let of_an_agent = |claims: &Claims| claims.is_agent_session() || claims.is_mcp_token();
+        self.claims.as_ref().is_some_and(of_an_agent) || self.conversation().is_some()
     }
 
     /// The conversation that asks: the MCP server names it, nobody else does.

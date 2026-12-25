@@ -3886,11 +3886,8 @@ impl ToolHandler {
                 })))
             }
 
-            "get_learning_stats" => {
-                let tracker = crate::feedback::OutcomeTracker::global();
-                let stats = tracker.get_learning_stats().await;
-                Ok(Some(serde_json::to_value(stats).unwrap_or(json!({}))))
-            }
+            // The server that serves the people keeps what they said, and not this process.
+            "get_learning_stats" => Ok(Some(http.get("/api/feedback/stats").await?)),
 
             // ── P8: Workspaces (34 tools) ──────────────────────────────────
 
@@ -14037,6 +14034,20 @@ mod tests {
             .unwrap();
         assert_eq!(result["method"], "DELETE");
         assert_eq!(result["path"], format!("/api/analysis-profiles/{}", pid));
+    }
+
+    // -- Feedback --------------------------------------------------------------
+
+    /// This process hears nobody: what people think of the results is asked of the server that they told it to.
+    #[tokio::test]
+    async fn test_http_get_learning_stats() {
+        let (handler, _) = make_http_handler().await;
+        let result = handler
+            .handle("get_learning_stats", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "GET");
+        assert_eq!(result["path"], "/api/feedback/stats");
     }
 
     // -- Neural Routing --------------------------------------------------------

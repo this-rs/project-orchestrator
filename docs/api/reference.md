@@ -3000,26 +3000,10 @@ curl -X DELETE -H "Authorization: Bearer <JWT>" \
 
 ### POST /api/wake -- Protected
 
-Agent completion webhook (protected variant).
+An agent says that its task is over (`/hooks/wake` is the same, under its historical path).
 
 ```bash
 curl -X POST http://localhost:8080/api/wake \
-  -H "Authorization: Bearer <JWT>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "task_id": "uuid",
-    "success": true,
-    "summary": "Implemented authentication",
-    "files_modified": ["src/auth.rs"]
-  }'
-```
-
-### POST /hooks/wake -- Protected
-
-Agent completion webhook (historical path of `/api/wake`; requires a Bearer token).
-
-```bash
-curl -X POST http://localhost:8080/hooks/wake \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -3029,6 +3013,13 @@ curl -X POST http://localhost:8080/hooks/wake \
     "files_modified": ["src/auth.rs"]
   }'
 ```
+
+The files are named from the directory of the project, or by their whole path. They are read again, for the project that they
+are in, then linked to the task (`modifies_files`): one that the agent just made is linked too. The task is `completed`, or
+`failed`; `/ws/events` says so (`task`, `status_changed`) with the `summary`, and the lifecycle hooks and triggers on a status
+start as they do when a person ends it.
+
+The answer is `{"acknowledged": true}`, with `unknown_files` when some of the names are of no file. An unknown task is a `404`.
 
 ### POST /hooks/events/{source}/{trigger_id} -- Public (HMAC-signed)
 
@@ -3077,14 +3068,45 @@ journaled after it.
 
 ### POST /internal/events -- Protected
 
-Internal event receiver (deprecated, requires a Bearer token).
+Tells whoever listens here an event of another process (deprecated: with `NATS_URL`, the processes tell one another).
 
 ```bash
 curl -X POST http://localhost:8080/internal/events \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"event_type": "task_completed", "payload": {...}}'
+  -d '{"entity_type": "note", "action": "created", "entity_id": "uuid", "payload": {}, "timestamp": "2026-12-25T00:00:00Z"}'
 ```
+
+### POST /api/feedback -- Protected
+
+What somebody thinks of a result, from -1 to 1.
+
+```json
+{"target_type": "task", "target_id": "uuid", "score": 1.0, "comment": "It works", "project_id": "uuid", "session_id": "uuid"}
+```
+
+`target_type` is `note`, `decision`, `plan`, `task`, `commit` or `reasoning_path`. A note or a decision moves with it: its energy
+and its links grow, or it is scarred. What a task or a plan is worth is for a person to say: an agent is refused (`403`). An agent
+signs what it says of the rest (`submitted_by`). A target that does not exist is a `404`.
+
+### GET /api/feedback -- Protected
+
+What was said since the server started, the last first. **Query:** `target_type`, `target_id`, `project_id`, `limit` (50), `offset`.
+
+### GET /api/feedback/stats -- Protected
+
+How many said so (`total_feedback_count`), their mean (`avg_score`), and the same for each target (`stats`), the last judged first.
+**Query:** `target_type`, `target_id`, `project_id`.
+
+### GET /api/retrieval-ledger -- Protected
+
+What was looked for in what is known: how often, by whom, and whether an answer used it (`snapshot`, `derived`), with the last
+events (`recent`: names and scores, never what a note says). **Query:** `limit` (20, at most 200), `session_id`. A ratio that cannot
+be measured yet is `null`. It is kept in memory.
+
+### GET /api/reactor/status -- Protected
+
+How this server follows what happens: `running`, `events_received`, `events_matched`, `handlers_invoked`, `handler_errors`.
 
 ---
 

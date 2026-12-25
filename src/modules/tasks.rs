@@ -34,9 +34,7 @@ use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams, PriorityFilter, StatusFilter, TagsFilter};
 use crate::chat::provider::store::aliases;
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::feedback::models::{ExplicitFeedback, FeedbackTarget};
-use crate::feedback::propagator::propagate_feedback;
-use crate::feedback::tracker::OutcomeTracker;
+use crate::feedback::{learn, ExplicitFeedback, FeedbackTarget};
 use crate::neo4j::models::{StepNode, StepStatus, TaskNode, TaskStatus, TaskWithPlan};
 use crate::neo4j::GraphStore;
 use crate::plan::models::{
@@ -291,9 +289,10 @@ impl Task {
 /// Someone who ends a task says what the delivery is worth. An agent that says so of its own work proves nothing
 /// (RM-2, RM-7, decision `3067a49f`).
 fn verdict(status: &TaskStatus, by: &Caller) -> Option<f64> {
-    match (by.conversation(), status) {
-        (None, TaskStatus::Completed) => Some(1.0),
-        (None, TaskStatus::Failed) => Some(-1.0),
+    match status {
+        _ if by.is_an_agent() => None,
+        TaskStatus::Completed => Some(1.0),
+        TaskStatus::Failed => Some(-1.0),
         _ => None,
     }
 }
@@ -301,14 +300,9 @@ fn verdict(status: &TaskStatus, by: &Caller) -> Option<f64> {
 /// The agents learn from it.
 async fn judged(store: Arc<dyn GraphStore>, task: Uuid, score: f64) {
     let verdict = ExplicitFeedback::new(FeedbackTarget::Task, task, score, "human".into());
-    let Some(verdict) = verdict else { return };
-    let tracker = OutcomeTracker::global();
-    tracker.record_explicit_feedback(verdict.clone()).await;
-    tokio::spawn(async move {
-        if let Err(error) = propagate_feedback(store, &verdict).await {
-            tracing::warn!(%task, %error, "[feedback] propagation failed");
-        }
-    });
+    if let Some(verdict) = verdict {
+        learn(store, verdict).await;
+    }
 }
 
 /// A conversation that starts a task is linked to it, and to its plan. The task is started all the same without.
@@ -628,7 +622,8 @@ mod tests {
     #[tokio::test]
     async fn a_verdict_is_learnt() {
         let learnt = || async {
-            let learnt = OutcomeTracker::global().get_learning_stats().await;
+            let learnt = crate::feedback::OutcomeTracker::global();
+            let learnt = learnt.get_learning_stats().await;
             learnt.total_explicit_feedback
         };
         let before = learnt().await;

@@ -17,7 +17,6 @@ use crate::neo4j::models::*;
 use crate::neurons::{AutoReinforcementConfig, SpreadingActivationEngine};
 use crate::notes::{EntityType, NoteLifecycleManager, NoteManager};
 use crate::parser::{CodeParser, ParsedFile};
-use crate::plan::models::*;
 use crate::plan::PlanManager;
 use crate::AppState;
 use anyhow::{Context, Result};
@@ -1822,11 +1821,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         }
 
         Ok(result)
-    }
-
-    /// Sync a single file to the knowledge base (legacy, no project)
-    pub async fn sync_file(&self, path: &Path) -> Result<bool> {
-        self.sync_file_for_project(path, None, None).await
     }
 
     /// Sync a single file to the knowledge base for a specific project
@@ -4336,49 +4330,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     // ========================================================================
     // What an agent reports
     // ========================================================================
-
-    /// Handle task completion from an agent
-    pub async fn handle_task_completion(
-        &self,
-        task_id: Uuid,
-        success: bool,
-        summary: &str,
-        files_modified: &[String],
-    ) -> Result<()> {
-        let status = if success {
-            TaskStatus::Completed
-        } else {
-            TaskStatus::Failed
-        };
-
-        // Update task status
-        let change = UpdateTaskRequest {
-            status: Some(status),
-            ..Default::default()
-        };
-        let event = self.plan_manager.update_task(task_id, change).await?;
-        self.plan_manager.tell([event]);
-
-        // Link modified files
-        if !files_modified.is_empty() {
-            self.plan_manager
-                .link_task_to_files(task_id, files_modified)
-                .await?;
-        }
-
-        // Re-sync modified files
-        for file_path in files_modified {
-            let path = Path::new(file_path);
-            if path.exists() {
-                if let Err(e) = self.sync_file(path).await {
-                    tracing::warn!("Failed to re-sync {}: {}", file_path, e);
-                }
-            }
-        }
-
-        tracing::info!("Task {} completed: {}", task_id, summary);
-        Ok(())
-    }
 
     /// Remove the graph and search data for code ingestion in one writer scope.
     pub async fn cleanup_sync_data(&self) -> Result<i64> {
@@ -7857,7 +7808,9 @@ mod tests {
             .await
             .unwrap();
         // Without a project: the canonical form, whatever path was handed over.
-        orch.sync_file(&link.join("src/b.rs")).await.unwrap();
+        orch.sync_file_for_project(&link.join("src/b.rs"), None, None)
+            .await
+            .unwrap();
 
         let paths: Vec<String> = neo4j.files.read().await.keys().cloned().collect();
         assert!(

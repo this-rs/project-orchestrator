@@ -5,6 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -28,7 +29,7 @@ static GLOBAL_TRACKER: LazyLock<OutcomeTracker> = LazyLock::new(OutcomeTracker::
 /// Central coordinator for the closed-loop learning system.
 ///
 /// The OutcomeTracker:
-/// 1. Stores explicit feedback entries (in-memory, with future Neo4j persistence)
+/// 1. Stores explicit feedback entries, in memory: they go when the server stops
 /// 2. Manages the ImplicitSignalDetector
 /// 3. Tracks signal processing statistics
 /// 4. Provides aggregation queries for stats endpoints
@@ -53,6 +54,12 @@ struct TrackerCounters {
     positive_propagations: usize,
     /// Number of negative propagations
     negative_propagations: usize,
+}
+
+/// Zero when nobody said anything.
+fn mean(said: &[&ExplicitFeedback]) -> f64 {
+    let sum = crate::utils::total(said.iter().map(|one| one.score));
+    sum / said.len().max(1) as f64
 }
 
 impl OutcomeTracker {
@@ -84,118 +91,45 @@ impl OutcomeTracker {
         store.push(feedback);
     }
 
-    /// List feedback entries with optional filters.
+    /// What was said about these, the last first.
     pub async fn list_feedback(
         &self,
-        target_type: Option<&str>,
-        target_id: Option<Uuid>,
-        project_id: Option<Uuid>,
+        about: &FeedbackStatsQuery,
         limit: usize,
         offset: usize,
     ) -> Vec<ExplicitFeedback> {
         let store = self.feedback_store.read().await;
-        store
-            .iter()
-            .filter(|fb| {
-                if let Some(tt) = target_type {
-                    if fb.target_type.to_string() != tt {
-                        return false;
-                    }
-                }
-                if let Some(tid) = target_id {
-                    if fb.target_id != tid {
-                        return false;
-                    }
-                }
-                if let Some(pid) = project_id {
-                    if fb.project_id != Some(pid) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .skip(offset)
-            .take(limit)
-            .cloned()
-            .collect()
+        let said = store.iter().rev().filter(|said| about.wants(said));
+        said.skip(offset).take(limit).cloned().collect()
     }
 
-    /// Compute aggregated feedback statistics.
-    pub async fn compute_stats(
-        &self,
-        target_type: Option<&str>,
-        target_id: Option<Uuid>,
-        project_id: Option<Uuid>,
-    ) -> FeedbackStatsResponse {
+    /// What it adds up to, for each of the things that it is about: the last judged first.
+    pub async fn compute_stats(&self, about: &FeedbackStatsQuery) -> FeedbackStatsResponse {
         let store = self.feedback_store.read().await;
-
-        // Filter entries
-        let filtered: Vec<&ExplicitFeedback> = store
-            .iter()
-            .filter(|fb| {
-                if let Some(tt) = target_type {
-                    if fb.target_type.to_string() != tt {
-                        return false;
-                    }
-                }
-                if let Some(tid) = target_id {
-                    if fb.target_id != tid {
-                        return false;
-                    }
-                }
-                if let Some(pid) = project_id {
-                    if fb.project_id != Some(pid) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
-
-        if filtered.is_empty() {
-            return FeedbackStatsResponse {
-                stats: Vec::new(),
-                total_feedback_count: 0,
-                avg_score: 0.0,
-            };
+        let said: Vec<&ExplicitFeedback> = store.iter().filter(|s| about.wants(s)).collect();
+        let mut of_each: HashMap<(String, Uuid), Vec<&ExplicitFeedback>> = HashMap::new();
+        for one in &said {
+            let of = (one.target_type.to_string(), one.target_id);
+            of_each.entry(of).or_default().push(one);
         }
-
-        // Group by (target_type, target_id)
-        let mut groups: HashMap<(String, Uuid), Vec<&ExplicitFeedback>> = HashMap::new();
-        for fb in &filtered {
-            groups
-                .entry((fb.target_type.to_string(), fb.target_id))
-                .or_default()
-                .push(fb);
-        }
-
-        let mut stats = Vec::new();
-        for ((tt, tid), entries) in &groups {
-            let count = entries.len();
-            let scores: Vec<f64> = entries.iter().map(|e| e.score).collect();
-            let avg = scores.iter().sum::<f64>() / count as f64;
-            let min = scores.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let last = entries.iter().map(|e| e.created_at).max();
-
-            stats.push(FeedbackStats {
-                target_id: *tid,
-                target_type: tt.clone(),
-                count,
-                avg_score: avg,
-                min_score: min,
-                max_score: max,
-                last_feedback_at: last,
-            });
-        }
-
-        let total = filtered.len();
-        let global_avg = filtered.iter().map(|f| f.score).sum::<f64>() / total as f64;
-
+        let stats = of_each.into_iter().map(|((target_type, target_id), said)| {
+            let scores = said.iter().map(|one| one.score);
+            FeedbackStats {
+                target_id,
+                target_type,
+                count: said.len(),
+                avg_score: mean(&said),
+                min_score: scores.clone().fold(f64::INFINITY, f64::min),
+                max_score: scores.fold(f64::NEG_INFINITY, f64::max),
+                last_feedback_at: said.iter().map(|one| one.created_at).max(),
+            }
+        });
+        let mut stats: Vec<FeedbackStats> = stats.collect();
+        stats.sort_by_key(|of| Reverse((of.last_feedback_at, of.target_id)));
         FeedbackStatsResponse {
             stats,
-            total_feedback_count: total,
-            avg_score: global_avg,
+            total_feedback_count: said.len(),
+            avg_score: mean(&said),
         }
     }
 
@@ -263,6 +197,28 @@ mod tests {
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
+    fn all_of_it() -> FeedbackStatsQuery {
+        FeedbackStatsQuery::default()
+    }
+
+    /// Each thing once, the last judged first, whatever the order in which they are kept.
+    #[tokio::test]
+    async fn what_was_judged_last_is_told_first() {
+        let tracker = OutcomeTracker::new();
+        let things = [(); 8].map(|_| Uuid::new_v4());
+        for (rank, thing) in things.iter().chain(&things[..1]).enumerate() {
+            let said = ExplicitFeedback::new(FeedbackTarget::Task, *thing, 1.0, "me".into());
+            let mut said = said.unwrap();
+            said.created_at = chrono::DateTime::from_timestamp(rank as i64, 0).unwrap();
+            tracker.record_explicit_feedback(said).await;
+        }
+        let told = tracker.compute_stats(&all_of_it()).await.stats;
+        let told: Vec<_> = told.iter().map(|of| (of.target_id, of.count)).collect();
+        let mut expected: Vec<_> = things[1..].iter().rev().map(|thing| (*thing, 1)).collect();
+        expected.insert(0, (things[0], 2));
+        assert_eq!(told, expected);
+    }
+
     #[tokio::test]
     async fn test_record_and_list_feedback() {
         let tracker = OutcomeTracker::new();
@@ -276,20 +232,26 @@ mod tests {
         tracker.record_explicit_feedback(fb1).await;
         tracker.record_explicit_feedback(fb2).await;
 
-        let all = tracker.list_feedback(None, None, None, 50, 0).await;
-        assert_eq!(all.len(), 2);
+        let all = tracker.list_feedback(&all_of_it(), 50, 0).await;
+        let scores: Vec<f64> = all.iter().map(|said| said.score).collect();
+        assert_eq!(scores, [-0.3, 0.8], "the last first");
 
         // Filter by target_id
-        let filtered = tracker
-            .list_feedback(None, Some(note_id), None, 50, 0)
-            .await;
+        let about = |target_id| FeedbackStatsQuery {
+            target_id: Some(target_id),
+            ..all_of_it()
+        };
+        let filtered = tracker.list_feedback(&about(note_id), 50, 0).await;
         assert_eq!(filtered.len(), 2);
 
         // Filter by non-existent target
-        let empty = tracker
-            .list_feedback(None, Some(Uuid::new_v4()), None, 50, 0)
-            .await;
+        let empty = tracker.list_feedback(&about(Uuid::new_v4()), 50, 0).await;
         assert!(empty.is_empty());
+        let of_tasks = FeedbackStatsQuery {
+            target_type: Some(FeedbackTarget::Task),
+            ..all_of_it()
+        };
+        assert!(tracker.list_feedback(&of_tasks, 50, 0).await.is_empty());
     }
 
     #[tokio::test]
@@ -305,7 +267,7 @@ mod tests {
         tracker.record_explicit_feedback(fb1).await;
         tracker.record_explicit_feedback(fb2).await;
 
-        let stats = tracker.compute_stats(None, None, None).await;
+        let stats = tracker.compute_stats(&all_of_it()).await;
         assert_eq!(stats.total_feedback_count, 2);
         assert!((stats.avg_score - 0.6).abs() < 0.01);
         assert_eq!(stats.stats.len(), 1);
@@ -318,7 +280,7 @@ mod tests {
     #[tokio::test]
     async fn test_empty_stats() {
         let tracker = OutcomeTracker::new();
-        let stats = tracker.compute_stats(None, None, None).await;
+        let stats = tracker.compute_stats(&all_of_it()).await;
         assert_eq!(stats.total_feedback_count, 0);
         assert_eq!(stats.avg_score, 0.0);
         assert!(stats.stats.is_empty());
@@ -372,11 +334,11 @@ mod tests {
         }
 
         // Page 1: first 3
-        let page1 = tracker.list_feedback(None, None, None, 3, 0).await;
+        let page1 = tracker.list_feedback(&all_of_it(), 3, 0).await;
         assert_eq!(page1.len(), 3);
 
         // Page 2: next 3
-        let page2 = tracker.list_feedback(None, None, None, 3, 3).await;
+        let page2 = tracker.list_feedback(&all_of_it(), 3, 3).await;
         assert_eq!(page2.len(), 3);
 
         // Verify different entries

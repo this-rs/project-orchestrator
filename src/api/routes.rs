@@ -10,7 +10,6 @@ use super::chat_handlers;
 use super::document_handlers;
 use super::episode_handlers;
 use super::epistemic_handlers;
-use super::feedback_handlers;
 use super::handlers::{self, OrchestratorState};
 use super::hook_handlers;
 use super::mcp_federation_handlers;
@@ -486,8 +485,8 @@ fn bounded_public_routes() -> Router<OrchestratorState> {
         // Workaround for WKWebView not sending cookies on WebSocket upgrades.)
         .route("/auth/ws-ticket", post(auth_handlers::ws_ticket))
         // NOTE: `/hooks/wake` and `/internal/events` are NOT public. They mutate
-        // state (complete a task, inject an event into the bus), so they live in
-        // `protected_routes` behind `require_auth`.
+        // state (complete a task, inject an event into the bus), so they are among
+        // the protected routes of `modules::reports`.
         // ================================================================
         // Hook activation (public — called from Claude Code hooks, rate limited)
         // ================================================================
@@ -742,28 +741,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/tasks/{task_id}/execution-places",
             get(super::execution_place_handlers::list_execution_place_events),
-        )
-        .route("/api/retrieval-ledger", get(handlers::get_retrieval_ledger))
-        // Webhooks (protected — /api prefix)
-        .route("/api/wake", post(handlers::wake))
-        // Same handler under its historical path (agent webhook). Protected: it
-        // marks a task completed.
-        .route("/hooks/wake", post(handlers::wake))
-        // DEPRECATED: Use NATS for inter-process events. Kept for backward
-        // compatibility. Protected: it injects events into the bus.
-        .route("/internal/events", post(handlers::receive_event))
-        // EventReactor status
-        .route("/api/reactor/status", get(handlers::reactor_status))
-        // ================================================================
-        // Feedback (OutcomeTracker — closed-loop learning)
-        // ================================================================
-        .route(
-            "/api/feedback",
-            get(feedback_handlers::list_feedback).post(feedback_handlers::create_feedback),
-        )
-        .route(
-            "/api/feedback/stats",
-            get(feedback_handlers::get_feedback_stats),
         )
         // ================================================================
         // Documents (attachments)

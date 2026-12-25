@@ -14,7 +14,6 @@ pub mod episode_handlers;
 mod episode_session_tests;
 pub mod epistemic_handlers;
 pub mod execution_place_handlers;
-pub mod feedback_handlers;
 pub mod handlers;
 pub mod hook_handlers;
 pub mod ingress_handlers;
