@@ -43,7 +43,7 @@ MUETTES = {
 # Le même refus des deux côtés : son code, sa raison.
 NEGATIFS = {
     "/api/chat/team": (403, "réservée à une conversation"),
-    "/api/epistemic/{id}/standing": (400, "aucune route ne donne l'identifiant d'une observation : `tests/store_conformance.rs` "
+    "/api/epistemic/{id}/standing": (404, "aucune route ne donne l'identifiant d'une observation : `tests/store_conformance.rs` "
                                           "compare les deux adaptateurs là-dessus"),
     "/api/execution-places/{placement_id}": (404, SANS_AGENT),
     "/api/mcp-federation/servers/{id}": (404, SANS_SERVEUR_MCP),

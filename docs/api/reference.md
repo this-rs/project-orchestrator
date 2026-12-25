@@ -3110,6 +3110,98 @@ How this server follows what happens: `running`, `events_received`, `events_matc
 
 ---
 
+## What Can Be Relied On -- Protected
+
+An observation is read in a source; a deduction is concluded from premises, which are observations or deductions. How one stands
+is always computed: `valid`, `retracted`, or `to_revalidate` when something that it rests on is withdrawn or contested. An unknown
+claim is a `404`, and a change without a `cause` a `400`.
+
+| Route | What it does |
+|-------|--------------|
+| `GET /api/epistemic/{id}/standing` | `{"id", "standing"}` |
+| `GET /api/epistemic/{id}/journal` | Every change, the oldest first: `{"id", "journal": [{"node", "change", "with", "cause", "at"}]}` |
+| `POST /api/epistemic/{id}/retract` | Withdraws it: `{"cause"}`. The answer names what rests on it (`to_revalidate`) |
+| `POST /api/epistemic/{id}/restore` | Brings it back: `{"cause"}` |
+| `POST /api/epistemic/contradictions` | Two claims cannot both hold: `{"a", "b", "cause"}` |
+| `POST /api/epistemic/contradictions/resolve` | Somebody settled it: `{"a", "b", "cause"}` |
+| `POST /api/epistemic/deductions` | Concludes: `{"statement", "rule", "rule_version" (1), "premises": [ids]}`. An agent's conversation is kept with it |
+
+---
+
+## Episodes -- Protected
+
+What a protocol run or a conversation left: what it was asked, what it went through, what came out of it.
+
+### GET /api/episodes -- Protected
+
+**Query:** `project_id`, `limit` (20, at most 100), `source`: `run` (when it is not said), `session` or `all`. The last that ended
+first.
+
+### POST /api/episodes/collect -- Protected
+
+`{"run_id", "project_id"}`, or `{"session_id"}`: the episode that the conversation would leave if it closed now. Nothing is
+written. `{"episode": null}` when there is none; a run or a conversation of another project is a `400`.
+
+### POST /api/episodes/anonymize -- Protected
+
+`{"run_id", "project_id"}`: the same without what names the project, its people and its machines. Identifiers, paths, addresses and
+hashes are replaced in every text, and a text that holds a secret is left empty.
+
+### POST /api/episodes/export-artifact -- Protected
+
+`{"project_id", "max_episodes" (50, at most 200), "include_structure" (true)}`: the episodes of a project, so anonymized, and the
+files that change together, named from the directory of the project.
+
+---
+
+## Reasoning -- Protected
+
+### POST /api/reason -- Protected
+
+What is known about a question, as a tree of what leads to what.
+
+```json
+{"request": "How to refactor auth?", "project_id": "uuid", "depth": 4, "max_nodes": 50, "include_actions": true}
+```
+
+`max_nodes` is at most 500. The answer has the `id` of the tree, its `roots`, `depth`, `confidence`, `node_count`, and what can be
+done (`suggested_actions`, the surest first). It needs an embedding provider. The same question, asked as far, has the same tree
+until it is rated or expires.
+
+### POST /api/reason/{tree_id}/feedback -- Protected
+
+What following it was worth.
+
+```json
+{"followed_nodes": ["uuid"], "outcome": "success", "task_id": "uuid", "run_id": "uuid"}
+```
+
+`success` and `partial` make the notes that were followed, and the links between them, grow; `failure` scars them, and counts one
+more for the `task_id`. A `success` keeps the tree, for the episode of `run_id` when there is one. `applied` says whether anything
+moved. What was followed is of one project, that of the tree.
+
+---
+
+## Trajectories & Neural Routing -- Protected
+
+What the conversations did, step by step, and the router that learns from it.
+
+| Route | What it does |
+|-------|--------------|
+| `GET /api/trajectories` | `session_id`, `min_reward`, `max_reward`, `min_steps`, `max_steps`, `limit` (50, at most 200), `offset` |
+| `GET /api/trajectories/stats` | How many, and what they were worth |
+| `GET /api/trajectories/{id}` | One, with its steps |
+| `POST /api/trajectories/similar` | `{"embedding": [256 numbers], "top_k" (10, at most 100), "min_similarity" (0.7)}` |
+| `GET /api/neural-routing/status` | `enabled`, `mode`, `collecting`, `cpu_guard_paused`, `metrics` |
+| `GET /api/neural-routing/config` | Everything that it follows |
+| `PUT /api/neural-routing/config` | `enabled`, `mode`, `inference_timeout_ms`, `nn_fallback`, `collection_enabled`, `collection_buffer_size`, `nn_top_k`, `nn_min_similarity`, `nn_max_route_age_days`: what is not said does not change |
+| `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them |
+| `PUT /api/neural-routing/mode` | `{"mode": "nn"}` or `{"mode": "full"}` |
+
+What it is told lasts until the server stops: what it does when it starts is in `config.yaml` (`neural_routing`).
+
+---
+
 ## Meilisearch Maintenance
 
 ### GET /api/meilisearch/stats -- Protected

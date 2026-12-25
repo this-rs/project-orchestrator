@@ -764,6 +764,24 @@ mod tests {
         assert_eq!(v.evidence_count, 1);
     }
 
+    /// The close names the agent of the conversation, and makes it known: what is only taken on demand writes nothing.
+    #[tokio::test]
+    async fn the_close_writes_the_agent_and_a_snapshot_does_not() {
+        let graph = crate::neo4j::mock::MockGraphStore::new();
+        let project = crate::test_helpers::test_project_named("alpha");
+        graph.create_project(&project).await.unwrap();
+        let mut session = crate::test_helpers::test_chat_session(Some("alpha"));
+        session.preview = Some("make the episode reachable".into());
+        graph.create_chat_session(&session).await.unwrap();
+        let taken = snapshot_session_episode(&graph, session.id, "open").await;
+        let taken = taken.unwrap().unwrap().session.unwrap();
+        assert!(taken.agent_id.is_some(), "named, and not written");
+        assert!(graph.agents.lock().unwrap().is_empty());
+        let closed = collect_session_episode(&graph, session.id, "user_closed").await;
+        assert!(closed.unwrap().is_some());
+        assert_eq!(graph.agents.lock().unwrap().len(), 1);
+    }
+
     /// RM-4 — un run nomme les commits de SA fenêtre, lus dans l'arbre de SON projet.
     ///
     /// Avant, `collect_run_episode` écrivait `commit_shas: Vec::new()` et

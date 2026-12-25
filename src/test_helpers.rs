@@ -12,73 +12,85 @@ use crate::neo4j::models::*;
 use crate::notes::{Note, NoteImportance, NoteScope, NoteType};
 use crate::plan::models::*;
 use crate::{AppState, AuthConfig};
+use neural_routing_runtime::routing_error::Result as RoutingResult;
+use neural_routing_runtime::{Trajectory, TrajectoryFilter, TrajectoryStats, TrajectoryStore};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// A no-op trajectory store for tests.
-pub struct NoopStore;
+/// The trajectories that a test keeps, in memory.
+#[derive(Default)]
+pub struct MockTrajectories(std::sync::Mutex<Vec<Trajectory>>);
+
 #[async_trait::async_trait]
-impl neural_routing_runtime::TrajectoryStore for NoopStore {
-    async fn store_trajectory(
-        &self,
-        _t: &neural_routing_runtime::Trajectory,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
+impl TrajectoryStore for MockTrajectories {
+    async fn store_trajectory(&self, trajectory: &Trajectory) -> RoutingResult<()> {
+        self.0.lock().unwrap().push(trajectory.clone());
         Ok(())
     }
-    async fn get_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<Option<neural_routing_runtime::Trajectory>>
-    {
-        Ok(None)
+
+    async fn get_trajectory(&self, id: &Uuid) -> RoutingResult<Option<Trajectory>> {
+        let kept = self.0.lock().unwrap();
+        Ok(kept.iter().find(|it| it.id == *id).cloned())
     }
-    async fn list_trajectories(
-        &self,
-        _filter: &neural_routing_runtime::TrajectoryFilter,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<neural_routing_runtime::Trajectory>>
-    {
-        Ok(vec![])
+
+    async fn list_trajectories(&self, of: &TrajectoryFilter) -> RoutingResult<Vec<Trajectory>> {
+        let kept = self.0.lock().unwrap();
+        let wanted = kept.iter().filter(|it| {
+            let session = of.session_id.as_ref().is_none_or(|s| it.session_id == *s);
+            session && of.min_reward.is_none_or(|least| it.total_reward >= least)
+        });
+        let (from, most) = of.page();
+        Ok(wanted.skip(from).take(most).cloned().collect())
     }
+
     async fn search_similar(
         &self,
-        _embedding: &[f32],
-        _top_k: usize,
-        _min_sim: f32,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<(neural_routing_runtime::Trajectory, f64)>>
-    {
-        Ok(vec![])
+        to: &[f32],
+        most: usize,
+        least: f32,
+    ) -> RoutingResult<Vec<(Trajectory, f64)>> {
+        let near = |it: &Trajectory| {
+            let both = it.query_embedding.iter().zip(to);
+            f64::from(both.map(|(a, b)| a * b).sum::<f32>())
+        };
+        let kept = self.0.lock().unwrap();
+        let mut found: Vec<_> = kept.iter().map(|it| (it.clone(), near(it))).collect();
+        found.retain(|(_, similarity)| *similarity >= f64::from(least));
+        found.sort_by(|a, b| b.1.total_cmp(&a.1));
+        found.truncate(most);
+        Ok(found)
     }
-    async fn get_stats(
-        &self,
-    ) -> neural_routing_runtime::routing_error::Result<neural_routing_runtime::TrajectoryStats>
-    {
-        Ok(neural_routing_runtime::TrajectoryStats {
-            total_count: 0,
+
+    async fn get_stats(&self) -> RoutingResult<TrajectoryStats> {
+        Ok(TrajectoryStats {
+            total_count: self.count().await?,
             avg_reward: 0.0,
             avg_step_count: 0.0,
             avg_duration_ms: 0.0,
             reward_distribution: Default::default(),
         })
     }
-    async fn count(&self) -> neural_routing_runtime::routing_error::Result<usize> {
-        Ok(0)
+
+    async fn count(&self) -> RoutingResult<usize> {
+        Ok(self.0.lock().unwrap().len())
     }
-    async fn delete_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<bool> {
-        Ok(false)
+
+    async fn delete_trajectory(&self, id: &Uuid) -> RoutingResult<bool> {
+        let mut kept = self.0.lock().unwrap();
+        let before = kept.len();
+        kept.retain(|it| it.id != *id);
+        Ok(kept.len() < before)
     }
 }
 
 /// Create a mock trajectory store for tests.
-pub fn mock_trajectory_store() -> Arc<dyn neural_routing_runtime::TrajectoryStore> {
-    Arc::new(NoopStore)
+pub fn mock_trajectory_store() -> Arc<dyn TrajectoryStore> {
+    Arc::new(MockTrajectories::default())
 }
 
 /// Create a mock neural router for tests (disabled by default, no real store).
 pub fn mock_neural_router() -> Arc<tokio::sync::RwLock<neural_routing_runtime::DualTrackRouter>> {
-    let store: Arc<dyn neural_routing_runtime::TrajectoryStore> = Arc::new(NoopStore);
+    let store = mock_trajectory_store();
     let config = neural_routing_runtime::NeuralRoutingConfig {
         enabled: false, // disabled in tests by default
         ..Default::default()
@@ -874,6 +886,8 @@ async fn router_with(
         crate::events::EventBus::default(),
     )));
     let registry_remote_url = app_state.config.registry_remote_url.clone();
+    let neural_router = app_state.neural_router.clone();
+    let trajectory_store = Some(app_state.trajectory_store.clone());
     // As the server does: what the orchestrator writes is told on the same bus.
     let orchestrator = Orchestrator::with_event_bus(app_state, event_bus.clone()).await;
     let orchestrator = Arc::new(orchestrator.unwrap());
@@ -900,9 +914,9 @@ async fn router_with(
         ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
         registry_remote_url,
         oidc_client: None,
-        neural_router: mock_neural_router(),
+        neural_router,
         trajectory_collector: std::sync::RwLock::new(None),
-        trajectory_store: None,
+        trajectory_store,
         // As the server does: what it lets out is signed.
         identity: Some(Arc::new(crate::identity::InstanceIdentity::generate())),
         reactor_counters: std::sync::OnceLock::new(),

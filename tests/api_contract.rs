@@ -12689,3 +12689,523 @@ async fn what_happened_elsewhere_is_heard_here() {
     let nothing = unknown.map(|_| Value::Null);
     assert_eq!(self::of(&looked["derived"], unknown), nothing);
 }
+
+// ============================================================================
+// What is learnt
+// ============================================================================
+
+/// Two things that were read, and what is concluded from them.
+#[tokio::test]
+async fn what_can_be_relied_on() {
+    use project_orchestrator::epistemic::{
+        EpistemicStatus, Ingestion, Observation, Source, SourceKind, TemporalFrame,
+    };
+    let graph = Arc::new(MockGraphStore::new());
+    let now = chrono::Utc::now();
+    let source = Source {
+        id: Uuid::new_v4(),
+        kind: SourceKind::Page,
+        url: Some("https://example.org/a".into()),
+        sha256: "ab".repeat(32),
+        retrieved_at: now,
+        motivated_by: None,
+    };
+    graph.create_epistemic_source(&source).await.unwrap();
+    let ingestion = Ingestion::new(&source, "test", now);
+    graph.create_ingestion(&ingestion).await.unwrap();
+    let mut read = Vec::new();
+    for text in ["the limit is 10", "the limit is 20"] {
+        let when = TemporalFrame {
+            event_time: None,
+            published_at: None,
+            ingested_at: now,
+            requested_at: None,
+        };
+        let it = Observation::new(&ingestion, text, EpistemicStatus::Relu, when).unwrap();
+        graph.create_observation(&it).await.unwrap();
+        read.push(json!(it.id));
+    }
+    let [a, b] = [0, 1].map(|n| read[n].clone());
+    let conversation = test_chat_session(None);
+    graph.create_chat_session(&conversation).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let of_claim =
+        |id: &Value, what: &str| format!("/api/epistemic/{}/{what}", id.as_str().unwrap());
+    let stands = async |api: &Api, id: &Value| {
+        let (status, it) = api.get(&of_claim(id, "standing")).await;
+        assert_eq!((status, &it["id"]), (200, id), "{it}");
+        it["standing"].clone()
+    };
+
+    // A person concludes, then the agent of a conversation: which one is kept with what it says.
+    let to = "/api/epistemic/deductions";
+    let says = json!({"statement": "the limit changed", "rule": "compare", "premises": [a, b]});
+    let (status, first) = api.ask("POST", to, Some(says.clone())).await;
+    let expected = json!({"id": first["id"], "status": "suppose", "premises": [a, b],
+        "standing": "valid"});
+    assert_eq!((status, &first), (200, &expected));
+    let person = std::mem::replace(&mut api.who, agent_bearer(conversation.id));
+    let (_, second) = api.ask("POST", to, Some(says)).await;
+    api.who = person;
+    let by = graph.deduction_producers.read().await.clone();
+    let id = |of: &Value| of["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    assert_eq!(by.get(&id(&first)), None);
+    assert_eq!(by.get(&id(&second)), Some(&conversation.id));
+
+    // What rests on it is to be checked again, until it comes back.
+    let because = |why: &str| Some(json!({"cause": why}));
+    let withdrawn = api
+        .ask("POST", &of_claim(&a, "retract"), because("a draft"))
+        .await;
+    assert_eq!(withdrawn.0, 200);
+    let mut on_it = withdrawn.1["to_revalidate"].as_array().unwrap().to_vec();
+    on_it.sort_by_key(Value::to_string);
+    let mut both = vec![first["id"].clone(), second["id"].clone()];
+    both.sort_by_key(Value::to_string);
+    assert_eq!((on_it, &withdrawn.1["retracted"]), (both, &json!(true)));
+    let now = [stands(&api, &a).await, stands(&api, &first["id"]).await];
+    assert_eq!(now, ["retracted", "to_revalidate"]);
+    let back = api
+        .ask("POST", &of_claim(&a, "restore"), because("confirmed"))
+        .await;
+    assert_eq!((back.0, &back.1["retracted"]), (200, &json!(false)));
+    assert_eq!(stands(&api, &first["id"]).await, "valid");
+
+    // Two claims that cannot both hold, until somebody settles it.
+    let pair = |b: &Value, why: &str| Some(json!({"a": a, "b": b, "cause": why}));
+    let to = "/api/epistemic/contradictions";
+    let (status, open) = api.ask("POST", to, pair(&b, "two values")).await;
+    assert_eq!((status, &open["open"]), (200, &json!(true)));
+    assert_eq!(stands(&api, &first["id"]).await, "to_revalidate");
+    let settle = format!("{to}/resolve");
+    let (status, closed) = api.ask("POST", &settle, pair(&b, "a newer one")).await;
+    assert_eq!((status, &closed["open"]), (200, &json!(false)));
+    assert_eq!(stands(&api, &first["id"]).await, "valid");
+    let (status, told) = api.get(&of_claim(&a, "journal")).await;
+    assert_eq!((status, &told["id"]), (200, &a));
+    let causes = each(&told["journal"], "cause").into_iter().cloned();
+    let causes: Vec<Value> = causes.collect();
+    let revised = ["a draft", "confirmed", "two values", "a newer one"];
+    assert_eq!(causes[causes.len() - 4..], revised.map(Value::from));
+    let last = told["journal"].as_array().unwrap().last().unwrap();
+    let says = of(last, ["node", "change", "with"]);
+    assert_eq!(
+        says,
+        [a.clone(), json!("contradiction_resolved"), b.clone()]
+    );
+
+    // What is of nobody is not found; what cannot be is refused.
+    let nobody = json!(Uuid::new_v4());
+    let missing = format!("unknown node {}", nobody.as_str().unwrap());
+    let missing = error(StatusCode::NOT_FOUND, &missing);
+    for what in ["standing", "journal"] {
+        assert_eq!(api.get(&of_claim(&nobody, what)).await, missing, "{what}");
+    }
+    let lost = api
+        .ask("POST", &of_claim(&nobody, "retract"), because("x"))
+        .await;
+    assert_eq!(lost, missing);
+    assert_eq!(api.ask("POST", to, pair(&nobody, "x")).await, missing);
+    let why = "a cause is required: a change nobody can explain cannot be audited";
+    let refused = error(StatusCode::BAD_REQUEST, why);
+    let vain = api
+        .ask("POST", &of_claim(&a, "retract"), because("  "))
+        .await;
+    assert_eq!(vain, refused);
+    let why = "a contradiction needs two different nodes";
+    let refused = error(StatusCode::BAD_REQUEST, why);
+    assert_eq!(api.ask("POST", to, pair(&a, "itself")).await, refused);
+    for (premises, why) in [
+        (
+            json!([]),
+            "a deduction must rest on at least one premise".to_string(),
+        ),
+        (
+            json!([a, nobody]),
+            format!("premises not in the graph: {}", nobody.as_str().unwrap()),
+        ),
+    ] {
+        let says = json!({"statement": "x", "rule": "r", "premises": premises});
+        let to = "/api/epistemic/deductions";
+        let refused = api.ask("POST", to, Some(says)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, &why));
+    }
+}
+
+#[tokio::test]
+async fn what_was_lived() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project_named("Lived");
+    let other = test_project_named("Elsewhere");
+    for project in [&project, &other] {
+        graph.create_project(project).await.unwrap();
+    }
+    let mut conversation = test_chat_session(Some(&project.slug));
+    conversation.preview = Some("Take one lock".into());
+    conversation.message_count = 2;
+    graph.create_chat_session(&conversation).await.unwrap();
+    let protocol = Protocol::new(Some(project.id), "lives", Uuid::new_v4());
+    graph.upsert_protocol(&protocol).await.unwrap();
+    let mut run = ProtocolRun::new(protocol.id, protocol.entry_state, "Start");
+    run.triggered_by = format!("hierarchy:parent_{}", Uuid::new_v4());
+    run.status = project_orchestrator::protocol::RunStatus::Completed;
+    run.completed_at = Some(chrono::Utc::now());
+    graph.create_protocol_run(&run).await.unwrap();
+    let mut api = Api::running(graph.clone()).await;
+    let take = async |api: &Api, what: Value| {
+        let to = "/api/episodes/collect";
+        api.ask("POST", to, Some(what)).await
+    };
+
+    // The episode that a conversation would leave now: it is not over, or nobody here knows, and nothing is written.
+    let (status, taken) = take(&api, json!({"session_id": conversation.id})).await;
+    let episode = &taken["episode"];
+    assert_eq!((status, &episode["project_id"]), (200, &json!(project.id)));
+    assert_eq!(episode["stimulus"]["request"], "Take one lock");
+    let session = of(&episode["session"], ["session_id", "close_reason"]);
+    assert_eq!(session, [json!(conversation.id), json!("unknown")]);
+    let lived = graph.list_session_episodes(project.id, 10).await.unwrap();
+    assert!(lived.is_empty() && api.since().is_empty());
+
+    // That of a run says so to whoever lists them.
+    let of_run = json!({"run_id": run.id, "project_id": project.id});
+    let (status, taken) = take(&api, of_run.clone()).await;
+    assert_eq!((status, taken["episode"].is_object()), (200, true));
+    let id = json!(run.id);
+    api.told("episode", "created", &id, of_run.clone(), Some(project.id));
+
+    // Nothing is made up: what is nowhere has no episode, and what is of another project is not of this one.
+    let nobody = Uuid::new_v4();
+    let nothing = (200, json!({"episode": null}));
+    assert_eq!(take(&api, json!({"session_id": nobody})).await, nothing);
+    let of_nobody = json!({"run_id": nobody, "project_id": project.id});
+    assert_eq!(take(&api, of_nobody).await, nothing);
+    for (what, id, says) in [
+        (
+            "session",
+            conversation.id,
+            json!({"session_id": conversation.id, "project_id": other.id}),
+        ),
+        (
+            "run",
+            run.id,
+            json!({"run_id": run.id, "project_id": other.id}),
+        ),
+    ] {
+        let (its, asked) = (project.id, other.id);
+        let why = format!("{what} {id} belongs to project {its}, not {asked}");
+        assert_eq!(take(&api, says).await, error(StatusCode::BAD_REQUEST, &why));
+    }
+    for (says, why) in [
+        (
+            json!({"project_id": project.id}),
+            "run_id (a protocol run) or session_id (a chat session) is required",
+        ),
+        (
+            json!({"run_id": run.id, "session_id": conversation.id}),
+            "give either run_id or session_id, not both",
+        ),
+        (
+            json!({"run_id": run.id}),
+            "project_id is required with run_id",
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, why);
+        assert_eq!(take(&api, says).await, refused);
+    }
+
+    // Those of the runs, unless those of the conversations are asked for.
+    use project_orchestrator::episodes::collector::collect_session_episode;
+    let left = collect_session_episode(&*graph, conversation.id, "closed").await;
+    let left = left.unwrap().unwrap();
+    assert!(graph.save_session_episode(&left).await.unwrap());
+    let listed = async |api: &Api, query: &str| {
+        let of_project = format!("/api/episodes?project_id={}{query}", project.id);
+        api.get(&of_project).await
+    };
+    for (query, sessions) in [
+        ("", json!([null])),
+        ("&source=run", json!([null])),
+        ("&source=session", json!([conversation.id])),
+        ("&source=all", json!([conversation.id, null])),
+        ("&source=all&limit=1", json!([conversation.id])),
+    ] {
+        let (status, listed) = listed(&api, query).await;
+        let of = each(&listed["episodes"], "session");
+        let of: Vec<_> = of.iter().map(|it| it["session_id"].clone()).collect();
+        assert_eq!((status, &listed["count"]), (200, &json!(of.len())));
+        assert_eq!(json!(of), sessions, "{query}");
+    }
+    assert_eq!(listed(&api, "&source=dream").await.0, 400);
+
+    // What is given of it names nobody and no place.
+    let to = "/api/episodes/anonymize";
+    let (status, given) = api.ask("POST", to, Some(of_run)).await;
+    let says = &given["portable_episode"]["stimulus"]["request"];
+    assert_eq!((status, says), (200, &json!("hierarchy:parent_<uuid:0>")));
+    let to = "/api/episodes/export-artifact";
+    let asked = Some(json!({"project_id": project.id}));
+    let (status, given) = api.ask("POST", to, asked).await;
+    assert_eq!(
+        (status, &given["source_project"]),
+        (200, &json!(project.slug))
+    );
+    let says = ["edge_count", "episode_count"];
+    assert_eq!(of(&given["stats"], says), [json!(0), json!(1)]);
+    let lost = api
+        .ask("POST", to, Some(json!({"project_id": nobody})))
+        .await;
+    assert_eq!(lost, error(StatusCode::NOT_FOUND, "Project not found"));
+}
+
+#[tokio::test]
+async fn what_follows_from_a_question() {
+    let graph = Arc::new(MockGraphStore::new());
+    let [(_, near), (_, far)] = two_lanes(&graph).await;
+    let mut notes = Vec::new();
+    for (project, content) in [
+        (&near, "plan the lock"),
+        (&near, "lock before the plan"),
+        (&far, "plan elsewhere"),
+    ] {
+        let note = test_note(project.id, NoteType::Tip, content);
+        graph.create_note(&note).await.unwrap();
+        notes.push(note.id);
+    }
+    let run = ProtocolRun::new(Uuid::new_v4(), Uuid::new_v4(), "Start");
+    graph.create_protocol_run(&run).await.unwrap();
+    let api = Api::thinking(graph.clone()).await;
+    let embed = "/api/admin/backfill-embeddings";
+    assert!(api.ask("POST", embed, Some(json!({}))).await.0 < 300);
+    over(&api, embed).await;
+
+    let ask = async |about: Value| api.ask("POST", "/api/reason", Some(about)).await;
+    let (status, tree) = ask(json!({"request": "plan lock", "project_id": near.id})).await;
+    assert_eq!(
+        (status, &tree["request"]),
+        (200, &json!("plan lock")),
+        "{tree}"
+    );
+    let mut from = each(&tree["roots"], "entity_id");
+    from.sort_by_key(|it| it.to_string());
+    let mut its = [json!(notes[0]), json!(notes[1])];
+    its.sort_by_key(Value::to_string);
+    assert_eq!(from, [&its[0], &its[1]], "those of the project: {tree}");
+    assert_eq!(tree["project_id"], json!(near.id));
+    assert!(tree["suggested_actions"].is_array());
+
+    // The same question has the same answer, but not from who asks for more, or for less.
+    let same = json!({"request": "plan lock", "project_id": near.id, "include_actions": false});
+    let (_, again) = ask(same).await;
+    assert_eq!(
+        (&again["id"], &again["suggested_actions"]),
+        (&tree["id"], &json!([]))
+    );
+    let one = json!({"request": "plan lock", "project_id": near.id, "max_nodes": 1});
+    let (_, small) = ask(one).await;
+    assert_eq!(small["roots"].as_array().unwrap().len(), 1, "{small}");
+    assert_ne!(small["id"], tree["id"]);
+
+    // It led somewhere: what was followed grows, and the tree is kept for the episode of the run.
+    let learn = async |tree: &Value, said: Value| {
+        let to = format!("/api/reason/{}/feedback", tree.as_str().unwrap());
+        api.ask("POST", &to, Some(said)).await
+    };
+    let followed = json!([notes[0], notes[1], notes[0]]);
+    let good = json!({"followed_nodes": followed, "outcome": "success", "run_id": run.id});
+    let (status, learnt) = learn(&tree["id"], good).await;
+    let expected = json!({"applied": true, "neurons_boosted": 3, "synapses_reinforced": 2, "notes_wired": 2,
+        "energy_boost": 0.15, "synapse_boost": 0.05, "cache_invalidated": true, "tree_persisted": true});
+    assert_eq!((status, &learnt), (200, &expected));
+    let its = graph.get_run_reasoning_tree_id(run.id).await.unwrap();
+    assert_eq!(json!(its), tree["id"]);
+    let (_, after) = ask(json!({"request": "plan lock", "project_id": near.id})).await;
+    assert_ne!(
+        after["id"], tree["id"],
+        "it is made again with what was learnt"
+    );
+
+    // It led nowhere: scars, and nothing that nobody knows is said to have moved.
+    let bad = json!({"followed_nodes": [notes[0]], "outcome": "failure"});
+    let (status, learnt) = learn(&after["id"], bad).await;
+    let says = of(&learnt, ["applied", "neurons_boosted", "scars_applied"]);
+    assert_eq!((status, says), (200, [json!(true), json!(0), json!(1)]));
+    let nobody = json!(Uuid::new_v4());
+    let vain = json!({"followed_nodes": [nobody], "outcome": "partial"});
+    let (status, learnt) = learn(&nobody, vain).await;
+    let says = of(&learnt, ["applied", "energy_boost", "cache_invalidated"]);
+    assert_eq!(
+        (status, says),
+        (200, [json!(false), json!(0.075), json!(false)])
+    );
+
+    // One project at a time: that of the tree.
+    let (_, tree) = ask(json!({"request": "plan lock", "project_id": near.id})).await;
+    let other = json!({"followed_nodes": [notes[2]], "outcome": "success"});
+    let why = "followed_nodes belong to a project other than the one of the reasoning tree";
+    let refused = error(StatusCode::BAD_REQUEST, why);
+    assert_eq!(learn(&tree["id"], other).await, refused);
+    let both = json!({"followed_nodes": [notes[0], notes[2]], "outcome": "success"});
+    assert_eq!(learn(&nobody, both).await.0, 400);
+    let nothing = json!({"followed_nodes": [], "outcome": "success"});
+    let refused = error(StatusCode::BAD_REQUEST, "followed_nodes cannot be empty");
+    assert_eq!(learn(&tree["id"], nothing).await, refused);
+    let refused = error(StatusCode::BAD_REQUEST, "request cannot be empty");
+    assert_eq!(ask(json!({"request": " "})).await, refused);
+    let blind = Api::new(graph.clone()).await;
+    let why = "Reasoning engine unavailable (embedding provider not configured)";
+    let asked = Some(json!({"request": "plan"}));
+    let refused = error(StatusCode::BAD_REQUEST, why);
+    assert_eq!(blind.ask("POST", "/api/reason", asked).await, refused);
+}
+
+#[tokio::test]
+async fn what_the_conversations_did_and_the_router_that_learns_from_it() {
+    use neural_routing_runtime::{Trajectory, TOTAL_DIM};
+    let state = mock_app_state_with_graph(Arc::new(MockGraphStore::new()));
+    let towards = |axis: usize| {
+        let mut towards = vec![0.0f32; TOTAL_DIM];
+        towards[axis] = 1.0;
+        towards
+    };
+    let mut kept = Vec::new();
+    for (axis, session) in ["first", "second"].into_iter().enumerate() {
+        let one = Trajectory {
+            id: Uuid::new_v4(),
+            session_id: session.into(),
+            query_embedding: towards(axis),
+            total_reward: axis as f64,
+            step_count: 0,
+            duration_ms: 5,
+            nodes: vec![],
+            created_at: chrono::Utc::now(),
+            protocol_run_id: None,
+        };
+        state.trajectory_store.store_trajectory(&one).await.unwrap();
+        kept.push(json!(one.id));
+    }
+    let api = Api::over(state).await;
+    let listed = async |query: &str| {
+        let (status, found) = api.get(&format!("/api/trajectories{query}")).await;
+        let ids = each(&found["trajectories"], "id").into_iter().cloned();
+        let ids: Vec<Value> = ids.collect();
+        assert_eq!((status, &found["count"]), (200, &json!(ids.len())));
+        ids
+    };
+    assert_eq!(listed("").await, kept);
+    assert_eq!(listed("?session_id=second").await, kept[1..]);
+    assert_eq!(listed("?min_reward=1&limit=5").await, kept[1..]);
+    assert_eq!(listed("?offset=1").await, kept[1..]);
+    let (status, stats) = api.get("/api/trajectories/stats").await;
+    assert_eq!((status, &stats["stats"]["total_count"]), (200, &json!(2)));
+    let one = format!("/api/trajectories/{}", kept[0].as_str().unwrap());
+    let (status, found) = api.get(&one).await;
+    let says = of(&found["trajectory"], ["id", "session_id"]);
+    assert_eq!((status, says), (200, [kept[0].clone(), json!("first")]));
+    let nobody = Uuid::new_v4();
+    let lost = error(
+        StatusCode::NOT_FOUND,
+        &format!("Trajectory {nobody} not found"),
+    );
+    assert_eq!(api.get(&format!("/api/trajectories/{nobody}")).await, lost);
+    let near = async |to: Vec<f32>| {
+        let to = Some(json!({"embedding": to}));
+        api.ask("POST", "/api/trajectories/similar", to).await
+    };
+    let (status, found) = near(towards(1)).await;
+    let first = &found["results"][0];
+    assert_eq!((status, &found["count"]), (200, &json!(1)), "{found}");
+    assert_eq!(first["trajectory"]["id"], kept[1]);
+    assert_eq!(first["similarity"], 1.0);
+    let why = format!("Embedding must be {TOTAL_DIM}d, got 2d");
+    let refused = error(StatusCode::BAD_REQUEST, &why);
+    assert_eq!(near(vec![0.0, 1.0]).await, refused);
+
+    // It starts off here. It collects what the conversations do when it is on, unless it is told not to.
+    let now = async || {
+        let (status, now) = api.get("/api/neural-routing/status").await;
+        assert_eq!((status, &now["cpu_guard_paused"]), (200, &json!(false)));
+        assert_eq!(now["metrics"]["total_queries"], 0);
+        of(&now, ["enabled", "mode", "collecting"])
+    };
+    let turn = async |method: &str, what: &str, to: Value| {
+        let to = (method == "PUT").then_some(to);
+        let at = format!("/api/neural-routing/{what}");
+        let (status, said) = api.ask(method, &at, to).await;
+        assert_eq!((status, &said["ok"]), (200, &json!(true)), "{said}");
+        said["message"].clone()
+    };
+    let is = |enabled: bool, mode: &str, collecting: bool| {
+        [json!(enabled), json!(mode), json!(collecting)]
+    };
+    assert_eq!(now().await, is(false, "nn", false));
+    let on = turn("POST", "enable", json!(null)).await;
+    assert_eq!(
+        (on, now().await),
+        (json!("Neural routing enabled"), is(true, "nn", true))
+    );
+    let off = turn("POST", "disable", json!(null)).await;
+    assert_eq!(
+        (off, now().await),
+        (json!("Neural routing disabled"), is(false, "nn", false))
+    );
+    turn("POST", "enable", json!(null)).await;
+    assert_eq!(now().await, is(true, "nn", true), "it collects again");
+    let mode = turn("PUT", "mode", json!({"mode": "full"})).await;
+    assert_eq!(mode, "Neural routing mode set to 'full'");
+    turn("PUT", "config", json!({"collection_enabled": false})).await;
+    assert_eq!(now().await, is(true, "full", false));
+    turn("PUT", "config", json!({"enabled": false})).await;
+    turn("PUT", "config", json!({"enabled": true})).await;
+    assert_eq!(
+        now().await,
+        is(true, "full", false),
+        "it was told not to collect"
+    );
+    let settings = json!({"mode": "nn", "inference_timeout_ms": 40, "nn_fallback": false,
+        "collection_buffer_size": 7, "nn_top_k": 3, "nn_min_similarity": 0.5, "nn_max_route_age_days": 9});
+    turn("PUT", "config", settings).await;
+    let (_, config) = api.get("/api/neural-routing/config").await;
+    let config = &config["config"];
+    let says = [
+        &config["mode"],
+        &config["inference"]["timeout_ms"],
+        &config["inference"]["nn_fallback"],
+        &config["collection"]["buffer_size"],
+        &config["nn"]["top_k"],
+        &config["nn"]["min_similarity"],
+        &config["nn"]["max_route_age_days"],
+    ];
+    let expected = [
+        json!("nn"),
+        json!(40),
+        json!(false),
+        json!(7),
+        json!(3),
+        json!(0.5),
+        json!(9),
+    ];
+    assert_eq!(says, expected.each_ref());
+
+    // What makes no sense changes nothing, not even what comes with it.
+    for (settings, why) in [
+        (
+            json!({"nn_top_k": 5, "mode": "best"}),
+            "Invalid mode 'best': expected 'nn' or 'full'",
+        ),
+        (
+            json!({"nn_top_k": 5, "inference_timeout_ms": 0}),
+            "inference_timeout_ms must be at least 1",
+        ),
+        (
+            json!({"nn_top_k": 5, "nn_min_similarity": 1.5}),
+            "nn_min_similarity must be between 0 and 1",
+        ),
+    ] {
+        let to = "/api/neural-routing/config";
+        let refused = api.ask("PUT", to, Some(settings)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    let (_, still) = api.get("/api/neural-routing/config").await;
+    assert_eq!(still["config"]["nn"]["top_k"], 3);
+}

@@ -8,21 +8,16 @@ use crate::neo4j::traits::*;
 use super::auth_handlers;
 use super::chat_handlers;
 use super::document_handlers;
-use super::episode_handlers;
-use super::epistemic_handlers;
 use super::handlers::{self, OrchestratorState};
 use super::hook_handlers;
 use super::mcp_federation_handlers;
 use super::network_tools_handlers;
-use super::neural_routing_handlers;
 use super::provider_handlers;
 use super::quota_handlers;
-use super::reason_handlers;
 use super::refs_handlers;
 use super::routing_handlers;
 use super::sharing_handlers;
 use super::team_handlers;
-use super::trajectory_handlers;
 use super::update_handlers;
 use super::vault_handlers;
 use super::ws_activity_handler;
@@ -552,37 +547,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // remote_mcp.enabled and mounted separately in `create_router` via
         // `remote_mcp_protected_routes()` (still under `require_auth`).
         // ================================================================
-        // Epistemic layer: standing, revision, contradiction, deduction
-        // ================================================================
-        .route(
-            "/api/epistemic/{id}/standing",
-            get(epistemic_handlers::get_standing),
-        )
-        .route(
-            "/api/epistemic/{id}/journal",
-            get(epistemic_handlers::get_journal),
-        )
-        .route(
-            "/api/epistemic/{id}/retract",
-            post(epistemic_handlers::retract),
-        )
-        .route(
-            "/api/epistemic/{id}/restore",
-            post(epistemic_handlers::restore),
-        )
-        .route(
-            "/api/epistemic/contradictions",
-            post(epistemic_handlers::contradict),
-        )
-        .route(
-            "/api/epistemic/contradictions/resolve",
-            post(epistemic_handlers::resolve_contradiction),
-        )
-        .route(
-            "/api/epistemic/deductions",
-            post(epistemic_handlers::add_deduction),
-        )
-        // ================================================================
         // Sharing & Privacy (Privacy MVP)
         // ================================================================
         .route(
@@ -628,48 +592,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         .route(
             "/api/projects/{slug}/sharing/last-report",
             get(sharing_handlers::get_last_privacy_report),
-        )
-        // ================================================================
-        // Neural Routing
-        // ================================================================
-        .route(
-            "/api/neural-routing/status",
-            get(neural_routing_handlers::get_status),
-        )
-        .route(
-            "/api/neural-routing/config",
-            get(neural_routing_handlers::get_config).put(neural_routing_handlers::update_config),
-        )
-        .route(
-            "/api/neural-routing/enable",
-            post(neural_routing_handlers::enable),
-        )
-        .route(
-            "/api/neural-routing/disable",
-            post(neural_routing_handlers::disable),
-        )
-        .route(
-            "/api/neural-routing/mode",
-            axum::routing::put(neural_routing_handlers::set_mode),
-        )
-        // ================================================================
-        // Trajectories
-        // ================================================================
-        .route(
-            "/api/trajectories",
-            get(trajectory_handlers::list_trajectories),
-        )
-        .route(
-            "/api/trajectories/stats",
-            get(trajectory_handlers::get_stats),
-        )
-        .route(
-            "/api/trajectories/similar",
-            post(trajectory_handlers::search_similar),
-        )
-        .route(
-            "/api/trajectories/{id}",
-            get(trajectory_handlers::get_trajectory),
         )
         // Self-update actions (status is public, in GET /api/version → `update`).
         // Human sessions only: install swaps the binary, restart ends every session.
@@ -772,30 +694,6 @@ fn protected_routes() -> Router<OrchestratorState> {
         // Chat references: suggestions for the `#` picker (additive, read-only)
         .route("/api/refs/search", get(refs_handlers::search_refs))
         .route("/api/refs/kinds", get(refs_handlers::ref_kinds))
-        // ================================================================
-        // Reasoning Tree
-        // ================================================================
-        .route("/api/reason", post(reason_handlers::reason))
-        .route(
-            "/api/reason/{tree_id}/feedback",
-            post(reason_handlers::reason_feedback),
-        )
-        // ================================================================
-        // Episodes (Episodic Memory)
-        // ================================================================
-        .route("/api/episodes", get(episode_handlers::list_episodes))
-        .route(
-            "/api/episodes/collect",
-            post(episode_handlers::collect_episode),
-        )
-        .route(
-            "/api/episodes/anonymize",
-            post(episode_handlers::anonymize_episode),
-        )
-        .route(
-            "/api/episodes/export-artifact",
-            post(episode_handlers::export_artifact),
-        )
         // ================================================================
         // Chat (session management — streaming via WebSocket above)
         // ================================================================

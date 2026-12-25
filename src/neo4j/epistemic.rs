@@ -38,8 +38,8 @@ use crate::epistemic::model::{
     ConsultStatus, ConsultTrace, ScopeEntities, TracedDeduction, VoiceSpend,
 };
 use crate::epistemic::{
-    Change, Deduction, EpistemicStatus, Ingestion, Observation, ObservationFlag, RevisionRecord,
-    Source, SourceKind, Standing,
+    Change, Deduction, EpistemicStatus, Ingestion, Observation, ObservationFlag, RevisionError,
+    RevisionRecord, Source, SourceKind, Standing,
 };
 use crate::neo4j::client::Neo4jClient;
 
@@ -251,36 +251,31 @@ impl Neo4jClient {
     pub async fn create_deduction(&self, deduction: &Deduction) -> Result<()> {
         let premises: Vec<String> = deduction.premises.iter().map(Uuid::to_string).collect();
 
-        // Refuse before writing: every premise must be an observation or a deduction.
+        // Refuse before writing: every premise must be an observation or a deduction. Each is looked for under its
+        // label, where there is an index: without one, a premise is a reading of the whole base.
         let check = query(
             r#"
             UNWIND $premises AS pid
-            OPTIONAL MATCH (p {id: pid})
-            WITH pid, p
-            WHERE p IS NULL OR NOT (p:Observation OR p:Deduction)
-            RETURN collect(pid) AS missing
+            OPTIONAL MATCH (o:Observation {id: pid})
+            OPTIONAL MATCH (e:Deduction {id: pid})
+            WITH pid, coalesce(o, e) AS p
+            WHERE p IS NULL
+            RETURN DISTINCT pid
             "#,
         )
         .param("premises", premises.clone());
         let mut rows = self.graph.execute(check).await?;
-        let missing: Vec<String> = match rows.next().await? {
-            Some(row) => row.get("missing").unwrap_or_default(),
-            None => Vec::new(),
-        };
+        let mut missing: Vec<Uuid> = Vec::new();
+        while let Some(row) = rows.next().await? {
+            missing.push(row.get::<String>("pid")?.parse()?);
+        }
         if !missing.is_empty() {
-            bail!(
-                "deduction {} refused: premises not in the graph: {}",
-                deduction.id,
-                missing.join(", ")
-            );
+            missing.sort();
+            bail!(RevisionError::MissingPremises(missing));
         }
         if let Some(session) = deduction.produced_by {
             if !self.chat_session_exists(session).await? {
-                bail!(
-                    "deduction {} refused: producing session {} is not in the graph",
-                    deduction.id,
-                    session
-                );
+                bail!(RevisionError::MissingProducer(session));
             }
         }
 
@@ -794,7 +789,9 @@ impl Neo4jClient {
         };
         let q = query(
             r#"
-            MATCH (n {id: $id}) WHERE n:Observation OR n:Deduction
+            OPTIONAL MATCH (o:Observation {id: $id})
+            OPTIONAL MATCH (e:Deduction {id: $id})
+            WITH coalesce(o, e) AS n WHERE n IS NOT NULL
             SET n.retracted = $retracted
             CREATE (:RevisionEntry {node_id: $id, change: $change, cause: $cause,
                                     at: datetime($at)})
@@ -808,7 +805,7 @@ impl Neo4jClient {
         .param("at", Utc::now().to_rfc3339());
         let mut rows = self.graph.execute(q).await?;
         if rows.next().await?.is_none() {
-            bail!("unknown node {id}");
+            bail!(RevisionError::UnknownNode(id));
         }
         self.epistemic_dependents(&[id]).await
     }
@@ -823,7 +820,7 @@ impl Neo4jClient {
         cause: &str,
     ) -> Result<Vec<Uuid>> {
         if a == b {
-            bail!("a contradiction needs two different nodes");
+            bail!(RevisionError::SelfContradiction);
         }
         let (change, edit) = if open {
             (
@@ -838,8 +835,12 @@ impl Neo4jClient {
         };
         let q = query(&format!(
             r#"
-            MATCH (a {{id: $a}}), (b {{id: $b}})
-            WHERE (a:Observation OR a:Deduction) AND (b:Observation OR b:Deduction)
+            OPTIONAL MATCH (oa:Observation {{id: $a}})
+            OPTIONAL MATCH (da:Deduction {{id: $a}})
+            OPTIONAL MATCH (ob:Observation {{id: $b}})
+            OPTIONAL MATCH (db:Deduction {{id: $b}})
+            WITH coalesce(oa, da) AS a, coalesce(ob, db) AS b
+            WHERE a IS NOT NULL AND b IS NOT NULL
             {edit}
             CREATE (:RevisionEntry {{node_id: $a, other_id: $b, change: $change,
                                      cause: $cause, at: datetime($at)}})
@@ -855,7 +856,9 @@ impl Neo4jClient {
         .param("at", Utc::now().to_rfc3339());
         let mut rows = self.graph.execute(q).await?;
         if rows.next().await?.is_none() {
-            bail!("unknown node {a} or {b}");
+            // Which one: the first of the two that is not there.
+            self.epistemic_standing(a).await?;
+            bail!(RevisionError::UnknownNode(b));
         }
         self.epistemic_dependents(&[a, b]).await
     }
@@ -863,8 +866,11 @@ impl Neo4jClient {
     async fn epistemic_dependents(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
         let q = query(
             r#"
+            UNWIND $ids AS nid
+            OPTIONAL MATCH (o:Observation {id: nid})
+            OPTIONAL MATCH (e:Deduction {id: nid})
+            WITH coalesce(o, e) AS n WHERE n IS NOT NULL
             MATCH (d:Deduction)-[:DERIVED_FROM*1..]->(n)
-            WHERE n.id IN $ids
             RETURN DISTINCT d.id AS id
             "#,
         )
@@ -881,7 +887,9 @@ impl Neo4jClient {
     pub async fn epistemic_standing(&self, id: Uuid) -> Result<Standing> {
         let q = query(
             r#"
-            MATCH (n {id: $id}) WHERE n:Observation OR n:Deduction
+            OPTIONAL MATCH (o:Observation {id: $id})
+            OPTIONAL MATCH (e:Deduction {id: $id})
+            WITH coalesce(o, e) AS n WHERE n IS NOT NULL
             MATCH (n)-[:DERIVED_FROM*0..]->(p)
             WITH n, coalesce(p.retracted, false) OR EXISTS { (p)-[:CONTRADICTS]-() } AS unsettled
             RETURN coalesce(n.retracted, false) AS retracted,
@@ -891,7 +899,7 @@ impl Neo4jClient {
         .param("id", id.to_string());
         let mut rows = self.graph.execute(q).await?;
         let Some(row) = rows.next().await? else {
-            bail!("unknown node {id}");
+            bail!(RevisionError::UnknownNode(id));
         };
         Ok(if row.get::<bool>("retracted")? {
             Standing::Retracted

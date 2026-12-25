@@ -29,6 +29,8 @@ mod constraints;
 mod day_plan;
 pub(crate) mod decisions;
 mod environments;
+mod episodes;
+mod epistemic;
 mod event_triggers;
 mod feature_graphs;
 mod foundation;
@@ -37,6 +39,7 @@ mod impact;
 mod indexing;
 mod lifecycle_hooks;
 pub mod milestones;
+mod neural_routing;
 pub(crate) mod neurons;
 mod notes;
 mod overviews;
@@ -46,6 +49,7 @@ pub(crate) mod plans;
 mod projects;
 mod protocol_runs;
 mod protocols;
+mod reasoning;
 mod registry;
 mod releases;
 mod reports;
@@ -57,6 +61,7 @@ mod skills;
 mod structure;
 mod tasks;
 mod topology;
+mod trajectories;
 mod triggers;
 mod upkeep;
 pub mod workspace_milestones;
@@ -139,6 +144,11 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         briefs::domain(state),
         cockpit::domain(state),
         reports::domain(state),
+        epistemic::domain(state),
+        episodes::domain(state),
+        reasoning::domain(state),
+        trajectories::domain(state),
+        neural_routing::domain(state),
     ];
     build(domains)
         .expect("the domains of PO register with this-rs")
@@ -332,6 +342,14 @@ impl Caller {
         };
         let store = state.orchestrator.neo4j();
         crate::notes::provenance::author_of(store, session.as_deref(), otherwise).await
+    }
+
+    /// The conversation whose agent asks, as its token says.
+    fn agent_of(&self, state: &OrchestratorState) -> Option<Uuid> {
+        match self.identified(state)? {
+            SpawnCaller::Agent { session_id, .. } => session_id.parse().ok(),
+            SpawnCaller::Human => None,
+        }
     }
 
     /// Whether a person asks. One who cannot be placed is none: their word is not a person's.

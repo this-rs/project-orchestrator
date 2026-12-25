@@ -525,6 +525,17 @@ event: error             → {"message": "..."}
 - `GET /api/retrieval-ledger` — What was looked for in what is known, and whether it was used
 - `GET /api/reactor/status` — How the server follows what happens
 
+### What is learnt
+- `GET /api/epistemic/{id}/standing`, `/journal` — Whether a claim can be relied on, and every change to it
+- `POST /api/epistemic/{id}/retract`, `/restore` — Withdraw a claim, or bring it back (cause required)
+- `POST /api/epistemic/contradictions`, `/contradictions/resolve` — Two claims that cannot both hold
+- `POST /api/epistemic/deductions` — Conclude from named premises
+- `GET /api/episodes` — What the runs and the conversations of a project left (source: run, session, all)
+- `POST /api/episodes/collect`, `/anonymize`, `/export-artifact` — One episode, without names, or all that a project can give
+- `POST /api/reason`, `POST /api/reason/{id}/feedback` — A tree of what is known about a question, and what it was worth
+- `GET /api/trajectories`, `/stats`, `/{id}`, `POST /api/trajectories/similar` — What the conversations did, step by step
+- `GET|PUT /api/neural-routing/config`, `GET /status`, `PUT /mode`, `POST /enable`, `/disable` — The router that learns from it
+
 ### Events WebSocket
 - `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
 - `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)
