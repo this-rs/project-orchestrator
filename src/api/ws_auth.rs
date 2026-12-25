@@ -21,8 +21,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use crate::api::handlers::AppError;
 use crate::auth::jwt::Claims;
-use crate::auth::refresh;
+use crate::auth::session;
 use crate::neo4j::GraphStore;
 use crate::AuthConfig;
 use axum::extract::ws::{Message, WebSocket};
@@ -176,91 +177,24 @@ pub async fn ws_authenticate(
     CookieAuthResult::Invalid("No refresh_token cookie or ticket".to_string())
 }
 
-/// Try to authenticate via the `refresh_token` cookie.
-///
-/// Returns `Some(CookieAuthResult)` if a cookie was found (valid or not),
-/// or `None` if no cookie was present (caller should try ticket fallback).
+/// By the cookie of the screens; `None` when there is none, and a ticket can still say who it is.
 async fn try_cookie_auth(
     headers: &axum::http::HeaderMap,
     config: &AuthConfig,
     neo4j: &Arc<dyn GraphStore>,
 ) -> Option<CookieAuthResult> {
-    // Extract cookie from HTTP headers
-    let cookie_header = headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())?;
-
-    let raw_token = refresh::extract_refresh_token_from_cookie(cookie_header)?;
-
-    // Validate the refresh token in DB (checks expiry + revoked)
-    let token_hash = refresh::hash_token(&raw_token);
-    let token_node = match neo4j.validate_refresh_token(&token_hash).await {
-        Ok(Some(node)) => node,
-        Ok(None) => {
-            warn!("WS cookie auth: invalid or expired refresh token");
-            return Some(CookieAuthResult::Invalid(
-                "Invalid or expired refresh token".to_string(),
-            ));
+    let refused = match session::holder(neo4j.as_ref(), config, headers).await {
+        Ok(who) => {
+            return who.map(|who| CookieAuthResult::Authenticated(who.claims(config)));
         }
+        Err(AppError::Unauthorized(why) | AppError::Forbidden(why)) => why,
         Err(e) => {
-            warn!("WS cookie auth: DB error validating token: {}", e);
-            return Some(CookieAuthResult::Invalid(format!(
-                "Token validation error: {}",
-                e
-            )));
+            warn!("WS cookie auth: {e:?}");
+            "The session could not be read".to_string()
         }
     };
-
-    // Look up user info to build Claims
-    let (user_id, email, name) = match neo4j.get_user_by_id(token_node.user_id).await {
-        Ok(Some(user)) => (user.id, user.email, user.name),
-        Ok(None) => {
-            // Root account fallback — root users are not stored in Neo4j
-            if let Some(ref root) = config.root_account {
-                let root_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, root.email.as_bytes());
-                if root_id == token_node.user_id {
-                    (root_id, root.email.clone(), root.name.clone())
-                } else {
-                    warn!("WS cookie auth: user not found for token");
-                    return Some(CookieAuthResult::Invalid("User not found".to_string()));
-                }
-            } else {
-                warn!("WS cookie auth: user not found for token");
-                return Some(CookieAuthResult::Invalid("User not found".to_string()));
-            }
-        }
-        Err(e) => {
-            warn!("WS cookie auth: DB error looking up user: {}", e);
-            return Some(CookieAuthResult::Invalid(format!(
-                "User lookup error: {}",
-                e
-            )));
-        }
-    };
-
-    // Same allowlist as the HTTP middleware.
-    if !config.is_email_allowed(&email) {
-        warn!("WS cookie auth: email not allowed by server policy");
-        return Some(CookieAuthResult::Invalid(
-            "Email not allowed by server policy".to_string(),
-        ));
-    }
-
-    // Build Claims
-    let now = chrono::Utc::now().timestamp();
-    let claims = Claims {
-        sub: user_id.to_string(),
-        email: email.clone(),
-        name: name.clone(),
-        iat: now,
-        exp: now + config.access_token_expiry_secs as i64,
-        token_type: None,
-        scope: None,
-        jti: None,
-    };
-
-    debug!(email = %email, "WS auth: authenticated via refresh_token cookie");
-    Some(CookieAuthResult::Authenticated(claims))
+    warn!("WS cookie auth: {refused}");
+    Some(CookieAuthResult::Invalid(refused))
 }
 
 /// Send an `auth_ok` message with user info through the WebSocket.
@@ -381,6 +315,7 @@ pub async fn wait_ready_then_auth_ok(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::refresh;
     use crate::neo4j::mock::MockGraphStore;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;

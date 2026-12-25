@@ -268,7 +268,11 @@ impl Neo4jClient {
         expires_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<()> {
         let q = query(
-            "CREATE (rt:RefreshToken {
+            "OPTIONAL MATCH (dead:RefreshToken {user_id: $user_id})
+             WHERE dead.revoked OR datetime(dead.expires_at) < datetime($created_at)
+             DELETE dead
+             WITH count(*) AS once
+             CREATE (rt:RefreshToken {
                 token_hash: $token_hash,
                 user_id: $user_id,
                 expires_at: $expires_at,
@@ -355,14 +359,17 @@ impl Neo4jClient {
         )>,
     > {
         let q = query(
+            // The first write takes the lock, so that the second of two renewals reads what the first one left.
             "MATCH (rt:RefreshToken {token_hash: $token_hash})
+             SET rt.used_at = $now
              WITH rt, rt.revoked AS was_revoked
              SET rt.revoked = true
              WITH rt, was_revoked
              OPTIONAL MATCH (u:User {id: rt.user_id})
              RETURN rt, was_revoked, u",
         )
-        .param("token_hash", token_hash.to_string());
+        .param("token_hash", token_hash.to_string())
+        .param("now", chrono::Utc::now().to_rfc3339());
 
         let mut result = self.graph.execute(q).await?;
         let Some(row) = result.next().await? else {

@@ -883,6 +883,7 @@ pub async fn server_state_with(
     let mut state = server_state_from(state).await;
     let set = Arc::get_mut(&mut state).expect("nobody else has it yet");
     set.chat_manager = chat;
+    set.oidc_client = crate::auth::oidc::OidcClient::of(auth.as_ref());
     set.auth_config = auth;
     state
 }

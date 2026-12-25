@@ -3,7 +3,7 @@
 //! Flow:
 //! 1. The engine opens a *transaction* for a registered native profile: a single-use
 //!    `state` and a PKCE `code_verifier`. The verifier never leaves the engine.
-//! 2. The shell opens the provider URL (`auth_url_with_pkce`) in the system browser.
+//! 2. The shell opens the provider URL ([`OidcClient::native_begin`]) in the system browser.
 //! 3. The provider redirects to the registered native redirect URI (a reverse-DNS
 //!    custom scheme). The shell hands that full callback URL to the engine.
 //! 4. The engine checks the callback against the transaction — state known, not
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use super::oidc::{OidcClient, OidcUserInfo};
+use super::oidc::{OidcClient, OidcUserInfo, Refused};
 
 /// Lifetime of a sign-in transaction, from `begin` to the callback.
 pub const TRANSACTION_TTL: Duration = Duration::from_secs(300);
@@ -73,10 +73,11 @@ pub enum NativeLoginError {
     Expired,
     #[error("callback redirect does not match the registered one")]
     RedirectMismatch,
-    #[error("provider refused the sign-in: {0}")]
+    /// What the provider said of it comes from the callback: it is not repeated.
+    #[error("provider refused the sign-in")]
     ProviderDenied(String),
-    #[error("code exchange failed: {0}")]
-    Exchange(String),
+    #[error("{0}")]
+    Provider(#[from] Refused),
 }
 
 impl NativeLoginError {
@@ -92,7 +93,9 @@ impl NativeLoginError {
             Self::Expired => "expired",
             Self::RedirectMismatch => "redirect_mismatch",
             Self::ProviderDenied(_) => "provider_denied",
-            Self::Exchange(_) => "exchange_failed",
+            Self::Provider(Refused::Away { .. }) => "provider_unreachable",
+            Self::Provider(Refused::Code { .. }) => "exchange_failed",
+            Self::Provider(Refused::Unverified { .. }) => "email_not_verified",
         }
     }
 }
@@ -176,7 +179,7 @@ pub trait CodeExchange: Sync {
         code: &str,
         redirect_uri: &str,
         code_verifier: &str,
-    ) -> impl Future<Output = anyhow::Result<OidcUserInfo>> + Send;
+    ) -> impl Future<Output = Result<OidcUserInfo, Refused>> + Send;
 }
 
 impl CodeExchange for OidcClient {
@@ -185,8 +188,8 @@ impl CodeExchange for OidcClient {
         code: &str,
         redirect_uri: &str,
         code_verifier: &str,
-    ) -> impl Future<Output = anyhow::Result<OidcUserInfo>> + Send {
-        self.exchange_code_with_pkce(code, redirect_uri, code_verifier)
+    ) -> impl Future<Output = Result<OidcUserInfo, Refused>> + Send {
+        self.who(code, redirect_uri, Some(code_verifier))
     }
 }
 
@@ -212,11 +215,6 @@ pub fn native_redirect_of(config: &crate::OidcConfig) -> &str {
         .native_redirect_uri
         .as_deref()
         .unwrap_or(&config.redirect_uri)
-}
-
-/// Authorization URL for an opened transaction, built by the OIDC client.
-pub fn authorization_url(client: &OidcClient, begun: &Begun) -> String {
-    client.auth_url_with_pkce(&begun.redirect_uri, &begun.state, &begun.code_challenge)
 }
 
 /// Fresh PKCE code verifier: 43 unreserved characters (RFC 7636 §4.1, 256 random bits).
@@ -451,10 +449,10 @@ impl NativeLoginStore {
             .filter(|c| !c.is_empty())
             .ok_or(NativeLoginError::Malformed)?;
 
-        exchange
+        let who = exchange
             .exchange(&code, &redirect_uri, &code_verifier)
-            .await
-            .map_err(|e| NativeLoginError::Exchange(format!("{e:#}")))
+            .await?;
+        Ok(who)
     }
 
     /// Turn expired waiting transactions into `Expired` tombstones and drop the old ones.
@@ -526,7 +524,7 @@ mod tests {
             code: &str,
             redirect_uri: &str,
             code_verifier: &str,
-        ) -> impl Future<Output = anyhow::Result<OidcUserInfo>> + Send {
+        ) -> impl Future<Output = Result<OidcUserInfo, Refused>> + Send {
             self.calls.fetch_add(1, Ordering::SeqCst);
             *self.seen_verifier.lock().unwrap() = Some(code_verifier.to_string());
             *self.seen_redirect.lock().unwrap() = Some(redirect_uri.to_string());
@@ -534,7 +532,8 @@ mod tests {
             let code = code.to_string();
             async move {
                 if fail {
-                    anyhow::bail!("token endpoint 400 for code {code}");
+                    let why = format!("token endpoint 400 for code {code}");
+                    return Err(Refused::Code { why });
                 }
                 Ok(OidcUserInfo {
                     external_id: format!("sub-{code}"),
@@ -861,7 +860,9 @@ mod tests {
             .complete(&callback(&begun.state, "&code=abc"), &failing)
             .await
             .unwrap_err();
-        assert!(matches!(err, NativeLoginError::Exchange(ref m) if m.contains("400")));
+        assert!(
+            matches!(&err, NativeLoginError::Provider(Refused::Code { why }) if why.contains("400"))
+        );
         assert_eq!(err.code(), "exchange_failed");
 
         let ok = FakeExchange::ok();

@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=499 module_routes=473 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
+# counts routes=499 module_routes=488 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:857	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:848	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:849	internal=audit_gaps
@@ -1060,23 +1060,23 @@ R	/api/workspaces/{slug}/resources	GET	src/modules/resources.rs:38	tier=protecte
 R	/api/workspaces/{slug}/resources	POST	src/modules/resources.rs:38	tier=protected	h=create::<Resources>
 R	/api/workspaces/{slug}/topology	GET	src/modules/components.rs:70	tier=protected	h=list::<Topology>
 R	/api/workspaces/{slug}/topology/derive	POST	src/modules/components.rs:71	tier=protected	h=run::<Topology>
-R	/auth/google	GET	src/api/routes.rs:445	tier=bounded_public	h=auth_handlers::google_login
-R	/auth/google/callback	POST	src/api/routes.rs:446	tier=bounded_public	h=auth_handlers::google_callback
-R	/auth/login	POST	src/api/routes.rs:425	tier=bounded_public	h=auth_handlers::password_login
-R	/auth/logout	POST	src/api/routes.rs:453	tier=bounded_public	h=auth_handlers::logout
-R	/auth/mcp-tokens	DELETE	src/api/routes.rs:488	tier=protected	h=auth_handlers::purge_mcp_tokens
-R	/auth/mcp-tokens	GET	src/api/routes.rs:488	tier=protected	h=auth_handlers::list_mcp_tokens
-R	/auth/mcp-tokens	POST	src/api/routes.rs:488	tier=protected	h=auth_handlers::create_mcp_token
-R	/auth/mcp-tokens/{jti}	DELETE	src/api/routes.rs:496	tier=protected	h=auth_handlers::revoke_mcp_token
-R	/auth/me	GET	src/api/routes.rs:484	tier=protected	h=auth_handlers::get_me
-R	/auth/oidc	GET	src/api/routes.rs:431	tier=bounded_public	h=auth_handlers::oidc_login
-R	/auth/oidc/callback	POST	src/api/routes.rs:432	tier=bounded_public	h=auth_handlers::oidc_callback
-R	/auth/oidc/native/begin	POST	src/api/routes.rs:435	tier=bounded_public	h=auth_handlers::native_oidc_begin
-R	/auth/oidc/native/complete	POST	src/api/routes.rs:439	tier=bounded_public	h=auth_handlers::native_oidc_complete
-R	/auth/providers	GET	src/api/routes.rs:424	tier=bounded_public	h=auth_handlers::get_auth_providers
-R	/auth/refresh	POST	src/api/routes.rs:451	tier=bounded_public	h=auth_handlers::refresh_token
-R	/auth/register	POST	src/api/routes.rs:426	tier=bounded_public	h=auth_handlers::register
-R	/auth/ws-ticket	POST	src/api/routes.rs:456	tier=bounded_public	h=auth_handlers::ws_ticket
+R	/auth/google	GET	src/modules/sign_in.rs:56	tier=bounded_public	h=elsewhere
+R	/auth/google/callback	POST	src/modules/sign_in.rs:57	tier=bounded_public	h=come_back
+R	/auth/login	POST	src/modules/sign_in.rs:52	tier=bounded_public	h=log_in
+R	/auth/logout	POST	src/modules/sign_in.rs:63	tier=bounded_public	h=log_out
+R	/auth/mcp-tokens	DELETE	src/modules/accounts.rs:39	tier=protected	h=forget_the_dead
+R	/auth/mcp-tokens	GET	src/modules/accounts.rs:39	tier=protected	h=tokens
+R	/auth/mcp-tokens	POST	src/modules/accounts.rs:39	tier=protected	h=give
+R	/auth/mcp-tokens/{jti}	DELETE	src/modules/accounts.rs:43	tier=protected	h=end
+R	/auth/me	GET	src/modules/accounts.rs:36	tier=protected	h=me
+R	/auth/oidc	GET	src/modules/sign_in.rs:54	tier=bounded_public	h=elsewhere
+R	/auth/oidc/callback	POST	src/modules/sign_in.rs:55	tier=bounded_public	h=come_back
+R	/auth/oidc/native/begin	POST	src/modules/sign_in.rs:58	tier=bounded_public	h=native_begin
+R	/auth/oidc/native/complete	POST	src/modules/sign_in.rs:59	tier=bounded_public	h=native_complete
+R	/auth/providers	GET	src/modules/sign_in.rs:51	tier=bounded_public	h=ways
+R	/auth/refresh	POST	src/modules/sign_in.rs:62	tier=bounded_public	h=renew
+R	/auth/register	POST	src/modules/sign_in.rs:53	tier=bounded_public	h=register
+R	/auth/ws-ticket	POST	src/modules/sign_in.rs:64	tier=bounded_public	h=ticket
 R	/health	GET	src/modules/server.rs:46	tier=public	h=health
 R	/hooks/events/{source}/{trigger_id}	POST	src/api/routes.rs:397	tier=public	h=crate::api::ingress_handlers::receive_external_event
 R	/hooks/wake	POST	src/modules/reports.rs:42	tier=protected	h=over
@@ -1088,7 +1088,7 @@ R	/oauth/authorize	GET	src/api/routes.rs:372	tier=public	h=crate::auth::oauth_se
 R	/oauth/authorize	POST	src/api/routes.rs:372	tier=public	h=crate::auth::oauth_server::authorize_consent
 R	/oauth/register	POST	src/api/routes.rs:368	tier=public	h=crate::auth::oauth_server::register_client
 R	/oauth/token	POST	src/api/routes.rs:377	tier=public	h=crate::auth::oauth_server::token
-R	/ws/activity	GET	src/api/routes.rs:467	tier=websocket	h=ws_activity_handler::ws_activity
-R	/ws/chat/{session_id}	GET	src/api/routes.rs:468	tier=websocket	h=ws_chat_handler::ws_chat
-R	/ws/events	GET	src/api/routes.rs:466	tier=websocket	h=ws_handlers::ws_events
-R	/ws/run/{run_id}	GET	src/api/routes.rs:469	tier=websocket	h=ws_run_handler::ws_run
+R	/ws/activity	GET	src/api/routes.rs:411	tier=websocket	h=ws_activity_handler::ws_activity
+R	/ws/chat/{session_id}	GET	src/api/routes.rs:412	tier=websocket	h=ws_chat_handler::ws_chat
+R	/ws/events	GET	src/api/routes.rs:410	tier=websocket	h=ws_handlers::ws_events
+R	/ws/run/{run_id}	GET	src/api/routes.rs:413	tier=websocket	h=ws_run_handler::ws_run

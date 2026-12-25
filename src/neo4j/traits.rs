@@ -4260,7 +4260,8 @@ pub trait AuthStore: Send + Sync {
     // Refresh Tokens
     // ================================================================
 
-    /// Store a new refresh token (hashed) linked to a user.
+    /// Store a new refresh token (hashed) linked to a user, in the place of those of the same user that open nothing any
+    /// more: a session leaves one behind each time it is renewed, every quarter of an hour.
     async fn create_refresh_token(
         &self,
         user_id: Uuid,

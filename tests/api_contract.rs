@@ -55,8 +55,9 @@ use project_orchestrator::skills::package::sign_package;
 use project_orchestrator::skills::{SkillNode, SkillPackage};
 use test_helpers::{
     agent_bearer, alone_with_the_runner, mock_app_state_with_graph, router_over, router_running,
-    test_bearer_token, test_chat_session, test_commit, test_constraint, test_decision, test_note,
-    test_plan, test_project, test_project_named, test_step, test_task, test_workspace,
+    test_auth_config, test_bearer_token, test_chat_session, test_commit, test_constraint,
+    test_decision, test_note, test_plan, test_project, test_project_named, test_step, test_task,
+    test_workspace, ROOT_EMAIL,
 };
 
 struct Api {
@@ -15309,4 +15310,649 @@ async fn how_the_chat_is_set() {
         assert_eq!(refused.0, 403, "{method} {uri}");
     }
     assert_eq!(api.get(rules).await.0, 403);
+}
+
+// ============================================================================
+// Who asks
+// ============================================================================
+
+/// The browser of somebody who has yet to sign in: it keeps the cookie that it is given, and sends no token but `who`.
+#[derive(Clone)]
+struct Browser {
+    app: Router,
+    cookie: String,
+    /// The last cookie, with what the browser is told of it.
+    given: String,
+    who: String,
+}
+
+impl Browser {
+    /// On a server whose accounts are those of `auth`.
+    async fn on(graph: &Arc<MockGraphStore>, auth: Option<AuthConfig>) -> Self {
+        let state = mock_app_state_with_graph(graph.clone());
+        let state = test_helpers::server_state_with(state, None, auth).await;
+        Self {
+            app: api::routes::create_router(state),
+            cookie: String::new(),
+            given: String::new(),
+            who: String::new(),
+        }
+    }
+
+    async fn asks(&mut self, method: &str, uri: &str, says: Option<Value>) -> (u16, Value) {
+        let request = test_helpers::asks(&self.who, method, uri, says.as_ref());
+        self.sends(request).await
+    }
+
+    async fn sends(&mut self, mut request: Request<Body>) -> (u16, Value) {
+        let cookie = self.cookie.parse().unwrap();
+        request.headers_mut().insert("cookie", cookie);
+        let answer = self.app.clone().oneshot(request).await.unwrap();
+        if let Some(given) = answer.headers().get("set-cookie") {
+            self.given = given.to_str().unwrap().to_string();
+            self.cookie = self.given.split(';').next().unwrap().to_string();
+        }
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = body.unwrap();
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// Signs in, and asks with the token that comes with it.
+    async fn signs_in(&mut self, email: &str) -> Value {
+        let says = json!({"email": email, "password": PASSWORD});
+        let (status, says) = self.asks("POST", "/auth/login", Some(says)).await;
+        assert_eq!(status, 200, "{email}: {says}");
+        self.who = format!("Bearer {}", says["token"].as_str().unwrap());
+        says["user"].clone()
+    }
+}
+
+const PASSWORD: &str = "correct horse battery";
+
+/// One signs in with a password, and whoever comes can have an account. That of [`ROOT_EMAIL`] decides for everybody.
+fn with_passwords() -> AuthConfig {
+    let root = RootAccountConfig {
+        email: ROOT_EMAIL.into(),
+        name: "Root".into(),
+        password_hash: bcrypt::hash(PASSWORD, 4).unwrap(),
+    };
+    AuthConfig {
+        root_account: Some(root),
+        allow_registration: true,
+        ..test_auth_config()
+    }
+}
+
+#[tokio::test]
+async fn signing_in_with_a_password() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut browser = Browser::on(&graph, Some(with_passwords())).await;
+    let ways = json!({
+        "auth_required": true, "allow_registration": true, "has_deciding_account": true,
+        "providers": [
+            {"id": "password", "name": "Email & Password", "type": "password"},
+            {"id": "oidc", "name": "Google", "type": "oidc", "native": false, "needs_http": true},
+        ],
+    });
+    assert_eq!(
+        browser.asks("GET", "/auth/providers", None).await,
+        (200, ways)
+    );
+
+    // The account of the settings.
+    let root = browser.signs_in(ROOT_EMAIL).await;
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, ROOT_EMAIL.as_bytes());
+    let says = json!({
+        "id": id, "email": ROOT_EMAIL, "name": "Root", "picture_url": null, "is_root": true,
+    });
+    assert_eq!(root, says);
+    assert_eq!(browser.asks("GET", "/auth/me", None).await, (200, says));
+    let told = "; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800";
+    assert_eq!(browser.given, format!("{}{told}", browser.cookie));
+    assert!(browser.cookie.starts_with("refresh_token="));
+
+    // Nobody learns who has an account.
+    let no = error(StatusCode::UNAUTHORIZED, "Invalid email or password");
+    let log_in = |email: &str, password: &str| Some(json!({"email": email, "password": password}));
+    for (email, password) in [(ROOT_EMAIL, "not that"), ("nobody@example.com", PASSWORD)] {
+        let refused = browser.asks("POST", "/auth/login", log_in(email, password));
+        assert_eq!(refused.await, no);
+    }
+
+    let new = |email: &str, password: &str, name: &str| {
+        Some(json!({"email": email, "password": password, "name": name}))
+    };
+    let decides = "This address belongs to the account that decides for everyone on this server: it signs in with the \
+                   method configured here, not by registering";
+    let short = "Password must be at least 8 characters";
+    for (asked, status, why) in [
+        (
+            new("ada@example.com", PASSWORD, " "),
+            400,
+            "Name is required",
+        ),
+        (new("ada", PASSWORD, "Ada"), 400, "Invalid email format"),
+        (new("ada@example.com", "short", "Ada"), 400, short),
+        (new("Root@FFS.holdings", PASSWORD, "Ada"), 409, decides),
+    ] {
+        let refused = browser.asks("POST", "/auth/register", asked).await;
+        assert_eq!(refused, (status, json!({"error": why})));
+    }
+    let asked = new(" Ada@Example.com", PASSWORD, " Ada ");
+    let (status, ada) = browser.asks("POST", "/auth/register", asked).await;
+    assert_eq!(status, 200, "{ada}");
+    let ada = &ada["user"];
+    let says = json!({
+        "id": ada["id"], "email": "ada@example.com", "name": "Ada", "picture_url": null, "is_root": false,
+    });
+    assert_eq!(*ada, says);
+
+    // An address is the same however it is typed, and those of before are kept as they were.
+    assert_eq!(browser.signs_in("ADA@example.com ").await, says);
+    let hash = bcrypt::hash(PASSWORD, 4).unwrap();
+    let kept = graph.create_password_user("Old@Example.com", "Old", &hash);
+    kept.await.unwrap();
+    assert_eq!(browser.signs_in("Old@Example.com").await["name"], "Old");
+    let taken = error(
+        StatusCode::CONFLICT,
+        "An account with this email already exists",
+    );
+    for email in ["ada@EXAMPLE.com", "Old@Example.com"] {
+        let again = new(email, PASSWORD, "Another");
+        assert_eq!(browser.asks("POST", "/auth/register", again).await, taken);
+    }
+}
+
+#[tokio::test]
+async fn how_one_signs_in_is_what_the_settings_say() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (new, log_in) = ("/auth/register", "/auth/login");
+    let ada = json!({"email": "ada@example.com", "password": PASSWORD, "name": "Ada"});
+    let ada = Some(ada);
+
+    // Nobody signs in to a server that one person uses.
+    let mut alone = Browser::on(&graph, None).await;
+    let says = json!({
+        "auth_required": false, "providers": [], "allow_registration": false, "has_deciding_account": true,
+    });
+    assert_eq!(
+        alone.asks("GET", "/auth/providers", None).await,
+        (200, says)
+    );
+    let none = error(StatusCode::FORBIDDEN, "Authentication not configured");
+    for uri in [new, log_in, "/auth/refresh"] {
+        assert_eq!(alone.asks("POST", uri, ada.clone()).await, none, "{uri}");
+    }
+    let out = alone.asks("POST", "/auth/logout", None).await;
+    assert_eq!(out, (204, Value::Null));
+    let (status, ticket) = alone.asks("POST", "/auth/ws-ticket", None).await;
+    assert!(status == 200 && ticket["ticket"].is_string(), "{ticket}");
+
+    // With an account elsewhere only.
+    let mut elsewhere = Browser::on(&graph, Some(test_auth_config())).await;
+    let closed = error(StatusCode::FORBIDDEN, "Registration is disabled");
+    assert_eq!(elsewhere.asks("POST", new, ada.clone()).await, closed);
+    let no = "Password authentication is not configured";
+    let refused = elsewhere.asks("POST", log_in, ada.clone()).await;
+    assert_eq!(refused, error(StatusCode::FORBIDDEN, no));
+
+    // Whoever can register can come back.
+    let open = AuthConfig {
+        allow_registration: true,
+        ..test_auth_config()
+    };
+    let mut open = Browser::on(&graph, Some(open)).await;
+    assert_eq!(open.asks("POST", new, ada.clone()).await.0, 200);
+    let user = open.signs_in("ada@example.com").await;
+    let (_, ways) = open.asks("GET", "/auth/providers", None).await;
+    assert_eq!(ways["providers"][0]["id"], "password");
+    assert_eq!(ways["has_deciding_account"], false);
+
+    // The account that decides signs in elsewhere: who has its address here is not it.
+    let named = AuthConfig {
+        root_email: Some("Ada@example.com".into()),
+        ..with_passwords()
+    };
+    let mut named = Browser::on(&graph, Some(named)).await;
+    let refused = named.asks("POST", log_in, ada.clone()).await;
+    let no = error(StatusCode::UNAUTHORIZED, "Invalid email or password");
+    assert_eq!(refused, no);
+
+    // Those that the settings no longer let in.
+    let others = AuthConfig {
+        allowed_email_domain: Some("ffs.holdings".into()),
+        ..with_passwords()
+    };
+    let mut others = Browser::on(&graph, Some(others)).await;
+    let no = error(StatusCode::FORBIDDEN, "Email not allowed by server policy");
+    let bob = json!({"email": "bob@example.com", "password": PASSWORD, "name": "Bob"});
+    assert_eq!(others.asks("POST", log_in, ada).await, no);
+    assert_eq!(others.asks("POST", new, Some(bob)).await, no);
+    others.cookie = open.cookie.clone();
+    assert_eq!(others.asks("POST", "/auth/ws-ticket", None).await, no);
+    assert_eq!(others.asks("POST", "/auth/refresh", None).await, no);
+    assert_eq!(others.signs_in(ROOT_EMAIL).await["is_root"], true);
+    assert_eq!(user["is_root"], false);
+}
+
+#[tokio::test]
+async fn what_stands_for_whoever_signed_in() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut browser = Browser::on(&graph, Some(with_passwords())).await;
+    let mut stranger = browser.clone();
+    browser.signs_in(ROOT_EMAIL).await;
+
+    // The cookie gives another token, and another cookie: it is good once, even for two at the same time.
+    let renew = "/auth/refresh";
+    let (mut one, mut other) = (browser.clone(), browser.clone());
+    let both = tokio::join!(
+        one.asks("POST", renew, None),
+        other.asks("POST", renew, None)
+    );
+    let used = error(StatusCode::UNAUTHORIZED, "Invalid or expired refresh token");
+    let (renewed, mut who) = match both {
+        ((200, renewed), refused) if refused == used => (renewed, one),
+        (refused, (200, renewed)) if refused == used => (renewed, other),
+        both => panic!("{both:?}"),
+    };
+    assert_ne!(who.cookie, browser.cookie);
+    who.who = format!("Bearer {}", renewed["token"].as_str().unwrap());
+    let (status, me) = who.asks("GET", "/auth/me", None).await;
+    assert_eq!((status, &me["email"]), (200, &json!(ROOT_EMAIL)));
+    assert_eq!(browser.asks("POST", renew, None).await, used);
+    let none = error(StatusCode::UNAUTHORIZED, "No refresh token cookie");
+    assert_eq!(stranger.asks("POST", renew, None).await, none);
+
+    // What opens a socket: for the cookie, or for the token of a client that is at another address.
+    let ticket = "/auth/ws-ticket";
+    let (status, given) = who.asks("POST", ticket, None).await;
+    assert!(status == 200 && given["ticket"].is_string(), "{given}");
+    let (status, given) = browser.asks("POST", ticket, None).await;
+    assert!(status == 200 && given["ticket"].is_string(), "{given}");
+    let nobody = "No refresh_token cookie or Authorization Bearer — cannot issue WS ticket";
+    let refused = stranger.asks("POST", ticket, None).await;
+    assert_eq!(refused, error(StatusCode::UNAUTHORIZED, nobody));
+    stranger.who = agent_bearer(Uuid::new_v4());
+    let agent = "an agent session token cannot open a WebSocket";
+    let refused = stranger.asks("POST", ticket, None).await;
+    assert_eq!(refused, error(StatusCode::FORBIDDEN, agent));
+
+    // Out: the browser forgets the cookie, and a copy of it opens nothing.
+    let (out, copy) = ("/auth/logout", who.clone());
+    assert_eq!(who.asks("POST", out, None).await, (204, Value::Null));
+    let forgotten = "refresh_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0";
+    assert_eq!(who.given, forgotten);
+    assert_eq!(copy.clone().asks("POST", renew, None).await, used);
+    assert_eq!(who.asks("POST", out, None).await, (204, Value::Null));
+    // What could not be revoked still opens a session to whoever has a copy: it is said, and the browser forgets it all
+    // the same.
+    who.signs_in(ROOT_EMAIL).await;
+    let mut copy = who.clone();
+    graph.fail_revocations.store(true, Ordering::SeqCst);
+    let failed = error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+    assert_eq!(who.asks("POST", out, None).await, failed);
+    assert_eq!(who.given, forgotten);
+    assert_eq!(copy.asks("POST", renew, None).await.0, 200);
+}
+
+/// Another server, where people have an account. The code `good` is that of whoever it `says`; it is away until then.
+struct Provider {
+    at: String,
+    says: Kept,
+    /// The last form that it was sent.
+    asked: Kept,
+}
+
+type Kept = Arc<std::sync::Mutex<Value>>;
+
+impl Provider {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let (says, asked) = <(Kept, Kept)>::default();
+
+        let (who, place) = (says.clone(), at.clone());
+        let where_to_ask = move || async move {
+            let there = !who.lock().unwrap().is_null();
+            let places = json!({
+                "authorization_endpoint": format!("{place}/authorize?tenant=us"),
+                "token_endpoint": format!("{place}/token"),
+                "userinfo_endpoint": format!("{place}/userinfo"),
+            });
+            there
+                .then_some(Json(places))
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        };
+        let heard = asked.clone();
+        let token = move |form: String| async move {
+            let form: serde_json::Map<String, Value> = url::form_urlencoded::parse(form.as_bytes())
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            let good = form["code"] == "good";
+            *heard.lock().unwrap() = form.into();
+            match good {
+                true => Ok(Json(json!({"access_token": "theirs"}))),
+                false => Err((StatusCode::BAD_REQUEST, "that code is not good".to_string())),
+            }
+        };
+        let who = says.clone();
+        let userinfo = move |headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer theirs");
+            Json(who.lock().unwrap().clone())
+        };
+        let app = Router::new()
+            .route("/known", get(where_to_ask))
+            .route("/token", post(token))
+            .route("/userinfo", get(userinfo));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { at, says, asked }
+    }
+
+    fn says(&self, who: Value) {
+        *self.says.lock().unwrap() = who;
+    }
+
+    /// Where it is asked is not in the settings: only where to learn it.
+    fn settings(&self) -> AuthConfig {
+        let provider = OidcConfig {
+            provider_key: None,
+            provider_name: "Okta".into(),
+            discovery_url: Some(format!("{}/known", self.at)),
+            auth_endpoint: None,
+            token_endpoint: None,
+            userinfo_endpoint: None,
+            client_id: "po".into(),
+            client_secret: "secret".into(),
+            redirect_uri: "https://po.example.com/auth/callback".into(),
+            native_redirect_uri: Some("com.example.po:/back".into()),
+            scopes: "openid email".into(),
+            extra_auth_params: [("state", "fixed"), ("hd", "example.com")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into(),
+        };
+        AuthConfig {
+            oidc: Some(provider),
+            root_email: Some("ada@example.com".into()),
+            additional_origins: vec!["http://localhost:3000".into()],
+            ..test_auth_config()
+        }
+    }
+}
+
+/// What a sign-in asks the provider, by the address where the browser goes.
+fn asked_at(url: &Value) -> (String, serde_json::Map<String, Value>) {
+    let url = url::Url::parse(url.as_str().unwrap()).unwrap();
+    let asked: Vec<_> = url.query_pairs().into_owned().collect();
+    let place = url.as_str().split('?').next().unwrap().to_string();
+    let once: serde_json::Map<_, _> = asked
+        .iter()
+        .map(|(name, value)| (name.clone(), json!(value)))
+        .collect();
+    assert_eq!(once.len(), asked.len(), "said twice: {url}");
+    (place, once)
+}
+
+#[tokio::test]
+async fn signing_in_with_an_account_elsewhere() {
+    let graph = Arc::new(MockGraphStore::new());
+    let provider = Provider::new().await;
+    let mut browser = Browser::on(&graph, Some(provider.settings())).await;
+    let ways = json!([{
+        "id": "oidc", "name": "Okta", "type": "oidc",
+        "native": true, "native_scheme": "com.example.po", "needs_http": false,
+    }]);
+    let (_, says) = browser.asks("GET", "/auth/providers", None).await;
+    assert_eq!(says["providers"], ways);
+
+    // The server started without it. It is asked again when somebody signs in.
+    let (leave, back) = ("/auth/oidc", "/auth/oidc/callback");
+    let away = error(StatusCode::BAD_GATEWAY, "Okta does not answer");
+    assert_eq!(browser.asks("GET", leave, None).await, away);
+    let ada = |more: Value| {
+        let mut ada = json!({"sub": "42", "email": "ada@example.com", "name": "Ada"});
+        let more = more.as_object().unwrap().clone();
+        ada.as_object_mut().unwrap().extend(more);
+        ada
+    };
+    provider.says(ada(json!({})));
+    let (status, says) = browser.asks("GET", leave, None).await;
+    assert_eq!(status, 200, "{says}");
+    let (place, asked) = asked_at(&says["auth_url"]);
+    assert_eq!(place, format!("{}/authorize", provider.at));
+    let home = "https://po.example.com/auth/callback";
+    let mut asks = json!({
+        "tenant": "us", "client_id": "po", "redirect_uri": home, "response_type": "code",
+        "scope": "openid email", "hd": "example.com",
+    });
+    assert_eq!(json!(asked), asks);
+    // From another address of this server, which is where they come back.
+    let here = "http://localhost:3000";
+    let (_, says) = browser
+        .asks("GET", &format!("{leave}?origin={here}"), None)
+        .await;
+    asks["redirect_uri"] = format!("{here}/auth/callback").into();
+    assert_eq!(json!(asked_at(&says["auth_url"]).1), asks);
+    let (status, says) = browser
+        .asks("GET", &format!("{leave}?origin=http://evil"), None)
+        .await;
+    let why = says["error"].as_str().unwrap_or_default();
+    assert!(
+        status == 400 && why.starts_with("Unknown origin: http://evil."),
+        "{says}"
+    );
+
+    // Whoever comes back with a code. The account that decides for everybody is told so at once.
+    let good = json!({"code": "good", "origin": here});
+    let (status, says) = browser.asks("POST", back, Some(good)).await;
+    assert_eq!(status, 200, "{says}");
+    let user = says["user"].clone();
+    let known = json!({
+        "id": user["id"], "email": "ada@example.com", "name": "Ada", "picture_url": null, "is_root": true,
+    });
+    assert_eq!(user, known);
+    let sent = json!({
+        "code": "good", "client_id": "po", "client_secret": "secret", "grant_type": "authorization_code",
+        "redirect_uri": format!("{here}/auth/callback"),
+    });
+    assert_eq!(*provider.asked.lock().unwrap(), sent);
+    browser.who = format!("Bearer {}", says["token"].as_str().unwrap());
+    let me = browser.asks("GET", "/auth/me", None).await;
+    assert_eq!(me, (200, known.clone()));
+    assert_eq!(browser.asks("POST", "/auth/refresh", None).await.0, 200);
+
+    // They are known by their id there: their address and their name can change.
+    let good = Some(json!({"code": "good"}));
+    provider.says(ada(
+        json!({"email": "lovelace@example.com", "email_verified": true}),
+    ));
+    let (_, says) = browser.asks("POST", back, good.clone()).await;
+    let user = &says["user"];
+    assert_eq!(
+        [&user["id"], &user["email"], &user["is_root"]],
+        [&known["id"], &json!("lovelace@example.com"), &json!(false)]
+    );
+
+    // An address that nobody verified is not theirs yet.
+    let not_yet = "Okta says that this address is not verified";
+    for says in [json!(false), json!("false")] {
+        provider.says(ada(json!({"sub": "43", "email_verified": says})));
+        let refused = browser.asks("POST", back, good.clone()).await;
+        assert_eq!(refused, error(StatusCode::FORBIDDEN, not_yet));
+    }
+    // What the provider says itself is for the logs.
+    let failed = error(StatusCode::BAD_REQUEST, "OIDC code exchange failed");
+    let used = json!({"code": "used"});
+    assert_eq!(browser.asks("POST", back, Some(used)).await, failed);
+    provider.says(json!({"sub": "44"}));
+    assert_eq!(browser.asks("POST", back, good.clone()).await, failed);
+
+    // The names that these had first, and a server with no provider.
+    let (status, says) = browser.asks("GET", "/auth/google", None).await;
+    assert_eq!(
+        (status, asked_at(&says["auth_url"]).0),
+        (200, format!("{}/authorize", provider.at))
+    );
+    let none = AuthConfig {
+        oidc: None,
+        google_client_id: None,
+        ..provider.settings()
+    };
+    let mut none = Browser::on(&graph, Some(none)).await;
+    let no = error(
+        StatusCode::FORBIDDEN,
+        "OIDC authentication is not configured",
+    );
+    assert_eq!(none.asks("GET", leave, None).await, no);
+    assert_eq!(none.asks("POST", back, good.clone()).await, no);
+    assert_eq!(none.asks("POST", "/auth/google/callback", good).await, no);
+}
+
+#[tokio::test]
+async fn signing_in_from_the_desktop_application() {
+    let graph = Arc::new(MockGraphStore::new());
+    let provider = Provider::new().await;
+    let browser = Browser::on(&graph, Some(provider.settings())).await;
+    let (begin, complete) = ("/auth/oidc/native/begin", "/auth/oidc/native/complete");
+    // What enters through the process itself, by which no request comes.
+    let enters = |mut from: Browser, uri: &'static str, says: Value| async move {
+        let mut request = test_helpers::asks("", "POST", uri, Some(&says));
+        auth::native_login::NativeTransport::mark(request.extensions_mut());
+        let (status, says) = from.sends(request).await;
+        (status, says, from.cookie)
+    };
+    let refused = |status: u16, code: &str, (told, says, cookie): (u16, Value, String)| {
+        assert_eq!((told, &says["code"]), (status, &json!(code)), "{says}");
+        assert!(cookie.is_empty(), "{cookie}");
+    };
+
+    let url = json!({"url": "com.example.po:/back?state=x&code=good"});
+    for uri in [begin, complete] {
+        let (status, says) = browser.clone().asks("POST", uri, Some(url.clone())).await;
+        let code = json!("native_transport_only");
+        assert_eq!((status, &says["code"]), (403, &code), "{says}");
+    }
+    let away = enters(browser.clone(), begin, json!({})).await;
+    refused(502, "provider_unreachable", away);
+
+    let ada = json!({"sub": "42", "email": "ada@example.com", "name": "Ada"});
+    provider.says(ada.clone());
+    let begins = || async {
+        let (status, says, _) = enters(browser.clone(), begin, json!({})).await;
+        assert_eq!((status, &says["expires_in"]), (200, &json!(300)), "{says}");
+        let (_, asked) = asked_at(&says["auth_url"]);
+        assert_eq!(asked["state"], says["state"]);
+        assert_eq!(asked["code_challenge_method"], "S256");
+        assert_eq!(asked["redirect_uri"], "com.example.po:/back");
+        says["state"].as_str().unwrap().to_string()
+    };
+    let returns = |state: &str, more: &str| {
+        let url = format!("com.example.po:/back?state={state}&{more}");
+        enters(browser.clone(), complete, json!({"url": url}))
+    };
+
+    let state = begins().await;
+    let (status, says, cookie) = returns(&state, "code=good").await;
+    assert_eq!((status, &says["user"]["is_root"]), (200, &json!(true)));
+    assert!(cookie.starts_with("refresh_token="));
+    assert!(provider.asked.lock().unwrap()["code_verifier"].is_string());
+    refused(400, "replayed", returns(&state, "code=good").await);
+    refused(400, "unknown_transaction", returns("x", "code=good").await);
+
+    let state = begins().await;
+    let denied = returns(&state, "error=access_denied&error_description=secret").await;
+    assert!(!denied.1.to_string().contains("secret"), "{}", denied.1);
+    refused(403, "provider_denied", denied);
+    let state = begins().await;
+    refused(502, "exchange_failed", returns(&state, "code=used").await);
+    let mut nobody = ada;
+    nobody["email_verified"] = json!(false);
+    provider.says(nobody);
+    let state = begins().await;
+    refused(
+        403,
+        "email_not_verified",
+        returns(&state, "code=good").await,
+    );
+
+    // Without a scheme to come back on, and without a provider.
+    let mut web = provider.settings();
+    web.oidc.as_mut().unwrap().native_redirect_uri = None;
+    let web = Browser::on(&graph, Some(web)).await;
+    refused(409, "unknown_profile", enters(web, begin, json!({})).await);
+    let none = Browser::on(&graph, None).await;
+    let none = enters(none, begin, json!({})).await;
+    refused(403, "oidc_not_configured", none);
+}
+
+/// What somebody gives to the tools that call this server for them.
+#[tokio::test]
+async fn the_tokens_of_the_tools() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut browser = Browser::on(&graph, Some(with_passwords())).await;
+    let all = "/auth/mcp-tokens";
+    let nobody = browser.asks("GET", all, None).await;
+    assert_eq!(nobody.0, 401);
+    browser.signs_in(ROOT_EMAIL).await;
+    assert_eq!(browser.asks("GET", all, None).await, (200, json!([])));
+
+    let unnamed = browser.asks("POST", all, Some(json!({"label": " "}))).await;
+    assert_eq!(unnamed, error(StatusCode::BAD_REQUEST, "label is required"));
+    let days = |given: &Value| {
+        let until: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(given["expires_at"].clone()).unwrap();
+        (until - chrono::Utc::now()).num_hours() / 24 + 1
+    };
+    let (status, laptop) = browser
+        .asks("POST", all, Some(json!({"label": " laptop "})))
+        .await;
+    assert_eq!(status, 200, "{laptop}");
+    assert_eq!(
+        (&laptop["label"], &laptop["scope"], days(&laptop)),
+        (&json!("laptop"), &json!("mcp:read mcp:write"), 90)
+    );
+    let long = json!({"label": "server", "expiry_days": 4000, "scope": "mcp:read"});
+    let (_, server) = browser.asks("POST", all, Some(long)).await;
+    assert_eq!((&server["scope"], days(&server)), (&json!("mcp:read"), 365));
+
+    // What is kept says nothing of the token itself.
+    let (_, kept) = browser.asks("GET", all, None).await;
+    let labels = |kept: &Value| {
+        let kept = kept.as_array().unwrap();
+        let mut all: Vec<_> = kept
+            .iter()
+            .map(|it| it["label"].as_str().unwrap().to_string())
+            .collect();
+        all.sort();
+        all
+    };
+    assert_eq!(labels(&kept), ["laptop", "server"]);
+    let laptop_token = laptop["token"].as_str().unwrap();
+    assert!(!kept.to_string().contains(laptop_token));
+
+    // A tool calls as whoever gave the token, and gives none.
+    let mut tool = browser.clone();
+    (tool.who, tool.cookie) = (format!("Bearer {laptop_token}"), String::new());
+    let (status, me) = tool.asks("GET", "/auth/me", None).await;
+    assert_eq!((status, &me["email"]), (200, &json!(ROOT_EMAIL)));
+    let another = Some(json!({"label": "another"}));
+    assert_eq!(tool.asks("POST", all, another.clone()).await.0, 403);
+    let mut agent = browser.clone();
+    agent.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(agent.asks("POST", all, another).await.0, 403);
+
+    // Ended, it opens nothing, and it is still known that it was; then it is forgotten, and opens nothing either.
+    let one = format!("{all}/{}", laptop["jti"].as_str().unwrap());
+    let ended = browser.asks("DELETE", &one, None).await;
+    assert_eq!(ended, (204, Value::Null));
+    assert_eq!(tool.asks("GET", "/auth/me", None).await.0, 401);
+    let (_, kept) = browser.asks("GET", all, None).await;
+    assert_eq!(labels(&kept), ["laptop", "server"]);
+    let forgotten = browser.asks("DELETE", all, None).await;
+    assert_eq!(forgotten, (200, json!({"purged": 1})));
+    let (_, kept) = browser.asks("GET", all, None).await;
+    assert_eq!(labels(&kept), ["server"]);
+    assert_eq!(tool.asks("GET", "/auth/me", None).await.0, 401);
+    let gone = error(StatusCode::NOT_FOUND, "No such MCP token");
+    assert_eq!(browser.asks("DELETE", &one, None).await, gone);
 }

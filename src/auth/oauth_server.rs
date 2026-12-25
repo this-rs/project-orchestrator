@@ -40,7 +40,7 @@ use crate::neo4j::traits::*;
 use super::jwt_crypto::{decode, encode};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::encode_mcp_token;
-use crate::auth::refresh;
+use crate::auth::session::{self, Person};
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -589,8 +589,13 @@ pub async fn authorize(
     }
 
     // --- Identify the user via the refresh cookie (existing PO session).
-    let user = user_from_refresh_cookie(&state, auth_config, &headers).await;
-    let Some((user_id, email, name)) = user else {
+    let user = signed_in(&state, auth_config, &headers).await?;
+    let Some(Person {
+        id: user_id,
+        email,
+        name,
+    }) = user
+    else {
         // No active session → send the browser to the SPA login, then back.
         let next = format!(
             "{}/oauth/authorize?{}",
@@ -687,8 +692,8 @@ pub async fn authorize_consent(
         ));
     }
 
-    let session_user = user_from_refresh_cookie(&state, auth_config, &headers).await;
-    if session_user.as_ref().map(|(id, _, _)| *id) != Some(consent.user_id) {
+    let session_user = signed_in(&state, auth_config, &headers).await?;
+    if session_user.map(|who| who.id) != Some(consent.user_id) {
         warn!(client = %client.client_name, "OAuth consent refused: no session for the consenting user");
         return Ok(oauth_error_json(
             StatusCode::FORBIDDEN,
@@ -727,38 +732,15 @@ pub async fn authorize_consent(
     ))
 }
 
-/// Resolve the current user from the HttpOnly refresh cookie (same
-/// mechanism as the WS upgrade auth in `ws_auth.rs`).
-async fn user_from_refresh_cookie(
+/// Whoever holds the cookie of the screens. One that opens nothing any more is as good as none: they sign in again.
+async fn signed_in(
     state: &OrchestratorState,
-    auth_config: &crate::AuthConfig,
+    auth: &crate::AuthConfig,
     headers: &HeaderMap,
-) -> Option<(Uuid, String, String)> {
-    let cookie_header = headers.get(header::COOKIE)?.to_str().ok()?;
-    let raw_token = refresh::extract_refresh_token_from_cookie(cookie_header)?;
-    let token_hash = refresh::hash_token(&raw_token);
-    let token_node = state
-        .orchestrator
-        .neo4j()
-        .validate_refresh_token(&token_hash)
-        .await
-        .ok()??;
-
-    match state
-        .orchestrator
-        .neo4j()
-        .get_user_by_id(token_node.user_id)
-        .await
-    {
-        Ok(Some(user)) => Some((user.id, user.email, user.name)),
-        Ok(None) => {
-            // Root account fallback — root users are not stored in Neo4j.
-            let root = auth_config.root_account.as_ref()?;
-            let root_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, root.email.as_bytes());
-            (root_id == token_node.user_id)
-                .then(|| (root_id, root.email.clone(), root.name.clone()))
-        }
-        Err(_) => None,
+) -> Result<Option<Person>, AppError> {
+    match session::holder(state.orchestrator.neo4j(), auth, headers).await {
+        Err(e @ AppError::Internal(_)) => Err(e),
+        held => Ok(held.ok().flatten()),
     }
 }
 

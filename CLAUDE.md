@@ -190,7 +190,6 @@ src/
 │   ├── mod.rs           # API module exports
 │   ├── routes.rs        # Route definitions (axum)
 │   ├── handlers.rs      # Context of a task, alerts, events, health of the server
-│   ├── auth_handlers.rs # Google OAuth + JWT endpoints
 │   ├── ws_auth.rs       # WebSocket authentication helpers
 │   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
 │   └── embedded_frontend.rs # Static SPA serving (rust-embed)
@@ -506,15 +505,13 @@ event: error             → {"message": "..."}
 - `chat_send_message` — Send message and wait for complete response (non-streaming)
 
 ### Authentication
-- `GET /auth/providers` — List available auth providers (password, google, oidc)
-- `POST /auth/login` — Password login (root account or Neo4j users)
-- `POST /auth/register` — Register a new user account
-- `GET /auth/google` — Get Google OAuth authorization URL
-- `POST /auth/google/callback` — Exchange auth code for JWT token
-- `GET /auth/oidc` — Start generic OIDC login flow
-- `GET /auth/oidc/callback` — OIDC code exchange callback
-- `GET /auth/me` — Get authenticated user profile (protected)
-- `POST /auth/refresh` — Refresh JWT token (protected)
+- `GET /auth/providers` — How one signs in here (password, oidc)
+- `POST /auth/login`, `/auth/register` — With a password: the root account, or one that somebody registered
+- `GET /auth/oidc`, `POST /auth/oidc/callback` — With an account elsewhere (`/auth/google*` are their first names)
+- `POST /auth/oidc/native/begin`, `/complete` — The same, from the desktop application
+- `POST /auth/refresh`, `/auth/logout` — For the cookie: another token, or the end of the session
+- `POST /auth/ws-ticket` — What opens a WebSocket for a client whose upgrades carry no cookie
+- `GET /auth/me`, `/auth/mcp-tokens` — The account, and the tokens it gives to tools (protected)
 
 ### Cockpit
 - `GET /api/attention` — Everything that waits for somebody (workspace_slug filter)

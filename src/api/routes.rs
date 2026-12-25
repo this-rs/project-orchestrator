@@ -5,7 +5,6 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::auth_handlers;
 use super::handlers::OrchestratorState;
 use super::ws_activity_handler;
 use super::ws_chat_handler;
@@ -39,8 +38,10 @@ async fn read_only_guard(
     use axum::response::IntoResponse;
 
     let path = req.uri().path();
-    // One signs in to read. A conversation is written through its socket, which opens with a GET.
-    let signs_in = matches!(path, "/auth/login" | "/auth/refresh");
+    // One signs in to read, whichever way it is, and opens the sockets with a ticket. A new account waits, and so does a
+    // token for a tool. A conversation is written through its socket, which opens with a GET.
+    let waits = path == "/auth/register" || path.starts_with("/auth/mcp-tokens");
+    let signs_in = path.starts_with("/auth/") && !waits;
     let writes = is_write_method(req.method()) || path.starts_with("/ws/chat/");
     if gate.is_read_only() && writes && !signs_in {
         let status = axum::http::StatusCode::from_u16(crate::storage::migrate::READ_ONLY_STATUS)
@@ -110,7 +111,7 @@ pub(crate) fn create_router_with_gate_configured(
     // External events ingestion is opt-in too (`ingress.enabled`, off by default):
     // when off, the route is not mounted and answers exactly like an unknown path.
     // It joins the bounded group: it writes to Neo4j and needs a deadline too.
-    let mut bounded_public = bounded_public_routes();
+    let mut bounded_public = crate::modules::sign_in_routes(&state);
     if remote_mcp_enabled {
         bounded_public = bounded_public.merge(remote_mcp_public_routes());
     }
@@ -120,9 +121,9 @@ pub(crate) fn create_router_with_gate_configured(
 
     // Public routes that reach Neo4j get their own deadline: they are unauthenticated,
     // so nothing else bounded them, and a saturated pool turned them into multi-minute
-    // waits (see `bounded_public_routes`). WebSocket upgrades stay untimed, so they are
-    // merged separately. Generous enough for an OAuth handshake, short enough to fail
-    // while the user is still looking at the screen.
+    // waits (57 s for `/auth/refresh`, measured 2026-10-31). WebSocket upgrades stay
+    // untimed, so they are merged separately. Generous enough for an OAuth handshake,
+    // short enough to fail while the user is still looking at the screen.
     //
     // 503, not 408: the client was not slow, the server is out of Neo4j connections.
     let public_timeout_secs = std::env::var("PUBLIC_TIMEOUT_SECS")
@@ -146,9 +147,7 @@ pub(crate) fn create_router_with_gate_configured(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(60);
-    // The domains that this-rs serves come with the routes that are still written here, so that the
-    // layers below cover both.
-    let mut protected = protected_routes().merge(crate::modules::routes(&state));
+    let mut protected = crate::modules::routes(&state);
     if remote_mcp_enabled {
         // Merge BEFORE the require_auth layer so /mcp stays authenticated.
         protected = protected.merge(remote_mcp_protected_routes());
@@ -400,62 +399,6 @@ fn ingress_routes() -> Router<OrchestratorState> {
     )
 }
 
-/// Public routes that reach Neo4j, and must therefore be bounded in time.
-///
-/// The protected routes have had a `TimeoutLayer` for a while (see
-/// `create_router`); these ones did not, because they are public. That gap is
-/// how `/auth/refresh` ended up waiting 57 s for a Neo4j connection while the
-/// workspace fan-out was draining the pool (measured 2026-10-31): the request
-/// was neither authenticated nor bounded, so nothing ever interrupted it.
-///
-/// A saturated pool is a server-side condition, hence `503 Service Unavailable`
-/// rather than `408 Request Timeout` — the client was not slow, the server was
-/// out of connections.
-///
-/// NOTE: `/hooks/wake` and `/internal/events` are NOT public. They mutate state
-/// (complete a task, inject an event into the bus), so they are among the
-/// protected routes of `modules::reports`; nor is `/api/hooks/*`, which says what
-/// a project knows (`modules::hooks`).
-fn bounded_public_routes() -> Router<OrchestratorState> {
-    Router::new()
-        // ================================================================
-        // Auth (public — login flow + discovery)
-        // ================================================================
-        .route("/auth/providers", get(auth_handlers::get_auth_providers))
-        .route("/auth/login", post(auth_handlers::password_login))
-        .route("/auth/register", post(auth_handlers::register))
-        // NOTE: the OAuth 2.1 Authorization Server routes (discovery metadata,
-        // DCR, authorize, token) are gated behind remote_mcp.enabled and mounted
-        // separately in `create_router` via `remote_mcp_public_routes()`.
-        // OIDC generic routes
-        .route("/auth/oidc", get(auth_handlers::oidc_login))
-        .route("/auth/oidc/callback", post(auth_handlers::oidc_callback))
-        // Native sign-in (system browser, no listener). Both routes refuse any request
-        // that did not enter through the in-process transport marker.
-        .route(
-            "/auth/oidc/native/begin",
-            post(auth_handlers::native_oidc_begin),
-        )
-        .route(
-            "/auth/oidc/native/complete",
-            post(auth_handlers::native_oidc_complete),
-        )
-        // Legacy Google routes (alias → same underlying OIDC flow for google_login,
-        // google_callback kept for direct Google OAuth backward compat)
-        .route("/auth/google", get(auth_handlers::google_login))
-        .route(
-            "/auth/google/callback",
-            post(auth_handlers::google_callback),
-        )
-        // Token refresh (public — reads cookie, not Bearer. Allows refresh with expired JWT)
-        .route("/auth/refresh", post(auth_handlers::refresh_token))
-        // Logout (public — revokes refresh token cookie, works with expired JWT)
-        .route("/auth/logout", post(auth_handlers::logout))
-        // WS ticket (public — reads cookie to issue a short-lived WS auth ticket.
-        // Workaround for WKWebView not sending cookies on WebSocket upgrades.)
-        .route("/auth/ws-ticket", post(auth_handlers::ws_ticket))
-}
-
 /// Public WebSocket upgrades.
 ///
 /// Deliberately NOT under any request timeout: a blanket timeout kills a
@@ -467,39 +410,6 @@ fn websocket_routes() -> Router<OrchestratorState> {
         .route("/ws/activity", get(ws_activity_handler::ws_activity))
         .route("/ws/chat/{session_id}", get(ws_chat_handler::ws_chat))
         .route("/ws/run/{run_id}", get(ws_run_handler::ws_run))
-}
-
-// ============================================================================
-// Protected routes (require valid JWT)
-// ============================================================================
-
-/// Routes that require a valid Bearer JWT token.
-///
-/// The `require_auth` middleware layer is applied by `create_router`.
-fn protected_routes() -> Router<OrchestratorState> {
-    Router::new()
-        // ================================================================
-        // Auth (protected — user info)
-        // ================================================================
-        .route("/auth/me", get(auth_handlers::get_me))
-        // ================================================================
-        // MCP tokens (issue/list/revoke/purge — auth for the remote MCP transport)
-        // ================================================================
-        .route(
-            "/auth/mcp-tokens",
-            get(auth_handlers::list_mcp_tokens)
-                .post(auth_handlers::create_mcp_token)
-                // DELETE without a {jti} = purge the dead records (revoked or
-                // expired). Revoking ONE token keeps its record, on purpose.
-                .delete(auth_handlers::purge_mcp_tokens),
-        )
-        .route(
-            "/auth/mcp-tokens/{jti}",
-            axum::routing::delete(auth_handlers::revoke_mcp_token),
-        )
-    // NOTE: the `/mcp` Streamable HTTP transport route is gated behind
-    // remote_mcp.enabled and mounted separately in `create_router` via
-    // `remote_mcp_protected_routes()` (still under `require_auth`).
 }
 
 // ============================================================================
@@ -1452,12 +1362,30 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        // One signs in to read: this one is refused for its password.
-        let sign_in = Request::post("/auth/login").header("content-type", "application/json");
-        let who = r#"{"email":"nobody@example.com","password":"none"}"#;
-        let sign_in = sign_in.body(Body::from(who)).unwrap();
-        let (status, _) = status_and_code(guarded_app(&gate).await, sign_in).await;
-        assert_ne!(status, 503);
+        // One signs in to read, whichever way it is, and opens the sockets with a ticket: these are refused for what they say.
+        let waits = crate::storage::migrate::READ_ONLY_CODE;
+        let ways = [
+            (
+                "/auth/login",
+                r#"{"email":"nobody@example.com","password":"none"}"#,
+            ),
+            ("/auth/oidc/callback", r#"{"code":"none"}"#),
+            ("/auth/oidc/native/begin", "{}"),
+            ("/auth/refresh", ""),
+            ("/auth/ws-ticket", ""),
+        ];
+        for (path, says) in ways {
+            let sign_in = Request::post(path).header("content-type", "application/json");
+            let sign_in = sign_in.body(Body::from(says)).unwrap();
+            let (_, code) = status_and_code(guarded_app(&gate).await, sign_in).await;
+            assert_ne!(code, waits, "{path}");
+        }
+        // A new account waits, and so does a token for a tool.
+        for path in ["/auth/register", "/auth/mcp-tokens"] {
+            let new = Request::post(path).body(Body::empty()).unwrap();
+            let (_, code) = status_and_code(guarded_app(&gate).await, new).await;
+            assert_eq!(code, waits, "{path}");
+        }
         // A conversation is written through its socket.
         let socket = Request::get("/ws/chat/11111111-1111-1111-1111-111111111111");
         let socket = socket.body(Body::empty()).unwrap();

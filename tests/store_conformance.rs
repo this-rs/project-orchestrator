@@ -6378,6 +6378,21 @@ pub mod conformance {
             store.revoke_refresh_token(&h).await.unwrap(),
             "known, already revoked"
         );
+        // Two renewals at once: one gets in.
+        let encore = format!("conformance-rt-{}", Uuid::new_v4());
+        store
+            .create_refresh_token(u.id, &encore, futur)
+            .await
+            .unwrap();
+        let ensemble = tokio::join!(
+            store.consume_refresh_token(&encore),
+            store.consume_refresh_token(&encore),
+        );
+        let entres = [ensemble.0, ensemble.1].map(|un| un.unwrap().is_some());
+        assert_eq!(entres.iter().filter(|entre| **entre).count(), 1);
+        // The next one of the same user took the place of the first, and will take that of this one.
+        assert!(!store.revoke_refresh_token(&h).await.unwrap());
+        assert!(store.revoke_refresh_token(&encore).await.unwrap());
         assert!(!store
             .revoke_refresh_token(&format!("conformance-absent-{}", Uuid::new_v4()))
             .await
