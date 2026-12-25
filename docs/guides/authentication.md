@@ -782,6 +782,7 @@ A person ends it at any time (`DELETE /auth/mcp-tokens/{jti}`), and it opens not
 
 | Answer | |
 |--------|---|
+| `401` | No token, or one that opens nothing; `WWW-Authenticate` says where a program asks for one |
 | `404` | The session is over, or was never there: open another |
 | `403` | The session is somebody else's, or the page that calls is not in `origin_allowlist` |
 | `429` | The token has used what it can ask in a minute; `Retry-After` says when to come back |

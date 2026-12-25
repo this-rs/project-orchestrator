@@ -1,5 +1,5 @@
 %% name: po-supervision
-%% covers: backend:src/single_instance.rs
+%% covers: backend:src/{single_instance,stop}.rs
 %% verified: 5146fdde1a
 %% ---
 %% PROUVE : ce que le serveur fait d'un port qu'il ne peut pas prendre, et pourquoi le
@@ -10,6 +10,7 @@
 %%   src/single_instance.rs (probe, classify, PortOwnedByOrchestrator, successful_exit_code),
 %%   src/lib.rs (start_server : bind avant toute initialisation, seule la branche d'échec sonde),
 %%   src/main.rs (Commands::Serve : sortie sur le code rendu par successful_exit_code),
+%%   src/stop.rs (asked, end), src/listener.rs (serve_until),
 %%   scripts/launchd/land.ffs.orchestrator.plist, scripts/launchd/po-supervise.sh.
 %% ---
 %% MESURE QUI A MOTIVÉ LE NŒUD « exit 0 » : launchd, 25/11/2026 — runs = 590 en une
@@ -44,6 +45,8 @@ flowchart TD
     EXIT1["✅ tout le reste garde le code 1 : un vrai échec reste visible ;<br/>test: a_duplicate_exits_successfully_and_everything_else_does_not"]
     WIRE["✅ le câblage bout en bout : start_server contre un faux orchestrateur rend l'erreur typée, donc le code 0 ;<br/>test: a_duplicate_against_a_live_orchestrator_is_reported_as_such"]
     SUP["⚪ launchd KeepAlive { SuccessfulExit = false } / systemd Restart=on-failure : relance sur code d'échec, s'arrête sur 0"]
+    STOP["✅ SIGTERM ou Ctrl-C (stop.rs) : ce qui est en cours finit (5 s au plus), chaque socket entend 1001, la base se ferme (4 s au plus) ;<br/>test: who_is_being_answered_is_when_the_server_is_asked_to_stop, a_server_that_stops_says_so_to_who_listens"]
+    SIGNAL["✅ puis le processus finit par le signal reçu : le superviseur voit ce qu'il voyait ; redemandé, il finit tout de suite ;<br/>test: it_does_what_it_has_to_and_ends_by_the_signal_that_asked"]
     LOG["⚪ po-supervise.sh : le redirect stdout/stderr du superviseur n'est tourné par personne ;<br/>rogné au démarrage par 'cat > fichier', jamais 'mv' (le fichier reste ouvert en append)"]
 
     START --> BINDOK
@@ -52,3 +55,4 @@ flowchart TD
     CLASSIFY --> FOREIGN --> EXIT1 --> SUP
     SUP --> LOG
     SUP --> START
+    BINDOK --> STOP --> SIGNAL --> SUP

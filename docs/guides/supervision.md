@@ -65,3 +65,18 @@ launchctl kickstart -k gui/$(id -u)/land.ffs.orchestrator
 Never `./target/release/orchestrator serve` by hand: that instance owns the port
 and the supervised one can never take it, which is exactly how the 590-relaunch
 loop starts. If a hand-started instance is already running, stop it first.
+
+## Stopping
+
+`SIGTERM` (launchd, systemd, `docker stop`) or Ctrl-C asks the server to stop:
+
+1. Nothing new comes in. Who is being answered is, and each WebSocket is told that the server closes (`1001`). That lasts 5
+   seconds at most.
+2. The base is closed, when PO holds it itself (Obrain), in 4 seconds at most: its next start has nothing to finish.
+3. The process ends by the signal that it was sent. A supervisor sees what it saw before: launchd's `KeepAlive` starts it
+   again, systemd takes it for a clean stop.
+
+Asked a second time, it ends at once. What agents were doing is cut: the next start takes it up again.
+
+Killed (`SIGKILL`), or stopped while it starts, it loses nothing either: what was written is on disk, and the next start
+finishes what was cut.

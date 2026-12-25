@@ -10,7 +10,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, RawQuery, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use chrono::Utc;
@@ -76,6 +77,27 @@ pub(super) async fn what_is_given(State(state): Server) -> Json<Value> {
         "bearer_methods_supported": ["header"],
         "scopes_supported": SCOPES,
     }))
+}
+
+/// Tells a program that calls the tools without a token, or with one that opens nothing, where to ask for it: it finds the
+/// rest by itself.
+pub(crate) async fn says_where_to_ask(
+    State(state): Server,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let of_the_tools = request.uri().path() == "/mcp";
+    let mut answer = next.run(request).await;
+    if of_the_tools && answer.status() == StatusCode::UNAUTHORIZED {
+        let place = place(&state);
+        let says =
+            format!(r#"Bearer resource_metadata="{place}/.well-known/oauth-protected-resource""#);
+        if let Ok(says) = HeaderValue::try_from(says) {
+            let headers = answer.headers_mut();
+            headers.insert(header::WWW_AUTHENTICATE, says);
+        }
+    }
+    answer
 }
 
 /// As OAuth says no.
