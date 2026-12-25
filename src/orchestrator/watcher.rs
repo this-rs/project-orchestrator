@@ -34,44 +34,6 @@ const BULK_SYNC_THRESHOLD: usize = 50;
 /// to complete before we start syncing.
 const SYNC_DEBOUNCE_SECS: u64 = 3;
 
-/// Minimum interval between two post-sync `reconstruct_knowledge_links`
-/// runs for the SAME project.
-///
-/// Reconstruction is expensive: the cross-project anchoring pass loads EVERY
-/// note in the graph (thousands) and issues one MATCH/MERGE per extracted
-/// file path. Without a cooldown, every watcher flush (each save, build
-/// artifact, git operation…) spawned a fresh full pass — with two backend
-/// instances watching the same projects this stacked into a sustained
-/// 400-800% CPU storm on Neo4j. The heartbeat's deep_maintenance (24h) and
-/// explicit admin actions still force a run at any time; this cooldown only
-/// throttles the automatic watcher-driven trigger.
-const RECONSTRUCT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-
-/// Per-project last-run registry for the reconstruction cooldown.
-/// Shared across both watcher hooks (post-sync and post-delete).
-static RECONSTRUCT_LAST_RUN: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<Uuid, std::time::Instant>>,
-> = std::sync::OnceLock::new();
-
-/// Returns true (and records the run) when the project is outside its
-/// reconstruction cooldown window. Recording BEFORE the run also acts as a
-/// single-flight guard for the duration of the window.
-fn reconstruct_cooldown_elapsed(pid: Uuid) -> bool {
-    let map = RECONSTRUCT_LAST_RUN.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = std::time::Instant::now();
-    match guard.get(&pid) {
-        Some(last) if now.duration_since(*last) < RECONSTRUCT_COOLDOWN => false,
-        _ => {
-            guard.insert(pid, now);
-            true
-        }
-    }
-}
-
 use super::Orchestrator;
 use crate::events::{CrudAction, CrudEvent, EntityType as EventEntityType};
 
@@ -96,6 +58,13 @@ fn watch_config() -> Config {
         .with_event_kinds(notify::EventKindMask::CORE)
 }
 
+/// What the background task is told of the directories that it watches.
+#[derive(Debug)]
+enum Directory {
+    Added(PathBuf),
+    Left(PathBuf),
+}
+
 /// Project context resolved from a file path
 #[derive(Debug, Clone)]
 struct ProjectContext {
@@ -115,9 +84,9 @@ pub struct FileWatcher {
     /// Maps canonicalized root_path -> project context
     project_map: Arc<RwLock<HashMap<PathBuf, ProjectContext>>>,
     stop_tx: Option<mpsc::Sender<()>>,
-    /// Channel to dynamically add new paths to the running notify watcher.
-    /// None if the watcher background task hasn't been started yet.
-    add_path_tx: Option<mpsc::Sender<PathBuf>>,
+    /// To the background task, for the directories that come and go while it
+    /// runs. None if it hasn't been started yet.
+    directories_tx: Option<mpsc::Sender<Directory>>,
 }
 
 impl FileWatcher {
@@ -128,32 +97,8 @@ impl FileWatcher {
             watched_paths: Arc::new(RwLock::new(HashSet::new())),
             project_map: Arc::new(RwLock::new(HashMap::new())),
             stop_tx: None,
-            add_path_tx: None,
+            directories_tx: None,
         }
-    }
-
-    /// Set project context for a single project (legacy compatibility).
-    ///
-    /// This is equivalent to calling `register_project` with the first
-    /// watched path. Kept for backward compatibility with existing API.
-    pub fn set_project_context(&mut self, project_id: Uuid, slug: String) {
-        // Legacy: store context to be applied when watch() is called next.
-        // For multi-project, use register_project() instead.
-        let map = self.project_map.clone();
-        let watched = self.watched_paths.clone();
-        tokio::spawn(async move {
-            let paths = watched.read().await;
-            let mut pm = map.write().await;
-            for path in paths.iter() {
-                pm.insert(
-                    path.clone(),
-                    ProjectContext {
-                        project_id,
-                        project_slug: slug.clone(),
-                    },
-                );
-            }
-        });
     }
 
     /// Register a project for watching.
@@ -183,22 +128,7 @@ impl FileWatcher {
             );
         }
 
-        // Add to watched paths
-        let is_new = {
-            let mut watched = self.watched_paths.write().await;
-            watched.insert(canonical.clone())
-        };
-
-        // If the watcher is running and this is a new path, notify the
-        // background task so it adds the path to the notify watcher.
-        if is_new {
-            if let Some(ref tx) = self.add_path_tx {
-                if let Err(e) = tx.send(canonical.clone()).await {
-                    tracing::warn!("Failed to send new watch path to background watcher: {}", e);
-                }
-            }
-        }
-
+        self.begin(canonical.clone()).await;
         tracing::info!(
             "Registered project '{}' ({}) for watching: {}",
             slug,
@@ -208,11 +138,41 @@ impl FileWatcher {
         Ok(())
     }
 
+    /// Watches a directory: at once when the background task runs, from its
+    /// start otherwise.
+    async fn begin(&self, path: PathBuf) {
+        let is_new = self.watched_paths.write().await.insert(path.clone());
+        if is_new {
+            self.tell(Directory::Added(path)).await;
+        }
+    }
+
+    /// Leaves a directory. The system goes on telling of one that is inside
+    /// another, or that holds one: what nobody waits for is dropped when it
+    /// comes ([`is_watched`]).
+    async fn end(&self, path: &Path) {
+        let mut watched = self.watched_paths.write().await;
+        watched.remove(path);
+        let apart = |other: &PathBuf| !other.starts_with(path) && !path.starts_with(other);
+        let apart = watched.iter().all(apart);
+        drop(watched);
+        if apart {
+            self.tell(Directory::Left(path.to_path_buf())).await;
+        }
+    }
+
+    async fn tell(&self, change: Directory) {
+        let Some(tx) = &self.directories_tx else {
+            return;
+        };
+        if let Err(lost) = tx.send(change).await {
+            tracing::warn!("The file watcher does not listen any more: {:?}", lost.0);
+        }
+    }
+
     /// Unregister a project from watching.
     ///
     /// Removes the project from the project map **and** from `watched_paths`.
-    /// The underlying notify watcher may still receive OS events for this path,
-    /// but they will be ignored since `resolve_project` won't find a match.
     pub async fn unregister_project(&self, project_id: Uuid) {
         let mut pm = self.project_map.write().await;
 
@@ -229,9 +189,8 @@ impl FileWatcher {
 
         // Also remove from watched_paths so watch_status reflects reality.
         if removed > 0 {
-            let mut watched = self.watched_paths.write().await;
             for path in &paths_to_remove {
-                watched.remove(path);
+                self.end(path).await;
             }
             tracing::info!(
                 "Unregistered project {} from watcher ({} paths removed)",
@@ -241,45 +200,12 @@ impl FileWatcher {
         }
     }
 
-    /// Stop watching a single project by ID.
-    ///
-    /// Convenience wrapper around `unregister_project` that returns the current
-    /// watch state after removal, matching the API response contract.
-    pub async fn stop_project(&self, project_id: Uuid) -> (bool, Vec<PathBuf>) {
-        self.unregister_project(project_id).await;
-        let paths = self.watched_paths.read().await;
-        let running = !paths.is_empty();
-        (running, paths.iter().cloned().collect())
-    }
-
-    /// Check if a project is currently registered for watching.
-    pub async fn is_project_registered(&self, project_id: Uuid) -> bool {
-        let pm = self.project_map.read().await;
-        pm.values().any(|ctx| ctx.project_id == project_id)
-    }
-
-    /// Start watching a directory (legacy compatibility).
-    ///
-    /// For multi-project use, prefer `register_project()` which combines
-    /// path registration with project context.
+    /// Watches a directory of no project: `register_project()` is for that of
+    /// one.
     pub async fn watch(&mut self, path: &Path) -> Result<()> {
         let path = path.canonicalize().context("Failed to canonicalize path")?;
-
-        // Already watching?
-        {
-            let watched = self.watched_paths.read().await;
-            if watched.contains(&path) {
-                return Ok(());
-            }
-        }
-
-        // Add to watched paths
-        {
-            let mut watched = self.watched_paths.write().await;
-            watched.insert(path.clone());
-        }
-
         tracing::info!("Now watching: {}", path.display());
+        self.begin(path).await;
         Ok(())
     }
 
@@ -288,7 +214,7 @@ impl FileWatcher {
     /// Spawns a background tokio task that:
     /// 1. Creates a `notify::RecommendedWatcher` for filesystem events
     /// 2. Watches all currently registered paths recursively
-    /// 3. Listens for dynamically added paths via `add_path_rx`
+    /// 3. Listens for the directories that come and go via `directories_rx`
     /// 4. **Collects** file change events per project in a debounce window
     /// 5. After a quiet period (`SYNC_DEBOUNCE_SECS`), flushes collected events:
     ///    - If < `BULK_SYNC_THRESHOLD` files → sync each file individually
@@ -309,10 +235,10 @@ impl FileWatcher {
 
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
         let (event_tx, mut event_rx) = mpsc::channel::<(PathBuf, WatchEventKind)>(500);
-        let (add_path_tx, mut add_path_rx) = mpsc::channel::<PathBuf>(32);
+        let (directories_tx, mut directories_rx) = mpsc::channel::<Directory>(32);
 
         self.stop_tx = Some(stop_tx);
-        self.add_path_tx = Some(add_path_tx);
+        self.directories_tx = Some(directories_tx);
 
         let watched_paths = self.watched_paths.clone();
         let project_map = self.project_map.clone();
@@ -396,22 +322,14 @@ impl FileWatcher {
                         break;
                     }
 
-                    // Dynamically add a new path to the notify watcher
-                    Some(new_path) = add_path_rx.recv() => {
-                        match watcher.watch(&new_path, RecursiveMode::Recursive) {
-                            Ok(_) => {
-                                tracing::info!(
-                                    "File watcher: dynamically added path: {}",
-                                    new_path.display()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    "File watcher: failed to watch new path {}: {}",
-                                    new_path.display(),
-                                    e
-                                );
-                            }
+                    Some(change) = directories_rx.recv() => {
+                        let done = match &change {
+                            Directory::Added(path) => watcher.watch(path, RecursiveMode::Recursive),
+                            Directory::Left(path) => watcher.unwatch(path),
+                        };
+                        match done {
+                            Ok(()) => tracing::info!("File watcher: {:?}", change),
+                            Err(e) => tracing::warn!("File watcher: {:?} failed: {}", change, e),
                         }
                     }
 
@@ -422,6 +340,9 @@ impl FileWatcher {
                         }
 
                         let ctx = resolve_project(&path, &project_map).await;
+                        if ctx.is_none() && !is_watched(&path, &watched_paths).await {
+                            continue;
+                        }
                         route_watch_event(
                             path,
                             event_kind,
@@ -480,7 +401,7 @@ impl FileWatcher {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(()).await;
         }
-        self.add_path_tx = None;
+        self.directories_tx = None;
 
         // Clear all state so watch_status reflects reality
         self.watched_paths.write().await.clear();
@@ -672,36 +593,9 @@ async fn flush_pending_files(
         // debounced by the AnalyticsDebouncer's own quiet period)
         orchestrator.analytics_debouncer().trigger(pid);
 
-        // Spawn knowledge link reconstruction in background: link notes + decisions
-        // to newly synced files (cross-project notes + decision AFFECTS).
-        // Cooldown-gated: at most one run per project per RECONSTRUCT_COOLDOWN —
-        // rapid successive flushes (builds, git ops) must not stack full passes.
-        if reconstruct_cooldown_elapsed(pid) {
-            let neo4j = orchestrator.neo4j_arc();
-            tokio::spawn(async move {
-                match crate::skills::activation::reconstruct_knowledge_links(neo4j.as_ref(), pid)
-                    .await
-                {
-                    Ok(r) if r.notes_linked > 0 || r.affects_created > 0 => {
-                        tracing::info!(
-                            %pid,
-                            notes_linked = r.notes_linked,
-                            affects_created = r.affects_created,
-                            elapsed_ms = r.elapsed_ms,
-                            "Watcher post-sync knowledge reconstruction: {} note links, {} decision affects",
-                            r.notes_linked,
-                            r.affects_created
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(%pid, "Watcher post-sync knowledge reconstruction failed: {}", e);
-                    }
-                }
-            });
-        } else {
-            tracing::debug!(%pid, "Watcher post-sync knowledge reconstruction skipped (cooldown)");
-        }
+        // The notes and the decisions may speak of what was just read.
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.link_knowledge_in_turn(pid).await });
     }
 
     // ── Handle deleted files ─────────────────────────────────────────
@@ -779,35 +673,9 @@ async fn flush_pending_files(
         // Trigger analytics debouncer (graph changed)
         orchestrator.analytics_debouncer().trigger(pid);
 
-        // Spawn knowledge link reconstruction in background after deletions too:
-        // notes/decisions referencing deleted files won't match, but those
-        // referencing remaining files may now need re-anchoring.
-        // Cooldown-gated like the post-sync hook (shared registry).
-        if reconstruct_cooldown_elapsed(pid) {
-            let neo4j = orchestrator.neo4j_arc();
-            tokio::spawn(async move {
-                match crate::skills::activation::reconstruct_knowledge_links(neo4j.as_ref(), pid)
-                    .await
-                {
-                    Ok(r) if r.notes_linked > 0 || r.affects_created > 0 => {
-                        tracing::info!(
-                            %pid,
-                            notes_linked = r.notes_linked,
-                            affects_created = r.affects_created,
-                            "Watcher post-delete knowledge reconstruction: {} note links, {} decision affects",
-                            r.notes_linked,
-                            r.affects_created
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(%pid, "Watcher post-delete knowledge reconstruction failed: {}", e);
-                    }
-                }
-            });
-        } else {
-            tracing::debug!(%pid, "Watcher post-delete knowledge reconstruction skipped (cooldown)");
-        }
+        // What speaks of the deleted files may now be anchored to others.
+        let orchestrator = orchestrator.clone();
+        tokio::spawn(async move { orchestrator.link_knowledge_in_turn(pid).await });
     }
 
     // Sync orphan files (no project association) individually
@@ -870,6 +738,14 @@ async fn resolve_project(
         .filter(|(root, _)| file_path.starts_with(root))
         .max_by_key(|(root, _)| root.components().count())
         .map(|(_, ctx)| ctx.clone())
+}
+
+/// Whether somebody still asks for what happens to a file. The system can tell
+/// of a directory that was left: read then, the files of its project would be
+/// written as those of no project.
+async fn is_watched(file: &Path, watched_paths: &RwLock<HashSet<PathBuf>>) -> bool {
+    let watched = watched_paths.read().await;
+    watched.iter().any(|root| file.starts_with(root))
 }
 
 /// Route one watcher event into the pending debounce collections.
@@ -964,9 +840,8 @@ fn should_sync_file(path: &Path) -> bool {
 /// registers/unregisters projects on the FileWatcher.
 ///
 /// This decouples the watcher from individual handlers (API, MCP, NATS).
-/// Any code path that calls `Orchestrator::create_project()` /
-/// `delete_project()` / `update_project()` will emit a CrudEvent, and
-/// the bridge will react accordingly.
+/// Whatever creates, changes or deletes a project tells of it, and the
+/// bridge reacts accordingly.
 ///
 /// Pattern follows `HybridEmitter::start_nats_bridge()` in `events/hybrid.rs`.
 pub fn spawn_project_watcher_bridge(
@@ -984,14 +859,11 @@ pub fn spawn_project_watcher_bridge(
                         continue;
                     }
                     match event.action {
-                        CrudAction::Created => {
-                            handle_project_created(&watcher, &orchestrator, &event).await;
+                        CrudAction::Created | CrudAction::Updated => {
+                            take_up(&watcher, &orchestrator, &event).await;
                         }
                         CrudAction::Deleted => {
                             handle_project_deleted(&watcher, &event).await;
-                        }
-                        CrudAction::Updated => {
-                            handle_project_updated(&watcher, &event, &orchestrator).await;
                         }
                         _ => {} // Linked/Unlinked — not relevant for watcher
                     }
@@ -1012,132 +884,48 @@ pub fn spawn_project_watcher_bridge(
     });
 }
 
-/// Handle a Project::Created event — register on the watcher if root_path exists,
-/// then spawn an initial sync in background.
-async fn handle_project_created(
+/// A project was made, or it went to another directory: what is there is watched, and read.
+async fn take_up(
     watcher: &Arc<RwLock<FileWatcher>>,
     orchestrator: &Arc<super::Orchestrator>,
     event: &CrudEvent,
 ) {
-    let root_path = match event.payload.get("root_path").and_then(|v| v.as_str()) {
-        // A project without a codebase (`work` profile) is created with a null
-        // or empty root_path: nothing to watch, nothing to sync.
-        Some(rp) if rp.trim().is_empty() => {
-            tracing::debug!(
-                "Watcher bridge: project {} has no root_path, not watching",
-                event.entity_id
-            );
-            return;
-        }
-        Some(rp) => rp.to_string(),
-        None if event.payload.get("root_path").is_some_and(|v| v.is_null()) => return,
-        None => {
-            tracing::warn!(
-                "Watcher bridge: Project::Created event missing root_path in payload (id={})",
-                event.entity_id
-            );
-            return;
-        }
-    };
-
-    let slug = event
-        .payload
-        .get("slug")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let project_id = match event.entity_id.parse::<Uuid>() {
-        Ok(id) => id,
-        Err(_) => {
-            tracing::warn!(
-                "Watcher bridge: invalid project UUID in Created event: {}",
-                event.entity_id
-            );
-            return;
-        }
-    };
-
-    let expanded = crate::expand_tilde(&root_path);
-    let path = std::path::Path::new(&expanded);
-    if !path.exists() {
-        tracing::debug!(
-            "Watcher bridge: skipping project '{}' — path does not exist: {}",
-            slug,
-            expanded
-        );
+    // Nothing is said of its directory: it is where it was.
+    if event.payload.get("root_path").is_none() {
         return;
     }
-
-    let mut w = watcher.write().await;
-    match w.register_project(path, project_id, slug.clone()).await {
-        Ok(_) => {
-            tracing::info!("Watcher bridge: auto-registered project '{}'", slug);
-
-            // Spawn initial sync in background — same pipeline as sync_project handler
-            // (sync tree-sitter → update last_synced → analytics → feature graphs)
-            let orch = orchestrator.clone();
-            let sync_path = expanded.clone();
-            let sync_slug = slug.clone();
-            tracing::info!(
-                "Watcher bridge: spawning initial sync for project '{}'",
-                sync_slug
-            );
-            tokio::spawn(async move {
-                let path = std::path::Path::new(&sync_path);
-                match orch
-                    .sync_directory_for_project_with_options(
-                        path,
-                        Some(project_id),
-                        Some(&sync_slug),
-                        false,
-                    )
-                    .await
-                {
-                    Ok(result) => {
-                        tracing::info!(
-                            "Watcher bridge: initial sync completed for '{}' — {} files synced, {} skipped, {} errors",
-                            sync_slug,
-                            result.files_synced,
-                            result.files_skipped,
-                            result.errors,
-                        );
-                        // Update last_synced timestamp
-                        if let Err(e) = orch.neo4j().update_project_synced(project_id).await {
-                            tracing::warn!(
-                                "Watcher bridge: failed to update last_synced for '{}': {}",
-                                sync_slug,
-                                e
-                            );
-                        }
-                        // Compute graph analytics (PageRank, communities, etc.)
-                        orch.spawn_analyze_project(project_id);
-                        // Refresh auto-built feature graphs
-                        orch.spawn_refresh_feature_graphs(project_id);
-                        // Re-derive the architecture from the source tree
-                        crate::architecture::sync::spawn_derive_architecture(
-                            orch.neo4j_arc(),
-                            project_id,
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Watcher bridge: initial sync failed for '{}': {}",
-                            sync_slug,
-                            e
-                        );
-                    }
-                }
-            });
+    let Ok(project_id) = event.entity_id.parse::<Uuid>() else {
+        tracing::warn!(id = event.entity_id, "Watcher bridge: not a project");
+        return;
+    };
+    let project = match orchestrator.neo4j().get_project(project_id).await {
+        Ok(Some(project)) => project,
+        Ok(None) => {
+            tracing::debug!(%project_id, "Watcher bridge: the project is gone already");
+            return;
         }
-        Err(e) => {
-            tracing::warn!(
-                "Watcher bridge: failed to register project '{}': {}",
-                slug,
-                e
-            );
+        Err(error) => {
+            tracing::warn!(%project_id, %error, "Watcher bridge: the project could not be read");
+            return;
+        }
+    };
+    watcher.read().await.unregister_project(project_id).await;
+    let root = project.expanded_root_path().map(PathBuf::from);
+    let Some(root) = root.filter(|root| root.is_dir()) else {
+        tracing::debug!(
+            project = project.slug,
+            "Watcher bridge: no directory to watch"
+        );
+        return;
+    };
+    if project.watch_enabled {
+        let slug = project.slug.clone();
+        let mut watcher = watcher.write().await;
+        if let Err(error) = watcher.register_project(&root, project_id, slug).await {
+            tracing::warn!(project = project.slug, %error, "Watcher bridge: the project is not watched");
         }
     }
+    orchestrator.index_project(project, root, false);
 }
 
 /// Handle a Project::Deleted event — unregister from the watcher.
@@ -1159,79 +947,6 @@ async fn handle_project_deleted(watcher: &Arc<RwLock<FileWatcher>>, event: &Crud
         "Watcher bridge: unregistered project {} on delete",
         project_id
     );
-}
-
-/// Handle a Project::Updated event — re-register if root_path changed.
-async fn handle_project_updated(
-    watcher: &Arc<RwLock<FileWatcher>>,
-    event: &CrudEvent,
-    orchestrator: &Arc<super::Orchestrator>,
-) {
-    // Only react if root_path was part of the update
-    let new_root_path = match event.payload.get("root_path").and_then(|v| v.as_str()) {
-        Some(rp) => rp.to_string(),
-        None => return, // root_path not changed, nothing to do
-    };
-
-    let project_id = match event.entity_id.parse::<Uuid>() {
-        Ok(id) => id,
-        Err(_) => return,
-    };
-
-    // Look up the project to get current slug
-    let neo4j = orchestrator.neo4j_arc();
-    let project = match neo4j.get_project(project_id).await {
-        Ok(Some(p)) => p,
-        Ok(None) => {
-            tracing::warn!(
-                "Watcher bridge: project {} not found in Neo4j after update",
-                project_id
-            );
-            return;
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Watcher bridge: failed to lookup project {} after update: {}",
-                project_id,
-                e
-            );
-            return;
-        }
-    };
-
-    // Unregister old path, register new one
-    {
-        let w = watcher.read().await;
-        w.unregister_project(project_id).await;
-    }
-
-    let expanded = crate::expand_tilde(&new_root_path);
-    let path = std::path::Path::new(&expanded);
-    if path.exists() {
-        let mut w = watcher.write().await;
-        if let Err(e) = w
-            .register_project(path, project_id, project.slug.clone())
-            .await
-        {
-            tracing::warn!(
-                "Watcher bridge: failed to re-register project '{}' after root_path update: {}",
-                project.slug,
-                e
-            );
-        } else {
-            tracing::info!(
-                "Watcher bridge: re-registered project '{}' with new root_path: {}",
-                project.slug,
-                expanded
-            );
-        }
-    } else {
-        tracing::debug!(
-            "Watcher bridge: project '{}' new root_path does not exist, skipped: {}",
-            project.slug,
-            expanded
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1667,308 +1382,6 @@ mod tests {
         let map = Arc::new(RwLock::new(HashMap::new()));
         let result = resolve_project(Path::new("/any/path/file.rs"), &map).await;
         assert!(result.is_none());
-    }
-
-    // ── project watcher bridge tests ─────────────────────────────────
-
-    use crate::events::EventEmitter;
-
-    #[tokio::test]
-    async fn test_bridge_handles_project_created() {
-        // Use a real temp dir so path.exists() returns true
-        let tmp = tempfile::tempdir().unwrap();
-        let root_path = tmp.path().to_string_lossy().to_string();
-
-        let bus = crate::events::EventBus::default();
-        let _watcher_map = Arc::new(RwLock::new(HashMap::<PathBuf, ProjectContext>::new()));
-
-        let project_id = Uuid::new_v4();
-        let slug = "test-proj".to_string();
-
-        // Simulate handle_project_created directly
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Created,
-            project_id.to_string(),
-        )
-        .with_payload(serde_json::json!({
-            "name": "Test Project",
-            "slug": &slug,
-            "root_path": &root_path
-        }));
-
-        // Extract and verify payload
-        let rp = event.payload.get("root_path").unwrap().as_str().unwrap();
-        assert_eq!(rp, root_path);
-
-        let parsed_slug = event.payload.get("slug").unwrap().as_str().unwrap();
-        assert_eq!(parsed_slug, "test-proj");
-
-        let parsed_id: Uuid = event.entity_id.parse().unwrap();
-        assert_eq!(parsed_id, project_id);
-
-        // Verify event goes through broadcast
-        let mut rx = bus.subscribe();
-        bus.emit(event);
-        let received = rx.try_recv().unwrap();
-        assert_eq!(received.entity_type, EventEntityType::Project);
-        assert_eq!(received.action, CrudAction::Created);
-        assert_eq!(
-            received.payload.get("root_path").unwrap().as_str().unwrap(),
-            root_path
-        );
-    }
-
-    #[tokio::test]
-    async fn test_bridge_handles_project_deleted() {
-        let project_id = Uuid::new_v4();
-
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Deleted,
-            project_id.to_string(),
-        );
-
-        // Verify we can parse the entity_id back to UUID
-        let parsed_id: Uuid = event.entity_id.parse().unwrap();
-        assert_eq!(parsed_id, project_id);
-        assert_eq!(event.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_bridge_ignores_non_project_events() {
-        let bus = crate::events::EventBus::default();
-        let mut rx = bus.subscribe();
-
-        // Emit a Plan event — should be ignored by bridge
-        let event = CrudEvent::new(EventEntityType::Plan, CrudAction::Created, "plan-123")
-            .with_payload(serde_json::json!({"title": "My Plan"}));
-
-        bus.emit(event);
-        let received = rx.try_recv().unwrap();
-
-        // Bridge would check: event.entity_type != EventEntityType::Project → continue
-        assert_ne!(received.entity_type, EventEntityType::Project);
-    }
-
-    #[tokio::test]
-    async fn test_bridge_created_event_missing_root_path() {
-        // Event with no root_path in payload — handle_project_created should bail gracefully
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Created,
-            Uuid::new_v4().to_string(),
-        )
-        .with_payload(serde_json::json!({"name": "No Path", "slug": "no-path"}));
-
-        assert!(event.payload.get("root_path").is_none());
-    }
-
-    #[tokio::test]
-    async fn test_bridge_created_event_nonexistent_path() {
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Created,
-            Uuid::new_v4().to_string(),
-        )
-        .with_payload(serde_json::json!({
-            "name": "Ghost",
-            "slug": "ghost",
-            "root_path": "/nonexistent/path/that/does/not/exist"
-        }));
-
-        let rp = event.payload.get("root_path").unwrap().as_str().unwrap();
-        assert!(!std::path::Path::new(rp).exists());
-    }
-
-    #[tokio::test]
-    async fn test_bridge_updated_event_with_root_path() {
-        let project_id = Uuid::new_v4();
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Updated,
-            project_id.to_string(),
-        )
-        .with_payload(serde_json::json!({"root_path": "/new/path"}));
-
-        // Bridge should react because root_path is in the payload
-        assert!(event.payload.get("root_path").is_some());
-    }
-
-    #[tokio::test]
-    async fn test_bridge_updated_event_without_root_path() {
-        let project_id = Uuid::new_v4();
-        let event = CrudEvent::new(
-            EventEntityType::Project,
-            CrudAction::Updated,
-            project_id.to_string(),
-        )
-        .with_payload(serde_json::json!({"name": "Renamed"}));
-
-        // Bridge should skip — no root_path change
-        assert!(event.payload.get("root_path").is_none());
-    }
-
-    // ── dynamic watch path tests ──────────────────────────────────────
-    //
-    // These tests exercise the dynamic path registration logic without
-    // needing a full Orchestrator (which requires Neo4j/Meilisearch).
-    // They work directly with the internal structures (project_map,
-    // watched_paths, add_path channel).
-
-    #[tokio::test]
-    async fn test_dynamic_path_channel_receives_new_path() {
-        // Simulate the add_path channel that start() creates
-        let (add_path_tx, mut add_path_rx) = mpsc::channel::<PathBuf>(32);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let canonical = tmp.path().canonicalize().unwrap();
-
-        let watched_paths = Arc::new(RwLock::new(HashSet::new()));
-        let project_map = Arc::new(RwLock::new(HashMap::new()));
-
-        // Simulate register_project logic: insert into map + watched + send
-        let is_new = {
-            let mut watched = watched_paths.write().await;
-            watched.insert(canonical.clone())
-        };
-        {
-            let mut pm = project_map.write().await;
-            pm.insert(
-                canonical.clone(),
-                ProjectContext {
-                    project_id: Uuid::new_v4(),
-                    project_slug: "test-proj".to_string(),
-                },
-            );
-        }
-        assert!(is_new);
-
-        // Send path on channel (as register_project would)
-        add_path_tx.send(canonical.clone()).await.unwrap();
-
-        // Verify the channel received the path
-        let received = add_path_rx.try_recv();
-        assert!(received.is_ok(), "Expected path on add_path channel");
-        assert_eq!(received.unwrap(), canonical);
-    }
-
-    #[tokio::test]
-    async fn test_duplicate_path_not_resent_on_channel() {
-        let (add_path_tx, mut add_path_rx) = mpsc::channel::<PathBuf>(32);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let canonical = tmp.path().canonicalize().unwrap();
-
-        let watched_paths = Arc::new(RwLock::new(HashSet::new()));
-
-        // First insert → is_new = true → send
-        let is_new = {
-            let mut watched = watched_paths.write().await;
-            watched.insert(canonical.clone())
-        };
-        assert!(is_new);
-        add_path_tx.send(canonical.clone()).await.unwrap();
-        assert!(add_path_rx.try_recv().is_ok());
-
-        // Second insert → is_new = false → should NOT send
-        let is_new = {
-            let mut watched = watched_paths.write().await;
-            watched.insert(canonical.clone())
-        };
-        assert!(!is_new, "Duplicate insert should return false");
-        // No send → channel should be empty
-        assert!(
-            add_path_rx.try_recv().is_err(),
-            "Duplicate path should not be sent again"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_project_map_register_and_unregister() {
-        let tmp1 = tempfile::tempdir().unwrap();
-        let tmp2 = tempfile::tempdir().unwrap();
-        let path1 = tmp1.path().canonicalize().unwrap();
-        let path2 = tmp2.path().canonicalize().unwrap();
-
-        let project_map = Arc::new(RwLock::new(HashMap::new()));
-        let pid1 = Uuid::new_v4();
-        let pid2 = Uuid::new_v4();
-
-        // Register two projects
-        {
-            let mut pm = project_map.write().await;
-            pm.insert(
-                path1.clone(),
-                ProjectContext {
-                    project_id: pid1,
-                    project_slug: "proj-a".to_string(),
-                },
-            );
-            pm.insert(
-                path2.clone(),
-                ProjectContext {
-                    project_id: pid2,
-                    project_slug: "proj-b".to_string(),
-                },
-            );
-        }
-        assert_eq!(project_map.read().await.len(), 2);
-
-        // Unregister pid1 (same logic as unregister_project)
-        {
-            let mut pm = project_map.write().await;
-            pm.retain(|_, ctx| ctx.project_id != pid1);
-        }
-        assert_eq!(project_map.read().await.len(), 1);
-
-        // Verify pid2 still present
-        let pm = project_map.read().await;
-        assert!(pm.values().any(|ctx| ctx.project_id == pid2));
-        assert!(!pm.values().any(|ctx| ctx.project_id == pid1));
-    }
-
-    #[tokio::test]
-    async fn test_watcher_fields_before_start() {
-        // Before start(), stop_tx and add_path_tx must be None
-        // (FileWatcher::new sets both to None)
-        let stop_tx: Option<mpsc::Sender<()>> = None;
-        let add_path_tx: Option<mpsc::Sender<PathBuf>> = None;
-
-        assert!(stop_tx.is_none(), "stop_tx should be None before start");
-        assert!(
-            add_path_tx.is_none(),
-            "add_path_tx should be None before start"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multiple_projects_watched_paths_tracking() {
-        let watched_paths = Arc::new(RwLock::new(HashSet::new()));
-
-        let tmp1 = tempfile::tempdir().unwrap();
-        let tmp2 = tempfile::tempdir().unwrap();
-        let tmp3 = tempfile::tempdir().unwrap();
-
-        let paths = vec![
-            tmp1.path().canonicalize().unwrap(),
-            tmp2.path().canonicalize().unwrap(),
-            tmp3.path().canonicalize().unwrap(),
-        ];
-
-        // Insert all
-        {
-            let mut watched = watched_paths.write().await;
-            for p in &paths {
-                watched.insert(p.clone());
-            }
-        }
-
-        let watched = watched_paths.read().await;
-        assert_eq!(watched.len(), 3);
-        for p in &paths {
-            assert!(watched.contains(p));
-        }
     }
 
     // ── constants and config tests ───────────────────────────────────
@@ -2553,50 +1966,6 @@ mod tests {
         // Nothing changed
         assert_eq!(watcher.registered_project_count().await, 1);
         assert_eq!(watcher.watched_paths().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_stop_project_returns_correct_state() {
-        let tmp1 = tempfile::tempdir().unwrap();
-        let tmp2 = tempfile::tempdir().unwrap();
-        let path1 = tmp1.path().canonicalize().unwrap();
-        let path2 = tmp2.path().canonicalize().unwrap();
-        let pid1 = Uuid::new_v4();
-        let pid2 = Uuid::new_v4();
-
-        let watcher = make_test_watcher(vec![
-            (path1.clone(), pid1, "proj-a"),
-            (path2.clone(), pid2, "proj-b"),
-        ])
-        .await;
-
-        // Call the real stop_project method
-        let (running, paths) = watcher.stop_project(pid1).await;
-
-        assert!(running, "should still be running with one project left");
-        assert_eq!(paths.len(), 1);
-        assert!(paths.contains(&path2));
-
-        // Stop the last project
-        let (running, paths) = watcher.stop_project(pid2).await;
-        assert!(!running, "should not be running with no projects");
-        assert!(paths.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_stop_project_nonexistent_returns_current_state() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().canonicalize().unwrap();
-        let pid = Uuid::new_v4();
-
-        let watcher = make_test_watcher(vec![(path.clone(), pid, "proj-a")]).await;
-
-        // Stop a non-existent project
-        let (running, paths) = watcher.stop_project(Uuid::new_v4()).await;
-
-        assert!(running, "existing project should still be running");
-        assert_eq!(paths.len(), 1);
-        assert!(paths.contains(&path));
     }
 
     #[tokio::test]

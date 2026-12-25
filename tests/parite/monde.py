@@ -72,6 +72,17 @@ class Monde:
         lu = demander("GET", self.url + chemin)[1]
         return (lu if isinstance(lu, list) else lu.get(cle)) or [{}]
 
+    def lire_le_code(self):
+        """Au bout de 45 s, le serveur répond que la lecture continue ; le projet est daté quand elle est finie."""
+        dit = self.ecrire("POST", f"/api/projects/{self.slug}/sync", self.de)
+        fin = time.monotonic() + 1800
+        while dit.get("status") == "running":
+            if demander("GET", f"{self.url}/api/projects/{self.slug}")[1].get("last_synced"):
+                return
+            if time.monotonic() > fin:
+                return self.refuser("le code n'a pas été lu en une demi-heure")
+            time.sleep(2)
+
     def deposer(self, chemin, nom, texte, projet):
         """Envoie un fichier, comme un formulaire."""
         borne = "borne-du-banc"
@@ -173,7 +184,7 @@ def le_code(m):
     voisin = m.slug.replace("po", "voisin")
     m.creer("voisin", "/api/projects", {"name": voisin, "slug": voisin, "root_path": f"/tmp/{voisin}"})
     m.de = {"project_id": m.projet, "project_slug": m.slug}
-    m.ecrire("POST", f"/api/projects/{m.slug}/sync", m.de)
+    m.lire_le_code()
     # Deux fichiers qui changent ensemble plus que les autres : PO ne garde que les cinq cents premières paires.
     ensemble = [m.fichier, f"{m.depot}/src/notes/models.rs"]
     for n in range(10):

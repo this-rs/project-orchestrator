@@ -385,8 +385,9 @@ async fn handle_decision(client: &Client, server: &str, action: DecisionAction) 
 }
 
 async fn handle_sync(client: &Client, server: &str, path: &str) -> Result<()> {
+    // From where this command runs: the server is elsewhere.
     let body = serde_json::json!({
-        "path": path
+        "path": std::path::absolute(path)?
     });
 
     let resp: Value = client
@@ -396,6 +397,13 @@ async fn handle_sync(client: &Client, server: &str, path: &str) -> Result<()> {
         .await?
         .json()
         .await?;
+    if let Some(why) = resp["error"].as_str() {
+        anyhow::bail!("{why}");
+    }
+    if let Some(why) = resp["reason"].as_str() {
+        println!("{why}");
+        return Ok(());
+    }
 
     println!(
         "Synced: {} files, {} skipped, {} errors",

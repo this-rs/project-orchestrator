@@ -9,6 +9,7 @@ use project_orchestrator::*;
 #[path = "../src/test_helpers.rs"]
 mod test_helpers;
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,8 +27,11 @@ use project_orchestrator::events::{CrudEvent, GraphEvent};
 use project_orchestrator::graph::models::AnalysisProfile;
 use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
+use project_orchestrator::meilisearch::indexes::CodeDocument;
+use project_orchestrator::meilisearch::mock::MockSearchStore;
+use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::mock::MockGraphStore;
-use project_orchestrator::neo4j::models::TaskStatus;
+use project_orchestrator::neo4j::models::{FileNode, PlanStatus, ProjectNode, TaskStatus};
 #[allow(unused_imports)]
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{EntityType, NoteType};
@@ -7398,7 +7402,7 @@ async fn the_runs_that_are_asked_for_are_known() {
 
     // A pull request is opened from where the plan ran.
     let mut done = test_plan();
-    done.status = project_orchestrator::neo4j::models::PlanStatus::Completed;
+    done.status = PlanStatus::Completed;
     graph.create_plan(&done).await.unwrap();
     let why = "no directory is known for this plan: it never ran, and goes with no project";
     let asked = format!("/api/plans/{}/run/auto-pr", done.id);
@@ -7485,4 +7489,895 @@ async fn a_trigger_goes_with_a_plan_and_can_be_read() {
     assert_eq!(api.ask("DELETE", &one(id, ""), None).await, lost);
     assert_eq!(api.get(&one(id, "/firings")).await, lost);
     assert_eq!(api.since(), Vec::<Value>::new());
+}
+
+/// A page of a list.
+fn page_of(items: Value, total: usize, limit: usize, offset: usize) -> (u16, Value) {
+    let more = offset + items.as_array().unwrap().len() < total;
+    let page =
+        json!({"items": items, "total": total, "limit": limit, "offset": offset, "has_more": more});
+    (200, page)
+}
+
+#[tokio::test]
+async fn the_projects() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/projects";
+    assert_eq!(api.get(all).await, page_of(json!([]), 0, 50, 0));
+
+    let asked = json!({"name": "My  Project!", "description": "what it is for", "root_path": " /none/here "});
+    let (status, made) = api.ask("POST", all, Some(asked)).await;
+    let id = made["id"].clone();
+    let mut whole = json!({
+        "id": id, "name": "My  Project!", "slug": "my-project", "root_path": "/none/here", "profile": "software",
+        "description": "what it is for", "created_at": made["created_at"], "last_synced": null,
+        "file_count": 0, "plan_count": 0,
+    });
+    assert_eq!((status, &made), (200, &whole));
+    let kind = "project";
+    let says = json!({"name": "My  Project!", "slug": "my-project", "root_path": "/none/here", "profile": "software"});
+    api.told(kind, "created", &id, says, None);
+    // Every project has the protocols that a conversation goes by.
+    let of_project = format!("/api/protocols?project_id={}", id.as_str().unwrap());
+    until(&api, &of_project, |said| said["total"] != 0).await;
+
+    // One without code.
+    let asked =
+        json!({"name": "Q3", "slug": "third.quarter", "profile": "work", "root_path": "  "});
+    let (status, work) = api.ask("POST", all, Some(asked)).await;
+    assert_eq!((status, &work["slug"]), (200, &json!("third.quarter")));
+    assert_eq!(
+        (&work["root_path"], &work["profile"], &work["description"]),
+        (&Value::Null, &json!("work"), &Value::Null)
+    );
+    assert_eq!(
+        api.get(&format!("{all}/third.quarter")).await,
+        (200, work.clone())
+    );
+
+    // What it holds is counted.
+    let project: Uuid = id.as_str().unwrap().parse().unwrap();
+    for path in ["/none/here/a.rs", "/none/here/b.rs"] {
+        let file = FileNode {
+            path: path.into(),
+            language: "rust".into(),
+            hash: path.into(),
+            last_parsed: "2026-01-02T03:04:05Z".parse().unwrap(),
+            project_id: Some(project),
+        };
+        graph.upsert_file(&file).await.unwrap();
+        graph.link_file_to_project(path, project).await.unwrap();
+    }
+    let mut plan = test_plan();
+    plan.project_id = Some(project);
+    graph.create_plan(&plan).await.unwrap();
+    (whole["file_count"], whole["plan_count"]) = (json!(2), json!(1));
+    let one = format!("{all}/my-project");
+    assert_eq!(api.get(&one).await, (200, whole.clone()));
+
+    // By name from the last, unless it is said otherwise.
+    assert_eq!(api.get(all).await, page_of(json!([work, whole]), 2, 50, 0));
+    for (asked, found, total) in [
+        ("?sort_order=asc", json!([whole, work]), 2),
+        (
+            "?sort_by=created_at&sort_order=asc",
+            json!([whole, work]),
+            2,
+        ),
+        ("?limit=1&offset=1", json!([whole]), 2),
+        ("?search=IT%20IS", json!([whole]), 1),
+        ("?search=nowhere", json!([]), 0),
+    ] {
+        let said = api.get(&format!("{all}{asked}")).await;
+        let (limit, offset) = match asked.starts_with("?limit") {
+            true => (1, 1),
+            false => (50, 0),
+        };
+        assert_eq!(said, page_of(found, total, limit, offset), "{asked}");
+    }
+
+    let done = (204, Value::Null);
+    let change = json!({"name": "Its name", "description": "else", "root_path": "/none/there", "profile": "work"});
+    assert_eq!(api.ask("PATCH", &one, Some(change)).await, done);
+    let events = api.since();
+    has_said(&events, kind, "updated", &id, |event| {
+        let says = &event["payload"];
+        (&says["name"], &says["root_path"], &says["profile"])
+            == (&json!("Its name"), &json!("/none/there"), &json!("work"))
+    });
+    for (field, now) in [
+        ("name", "Its name"),
+        ("description", "else"),
+        ("root_path", "/none/there"),
+        ("profile", "work"),
+    ] {
+        whole[field] = json!(now);
+    }
+    assert_eq!(api.get(&one).await, (200, whole.clone()));
+    // What is not said stays; no path at all is said by an empty one.
+    assert_eq!(
+        api.ask("PATCH", &one, Some(json!({"root_path": ""}))).await,
+        done
+    );
+    whole["root_path"] = Value::Null;
+    assert_eq!(api.get(&one).await, (200, whole.clone()));
+
+    let taken = json!({"name": "x", "slug": "my-project"});
+    let why = "Project with slug 'my-project' already exists";
+    assert_eq!(
+        api.ask("POST", all, Some(taken)).await,
+        error(StatusCode::BAD_REQUEST, why)
+    );
+    for unread in [
+        json!({"name": "x", "profile": "hobby"}),
+        json!({"slug": "x"}),
+    ] {
+        assert_eq!(api.ask("POST", all, Some(unread)).await.0, 422);
+    }
+    for (asked, why) in [
+        ("limit=101", "limit cannot exceed 100"),
+        ("sort_order=up", "sort_order must be 'asc' or 'desc'"),
+    ] {
+        let refused = api.get(&format!("{all}?{asked}")).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    // What cannot be counted is not nothing.
+    graph
+        .fail_reads
+        .lock()
+        .unwrap()
+        .insert("count_project_files");
+    assert_eq!((api.get(all).await.0, api.get(&one).await.0), (500, 500));
+    graph.fail_reads.lock().unwrap().clear();
+
+    api.since();
+    assert_eq!(api.ask("DELETE", &one, None).await, done);
+    api.told(kind, "deleted", &id, json!({"slug": "my-project"}), None);
+    assert_eq!(api.get(all).await, page_of(json!([work]), 1, 50, 0));
+    assert_eq!(api.get(&format!("/api/plans/{}", plan.id)).await.0, 404);
+    let none = error(StatusCode::NOT_FOUND, "Project 'my-project' not found");
+    for (method, path, body) in [
+        ("GET", "", None),
+        ("PATCH", "", Some(json!({"name": "x"}))),
+        ("DELETE", "", None),
+        ("GET", "/plans", None),
+        ("GET", "/code/search?q=x", None),
+        ("POST", "/sync", None),
+    ] {
+        let said = api.ask(method, &format!("{one}{path}"), body).await;
+        assert_eq!(said, none, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_project_holds() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut plans = [(); 3].map(|()| test_plan());
+    for (rank, plan) in plans.iter_mut().enumerate() {
+        plan.project_id = Some(project.id);
+        plan.priority = rank as i32;
+    }
+    plans[1].status = PlanStatus::Completed;
+    for plan in &plans {
+        graph.create_plan(plan).await.unwrap();
+    }
+    graph.create_plan(&test_plan()).await.unwrap();
+    let search = Arc::new(MockSearchStore::new());
+    let code = |path: &str, language: &str, project_slug: &str| CodeDocument {
+        id: path.into(),
+        path: path.into(),
+        language: language.into(),
+        symbols: vec!["take_a_lock".into()],
+        docstrings: "Locks".into(),
+        signatures: vec!["fn take_a_lock()".into()],
+        imports: vec![],
+        project_id: project.id.to_string(),
+        project_slug: project_slug.into(),
+    };
+    let here = [
+        code("a.rs", "rust", &project.slug),
+        code("b.py", "python", &project.slug),
+    ];
+    for document in here.iter().chain([&code("c.rs", "rust", "elsewhere")]) {
+        search.index_code(document).await.unwrap();
+    }
+    let mut state = mock_app_state_with_graph(graph.clone());
+    state.meili = search.clone();
+    let api = Api::over(state).await;
+    let of = |path: &str| format!("/api/projects/{}{path}", project.slug);
+
+    let ids = |said: (u16, Value)| {
+        assert_eq!(said.0, 200, "{}", said.1);
+        let ids = said.1["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plan| plan["id"].clone());
+        (
+            ids.collect::<Vec<_>>(),
+            said.1["total"].clone(),
+            said.1["limit"].clone(),
+            said.1["has_more"].clone(),
+        )
+    };
+    let [low, mid, high] = plans.each_ref().map(|plan| json!(plan.id));
+    let (found, total, limit, more) = ids(api.get(&of("/plans")).await);
+    assert_eq!(
+        (found, total, limit, more),
+        (
+            vec![high.clone(), mid.clone(), low.clone()],
+            json!(3),
+            json!(50),
+            json!(false)
+        )
+    );
+    let (found, total, limit, more) = ids(api.get(&of("/plans?limit=1&offset=1")).await);
+    assert_eq!(
+        (found, total, limit, more),
+        (vec![mid.clone()], json!(3), json!(1), json!(true))
+    );
+    let (found, total, ..) = ids(api.get(&of("/plans?status=completed")).await);
+    assert_eq!((found, total), (vec![mid.clone()], json!(1)));
+    let (found, total, ..) = ids(api.get(&of("/plans?status=draft,%20completed")).await);
+    assert_eq!((found, total), (vec![high, mid, low], json!(3)));
+
+    let searched = api.get(&of("/code/search?q=lock")).await;
+    assert_eq!(searched, (200, json!(here)));
+    assert_eq!(
+        api.get(&of("/code/search?q=lock&language=python")).await,
+        (200, json!([here[1]]))
+    );
+    assert_eq!(
+        api.get(&of("/code/search?q=lock&limit=1")).await,
+        (200, json!([here[0]]))
+    );
+    assert_eq!(api.get(&of("/code/search")).await.0, 400);
+
+    let (status, level) = api.get(&of("/scaffolding")).await;
+    assert_eq!((status, &level["is_overridden"]), (200, &json!(false)));
+    let put = |level: Value| {
+        api.ask(
+            "PUT",
+            "/api/projects/test-project/scaffolding",
+            Some(json!({"level": level})),
+        )
+    };
+    let (status, set) = put(json!(1)).await;
+    assert_eq!(
+        (status, &set["level"], &set["is_overridden"]),
+        (200, &json!(1), &json!(true))
+    );
+    assert_eq!(api.get(&of("/scaffolding")).await, (200, set));
+    let refused = put(json!(5)).await;
+    assert_eq!(
+        refused,
+        error(StatusCode::BAD_REQUEST, "Scaffolding level must be 0-4")
+    );
+    assert_eq!(put(Value::Null).await, (200, level));
+    assert_eq!(api.get("/api/projects/none/scaffolding").await.0, 404);
+
+    // It goes with its code, and nothing else does.
+    assert_eq!(api.ask("DELETE", &of(""), None).await.0, 204);
+    let left = search.code_documents.read().await.clone();
+    assert_eq!(json!(left), json!([code("c.rs", "rust", "elsewhere")]));
+}
+
+#[tokio::test]
+async fn where_the_work_of_a_project_is() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut plan = test_plan();
+    plan.project_id = Some(project.id);
+    graph.create_plan(&plan).await.unwrap();
+    let [mut first, second] = [(); 2].map(|()| test_task());
+    first.status = TaskStatus::Completed;
+    for task in [&first, &second] {
+        graph.create_task(plan.id, task).await.unwrap();
+    }
+    graph
+        .add_task_dependency(second.id, first.id)
+        .await
+        .unwrap();
+    let api = Api::new(graph.clone()).await;
+    let (status, milestone) = api
+        .ask(
+            "POST",
+            &format!("/api/projects/{}/milestones", project.id),
+            Some(json!({"title": "alpha"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{milestone}");
+    let of_milestone = format!(
+        "/api/milestones/{}/tasks",
+        milestone["id"].as_str().unwrap()
+    );
+    let linked = api
+        .ask("POST", &of_milestone, Some(json!({"task_id": first.id})))
+        .await;
+    assert!(linked.0 < 300, "{linked:?}");
+    let (status, release) = api
+        .ask(
+            "POST",
+            &format!("/api/projects/{}/releases", project.id),
+            Some(json!({"version": "1.0"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{release}");
+
+    let (status, roadmap) = api
+        .get(&format!("/api/projects/{}/roadmap", project.id))
+        .await;
+    assert_eq!(status, 200);
+    let progress = json!({
+        "total_tasks": 2, "completed_tasks": 1, "in_progress_tasks": 0, "pending_tasks": 1, "percentage": 50.0,
+    });
+    assert_eq!(roadmap["progress"], progress);
+    let [of_the_milestone] = &roadmap["milestones"].as_array().unwrap()[..] else {
+        panic!("{roadmap}")
+    };
+    assert_eq!(of_the_milestone["milestone"]["id"], milestone["id"]);
+    assert_eq!(of_the_milestone["tasks"][0]["id"], json!(first.id));
+    assert_eq!(
+        (
+            &of_the_milestone["progress"]["total"],
+            &of_the_milestone["progress"]["completed"]
+        ),
+        (&json!(1), &json!(1))
+    );
+    let of_the_release = &roadmap["releases"][0];
+    assert_eq!(of_the_release["release"]["id"], release["id"]);
+    assert_eq!(
+        (&of_the_release["tasks"], &of_the_release["commits"]),
+        (&json!([]), &json!([]))
+    );
+    assert_eq!(
+        roadmap["dependency_graph"]["edges"],
+        json!([{"from": second.id, "to": first.id}])
+    );
+    assert_eq!(
+        roadmap["dependency_graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let by_slug = api
+        .get(&format!("/api/projects/{}/roadmap", project.slug))
+        .await;
+    assert_eq!((by_slug.0, &by_slug.1["progress"]), (200, &progress));
+    let none = error(StatusCode::NOT_FOUND, "Project 'none' not found");
+    assert_eq!(api.get("/api/projects/none/roadmap").await, none);
+
+    let counts = json!({
+        "total": 2, "completed": 1, "in_progress": 0, "blocked": 0, "pending": 1, "failed": 0, "interrupted": 0,
+        "percentage": 50.0,
+    });
+    let nobody = Uuid::new_v4();
+    for (kind, id) in [("plan", plan.id), ("project", project.id)] {
+        let said = api
+            .get(&format!("/api/progress?kind={kind}&ids={id}"))
+            .await;
+        assert_eq!(said, (200, json!({ id.to_string(): counts })), "{kind}");
+    }
+    let of_milestone = format!(
+        "/api/progress?kind=milestone&ids={}",
+        milestone["id"].as_str().unwrap()
+    );
+    let said = api.get(&of_milestone).await.1;
+    assert_eq!(
+        said[milestone["id"].as_str().unwrap()]["percentage"],
+        json!(100.0)
+    );
+    let several = api
+        .get(&format!(
+            "/api/progress?kind=plan&ids={nobody},%20{}",
+            plan.id
+        ))
+        .await;
+    assert_eq!((several.0, &several.1[plan.id.to_string()]), (200, &counts));
+    assert_eq!(
+        several.1[nobody.to_string()]["total"],
+        0,
+        "it is there, with nothing"
+    );
+    assert_eq!(
+        api.get("/api/progress?kind=plan&ids=").await,
+        (200, json!({}))
+    );
+    let unread = error(StatusCode::BAD_REQUEST, "Invalid UUID: x");
+    assert_eq!(api.get("/api/progress?kind=plan&ids=x").await, unread);
+    let many = vec![nobody.to_string(); 201].join(",");
+    let refused = error(StatusCode::BAD_REQUEST, "At most 200 ids per request");
+    assert_eq!(
+        api.get(&format!("/api/progress?kind=plan&ids={many}"))
+            .await,
+        refused
+    );
+    assert_eq!(api.get("/api/progress?kind=whim&ids=").await.0, 400);
+}
+
+/// A project whose code is on the disk: a file that calls another.
+async fn a_project_with_code(graph: &MockGraphStore) -> (tempfile::TempDir, ProjectNode) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("main.rs"),
+        "mod lock;\nfn main() { lock::take(); }\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("lock.rs"), "pub fn take() {}\n").unwrap();
+    let mut project = test_project();
+    project.root_path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    graph.create_project(&project).await.unwrap();
+    (dir, project)
+}
+
+#[tokio::test]
+async fn the_code_of_a_project_is_read() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, project) = a_project_with_code(&graph).await;
+    let mut api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}", project.slug);
+    let sync = format!("{one}/sync");
+
+    let read = |synced: u32, skipped: u32, deleted: u32| json!({"files_synced": synced, "files_skipped": skipped, "files_deleted": deleted, "errors": 0});
+    let without_symbols = |mut said: (u16, Value)| {
+        said.1.as_object_mut().unwrap().remove("symbols_deleted");
+        said
+    };
+    let said = api.ask("POST", &sync, None).await;
+    assert_eq!(without_symbols(said), (200, read(2, 0, 0)));
+    let id = json!(project.id);
+    api.said("project", "synced", &id, |event| {
+        let says = &event["payload"];
+        let first = (
+            &says["is_first_sync"],
+            &says["files_parsed"],
+            &says["files_skipped"],
+        );
+        first == (&json!(true), &json!(2), &json!(0)) && event["project_id"] == id
+    });
+    assert!(api.get(&one).await.1["last_synced"].is_string());
+    // What did not change is not read again, unless it is asked for.
+    let said = api.ask("POST", &sync, None).await;
+    assert_eq!(without_symbols(said), (200, read(0, 2, 0)));
+    api.said("project", "synced", &id, |event| {
+        event["payload"]["is_first_sync"] == false
+    });
+    let said = api.ask("POST", &format!("{sync}?force=true"), None).await;
+    assert_eq!(without_symbols(said), (200, read(2, 0, 0)));
+
+    // By its path, for that project or for none.
+    std::fs::write(
+        dir.path().join("lock.rs"),
+        "pub fn take() {}\npub fn free() {}\n",
+    )
+    .unwrap();
+    let asked = json!({"path": project.root_path, "project_id": project.id});
+    let said = api.ask("POST", "/api/sync", Some(asked)).await;
+    assert_eq!(without_symbols(said), (200, read(1, 1, 0)));
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("alone.rs"), "fn alone() {}\n").unwrap();
+    let path = elsewhere.path().canonicalize().unwrap();
+    let said = api
+        .ask("POST", "/api/sync", Some(json!({ "path": path })))
+        .await;
+    assert_eq!(without_symbols(said), (200, read(1, 0, 0)));
+    let nobody = Uuid::new_v4();
+    let asked = |id: &str| json!({"path": path, "project_id": id});
+    let said = api.ask("POST", "/api/sync", Some(asked("x"))).await;
+    assert_eq!(
+        said,
+        error(StatusCode::BAD_REQUEST, "Invalid project_id: x")
+    );
+    let said = api
+        .ask("POST", "/api/sync", Some(asked(&nobody.to_string())))
+        .await;
+    assert_eq!(
+        said,
+        error(
+            StatusCode::NOT_FOUND,
+            &format!("Project not found: {nobody}")
+        )
+    );
+
+    // One without code has nothing to read.
+    let asked = json!({"name": "Papers", "profile": "work"});
+    assert_eq!(api.ask("POST", "/api/projects", Some(asked)).await.0, 200);
+    let mut nothing = read(0, 0, 0);
+    nothing["skipped_reason"] = json!("project has no root_path; nothing to sync");
+    let said = api.ask("POST", "/api/projects/papers/sync", None).await;
+    assert_eq!(without_symbols(said), (200, nothing));
+    assert_eq!(
+        api.get("/api/projects/papers").await.1["last_synced"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn the_code_that_is_watched() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, project) = a_project_with_code(&graph).await;
+    let api = Api::new(graph.clone()).await;
+    let watch = "/api/watch";
+    let nothing = json!({"running": false, "watched_paths": [], "watched_projects": []});
+    assert_eq!(api.get(watch).await, (200, nothing.clone()));
+
+    let asked = json!({"path": project.root_path, "project_id": project.id});
+    let it = json!({"project_id": project.id, "slug": project.slug, "path": project.root_path});
+    let on =
+        json!({"running": true, "watched_paths": [project.root_path], "watched_projects": [it]});
+    assert_eq!(
+        api.ask("POST", watch, Some(asked.clone())).await,
+        (200, on.clone())
+    );
+    assert_eq!(api.get(watch).await, (200, on.clone()));
+    let kept = || async {
+        graph
+            .get_project(project.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .watch_enabled
+    };
+    assert!(kept().await);
+    let one = format!("{watch}?project_id={}", project.id);
+    assert_eq!(api.ask("DELETE", &one, None).await, (200, nothing.clone()));
+    assert!(
+        !kept().await,
+        "it is not watched again when the server starts"
+    );
+    assert_eq!(api.get(watch).await, (200, nothing.clone()));
+
+    // All of them, and what goes with no project.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().canonicalize().unwrap();
+    assert_eq!(api.ask("POST", watch, Some(asked)).await, (200, on));
+    let (status, both) = api.ask("POST", watch, Some(json!({ "path": path }))).await;
+    assert_eq!(
+        (status, both["watched_paths"].as_array().unwrap().len()),
+        (200, 2)
+    );
+    assert_eq!(both["watched_projects"], json!([it]));
+    assert!(kept().await);
+    assert_eq!(api.ask("DELETE", watch, None).await, (200, nothing));
+    assert!(!kept().await);
+}
+
+#[tokio::test]
+async fn how_a_project_is_named_and_found() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut api = Api::new(graph.clone()).await;
+    let all = "/api/projects";
+    let asked = json!({"name": "Night Owl", "slug": "bird.rs", "description": "it hoots"});
+    let (_, made) = api.ask("POST", all, Some(asked)).await;
+    assert_eq!(
+        api.ask("POST", all, Some(json!({"name": "Day"}))).await.0,
+        200
+    );
+    for words in ["night", "BIRD.RS", "hoots"] {
+        let (_, found) = api.get(&format!("{all}?search={words}")).await;
+        assert_eq!(found["items"], json!([made]), "{words}");
+    }
+
+    let one = format!("{all}/bird.rs");
+    api.since();
+    let none = json!({ "description": null });
+    let done = (204, Value::Null);
+    assert_eq!(api.ask("PATCH", &one, Some(none.clone())).await, done);
+    api.told("project", "updated", &made["id"], none, None);
+    assert_eq!(api.get(&one).await.1["description"], Value::Null);
+
+    // It has to have a name, a place in a path, and code that is found from anywhere.
+    for (asked, why) in [
+        (json!({"name": " "}), "name cannot be empty"),
+        (json!({"name": "!!!"}), "this name gives no slug: say one (`slug`)"),
+        (
+            json!({"name": "x", "slug": "a/b"}),
+            "Invalid slug 'a/b': it is a part of a path, without spaces, '/', '\\', '?', '#' or '%'",
+        ),
+        (
+            json!({"name": "x", "root_path": "src"}),
+            "root_path must be a whole path, from the root or from `~`: 'src' is not",
+        ),
+    ] {
+        let refused = api.ask("POST", all, Some(asked)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    for asked in [json!({"name": ""}), json!({"root_path": "."})] {
+        assert_eq!(api.ask("PATCH", &one, Some(asked)).await.0, 400);
+    }
+    assert_eq!(
+        api.get(&format!("{one}/plans?limit=5000")).await.1["limit"],
+        100
+    );
+    let nobody = Uuid::new_v4();
+    let refused = api.get(&format!("{all}/{nobody}/roadmap")).await;
+    let why = format!("Project {nobody} not found");
+    assert_eq!(refused, error(StatusCode::NOT_FOUND, &why));
+}
+
+/// A request can be cut: its caller goes away, or it lasts for more than a minute.
+#[tokio::test]
+async fn what_takes_long_goes_to_its_end() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, project) = a_project_with_code(&graph).await;
+    let mut api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}", project.slug);
+    let id = json!(project.id);
+    let sync = format!("{one}/sync");
+    for (method, uri, told) in [("POST", &sync, "synced"), ("DELETE", &one, "deleted")] {
+        {
+            // What is written of a project waits until nobody looks at them any more.
+            let _looked_at = graph.projects.read().await;
+            let asked = api.ask(method, uri, None);
+            let cut = tokio::time::timeout(Duration::from_millis(500), asked).await;
+            assert!(cut.is_err(), "{cut:?}");
+        }
+        let mut events = Vec::new();
+        for _ in 0..100 {
+            events.extend(api.since());
+            if events
+                .iter()
+                .any(|e| e["action"] == told && e["entity_type"] == "project")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        has_said(&events, "project", told, &id, |_| true);
+        let (status, now) = api.get(&one).await;
+        match told {
+            "synced" => assert!(
+                now["last_synced"].is_string() && now["file_count"] == 2,
+                "{now}"
+            ),
+            _ => assert_eq!(status, 404),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_directory_says_nothing_of_the_rest_of_its_project() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, project) = a_project_with_code(&graph).await;
+    std::fs::create_dir(dir.path().join("in")).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(
+            dir.path().join(format!("in/{name}.rs")),
+            format!("fn {name}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let api = Api::new(graph.clone()).await;
+    let one = format!("/api/projects/{}", project.slug);
+    assert_eq!(
+        api.ask("POST", &format!("{one}/sync"), None).await.1["files_synced"],
+        4
+    );
+
+    std::fs::remove_file(dir.path().join("in/b.rs")).unwrap();
+    let inside = json!({"path": format!("{}/in", project.root_path), "project_id": project.id});
+    let (status, said) = api.ask("POST", "/api/sync", Some(inside)).await;
+    let counts =
+        ["files_synced", "files_skipped", "files_deleted"].map(|count| said[count].clone());
+    assert_eq!((status, counts), (200, [0, 1, 1].map(Value::from)));
+    assert_eq!(api.get(&one).await.1["file_count"], 3);
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let path = elsewhere.path().canonicalize().unwrap();
+    let path = path.to_str().unwrap();
+    let outside = format!(
+        "'{path}' is not in the directory of project '{}' ({})",
+        project.slug, project.root_path
+    );
+    let relative = "path must be a whole path, from the root or from `~`: 'src' is not";
+    for (asked, why) in [
+        (
+            json!({"path": path, "project_id": project.id}),
+            outside.as_str(),
+        ),
+        (json!({"path": "/none"}), "No directory at '/none'"),
+        (json!({"path": "src"}), relative),
+    ] {
+        let refused = api.ask("POST", "/api/sync", Some(asked)).await;
+        assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
+    }
+    assert_eq!(api.get(&one).await.1["file_count"], 3);
+
+    // One whose directory is not there was not read.
+    let asked = json!({"name": "Gone", "root_path": "/none"});
+    assert_eq!(api.ask("POST", "/api/projects", Some(asked)).await.0, 200);
+    let (status, said) = api.ask("POST", "/api/projects/gone/sync", None).await;
+    let why = json!("no directory at /none; nothing to sync");
+    assert_eq!((status, &said["skipped_reason"]), (200, &why));
+    assert_eq!(
+        api.get("/api/projects/gone").await.1["last_synced"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_project_that_is_made_or_moved_is_read() {
+    let graph = Arc::new(MockGraphStore::new());
+    let mut api = Api::new(graph.clone()).await;
+    let [here, there] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [here, there] = [("here.rs", &here), ("there.rs", &there)].map(|(file, dir)| {
+        std::fs::write(dir.path().join(file), "fn at() {}\n").unwrap();
+        dir.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let files = || async { graph.files.read().await.keys().cloned().collect::<Vec<_>>() };
+
+    let asked = json!({"name": "Nomad", "root_path": here});
+    let (_, made) = api.ask("POST", "/api/projects", Some(asked)).await;
+    let one = "/api/projects/nomad";
+    let now = until(&api, one, |said| said["last_synced"] != Value::Null).await;
+    assert_eq!(
+        (&now["file_count"], files().await),
+        (&json!(1), vec![format!("{here}/here.rs")])
+    );
+    let watched = |path: &str| json!([{"project_id": made["id"], "slug": "nomad", "path": path}]);
+    assert_eq!(
+        api.get("/api/watch").await.1["watched_projects"],
+        watched(&here)
+    );
+
+    let moved = api
+        .ask("PATCH", one, Some(json!({ "root_path": there })))
+        .await;
+    assert_eq!(moved.0, 204);
+    let read = now["last_synced"].clone();
+    let now = until(&api, one, |said| said["last_synced"] != read).await;
+    assert_eq!(
+        (&now["file_count"], files().await),
+        (&json!(1), vec![format!("{there}/there.rs")])
+    );
+    assert_eq!(
+        api.get("/api/watch").await.1["watched_projects"],
+        watched(&there)
+    );
+
+    // Without code any more, it is not watched.
+    assert_eq!(
+        api.ask("PATCH", one, Some(json!({"root_path": ""})))
+            .await
+            .0,
+        204
+    );
+    until(&api, "/api/watch", |said| said["running"] == false).await;
+    let kinds = api.since();
+    let synced = kinds
+        .iter()
+        .filter(|e| e["entity_type"] == "project" && e["action"] == "synced");
+    assert_eq!(synced.count(), 2, "{kinds:#?}");
+}
+
+/// What is known of a file once it is written: the system may not be listening yet the first time.
+async fn once_written(graph: &MockGraphStore, file: &Path) -> FileNode {
+    let path = file.to_str().unwrap();
+    let known = || async { graph.files.read().await.get(path).cloned() };
+    let before = known().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for turn in 0..6 {
+        std::fs::write(file, format!("fn written() {{}} // {turn} {before:?}\n")).unwrap();
+        for _ in 0..50 {
+            let now = known()
+                .await
+                .filter(|now| before.as_ref().is_none_or(|b| b.hash != now.hash));
+            if let Some(now) = now {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    panic!("{path} is not read")
+}
+
+#[tokio::test]
+async fn what_is_watched_is_what_is_said() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (_dir, project) = a_project_with_code(&graph).await;
+    let api = Api::new(graph.clone()).await;
+    let watch = "/api/watch";
+    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = elsewhere.path().canonicalize().unwrap();
+    let nobody = Uuid::new_v4();
+    for (asked, status, why) in [
+        (
+            json!({ "project_id": nobody }),
+            404,
+            format!("Project not found: {nobody}"),
+        ),
+        (
+            json!({"path": project.root_path, "project_id": "x"}),
+            400,
+            "Invalid project_id: x".into(),
+        ),
+        (
+            json!({"path": "/none"}),
+            400,
+            "No directory at '/none'".into(),
+        ),
+        (
+            json!({}),
+            400,
+            "say what to watch: a `path`, or a `project_id`".into(),
+        ),
+        (
+            json!({"path": elsewhere, "project_id": project.id}),
+            400,
+            format!(
+                "'{}' is not in the directory of project '{}' ({})",
+                elsewhere.display(),
+                project.slug,
+                project.root_path
+            ),
+        ),
+    ] {
+        let refused = api.ask("POST", watch, Some(asked)).await;
+        assert_eq!(refused, (status, json!({ "error": why })));
+    }
+    let unread = api
+        .ask("DELETE", &format!("{watch}?project_id=x"), None)
+        .await;
+    assert_eq!(
+        unread,
+        error(StatusCode::BAD_REQUEST, "Invalid project_id: x")
+    );
+    assert_eq!(api.get(watch).await.1["running"], false);
+
+    // Its directory does not have to be said, and that it is watched does not have to be kept.
+    let fails = &graph.mock_fail_set_watch_enabled;
+    fails.store(true, Ordering::SeqCst);
+    let (status, on) = api
+        .ask("POST", watch, Some(json!({"project_id": project.id})))
+        .await;
+    assert_eq!(
+        (status, &on["watched_paths"]),
+        (200, &json!([project.root_path]))
+    );
+    let of_it = Path::new(&project.root_path).join("of_it.rs");
+    let read = once_written(&graph, &of_it).await;
+    assert_eq!(read.project_id, Some(project.id));
+
+    // While it runs, one comes and the other goes: nothing is read there any more, for no project either.
+    let (_, both) = api
+        .ask("POST", watch, Some(json!({ "path": elsewhere })))
+        .await;
+    assert_eq!(both["watched_paths"].as_array().unwrap().len(), 2);
+    let gone = api
+        .ask(
+            "DELETE",
+            &format!("{watch}?project_id={}", project.id),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (gone.0, &gone.1["watched_paths"]),
+        (200, &json!([elsewhere]))
+    );
+    std::fs::write(&of_it, "fn changed() {}\n").unwrap();
+    assert_eq!(
+        once_written(&graph, &elsewhere.join("alone.rs"))
+            .await
+            .project_id,
+        None
+    );
+    let still = graph.files.read().await[of_it.to_str().unwrap()].clone();
+    assert_eq!(
+        (still.hash, still.project_id),
+        (read.hash, Some(project.id))
+    );
 }

@@ -5103,8 +5103,8 @@ pub mod conformance {
         store.delete_project(p.id, &p.name).await.unwrap();
     }
 
-    /// `list_projects_filtered`: the search matches the description (case-insensitively),
-    /// the sort is by name by default, and the total counts the matches before the page.
+    /// `list_projects_filtered`: the search matches the name, the slug and the description
+    /// (case-insensitively), the sort is by name by default, and the total counts the matches before the page.
     pub async fn check_project_list_filtered(store: &dyn GraphStore) {
         let tag = Uuid::new_v4();
         let mut a = a_project("filtered-a");
@@ -5130,6 +5130,13 @@ pub mod conformance {
             .await
             .unwrap();
         assert_eq!(ids(&upper, |p| p.id), vec![a.id], "the match ignores case");
+        for words in [format!("FILTERED {tag} B"), a.slug.to_uppercase()] {
+            let (named, _) = store
+                .list_projects_filtered(Some(&words), 50, 0, None, "asc")
+                .await
+                .unwrap();
+            assert_eq!(ids(&named, |p| p.id), vec![a.id], "{words}");
+        }
 
         // last_synced: an absent one sorts last ascending and first descending.
         store.update_project_synced(a.id).await.unwrap();

@@ -40,11 +40,6 @@
 //!   never does either. The deployments taken are every `Deployment` naming the
 //!   environment, quarantined ones included.
 //!
-//! Same reference defect, mirrored on purpose and flagged: the Neo4j search
-//! filter of `list_projects_filtered` reads `p.title`, which projects do not
-//! have, so the search matches the DESCRIPTION only. The conformance suite asserts
-//! the Neo4j values, so this port keeps them; fixing it is a decision for both.
-//!
 //! # Storage and reads
 //!
 //! Each entity is one node (`Release`, `Environment`, `Deployment`, `Milestone`)
@@ -1649,9 +1644,6 @@ impl ReleaseStore for ObrainGraphStore {
         sort_by: Option<&str>,
         sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
-        // `add_search_filter("p", …)` of the Neo4j adapter: a case-insensitive
-        // CONTAINS on `title` OR `description`. Projects have no `title`, so only
-        // the description can match (see the module doc).
         let recherche = search
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_lowercase());
@@ -1664,10 +1656,10 @@ impl ReleaseStore for ObrainGraphStore {
                 .into_iter()
                 .filter(|p| match &recherche {
                     None => true,
-                    Some(r) => p
-                        .description
-                        .as_deref()
-                        .is_some_and(|d| d.to_lowercase().contains(r.as_str())),
+                    Some(r) => [Some(&p.name), Some(&p.slug), p.description.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|dit| dit.to_lowercase().contains(r.as_str())),
                 })
                 .collect();
             let primaire = |a: &ProjectNode, b: &ProjectNode| match sort_by.as_deref() {

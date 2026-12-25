@@ -851,8 +851,7 @@ async fn router_with(
     chat_manager: Option<Arc<crate::chat::manager::ChatManager>>,
 ) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
     use crate::api::handlers::ServerState;
-    use crate::orchestrator::watcher::FileWatcher;
-    use crate::orchestrator::Orchestrator;
+    use crate::orchestrator::{spawn_project_watcher_bridge, FileWatcher, Orchestrator};
 
     let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
         crate::events::EventBus::default(),
@@ -864,6 +863,9 @@ async fn router_with(
     let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
         orchestrator.clone(),
     )));
+    // As the server does: a project that is made, or that goes elsewhere, is watched and read.
+    let events = event_bus.subscribe();
+    spawn_project_watcher_bridge(watcher.clone(), events, orchestrator.clone());
     let state = Arc::new(ServerState {
         orchestrator,
         watcher,

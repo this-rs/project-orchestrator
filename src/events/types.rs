@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntityType {
-    /// Tracked codebase — emitters: handlers.rs, project_handlers.rs
+    /// Tracked codebase — emitters: modules/projects.rs (Created, Updated, Deleted), orchestrator/indexing.rs (Synced), orchestrator/runner.rs (Updated: its analytics)
     Project,
     /// Development objective — emitters: modules/plans.rs (Created, Updated, Deleted, StatusChanged, Linked), runner/runner.rs (Updated, StatusChanged: by its run)
     Plan,

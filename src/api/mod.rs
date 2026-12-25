@@ -52,7 +52,7 @@ pub mod refs_handlers;
 mod refs_ws_tests;
 #[cfg(test)]
 mod retrieval_ledger_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "obrain-backend"))]
 mod roadmap_tests;
 pub mod routes;
 pub mod routing_handlers;

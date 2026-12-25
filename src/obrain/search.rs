@@ -1495,25 +1495,23 @@ mod tests {
         let du_projet = [("project_id", crate::obrain::ValeurBrute::Texte(&texte))];
         graphe.creer_noeud_brut_pour_test("Environment", &du_projet);
         let slug = format!("p-{id}");
-        graphe
-            .create_project(&ProjectNode {
-                id,
-                name: "p".into(),
-                slug: slug.clone(),
-                root_path: String::new(),
-                description: Some("d".into()),
-                created_at: chrono::Utc::now(),
-                last_synced: None,
-                analytics_computed_at: None,
-                last_co_change_computed_at: None,
-                default_note_energy: None,
-                scaffolding_override: None,
-                sharing_policy: None,
-                watch_enabled: false,
-                profile: ProjectProfile::Software,
-            })
-            .await
-            .unwrap();
+        let projet = ProjectNode {
+            id,
+            name: "p".into(),
+            slug: slug.clone(),
+            root_path: String::new(),
+            description: Some("d".into()),
+            created_at: chrono::Utc::now(),
+            last_synced: None,
+            analytics_computed_at: None,
+            last_co_change_computed_at: None,
+            default_note_energy: None,
+            scaffolding_override: None,
+            sharing_policy: None,
+            watch_enabled: false,
+            profile: ProjectProfile::Software,
+        };
+        graphe.create_project(&projet).await.unwrap();
         recherche
             .index_code(&CodeDocument {
                 id: MeiliClient::path_to_id("src/a.rs"),
@@ -1534,7 +1532,7 @@ mod tests {
         state.meili = recherche.clone();
         let orchestrateur = Orchestrator::new(state).await.unwrap();
 
-        let err = orchestrateur.delete_project(id).await.unwrap_err();
+        let err = orchestrateur.delete_project(&projet).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("1 nœud(s) Environment"),
             "the graph deletion refuses: {err:#}"

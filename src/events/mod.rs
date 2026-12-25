@@ -24,7 +24,7 @@
 //!
 //! | EntityType        | Created | Updated | Deleted | Linked | Unlinked | Synced | StatusChanged | Handler(s)                    |
 //! |-------------------|---------|---------|---------|--------|----------|--------|---------------|-------------------------------|
-//! | Project           | ✅      | ✅      | ✅      | —      | —        | ✅     | —             | handlers.rs, project_handlers |
+//! | Project           | ✅      | ✅      | ✅      | —      | —        | ✅     | —             | modules/projects.rs, orchestrator/indexing.rs, orchestrator/runner.rs |
 //! | Plan              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/plans.rs, runner/runner.rs |
 //! | Task              | ✅      | ✅      | ✅      | ✅     | ✅       | —      | ✅            | modules/tasks.rs, modules/plan_runs.rs, runner/runner.rs |
 //! | DayPlan           | —       | ✅      | —       | ✅     | ✅       | —      | —             | modules/day_plan.rs           |

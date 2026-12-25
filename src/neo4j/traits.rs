@@ -1877,7 +1877,8 @@ pub trait ReleaseStore: Send + Sync {
         sort_order: &str,
     ) -> Result<(Vec<MilestoneNode>, usize)>;
 
-    /// List projects with search and pagination
+    /// A page of the projects. The words that are searched are in the name, the slug or the
+    /// description of a project, whatever the case.
     async fn list_projects_filtered(
         &self,
         search: Option<&str>,
