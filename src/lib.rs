@@ -2844,17 +2844,16 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     );
 
     // Recover orphaned protocol runs from previous server instance
-    let protocol_emitter: Option<Arc<dyn events::EventEmitter>> =
-        Some(event_bus.clone() as Arc<dyn events::EventEmitter>);
+    let driver = Some(crate::protocol::hooks::Driver {
+        events: event_bus.clone(),
+        keeper: orchestrator.clone(),
+    });
     boot.start("protocol_recovery");
     let recovered = match read_only {
         true => Ok(0),
         false => {
-            crate::protocol::hooks::recover_orphaned_runs(
-                orchestrator.neo4j_arc(),
-                protocol_emitter.clone(),
-            )
-            .await
+            crate::protocol::hooks::recover_orphaned_runs(orchestrator.neo4j_arc(), driver.clone())
+                .await
         }
     };
     match recovered {
@@ -2875,12 +2874,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Spawn the protocol scheduler (hourly evaluation of scheduled protocols)
-    let protocol_emitter_for_reconcile = protocol_emitter.clone();
+    let driver_for_reconcile = driver.clone();
     if !read_only {
-        crate::protocol::hooks::spawn_protocol_scheduler(
-            orchestrator.neo4j_arc(),
-            protocol_emitter,
-        );
+        crate::protocol::hooks::spawn_protocol_scheduler(orchestrator.neo4j_arc(), driver);
     }
 
     // Name, once per protocol, every protocol whose `schedule` the scheduler ignores.
@@ -2926,7 +2922,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
                 .with_routing(routing_handle.clone()),
             )
         });
-        let protocol_emitter = protocol_emitter_for_reconcile;
+        let driver = driver_for_reconcile;
         boot.start("runs");
         tokio::spawn(async move {
             const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -2963,7 +2959,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
                 runner::reconcile_stale_runs(&*graph, RECONCILE_GRACE_SECS).await;
                 if let Err(e) = crate::protocol::hooks::recover_orphaned_runs_older_than(
                     graph.clone(),
-                    protocol_emitter.clone(),
+                    driver.clone(),
                     crate::protocol::hooks::ORPHAN_RUN_MAX_AGE_SECS,
                 )
                 .await

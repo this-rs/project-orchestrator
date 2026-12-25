@@ -7,6 +7,7 @@ mod indexing;
 pub mod planner;
 pub mod runner;
 pub mod topology_hook;
+pub mod upkeep;
 pub mod watcher;
 
 pub use context::ContextBuilder;

@@ -4,6 +4,7 @@
 //! - `GET          /api/admin/{backfill-embeddings,backfill-synapses}/status`
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
+use crate::orchestrator::upkeep::{BATCH, MOST_ALIKE, SAME_IDEA};
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,9 +187,6 @@ async fn cancel<P>(State(job): State<Shared<P>>) -> Result<Json<Value>> {
 // What is computed
 // ============================================================================
 
-/// How many notes are read at once, when it is not said.
-const BATCH: usize = 50;
-
 /// Request to start a backfill
 #[derive(Default, Deserialize)]
 struct StartBackfillBody {
@@ -226,8 +224,8 @@ async fn connect(
 ) -> Result<(StatusCode, Json<JobState<SynapseBackfillProgress>>)> {
     let asked = body.map(|Json(asked)| asked).unwrap_or_default();
     let batch = asked.batch_size.unwrap_or(BATCH);
-    let alike = asked.min_similarity.unwrap_or(0.75);
-    let most = asked.max_neighbors.unwrap_or(10);
+    let alike = asked.min_similarity.unwrap_or(SAME_IDEA);
+    let most = asked.max_neighbors.unwrap_or(MOST_ALIKE);
     let started = job.start(|job| async move {
         let notes = job.of.orchestrator.note_manager();
         let everywhere = None;

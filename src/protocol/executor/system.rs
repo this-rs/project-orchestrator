@@ -1,34 +1,29 @@
-//! SystemExecutor — executes system protocol actions natively via GraphStore.
+//! SystemExecutor — does what the states of a system protocol ask for, without a model.
 //!
-//! System protocols (auto-maintenance) use MCP-style action strings like:
+//! An action names one tool call, or several:
 //! - `"admin(update_staleness_scores)"`
 //! - `"admin(persist_health_report) + admin(decay_synapses)"`
+//! - `"admin(action: 'decay_synapses', decay_amount: 0.03)"`, as an agent would write the call
 //!
-//! The SystemExecutor parses these action strings and calls the corresponding
-//! GraphStore methods directly (no LLM, no HTTP).
+//! What the `admin` tool does, a [`Keeper`] does. An action that fails, or that nobody knows, makes the state fail.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::{ExecutionResult, Executor};
+use super::{ExecutionResult, Executor, Keeper, FAILED};
 use crate::neo4j::traits::GraphStore;
 #[allow(unused_imports)]
 use crate::protocol::{Protocol, ProtocolRun, ProtocolState};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-/// Executes system protocol state actions natively via GraphStore.
-pub struct SystemExecutor;
+/// Has the actions of the states done.
+pub struct SystemExecutor(Arc<dyn Keeper>);
 
 impl SystemExecutor {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-impl Default for SystemExecutor {
-    fn default() -> Self {
-        Self::new()
+    pub fn new(keeper: Arc<dyn Keeper>) -> Self {
+        Self(keeper)
     }
 }
 
@@ -64,7 +59,9 @@ fn parse_actions(action: &str) -> Result<Vec<ActionCall>> {
                 let tool = part[..op].trim().to_string();
                 let inner = part[op + 1..cp].trim();
                 let inner_parts: Vec<&str> = inner.splitn(2, ',').collect();
-                let method = inner_parts[0].trim().to_string();
+                let method = inner_parts[0].trim();
+                let method = method.strip_prefix("action:").unwrap_or(method).trim();
+                let method = method.trim_matches(['\'', '"']).to_string();
                 let args = if inner_parts.len() > 1 {
                     inner_parts[1]
                         .split(',')
@@ -87,103 +84,6 @@ fn parse_actions(action: &str) -> Result<Vec<ActionCall>> {
     }
 
     Ok(calls)
-}
-
-/// Execute a single admin action against the GraphStore.
-async fn execute_admin_action(
-    store: &dyn GraphStore,
-    method: &str,
-    args: &[String],
-    _protocol: &Protocol,
-) -> Result<String> {
-    match method {
-        "update_staleness_scores" => {
-            let count = store.update_staleness_scores().await?;
-            Ok(format!("Updated staleness scores for {count} notes"))
-        }
-        "decay_synapses" => {
-            let decay_amount = args
-                .first()
-                .and_then(|a| a.parse::<f64>().ok())
-                .unwrap_or(0.05);
-            let prune_threshold = args
-                .get(1)
-                .and_then(|a| a.parse::<f64>().ok())
-                .unwrap_or(0.01);
-            let policy =
-                crate::neurons::forgetting::DecayPolicy::legacy(decay_amount, prune_threshold);
-            let report = store.decay_synapses(&policy).await?;
-            Ok(format!(
-                "Decayed {} synapses, {} dormant, {} protected, {} archived below threshold{}",
-                report.decayed,
-                report.dormant,
-                report.protected,
-                report.archived,
-                if report.capped {
-                    " (archive cap reached)"
-                } else {
-                    ""
-                }
-            ))
-        }
-        "list_notes_needing_synapses" | "backfill_synapses" => {
-            let batch_size = args
-                .first()
-                .and_then(|a| a.parse::<usize>().ok())
-                .unwrap_or(50);
-            let (notes, total) = store
-                .list_notes_needing_synapses(batch_size, 0, None)
-                .await?;
-            Ok(format!(
-                "Found {total} notes needing synapses (batch: {})",
-                notes.len()
-            ))
-        }
-        "update_energy_scores" => {
-            let half_life = args
-                .first()
-                .and_then(|a| a.parse::<f64>().ok())
-                .unwrap_or(168.0);
-            let count = store.update_energy_scores(half_life).await?;
-            Ok(format!("Updated energy scores for {count} notes"))
-        }
-        // Actions requiring full orchestrator context (HTTP endpoints, managers, embeddings)
-        "persist_health_report"
-        | "update_fabric_scores"
-        | "bootstrap_knowledge_fabric"
-        | "maintain_skills"
-        | "detect_skills"
-        | "detect_skill_fission"
-        | "detect_skill_fusion"
-        | "backfill_touches"
-        | "backfill_discussed"
-        | "auto_anchor_notes"
-        | "reinforce_isomorphic"
-        | "reconstruct_knowledge"
-        | "consolidate_memory"
-        | "audit_gaps"
-        | "heal_scars"
-        | "detect_stagnation"
-        | "deep_maintenance"
-        | "seed_prompt_fragments"
-        | "install_hooks"
-        | "search_neurons"
-        | "reinforce_neurons"
-        | "reindex_decisions"
-        | "backfill_decision_embeddings" => {
-            info!(
-                method,
-                "Admin action requires orchestrator context — marking as done"
-            );
-            Ok(format!(
-                "Action '{method}' acknowledged (requires orchestrator context)"
-            ))
-        }
-        _ => {
-            warn!(method, "Unknown admin action — skipping");
-            Ok(format!("Skipped unknown admin action: {method}"))
-        }
-    }
 }
 
 /// Determine the trigger to fire based on outgoing transitions.
@@ -295,13 +195,14 @@ impl Executor for SystemExecutor {
 
         let calls = parse_actions(&action_str)
             .with_context(|| format!("Failed to parse action: {action_str}"))?;
+        let project = run.project_id.or(protocol.project_id);
 
         let mut notes = Vec::new();
         let mut any_failed = false;
 
         for call in &calls {
             let result = match call.tool.as_str() {
-                "admin" => execute_admin_action(store, &call.method, &call.args, protocol).await,
+                "admin" => self.0.keep(&call.method, &call.args, project).await,
                 "note" | "code" | "project" => {
                     debug!(tool = %call.tool, method = %call.method, "Skipping read-only tool call");
                     Ok(format!(
@@ -309,10 +210,7 @@ impl Executor for SystemExecutor {
                         call.tool, call.method
                     ))
                 }
-                other => {
-                    warn!(tool = %other, method = %call.method, "Unknown tool in system executor");
-                    Ok(format!("Skipped unknown tool: {other}({})", call.method))
-                }
+                other => Err(anyhow::anyhow!("no tool '{other}' here")),
             };
 
             match result {
@@ -322,7 +220,7 @@ impl Executor for SystemExecutor {
                 }
                 Err(e) => {
                     warn!(tool = %call.tool, method = %call.method, error = %e, "Action failed");
-                    notes.push(format!("FAILED: {}({}) — {}", call.tool, call.method, e));
+                    notes.push(format!("{FAILED}{}({}) — {e:#}", call.tool, call.method));
                     any_failed = true;
                 }
             }
@@ -348,6 +246,7 @@ mod tests {
     use crate::neo4j::mock::MockGraphStore;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+    use crate::protocol::executor::test_keeper::Asked;
     use crate::protocol::ProtocolTransition;
     use uuid::Uuid;
 
@@ -366,6 +265,14 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].method, "decay_synapses");
         assert_eq!(calls[0].args, vec!["0.05", "0.01"]);
+    }
+
+    #[test]
+    fn an_action_is_read_as_an_agent_writes_the_call() {
+        let calls = parse_actions("admin(action: 'decay_synapses', decay_amount: 0.03)").unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "decay_synapses");
+        assert_eq!(calls[0].args, vec!["decay_amount: 0.03"]);
     }
 
     #[test]
@@ -399,94 +306,6 @@ mod tests {
         let run = ProtocolRun::new(protocol.id, state.id, "test_state");
         (protocol, state, run)
     }
-
-    // ==================== execute_admin_action tests ====================
-
-    #[tokio::test]
-    async fn test_execute_admin_update_staleness_scores() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let result = execute_admin_action(&store, "update_staleness_scores", &[], &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("Updated staleness scores"));
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_decay_synapses_default_args() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let result = execute_admin_action(&store, "decay_synapses", &[], &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("Decayed"));
-        assert!(result.contains("archived"));
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_decay_synapses_custom_args() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let args = vec!["0.1".to_string(), "0.02".to_string()];
-        let result = execute_admin_action(&store, "decay_synapses", &args, &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("Decayed"));
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_backfill_synapses() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let result = execute_admin_action(&store, "backfill_synapses", &[], &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("notes needing synapses"));
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_update_energy_scores() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let result = execute_admin_action(&store, "update_energy_scores", &[], &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("Updated energy scores"));
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_orchestrator_context_actions() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        for method in &[
-            "persist_health_report",
-            "update_fabric_scores",
-            "bootstrap_knowledge_fabric",
-            "maintain_skills",
-            "detect_skills",
-        ] {
-            let result = execute_admin_action(&store, method, &[], &protocol)
-                .await
-                .unwrap();
-            assert!(
-                result.contains("requires orchestrator context"),
-                "Expected orchestrator context message for {method}, got: {result}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_execute_admin_unknown_action() {
-        let store = MockGraphStore::new();
-        let (protocol, _, _) = make_protocol();
-        let result = execute_admin_action(&store, "totally_fake_action", &[], &protocol)
-            .await
-            .unwrap();
-        assert!(result.contains("Skipped unknown admin action"));
-        assert!(result.contains("totally_fake_action"));
-    }
-
-    // ==================== determine_trigger tests ====================
 
     #[tokio::test]
     async fn test_determine_trigger_no_outgoing() {
@@ -594,7 +413,7 @@ mod tests {
         let (protocol, mut state, run) = make_protocol();
         state.action = None;
 
-        let executor = SystemExecutor::new();
+        let executor = SystemExecutor::new(Asked::keeper());
         let result = executor
             .execute_state(&state, &run, &protocol, &store)
             .await
@@ -610,7 +429,7 @@ mod tests {
         let (protocol, mut state, run) = make_protocol();
         state.action = Some("".to_string());
 
-        let executor = SystemExecutor::new();
+        let executor = SystemExecutor::new(Asked::keeper());
         let result = executor
             .execute_state(&state, &run, &protocol, &store)
             .await
@@ -619,77 +438,62 @@ mod tests {
         assert!(result.notes.iter().any(|n| n.contains("auto-advanced")));
     }
 
+    /// What each call asks for is done, for the project of the run, in the order of the action.
     #[tokio::test]
-    async fn test_execute_state_admin_action() {
+    async fn the_actions_of_a_state_are_done() {
         let store = MockGraphStore::new();
         let (protocol, mut state, run) = make_protocol();
-        state.action = Some("admin(update_staleness_scores)".to_string());
+        let action =
+            "admin(persist_health_report) + note(list) + admin(decay_synapses, 0.05, 0.01)";
+        state.action = Some(action.to_string());
+        let next = ProtocolTransition::new(protocol.id, state.id, Uuid::new_v4(), "next");
+        store.upsert_protocol_transition(&next).await.unwrap();
 
-        let to = Uuid::new_v4();
-        let t = ProtocolTransition::new(protocol.id, state.id, to, "next");
-        store.upsert_protocol_transition(&t).await.unwrap();
-
-        let executor = SystemExecutor::new();
-        let result = executor
-            .execute_state(&state, &run, &protocol, &store)
-            .await
-            .unwrap();
+        let asked = Asked::keeper();
+        let executor = SystemExecutor::new(asked.clone());
+        let result = executor.execute_state(&state, &run, &protocol, &store);
+        let result = result.await.unwrap();
         assert_eq!(result.trigger, "next");
-        assert!(result
-            .notes
-            .iter()
-            .any(|n| n.contains("Updated staleness scores")));
+        let of = protocol.project_id.unwrap();
+        let expected = [
+            format!("persist_health_report() for {of}"),
+            format!("decay_synapses(0.05, 0.01) for {of}"),
+        ];
+        assert_eq!(asked.all(), expected);
+        assert!(result.notes[1].contains("Skipped read-only call"));
     }
 
+    /// One that nobody knows is no more done than one that fails: the state says which, and its way out is `fail`.
     #[tokio::test]
-    async fn test_execute_state_chained_actions() {
+    async fn an_action_that_is_not_done_makes_the_state_fail() {
         let store = MockGraphStore::new();
-        let (protocol, mut state, run) = make_protocol();
-        state.action = Some("admin(update_staleness_scores) + admin(decay_synapses)".to_string());
-
-        let executor = SystemExecutor::new();
-        let result = executor
-            .execute_state(&state, &run, &protocol, &store)
-            .await
-            .unwrap();
-        assert_eq!(result.notes.len(), 2);
-        assert!(result.notes[0].contains("Updated staleness scores"));
-        assert!(result.notes[1].contains("Decayed"));
+        for (action, why) in [
+            ("admin(unknown)", "FAILED: admin(unknown) — no such action"),
+            (
+                "foobar(do_stuff)",
+                "FAILED: foobar(do_stuff) — no tool 'foobar' here",
+            ),
+        ] {
+            let (protocol, mut state, run) = make_protocol();
+            state.action = Some(format!("{action} + admin(audit_gaps)"));
+            for trigger in ["done", "fail"] {
+                let to = Uuid::new_v4();
+                let way = ProtocolTransition::new(protocol.id, state.id, to, trigger);
+                store.upsert_protocol_transition(&way).await.unwrap();
+            }
+            let asked = Asked::keeper();
+            let executor = SystemExecutor::new(asked.clone());
+            let result = executor.execute_state(&state, &run, &protocol, &store);
+            let result = result.await.unwrap();
+            assert_eq!(
+                (result.trigger.as_str(), result.notes[0].as_str()),
+                ("fail", why)
+            );
+            // The others are done all the same.
+            assert_eq!(asked.all().len(), 1);
+        }
     }
 
-    #[tokio::test]
-    async fn test_execute_state_read_only_tool_skipped() {
-        let store = MockGraphStore::new();
-        let (protocol, mut state, run) = make_protocol();
-        state.action = Some("note(list_notes)".to_string());
-
-        let executor = SystemExecutor::new();
-        let result = executor
-            .execute_state(&state, &run, &protocol, &store)
-            .await
-            .unwrap();
-        assert!(result
-            .notes
-            .iter()
-            .any(|n| n.contains("Skipped read-only call")));
-    }
-
-    #[tokio::test]
-    async fn test_execute_state_unknown_tool_skipped() {
-        let store = MockGraphStore::new();
-        let (protocol, mut state, run) = make_protocol();
-        state.action = Some("foobar(do_stuff)".to_string());
-
-        let executor = SystemExecutor::new();
-        let result = executor
-            .execute_state(&state, &run, &protocol, &store)
-            .await
-            .unwrap();
-        assert!(result
-            .notes
-            .iter()
-            .any(|n| n.contains("Skipped unknown tool: foobar")));
-    }
     // ---------------------------------------------------------------- G1: typed guards
 
     use crate::protocol::guard::Guard;

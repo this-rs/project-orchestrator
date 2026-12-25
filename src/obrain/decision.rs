@@ -7,7 +7,7 @@
 //!   holds the decision (`HAS_DECISION`) or the plan of its task (`HAS_PLAN`), the
 //!   smallest id when there are several;
 //! - `supersede_decision`, the `SUPERSEDES` edge between two decisions;
-//! - the lists: `list_decisions_by_status`, `get_all_decisions_with_task_id`,
+//! - the lists: `list_decisions_by_status`, `list_every_decision`,
 //!   `get_decision_timeline`;
 //! - embedding writes, raw reads, backfill selection and exact vector search;
 //! - what a decision affects, and the decisions of an entity: `decision/effets.rs`.
@@ -29,7 +29,7 @@
 //! refuses when it would have to show it, as the lists of `liens.rs` do. Its status
 //! and its scope are compared as far as they can be read, down to the edges on disk
 //! for the projects of a quarantined task: another project's list still answers. The
-//! timeline and `get_all_decisions_with_task_id` leave it out and log it, as Neo4j
+//! timeline and `list_every_decision` leave it out and log it, as Neo4j
 //! does with a node that does not decode. A project reached through a task in
 //! quarantine is missing from the decision's projects: that GRANTS nothing.
 //!
@@ -1242,16 +1242,17 @@ impl DecisionStore for ObrainGraphStore {
         )
     }
 
-    async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
+    async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>> {
         self.lire(|_, etat| {
             let idx = &etat.decisions;
-            idx.signaler_les_illisibles("get_all_decisions_with_task_id");
+            idx.signaler_les_illisibles("list_every_decision");
             let mut decisions: Vec<&EntreeDecision> = idx.par_id.values().collect();
             decisions.sort_by(|a, b| plus_recente(a, b));
-            Ok(decisions
-                .into_iter()
-                .flat_map(|e| e.attaches.taches.iter().map(|t| (e.decision.clone(), *t)))
-                .collect())
+            let decrire = |e: &EntreeDecision| {
+                let tache = e.attaches.taches.iter().min().copied();
+                (e.decision.clone(), tache)
+            };
+            Ok(decisions.into_iter().map(decrire).collect())
         })
     }
 

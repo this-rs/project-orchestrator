@@ -10,6 +10,7 @@ use crate::meilisearch::SearchStore;
 use crate::neo4j::models::*;
 use crate::neo4j::GraphStore;
 use anyhow::Result;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -499,7 +500,7 @@ impl PlanManager {
     ) {
         let neo4j = self.neo4j.clone();
         let decision_clone = decision.clone();
-        let root_path = project.and_then(|p| p.root_path_opt().map(str::to_string));
+        let root_path = project.and_then(|p| p.expanded_root_path());
 
         tokio::spawn(async move {
             match crate::skills::activation::auto_anchor_decision(
@@ -604,114 +605,31 @@ impl PlanManager {
         Ok((total, created))
     }
 
-    /// Reindex all decisions from Neo4j into MeiliSearch.
-    ///
-    /// Reads every Decision node (with its linked Task), resolves the project
-    /// via Task → Plan → Project, and upserts the corresponding DecisionDocument
-    /// into MeiliSearch. Useful after MeiliSearch data loss or rebuild.
-    ///
-    /// Returns `(total_decisions, indexed_count)`.
+    /// The search is told every decision again, with the task that recorded it and the project that it is of: when it
+    /// lost what it knew, or when it was not told of whose they are. How many there are, and how many it took.
     pub async fn reindex_decisions(&self) -> Result<(usize, usize)> {
-        let decisions = self.neo4j.get_all_decisions_with_task_id().await?;
-        let total = decisions.len();
+        let decisions = self.neo4j.list_every_decision().await?;
+        let ids: Vec<Uuid> = decisions.iter().map(|(decision, _)| decision.id).collect();
+        let of = self.neo4j.get_decision_project_ids(&ids).await?;
+        let projects = self.neo4j.list_projects().await?.into_iter();
+        let projects: HashMap<Uuid, ProjectNode> = projects.map(|p| (p.id, p)).collect();
         let mut indexed = 0;
-
-        for (decision, task_id) in &decisions {
-            // Resolve project info via Task → Plan → Project
-            let project = self.neo4j.get_project_for_task(*task_id).await;
-            let project = project.ok().flatten();
-            let doc = DecisionDocument::of(decision, Some(*task_id), project.as_ref());
-
-            match self.meili.index_decision(&doc).await {
+        for (decision, task) in &decisions {
+            let project = of.get(&decision.id).and_then(|id| projects.get(id));
+            let document = DecisionDocument::of(decision, *task, project);
+            match self.meili.index_decision(&document).await {
                 Ok(()) => indexed += 1,
-                Err(e) => {
-                    tracing::warn!(
-                        decision_id = %decision.id,
-                        error = %e,
-                        "Failed to reindex decision into MeiliSearch"
-                    );
+                Err(error) => {
+                    tracing::warn!(decision = %decision.id, %error, "the search was not told a decision")
                 }
             }
         }
-
-        tracing::info!(total, indexed, "Decision MeiliSearch reindex complete");
-        Ok((total, indexed))
-    }
-
-    /// Backfill `project_id` and `project_slug` for all DecisionDocuments in Meilisearch.
-    ///
-    /// Fetches all decisions from the Meilisearch index, resolves each one's project
-    /// via the `Task → Plan → Project` chain in Neo4j, and re-indexes documents
-    /// that were missing project info.
-    ///
-    /// Idempotent: re-running updates documents with the same values (Meilisearch upsert).
-    /// Returns `(total_decisions, updated_count)`.
-    pub async fn backfill_decision_project_slugs(&self) -> Result<(usize, usize)> {
-        // Fetch all decisions from Meilisearch (broad search)
-        let all_docs = self.meili.search_decisions("*", 10000).await?;
-        let total = all_docs.len();
-        let mut updated = 0;
-
-        for doc in all_docs {
-            // Skip if already has project_slug populated
-            if doc.project_slug.is_some() {
-                continue;
-            }
-
-            // Parse task_id and resolve project. A global decision has no task:
-            // there is nothing to backfill, and it is not an error.
-            let task_id: Uuid = match doc.task_id.as_deref() {
-                None => continue,
-                Some(raw) => match raw.parse() {
-                    Ok(id) => id,
-                    Err(e) => {
-                        tracing::warn!(
-                            decision_id = %doc.id,
-                            task_id = %raw,
-                            error = %e,
-                            "Failed to parse task_id during backfill, skipping"
-                        );
-                        continue;
-                    }
-                },
-            };
-
-            match self.neo4j.get_project_for_task(task_id).await {
-                Ok(Some(project)) => {
-                    let updated_doc = DecisionDocument {
-                        project_id: Some(project.id.to_string()),
-                        project_slug: Some(project.slug.clone()),
-                        ..doc
-                    };
-                    if let Err(e) = self.meili.index_decision(&updated_doc).await {
-                        tracing::warn!(
-                            decision_id = %updated_doc.id,
-                            error = %e,
-                            "Failed to re-index decision during backfill"
-                        );
-                    } else {
-                        updated += 1;
-                    }
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        decision_id = %doc.id,
-                        task_id = ?doc.task_id,
-                        "No project found for decision's task, skipping"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        decision_id = %doc.id,
-                        error = %e,
-                        "Failed to resolve project for decision during backfill"
-                    );
-                }
-            }
-        }
-
-        tracing::info!(total, updated, "Decision project_slug backfill complete");
-        Ok((total, updated))
+        tracing::info!(
+            total = decisions.len(),
+            indexed,
+            "the search was told the decisions again"
+        );
+        Ok((decisions.len(), indexed))
     }
 
     /// Search for related decisions
@@ -1587,159 +1505,45 @@ mod tests {
         );
     }
 
+    /// Whatever they hang on, or nothing; and whatever the search was told of them before.
     #[tokio::test]
-    async fn test_reindex_decisions_indexes_task_decisions() {
+    async fn the_search_is_told_every_decision_again() {
         let state = mock_app_state();
         let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-        let task = test_task();
-        let decision = test_decision("Reindex me", "because");
-        state
-            .neo4j
-            .create_task(Uuid::new_v4(), &task)
-            .await
-            .unwrap();
-        state
-            .neo4j
-            .create_decision(task.id, &decision)
-            .await
-            .unwrap();
-
-        let (total, indexed) = pm.reindex_decisions().await.unwrap();
-        assert_eq!((total, indexed), (1, 1));
-        let hits = state.meili.search_decisions("Reindex", 10).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            hits[0].task_id.as_deref(),
-            Some(task.id.to_string().as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_backfill_skips_global_and_unparsable_task_ids() {
-        let state = mock_app_state();
-        let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-        let mk =
-            |desc: &str, task_id: Option<&str>| crate::meilisearch::indexes::DecisionDocument {
-                id: Uuid::new_v4().to_string(),
-                description: desc.to_string(),
-                rationale: "r".to_string(),
-                task_id: task_id.map(str::to_string),
-                agent: "a".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                tags: vec![],
-                project_id: None,
-                project_slug: None,
-            };
-        // Décision globale (sans tâche) : rien à rattraper, pas une erreur.
-        state
-            .meili
-            .index_decision(&mk("Global one", None))
-            .await
-            .unwrap();
-        // task_id illisible : ignorée avec un avertissement.
-        state
-            .meili
-            .index_decision(&mk("Broken one", Some("not-a-uuid")))
-            .await
-            .unwrap();
-
-        let (total, updated) = pm.backfill_decision_project_slugs().await.unwrap();
-        assert_eq!(total, 2);
-        assert_eq!(updated, 0);
-    }
-
-    #[tokio::test]
-    async fn test_backfill_decision_project_slugs() {
-        let state = mock_app_state();
-        let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-
-        // Create a project
+        let store = &state.neo4j;
         let project = test_project();
-        state.neo4j.create_project(&project).await.unwrap();
+        store.create_project(&project).await.unwrap();
+        let mut plan = test_plan();
+        plan.project_id = Some(project.id);
+        store.create_plan(&plan).await.unwrap();
+        let task = test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        let [of_task, of_project, global] =
+            ["of a task", "of the project", "of nobody"].map(|text| test_decision(text, "why"));
+        store.create_decision(task.id, &of_task).await.unwrap();
+        for (decision, project) in [(&of_project, Some(project.id)), (&global, None)] {
+            let created = store.create_decision_global(decision, project);
+            created.await.unwrap();
+        }
+        // It was told of this one when nobody said whose it was.
+        let before = DecisionDocument::of(&of_task, Some(task.id), None);
+        state.meili.index_decision(&before).await.unwrap();
 
-        // Create a plan linked to the project
-        let (plan, _) = pm
-            .create_plan(
-                CreatePlanRequest {
-                    title: "Plan".to_string(),
-                    description: "Desc".to_string(),
-                    project_id: Some(project.id),
-                    priority: Some(1),
-                    constraints: None,
-                },
-                "agent",
-            )
-            .await
-            .unwrap();
-        state
-            .neo4j
-            .link_plan_to_project(plan.id, project.id)
-            .await
-            .unwrap();
-
-        let (task, _) = pm
-            .add_task(
-                plan.id,
-                CreateTaskRequest {
-                    title: Some("Task".to_string()),
-                    description: "Task desc".to_string(),
-                    priority: None,
-                    tags: None,
-                    acceptance_criteria: None,
-                    affected_files: None,
-                    depends_on: None,
-                    steps: None,
-                    estimated_complexity: None,
-                    due_date: None,
-                    estimated_minutes: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        // Manually index a decision WITHOUT project_slug (simulates the old behavior)
-        let doc = crate::meilisearch::indexes::DecisionDocument {
-            id: uuid::Uuid::new_v4().to_string(),
-            description: "Old decision without project".to_string(),
-            rationale: "Some rationale".to_string(),
-            task_id: Some(task.id.to_string()),
-            agent: "old-agent".to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            tags: vec![],
-            project_id: None,
-            project_slug: None,
-        };
-        state.meili.index_decision(&doc).await.unwrap();
-
-        // Verify it's indexed without project_slug
-        let before = state
-            .meili
-            .search_decisions("Old decision", 10)
-            .await
-            .unwrap();
-        assert_eq!(before.len(), 1);
-        assert!(before[0].project_slug.is_none());
-
-        // Run backfill
-        let (total, updated) = pm.backfill_decision_project_slugs().await.unwrap();
-        assert!(total >= 1, "Should have at least 1 decision");
-        assert_eq!(updated, 1, "Should have updated exactly 1 decision");
-
-        // Verify the decision now has project_slug
-        let after = state
-            .meili
-            .search_decisions("Old decision", 10)
-            .await
-            .unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(
-            after[0].project_slug.as_deref(),
-            Some(project.slug.as_str())
-        );
-        assert_eq!(
-            after[0].project_id.as_deref(),
-            Some(project.id.to_string().as_str())
-        );
+        assert_eq!(pm.reindex_decisions().await.unwrap(), (3, 3));
+        for (decision, of, by) in [
+            (&of_task, Some(&project), Some(task.id)),
+            (&of_project, Some(&project), None),
+            (&global, None, None),
+        ] {
+            let text = &decision.description;
+            let found = state.meili.search_decisions(text, 10).await.unwrap();
+            let [found] = &found[..] else {
+                panic!("{text}: {found:?}");
+            };
+            let told = (found.project_slug.as_deref(), found.task_id.as_deref());
+            let by = by.map(|by| by.to_string());
+            assert_eq!(told, (of.map(|p| p.slug.as_str()), by.as_deref()), "{text}");
+        }
     }
 
     #[tokio::test]

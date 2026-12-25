@@ -33,6 +33,8 @@ use uuid::Uuid;
 use super::types::{CrudAction, CrudEvent, EntityType, EventEmitter};
 use super::ReactorBuilder;
 use crate::api::handlers::ServerState;
+use crate::orchestrator::upkeep::Chore;
+use crate::protocol::hooks::Driver;
 
 /// Cooldown for feedback analysis: skip if last analysis was < 1 hour ago.
 const FEEDBACK_ANALYSIS_COOLDOWN_SECS: u64 = 3600;
@@ -44,133 +46,25 @@ static LAST_FEEDBACK_ANALYSIS_TS: AtomicU64 = AtomicU64::new(0);
 // Reaction: Project::Synced → bootstrap or update fabric
 // ─────────────────────────────────────────────────────────────
 
-/// When a project is synced, bootstrap the knowledge fabric if it's the first sync,
-/// or update fabric scores for subsequent syncs.
-///
-/// Reads `is_first_sync` from the event payload to decide which path to take.
+/// The first time that the code of a project is read, all that is computed of it is. The others come one after the
+/// other, at every save: the scores are computed once for several.
 async fn on_project_synced(event: CrudEvent, state: Arc<ServerState>) {
-    let project_id_str = &event.entity_id;
-    let project_id = match Uuid::parse_str(project_id_str) {
-        Ok(id) => id,
-        Err(e) => {
-            warn!(
-                project_id = %project_id_str,
-                error = %e,
-                "on_project_synced: invalid project UUID"
-            );
-            return;
-        }
+    let Ok(project) = Uuid::parse_str(&event.entity_id) else {
+        warn!(project_id = %event.entity_id, "on_project_synced: invalid project UUID");
+        return;
     };
-
-    let is_first_sync = event
-        .payload
-        .get("is_first_sync")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    if is_first_sync {
-        info!(
-            project_id = %project_id,
-            "on_project_synced: first sync detected, bootstrapping knowledge fabric"
-        );
-
-        // Get the project to find root_path for backfill_commit_touches
-        let project = match state.orchestrator.neo4j().get_project(project_id).await {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                warn!(project_id = %project_id, "on_project_synced: project not found");
-                return;
-            }
-            Err(e) => {
-                error!(project_id = %project_id, error = %e, "on_project_synced: failed to get project");
-                return;
-            }
-        };
-
-        // Step 1: Backfill commit touches
-        let root_path = std::path::PathBuf::from(crate::expand_tilde(&project.root_path));
-        match state
-            .orchestrator
-            .backfill_commit_touches(project_id, &root_path)
-            .await
-        {
-            Ok(result) => {
-                info!(
-                    project_id = %project_id,
-                    commits_parsed = result.commits_parsed,
-                    touches_created = result.touches_created,
-                    "on_project_synced: backfill_commit_touches completed"
-                );
-            }
-            Err(e) => {
-                error!(
-                    project_id = %project_id,
-                    error = %e,
-                    "on_project_synced: backfill_commit_touches failed"
-                );
-            }
-        }
-
-        // Step 2: Reindex decisions
-        match state.orchestrator.plan_manager().reindex_decisions().await {
-            Ok((total, indexed)) => {
-                debug!(
-                    project_id = %project_id,
-                    total, indexed,
-                    "on_project_synced: reindex_decisions completed"
-                );
-            }
-            Err(e) => {
-                error!(
-                    project_id = %project_id,
-                    error = %e,
-                    "on_project_synced: reindex_decisions failed"
-                );
-            }
-        }
-
-        // Step 3: Update fabric scores
-        let weights = crate::graph::models::FabricWeights::default();
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            state
-                .orchestrator
-                .analytics()
-                .analyze_fabric_graph(project_id, &weights),
-        )
-        .await
-        {
-            Ok(Ok(analytics)) => {
-                info!(
-                    project_id = %project_id,
-                    nodes = analytics.metrics.len(),
-                    communities = analytics.communities.len(),
-                    "on_project_synced: bootstrap fabric scores completed"
-                );
-            }
-            Ok(Err(e)) => {
-                error!(
-                    project_id = %project_id,
-                    error = %e,
-                    "on_project_synced: analyze_fabric_graph failed"
-                );
-            }
-            Err(_) => {
-                error!(
-                    project_id = %project_id,
-                    "on_project_synced: analyze_fabric_graph timed out (120s)"
-                );
-            }
-        }
-    } else {
-        debug!(
-            project_id = %project_id,
-            "on_project_synced: incremental sync, debouncing fabric score update"
-        );
-
-        // For incremental syncs, use the debouncer to avoid expensive recomputation
-        // on every file change. The debouncer batches multiple syncs into one update.
-        state.orchestrator.analytics_debouncer().trigger(project_id);
+    let orchestrator = &state.orchestrator;
+    if event.payload["is_first_sync"] != true {
+        orchestrator.analytics_debouncer().trigger(project);
+        return;
+    }
+    let done = match orchestrator.neo4j().get_project(project).await {
+        Ok(None) => return,
+        Ok(Some(project)) => orchestrator.keep_up(Chore::Bootstrap, Some(&project)).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = done {
+        error!(project_id = %project, %error, "what a project needs first was not computed");
     }
 }
 
@@ -1307,13 +1201,14 @@ fn extract_state(ctx: Arc<dyn std::any::Any + Send + Sync>) -> Arc<ServerState> 
 /// 10. **plan-run-feedback** — `Runner::Updated(PlanCompleted)` → analyze runner feedback patterns
 pub fn register_builtin_reactions(
     builder: ReactorBuilder,
-    _state: Arc<ServerState>,
+    state: Arc<ServerState>,
 ) -> ReactorBuilder {
     // Enable persistent EventTrigger support via Neo4j
-    let builder = builder.with_trigger_support(
-        _state.orchestrator.neo4j_arc(),
-        _state.event_bus.clone() as Arc<dyn super::types::EventEmitter>,
-    );
+    let driver = Driver {
+        events: state.event_bus.clone(),
+        keeper: state.orchestrator.clone(),
+    };
+    let builder = builder.with_trigger_support(state.orchestrator.neo4j_arc(), driver);
 
     builder
         .on(

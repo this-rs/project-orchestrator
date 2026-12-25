@@ -319,7 +319,7 @@ impl World {
             "free": s.get_task_with_full_details(self.free.id).await.unwrap(),
             "of the project": accepted(self.project.id).await.unwrap(),
             "of the second": accepted(self.second.id).await.unwrap(),
-            "with their task": s.get_all_decisions_with_task_id().await.unwrap(),
+            "with their task": s.list_every_decision().await.unwrap(),
             "timeline": s.get_decision_timeline(None, None, None).await.unwrap(),
             "projects": s.get_decision_project_ids(&decisions).await.unwrap(),
             "commits": s.get_task_commits(self.worked.id).await.unwrap(),
@@ -712,8 +712,9 @@ async fn an_unreadable_decision_is_missed_by_name() {
     let timeline = store.get_decision_timeline(None, None, None).await;
     let ids: Vec<Uuid> = timeline.unwrap().iter().map(|e| e.decision.id).collect();
     assert_eq!(ids, [world.direct.id, world.replaced.id]);
-    let of_tasks = store.get_all_decisions_with_task_id().await;
-    assert!(of_tasks.unwrap().is_empty());
+    let every = store.list_every_decision().await.unwrap();
+    let every: Vec<_> = every.iter().map(|(d, task)| (d.id, *task)).collect();
+    assert_eq!(every, [(world.direct.id, None), (world.replaced.id, None)]);
     let free = store.get_task_with_full_details(world.free.id).await;
     assert!(free.unwrap().unwrap().decisions.is_empty());
     store.delete_task(world.free.id).await.unwrap();

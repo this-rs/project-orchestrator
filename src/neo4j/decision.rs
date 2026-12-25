@@ -457,30 +457,23 @@ impl Neo4jClient {
         }
     }
 
-    /// Get all decisions with their linked task_id.
-    /// Used by the reindex command to rebuild MeiliSearch from Neo4j.
-    pub async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
-        let q = query(
-            r#"
-            MATCH (t:Task)-[:INFORMED_BY]->(d:Decision)
-            RETURN d, t.id AS task_id
-            ORDER BY d.decided_at DESC, d.id DESC
-            "#,
+    pub async fn list_every_decision(&self) -> Result<Vec<(DecisionNode, Option<Uuid>)>> {
+        let asked = query(
+            "MATCH (d:Decision)
+             OPTIONAL MATCH (t:Task)-[:INFORMED_BY]->(d)
+             WITH d, min(t.id) AS task_id
+             RETURN d, task_id
+             ORDER BY d.decided_at DESC, d.id DESC",
         );
-
-        let mut result = self.graph.execute(q).await?;
+        let mut rows = self.graph.execute(asked).await?;
         let mut decisions = Vec::new();
-
-        while let Some(row) = result.next().await? {
+        while let Some(row) = rows.next().await? {
             let node: neo4rs::Node = row.get("d")?;
-            let task_id_str: String = row.get("task_id")?;
-            if let (Ok(decision), Ok(task_id)) =
-                (Self::node_to_decision(&node), task_id_str.parse::<Uuid>())
-            {
-                decisions.push((decision, task_id));
+            let task: Option<String> = row.get("task_id").ok().flatten();
+            if let Ok(decision) = Self::node_to_decision(&node) {
+                decisions.push((decision, task.and_then(|id| id.parse().ok())));
             }
         }
-
         Ok(decisions)
     }
 

@@ -1430,83 +1430,67 @@ pub async fn auto_anchor_note(
             path.clone()
         };
 
-        // Try to link — link_note_to_entity uses MERGE, so it's safe if already linked
+        // Linked again, a note is linked once. The content may name a file that the graph does not have: that is no anchor.
         let linked = graph_store
             .link_note_to_entity(note.id, &EntityType::File, &resolved_path, None, None)
-            .await;
-        match linked {
-            Ok(true) => anchored += 1,
-            // The content names a file that the graph does not have: that is no anchor.
-            Ok(false) => {}
-            Err(e) => tracing::debug!(
-                note_id = %note.id,
-                path = %resolved_path,
-                "Auto-anchor skipped: {}",
-                e
-            ),
-        }
+            .await?;
+        anchored += usize::from(linked);
     }
 
     Ok(anchored)
 }
 
-/// Auto-anchor all notes for a project to files mentioned in their content.
-///
-/// This is a batch operation meant to be called from the MCP admin action
-/// `auto_anchor_notes`. It loads the project's `root_path` and all project notes,
-/// then runs `auto_anchor_note` on each with path resolution.
-///
-/// Returns `AutoAnchorResult` with diagnostics.
+/// Links the notes of a project to its files that their text names: what the `auto_anchor_notes` action of `admin` does.
 pub async fn auto_anchor_notes_for_project(
     graph_store: &dyn GraphStore,
     project_id: Uuid,
 ) -> anyhow::Result<AutoAnchorResult> {
-    use crate::notes::models::NoteFilters;
+    anchor_notes(graph_store, Some(project_id), project_id).await
+}
 
-    // Resolve project root_path for absolute file path matching.
-    // File nodes in Neo4j use absolute paths, but extract_file_paths_from_content
-    // returns relative paths — we need root_path to bridge the gap.
-    let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` so resolved paths are ABSOLUTE. This is critical for
-        // performance: `link_note_to_entity`/`add_decision_affects` use an
-        // index-backed exact MATCH on File.path (unique constraint) for
-        // absolute paths, but fall back to a full-label-scan `ENDS WITH`
-        // for anything else. A stored root_path like `~/projects/app`
-        // produced `/~/...` paths that never matched AND scanned all File
-        // nodes on every call — one CPU-bound scan per note×path.
-        Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
-        None => {
-            tracing::warn!(%project_id, "Auto-anchor: project not found, using relative paths");
-            None
-        }
+/// Links to the files of a project the notes that name them, whoever they are of: a project, or all of them.
+async fn anchor_notes(
+    graph_store: &dyn GraphStore,
+    of: Option<Uuid>,
+    project_id: Uuid,
+) -> anyhow::Result<AutoAnchorResult> {
+    let mut did = AutoAnchorResult {
+        notes_processed: 0,
+        anchors_created: 0,
+        root_path_resolved: None,
     };
-
-    let filters = NoteFilters::default();
-    let (notes, _total) = graph_store
-        .list_notes(Some(project_id), None, &filters)
-        .await?;
-
-    let notes_count = notes.len();
-    let mut total_anchors = 0;
-
-    for note in &notes {
-        let anchored = auto_anchor_note(graph_store, note, root_path.as_deref()).await?;
-        total_anchors += anchored;
+    let Some(project) = graph_store.get_project(project_id).await? else {
+        tracing::warn!(%project_id, "the notes of a project that is gone are not linked to its files");
+        return Ok(did);
+    };
+    // With no `~`: the files are known by their whole path, and any other form of it is looked for in all of them.
+    let root = crate::expand_tilde(&project.root_path);
+    // Page by page: a list whose length is not said stops at 50.
+    const PAGE: i64 = 500;
+    for page in 0.. {
+        let filters = crate::notes::models::NoteFilters {
+            limit: Some(PAGE),
+            offset: Some(page * PAGE),
+            ..Default::default()
+        };
+        let (notes, _) = graph_store.list_notes(of, None, &filters).await?;
+        for note in &notes {
+            did.anchors_created += auto_anchor_note(graph_store, note, Some(&root)).await?;
+        }
+        did.notes_processed += notes.len();
+        if (notes.len() as i64) < PAGE {
+            break;
+        }
     }
-
     tracing::info!(
         %project_id,
-        notes = notes_count,
-        anchors = total_anchors,
-        root_path = root_path.as_deref().unwrap_or("<none>"),
-        "Auto-anchoring completed"
+        all = of.is_none(),
+        notes = did.notes_processed,
+        anchors = did.anchors_created,
+        "the notes are linked to the files that they name"
     );
-
-    Ok(AutoAnchorResult {
-        notes_processed: notes_count,
-        anchors_created: total_anchors,
-        root_path_resolved: root_path,
-    })
+    did.root_path_resolved = Some(root);
+    Ok(did)
 }
 
 /// Result of batch auto-anchoring with debug info.
@@ -1590,7 +1574,7 @@ pub async fn auto_anchor_decisions_for_project(
 ) -> anyhow::Result<(usize, usize)> {
     // Resolve project root_path for absolute file path matching.
     let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` — see comment in auto_anchor_notes_for_project.
+        // Expand `~`: see `anchor_notes`.
         Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
         None => {
             tracing::warn!(%project_id, "Auto-anchor decisions: project not found");
@@ -1641,63 +1625,7 @@ pub async fn auto_anchor_all_notes_to_project(
     graph_store: &dyn GraphStore,
     project_id: Uuid,
 ) -> anyhow::Result<AutoAnchorResult> {
-    use crate::notes::models::NoteFilters;
-
-    let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` — see comment in auto_anchor_notes_for_project.
-        Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
-        None => {
-            tracing::warn!(%project_id, "Cross-project auto-anchor: project not found");
-            return Ok(AutoAnchorResult {
-                notes_processed: 0,
-                anchors_created: 0,
-                root_path_resolved: None,
-            });
-        }
-    };
-
-    // Load ALL notes (None for project_id = all notes across all projects),
-    // PAGINATED. Previously this used NoteFilters::default() which caps at 50,
-    // so only the first 50 notes were ever anchored and a large backlog could
-    // never drain. Page through every note instead.
-    const PAGE: i64 = 500;
-    let mut notes_count = 0usize;
-    let mut total_anchors = 0;
-    let mut offset = 0i64;
-    loop {
-        let filters = NoteFilters {
-            limit: Some(PAGE),
-            offset: Some(offset),
-            ..Default::default()
-        };
-        let (batch, _total) = graph_store.list_notes(None, None, &filters).await?;
-        if batch.is_empty() {
-            break;
-        }
-        let batch_len = batch.len();
-        for note in &batch {
-            let anchored = auto_anchor_note(graph_store, note, root_path.as_deref()).await?;
-            total_anchors += anchored;
-        }
-        notes_count += batch_len;
-        if (batch_len as i64) < PAGE {
-            break;
-        }
-        offset += PAGE;
-    }
-
-    tracing::info!(
-        %project_id,
-        notes_processed = notes_count,
-        anchors_created = total_anchors,
-        "Cross-project auto-anchor notes completed"
-    );
-
-    Ok(AutoAnchorResult {
-        notes_processed: notes_count,
-        anchors_created: total_anchors,
-        root_path_resolved: root_path,
-    })
+    anchor_notes(graph_store, None, project_id).await
 }
 
 // ============================================================================

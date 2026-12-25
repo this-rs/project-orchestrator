@@ -35,7 +35,6 @@ use crate::neo4j::models::DecisionNode;
 use crate::neo4j::GraphStore;
 use crate::notes::retrieval_ledger::Trigger;
 use crate::notes::Note;
-use crate::protocol::hooks::spawn_event_triggered_protocols;
 use crate::skills::activation::SkillMatch;
 use crate::skills::detection::{
     detect_skill_candidates, generate_triggers_for_skills, jaccard_similarity, SkillDetectionConfig,
@@ -1048,9 +1047,7 @@ pub(super) async fn bring(
         let created = CrudEvent::new(EntityType::Protocol, CrudAction::Created, id);
         created.with_payload(says).in_project(Some(project))
     }));
-    let bus = state.event_bus.clone();
-    let store = state.orchestrator.neo4j_arc();
-    spawn_event_triggered_protocols(store, project, "post_import", Some(bus));
+    state.orchestrator.tell_protocols(project, "post_import");
     Ok(Written {
         answer: brought,
         events,

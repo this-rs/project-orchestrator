@@ -31,7 +31,6 @@ use crate::neo4j::models::{
 };
 use crate::neo4j::GraphStore;
 use crate::orchestrator::Orchestrator;
-use crate::protocol::hooks::spawn_event_triggered_protocols;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -214,7 +213,7 @@ fn refresh(
         };
         orchestrator.neural_reinforcement_debouncer().trigger(used);
     }
-    spawn_event_triggered_protocols(orchestrator.neo4j_arc(), project, "post_sync", None);
+    orchestrator.tell_protocols(project, "post_sync");
 }
 
 /// Reads the files of a commit again, then what comes from the code of the project.
