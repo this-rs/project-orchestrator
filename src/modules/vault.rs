@@ -1,4 +1,4 @@
-//! REST handlers for the secrets vault.
+//! The secrets of a person, and what the agents may read of them.
 //!
 //! User side (a person's token only — see [`require_human`]):
 //! - `GET    /api/vault`                       status, secrets (names only), grants, pending requests
@@ -25,20 +25,55 @@ use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    Extension, Json,
+    routing::{delete, get, post, put},
+    Extension, Json, Router,
 };
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::handlers::{AppError, OrchestratorState};
+use super::code::{Answer, Server};
+use super::{Domain, Entity, Result};
+use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::{vault_token_session, Claims};
 use crate::chat::types::ChatEvent;
 use crate::vault::{
     Denied, Grant, GrantScope, RequestAnswer, SecretMeta, SecretRequest, SecretSelector,
-    ServiceError, VaultError, VaultStatus,
+    ServiceError, VaultError, VaultService, VaultStatus,
 };
+
+pub(super) fn domain(state: &OrchestratorState) -> Domain {
+    Domain {
+        name: "vault",
+        entities: protected_routes(state),
+    }
+}
+
+fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
+    let person = Router::new()
+        .route("/api/vault", get(get_vault))
+        .route("/api/vault/init", post(init_vault))
+        .route("/api/vault/unlock", post(unlock_vault))
+        .route("/api/vault/lock", post(lock_vault))
+        .route(
+            "/api/vault/secrets/{name}",
+            put(put_secret).delete(delete_secret),
+        )
+        .route("/api/vault/grants", post(create_grant))
+        .route("/api/vault/grants/{id}", delete(revoke_grant))
+        .route("/api/vault/requests/{id}/answer", post(answer_request))
+        .with_state(state.clone());
+    let agent = Router::new()
+        .route("/api/vault/agent/read", post(agent_read))
+        .route("/api/vault/agent/requests", post(agent_request))
+        .route("/api/vault/agent/available", get(agent_available))
+        .with_state(state.clone());
+    vec![
+        Entity::new("secret", "secrets", person),
+        Entity::new("secret_of_an_agent", "secrets_of_an_agent", agent),
+    ]
+}
 
 const DEFAULT_UNLOCK_MINUTES: i64 = 60;
 const DEFAULT_GRANT_MINUTES: i64 = 60;
@@ -77,7 +112,7 @@ impl From<ServiceError> for AppError {
 ///
 /// Without auth (`auth_config: None`) there are no people to tell apart; the
 /// server is trusted as a whole, as everywhere else in that mode.
-fn require_human(state: &OrchestratorState, claims: &Claims) -> Result<(), AppError> {
+fn require_human(state: &OrchestratorState, claims: &Claims) -> Result<()> {
     if state.auth_config.is_none() || claims.is_human() {
         Ok(())
     } else {
@@ -92,13 +127,26 @@ pub const PROOF_HEADER: &str = "x-vault-proof";
 
 /// Changes that widen agent access (store, delete, grant, answer) need the
 /// unlock proof on top of a human login: agents can forge logins, not proofs.
-fn require_proof(state: &OrchestratorState, headers: &HeaderMap) -> Result<(), AppError> {
+fn require_proof(state: &OrchestratorState, headers: &HeaderMap) -> Result<()> {
     let proof = headers.get(PROOF_HEADER).and_then(|v| v.to_str().ok());
     Ok(state.vault.check_proof(proof, Utc::now())?)
 }
 
+/// What writes the vault waits for its lock, which another process may hold, and for the disk: not on the workers that
+/// answer the requests.
+async fn apart<T: Send + 'static>(
+    state: &OrchestratorState,
+    write: impl FnOnce(&VaultService) -> std::result::Result<T, ServiceError> + Send + 'static,
+) -> Result<T> {
+    let vault = state.vault.clone();
+    let written = tokio::task::spawn_blocking(move || write(&vault)).await;
+    Ok(written.map_err(|e| AppError::Internal(e.into()))??)
+}
+
+/// What the vault takes is shorter than a year, whatever is asked.
 fn minutes(value: Option<i64>, default: i64) -> Duration {
-    Duration::minutes(value.unwrap_or(default).max(1))
+    const A_YEAR: i64 = 365 * 24 * 60;
+    Duration::minutes(value.unwrap_or(default).clamp(1, A_YEAR))
 }
 
 // ============================================================================
@@ -106,7 +154,7 @@ fn minutes(value: Option<i64>, default: i64) -> Duration {
 // ============================================================================
 
 #[derive(Serialize)]
-pub struct VaultOverview {
+struct VaultOverview {
     #[serde(flatten)]
     pub status: VaultStatus,
     /// Set when the vault file exists but cannot be read.
@@ -116,10 +164,10 @@ pub struct VaultOverview {
     pub requests: Vec<SecretRequest>,
 }
 
-pub async fn get_vault(
-    State(state): State<OrchestratorState>,
+async fn get_vault(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<VaultOverview>, AppError> {
+) -> Answer<VaultOverview> {
     require_human(&state, &claims)?;
     let v = &state.vault;
     let now = Utc::now();
@@ -139,7 +187,7 @@ pub async fn get_vault(
 
 /// Passphrase body. No `Debug`: nothing can format it into a log.
 #[derive(Deserialize)]
-pub struct PassphraseBody {
+struct PassphraseBody {
     passphrase: Zeroizing<String>,
     minutes: Option<i64>,
 }
@@ -147,7 +195,7 @@ pub struct PassphraseBody {
 /// Returned by init and unlock. `unlock_proof` is to be kept in memory by the
 /// client (never stored) and sent as `x-vault-proof` on changes.
 #[derive(Serialize)]
-pub struct UnlockedResponse {
+struct UnlockedResponse {
     pub unlocked_until: Option<chrono::DateTime<Utc>>,
     pub unlock_proof: String,
 }
@@ -161,11 +209,11 @@ async fn after_unlock(state: &OrchestratorState) {
     }
 }
 
-pub async fn init_vault(
-    State(state): State<OrchestratorState>,
+async fn init_vault(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<PassphraseBody>,
-) -> Result<(StatusCode, Json<UnlockedResponse>), AppError> {
+) -> Result<(StatusCode, Json<UnlockedResponse>)> {
     require_human(&state, &claims)?;
     let duration = minutes(body.minutes, DEFAULT_UNLOCK_MINUTES);
     let proof = state
@@ -182,11 +230,11 @@ pub async fn init_vault(
     ))
 }
 
-pub async fn unlock_vault(
-    State(state): State<OrchestratorState>,
+async fn unlock_vault(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<PassphraseBody>,
-) -> Result<Json<UnlockedResponse>, AppError> {
+) -> Answer<UnlockedResponse> {
     require_human(&state, &claims)?;
     let duration = minutes(body.minutes, DEFAULT_UNLOCK_MINUTES);
     let (until, proof) = state
@@ -200,68 +248,69 @@ pub async fn unlock_vault(
     }))
 }
 
-pub async fn lock_vault(
-    State(state): State<OrchestratorState>,
+async fn lock_vault(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
     state.vault.lock_now();
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
-pub struct PutSecretBody {
+struct PutSecretBody {
     value: Zeroizing<String>,
     description: Option<String>,
 }
 
-pub async fn put_secret(
-    State(state): State<OrchestratorState>,
+async fn put_secret(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
     Path(name): Path<String>,
     Json(body): Json<PutSecretBody>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
     require_proof(&state, &headers)?;
-    state
-        .vault
-        .put(&name, &body.value, body.description, Utc::now())?;
+    apart(&state, move |vault| {
+        vault.put(&name, &body.value, body.description, Utc::now())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn delete_secret(
-    State(state): State<OrchestratorState>,
+async fn delete_secret(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
     Path(name): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
     require_proof(&state, &headers)?;
-    state.vault.delete(&name)?;
+    apart(&state, move |vault| vault.delete(&name)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
-pub struct CreateGrantBody {
+struct CreateGrantBody {
     pub secrets: SecretSelector,
     pub scope: GrantScope,
     pub minutes: Option<i64>,
     pub note: Option<String>,
 }
 
-pub async fn create_grant(
-    State(state): State<OrchestratorState>,
+async fn create_grant(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
     Json(body): Json<CreateGrantBody>,
-) -> Result<(StatusCode, Json<Grant>), AppError> {
+) -> Result<(StatusCode, Json<Grant>)> {
     require_human(&state, &claims)?;
     require_proof(&state, &headers)?;
     if matches!(&body.scope, GrantScope::Provider(id)
         if id.starts_with(crate::chat::provider::nexus_tools::TOOL_PROVIDER_PREFIX))
     {
-        return super::network_tools_handlers::with_search_engine_lock(
+        return super::network_tools::with_search_engine_lock(
             &state,
             validate_and_grant(state.clone(), headers, body),
         )
@@ -274,7 +323,7 @@ async fn validate_and_grant(
     state: OrchestratorState,
     headers: HeaderMap,
     body: CreateGrantBody,
-) -> Result<(StatusCode, Json<Grant>), AppError> {
+) -> Result<(StatusCode, Json<Grant>)> {
     // A grant to a provider instance lets the SERVER read that key to send it to
     // that instance's endpoint: it must name the key the instance is configured
     // with, on an instance that exists, and nothing else.
@@ -312,11 +361,11 @@ pub(crate) async fn validate_provider_grant(
     graph: &dyn crate::neo4j::GraphStore,
     instance: &str,
     secrets: &SecretSelector,
-) -> Result<(), AppError> {
+) -> Result<()> {
     // A search engine is a tool provider, granted under `tool:<id>` (A26): the same rule, on
     // the engine's own credential reference.
     if instance.starts_with(crate::chat::provider::nexus_tools::TOOL_PROVIDER_PREFIX) {
-        let engine = super::network_tools_handlers::search_engine_for_grant(graph, instance)
+        let engine = super::network_tools::search_engine_for_grant(graph, instance)
             .await
             .map_err(AppError::Internal)?
             .ok_or_else(|| AppError::NotFound(format!("unknown search engine '{instance}'")))?;
@@ -353,7 +402,7 @@ fn names_only_the_reference(
     provider: &str,
     credential_ref: &str,
     secrets: &SecretSelector,
-) -> Result<(), AppError> {
+) -> Result<()> {
     let SecretSelector::Names(names) = secrets else {
         return Err(AppError::BadRequest(
             "a provider grant names its secret: `all` is not accepted".to_string(),
@@ -368,17 +417,13 @@ fn names_only_the_reference(
     Ok(())
 }
 
-pub async fn revoke_grant(
-    State(state): State<OrchestratorState>,
+async fn revoke_grant(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
+) -> Result<StatusCode> {
     require_human(&state, &claims)?;
-    let vault = state.vault.clone();
-    let revoked = tokio::task::spawn_blocking(move || vault.revoke(id, Utc::now()))
-        .await
-        .map_err(|e| AppError::Internal(e.into()))??;
-    if revoked {
+    if apart(&state, move |vault| vault.revoke(id, Utc::now())).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound("no such grant".to_string()))
@@ -388,7 +433,7 @@ pub async fn revoke_grant(
 /// How the user answers a request. `passphrase` unlocks the vault in the
 /// same call — the "one card, one click" path when the vault was locked.
 #[derive(Deserialize)]
-pub struct AnswerBody {
+struct AnswerBody {
     /// `provide` | `grant` | `decline`
     action: String,
     value: Option<Zeroizing<String>>,
@@ -401,7 +446,7 @@ pub struct AnswerBody {
 }
 
 #[derive(Serialize)]
-pub struct AnswerResponse {
+struct AnswerResponse {
     pub outcome: &'static str,
     pub grant: Option<Grant>,
     /// Set when the answer unlocked the vault (inline passphrase): the card's
@@ -409,13 +454,13 @@ pub struct AnswerResponse {
     pub unlock_proof: Option<String>,
 }
 
-pub async fn answer_request(
-    State(state): State<OrchestratorState>,
+async fn answer_request(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(body): Json<AnswerBody>,
-) -> Result<Json<AnswerResponse>, AppError> {
+) -> Answer<AnswerResponse> {
     require_human(&state, &claims)?;
     // An agent's request is answered with a session/project/anywhere grant. A
     // grant to a provider instance is made on its own, validated (see
@@ -518,11 +563,12 @@ pub async fn answer_request(
 // ============================================================================
 
 /// The session a vault token speaks for, and its project (resolved here, from
-/// the graph — never taken from the agent).
+/// the graph — never taken from the agent). A graph that does not answer is not
+/// a session without a project: the agent would be refused what it was granted.
 async fn agent_identity(
     state: &OrchestratorState,
     claims: &Claims,
-) -> Result<(String, Option<String>), AppError> {
+) -> Result<(String, Option<String>)> {
     let session = vault_token_session(claims)
         .ok_or_else(|| AppError::Forbidden("a vault token is required".to_string()))?
         .to_string();
@@ -531,9 +577,7 @@ async fn agent_identity(
             .orchestrator
             .neo4j()
             .get_chat_session(id)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .and_then(|s| s.project_slug),
         Err(_) => None,
     };
@@ -541,15 +585,15 @@ async fn agent_identity(
 }
 
 #[derive(Deserialize)]
-pub struct AgentReadBody {
+struct AgentReadBody {
     name: String,
 }
 
-pub async fn agent_read(
-    State(state): State<OrchestratorState>,
+async fn agent_read(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<AgentReadBody>,
-) -> Result<Response, AppError> {
+) -> Result<Response> {
     let (session, project) = agent_identity(&state, &claims).await?;
     let value = state
         .vault
@@ -566,23 +610,23 @@ pub async fn agent_read(
 }
 
 #[derive(Deserialize)]
-pub struct AgentRequestBody {
+struct AgentRequestBody {
     name: String,
     reason: String,
 }
 
 #[derive(Serialize)]
-pub struct AgentRequestResponse {
+struct AgentRequestResponse {
     pub request_id: Uuid,
     /// What the agent should do now, in plain words.
     pub next: String,
 }
 
-pub async fn agent_request(
-    State(state): State<OrchestratorState>,
+async fn agent_request(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
     Json(body): Json<AgentRequestBody>,
-) -> Result<Json<AgentRequestResponse>, AppError> {
+) -> Answer<AgentRequestResponse> {
     let (session, project) = agent_identity(&state, &claims).await?;
     let now = Utc::now();
     // Already readable? Say so rather than bothering the user.
@@ -621,10 +665,10 @@ pub async fn agent_request(
     }))
 }
 
-pub async fn agent_available(
-    State(state): State<OrchestratorState>,
+async fn agent_available(
+    State(state): Server,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<crate::vault::service::AgentView>, AppError> {
+) -> Answer<crate::vault::service::AgentView> {
     let (session, project) = agent_identity(&state, &claims).await?;
     Ok(Json(state.vault.available_to(
         &session,

@@ -666,21 +666,19 @@ mod tests {
         let graph = r.graph.as_ref();
         let instance = Rule::grant_instance(r.id);
         let names = |n: &str| SecretSelector::Names([n.to_string()].into());
-        assert!(crate::api::vault_handlers::validate_provider_grant(
+        assert!(crate::modules::vault::validate_provider_grant(
             graph,
             &instance,
             &names(VAULT_NAME)
         )
         .await
         .is_ok());
-        assert!(crate::api::vault_handlers::validate_provider_grant(
-            graph,
-            &instance,
-            &names("other")
-        )
-        .await
-        .is_err());
-        assert!(crate::api::vault_handlers::validate_provider_grant(
+        assert!(
+            crate::modules::vault::validate_provider_grant(graph, &instance, &names("other"))
+                .await
+                .is_err()
+        );
+        assert!(crate::modules::vault::validate_provider_grant(
             graph,
             &Rule::grant_instance(Uuid::new_v4()),
             &names(VAULT_NAME)

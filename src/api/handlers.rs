@@ -203,6 +203,8 @@ pub enum AppError {
     /// 410: the thing existed but is permanently gone (e.g. the CLI that asked).
     Gone(String),
     NotImplemented(String),
+    /// 502: another server, which this one was asked to reach, did not answer as it should.
+    BadGateway(String),
     /// A session could not be opened, for a reason the client can act on:
     /// carries its own status, a stable `code`, the provider concerned and a
     /// suggested action (decision A29).
@@ -301,6 +303,7 @@ impl IntoResponse for AppError {
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg),
+            AppError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, msg),
         };
 
         let body = Json(serde_json::json!({

@@ -10,7 +10,7 @@
 //! McpServerRegistry (Arc<RwLock<>>)
 //!   ├── server "grafeo-shared"
 //!   │     ├── transport: StreamableHttp { url }
-//!   │     ├── client: Box<dyn McpClient>
+//!   │     ├── client: Arc<dyn McpClient>
 //!   │     ├── circuit_breaker: CircuitBreaker
 //!   │     ├── tools: Vec<DiscoveredTool>
 //!   │     └── stats: ServerStats
@@ -26,6 +26,7 @@ pub mod client;
 pub mod discovery;
 pub mod prober;
 pub mod registry;
+pub mod saved;
 pub mod security;
 
 // Re-exports

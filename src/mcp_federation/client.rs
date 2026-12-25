@@ -113,7 +113,7 @@ pub async fn create_client(transport: &McpTransport) -> Result<Box<dyn McpClient
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// JSON-RPC 2.0 request (client → server).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct JsonRpcRequest {
     jsonrpc: &'static str,
     method: String,
@@ -497,6 +497,11 @@ impl McpClient for StdioMcpClient {
 // Streamable HTTP transport (MCP 2025-03)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The server does not know the session any more.
+#[derive(Debug, thiserror::Error)]
+#[error("MCP session expired (HTTP 404)")]
+struct SessionExpired;
+
 /// MCP client over Streamable HTTP (POST JSON-RPC, receive JSON or SSE).
 #[derive(Debug)]
 pub struct StreamableHttpMcpClient {
@@ -608,6 +613,7 @@ impl StreamableHttpMcpClient {
         let method = req.method.clone();
         trace!(method = %method, url = %self.url, "→ HTTP POST request");
 
+        let session = self.session_id.lock().await.clone();
         let builder = self.build_post(&req).await;
 
         let resp = builder
@@ -619,12 +625,13 @@ impl StreamableHttpMcpClient {
         if status == reqwest::StatusCode::NOT_FOUND {
             // MCP 2025-03: 404 means session expired — single lock
             let mut sid = self.session_id.lock().await;
-            if sid.is_some() {
+            if session.is_some() {
                 warn!(method = %method, "Server returned 404 — session expired, clearing session ID");
-                *sid = None;
-                return Err(anyhow!(
-                    "MCP session expired (HTTP 404). Re-initialize required."
-                ));
+                // Another call may have opened the next one already.
+                if *sid == session {
+                    *sid = None;
+                }
+                return Err(SessionExpired.into());
             }
         }
         if !status.is_success() {
@@ -653,8 +660,21 @@ impl StreamableHttpMcpClient {
     }
 
     /// Send a JSON-RPC request and parse the response. Returns the parsed result value.
+    ///
+    /// A server that started again knows nothing of the session: it did nothing of what it was asked, so another
+    /// session is opened and it is asked once more.
     async fn post_rpc(&self, req: JsonRpcRequest) -> Result<Value> {
-        self.post_rpc_inner(req).await.map(|(v, _)| v)
+        let answer = match self.post_rpc_inner(req.clone()).await {
+            Err(error) if error.is::<SessionExpired>() => {
+                if self.session_id.lock().await.is_none() {
+                    self.initialize().await.context(SessionExpired)?;
+                    self.initialized_notification().await?;
+                }
+                self.post_rpc_inner(req).await
+            }
+            answer => answer,
+        };
+        answer.map(|(value, _)| value)
     }
 
     /// Send a JSON-RPC request and return both the parsed value AND the raw response headers.
@@ -1476,6 +1496,42 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("session expired"));
         assert!(client.session_id.lock().await.is_none());
+    }
+
+    /// The server started again: it is asked once more, in a session that it knows.
+    #[tokio::test]
+    async fn a_session_that_ended_is_opened_again() {
+        use wiremock::matchers::{body_partial_json, header};
+        let server = MockServer::start().await;
+        let answers = |result: Value| {
+            let says = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result});
+            ResponseTemplate::new(200).set_body_json(says)
+        };
+        Mock::given(header("mcp-session-id", "old"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(body_partial_json(
+            serde_json::json!({"method": "initialize"}),
+        ))
+        .respond_with(
+            answers(serde_json::json!({"protocolVersion": "2025-03-26"}))
+                .insert_header("mcp-session-id", "new"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        Mock::given(header("mcp-session-id", "new"))
+            .respond_with(answers(serde_json::json!({"done": true})))
+            .mount(&server)
+            .await;
+        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
+        *client.session_id.lock().await = Some("old".to_string());
+        for _ in 0..2 {
+            let done = client.call_tool("it", None).await.unwrap();
+            assert_eq!(done["done"], true);
+        }
     }
 
     #[tokio::test]

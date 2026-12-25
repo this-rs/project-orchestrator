@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
@@ -118,7 +119,8 @@ pub struct McpServerConnection {
     pub display_name: String,
     pub transport: McpTransport,
     pub status: ConnectionStatus,
-    pub client: Box<dyn McpClient>,
+    /// Shared: a call goes on without the registry, which nobody else then waits for.
+    pub client: Arc<dyn McpClient>,
     /// Discovered tools with introspection data (category, embedding, similar_internal).
     pub discovered_tools: Vec<DiscoveredTool>,
     pub circuit_breaker: CircuitBreaker,
@@ -128,7 +130,7 @@ pub struct McpServerConnection {
     pub server_name: Option<String>,
 }
 
-// Manual Debug impl because Box<dyn McpClient> is Debug but we want nicer output
+// Manual Debug impl: the client says too much of itself.
 impl std::fmt::Debug for McpServerConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpServerConnection")
@@ -153,6 +155,9 @@ pub struct ServerSummary {
     pub stats: ServerStats,
     pub circuit_breaker_state: CircuitState,
     pub server_name: Option<String>,
+    /// For the base: the API does not say it.
+    #[serde(skip)]
+    pub protocol_version: Option<String>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -271,157 +276,39 @@ impl McpServerRegistry {
         }
     }
 
-    /// Connect to an external MCP server.
-    ///
-    /// Flow: create transport → initialize → tools/list → introspect → probe → store.
-    pub async fn connect(&mut self, config: McpTransportConfig) -> Result<ServerSummary> {
-        let server_id = config.server_id.clone();
-
-        if self.servers.contains_key(&server_id) {
-            return Err(anyhow!(
-                "MCP server '{}' is already connected. Disconnect first.",
-                server_id
-            ));
+    /// What it takes to plug a tool server in, apart from the registry.
+    fn introduction(&self) -> Introduction {
+        Introduction {
+            embedding_provider: self.embedding_provider.clone(),
+            internal_tools: self.internal_tools.clone(),
+            config: self.config.clone(),
         }
+    }
 
-        info!(server_id = %server_id, "Connecting to MCP server");
-
-        // 1. Create the client
-        let client = create_client(&config.transport).await?;
-        debug!(
-            server_id = %server_id,
-            transport = client.transport_name(),
-            "MCP client created"
-        );
-
-        // 2. Initialize handshake
-        let init_result =
-            tokio::time::timeout(std::time::Duration::from_secs(30), client.initialize())
-                .await
-                .map_err(|_| anyhow!("Initialize handshake timed out (30s)"))?
-                .map_err(|e| anyhow!("Initialize handshake failed: {}", e))?;
-
-        debug!(
-            server_id = %server_id,
-            protocol_version = %init_result.protocol_version,
-            server_info = ?init_result.server_info,
-            "MCP initialize handshake completed"
-        );
-
-        // 3. Send initialized notification
-        if let Err(e) = client.initialized_notification().await {
-            debug!(error = %e, "Failed to send initialized notification (non-fatal)");
+    /// Keeps a server that answered. When there is one of this name already, it stays, and the other is given back.
+    fn keep(
+        &mut self,
+        connection: McpServerConnection,
+    ) -> std::result::Result<ServerSummary, Box<McpServerConnection>> {
+        if self.servers.contains_key(&connection.id) {
+            return Err(Box::new(connection));
         }
-
-        // 4. List available tools
-        let tool_defs =
-            tokio::time::timeout(std::time::Duration::from_secs(15), client.tools_list())
-                .await
-                .map_err(|_| anyhow!("tools/list timed out (15s)"))?
-                .map_err(|e| anyhow!("tools/list failed: {}", e))?;
-
-        info!(
-            server_id = %server_id,
-            tool_count = tool_defs.len(),
-            "Discovered tools from MCP server"
-        );
-
-        // 5. Introspect tools (classify + embed + find similar)
-        let introspector = ToolIntrospector::new(
-            self.embedding_provider.clone(),
-            self.internal_tools.clone(),
-            self.config.introspector.clone(),
-        );
-        let mut discovered_tools = introspector.introspect(&server_id, &tool_defs).await;
-
-        info!(
-            server_id = %server_id,
-            tool_count = discovered_tools.len(),
-            "Introspected tools"
-        );
-
-        // 6. Probe read-only tools (optional)
-        if self.config.probe_on_connect {
-            let prober = ToolProber::new(self.config.prober.clone());
-            prober
-                .probe_batch(client.as_ref(), &mut discovered_tools)
-                .await;
-
-            let probed_count = discovered_tools
-                .iter()
-                .filter(|t| t.profile.is_some())
-                .count();
-            info!(
-                server_id = %server_id,
-                probed_count = probed_count,
-                "Probed read-only tools"
-            );
+        for tool in &connection.discovered_tools {
+            let of = connection.id.clone();
+            self.tool_index.insert(tool.fqn.clone(), of);
         }
-
-        // 7. Build the tool index
-        for tool in &discovered_tools {
-            self.tool_index.insert(tool.fqn.clone(), server_id.clone());
-        }
-
-        let display_name = config.display_name.unwrap_or_else(|| server_id.clone());
-
-        let server_name = init_result.server_info.as_ref().map(|si| si.name.clone());
-
-        let connection = McpServerConnection {
-            id: server_id.clone(),
-            display_name: display_name.clone(),
-            transport: config.transport,
-            status: ConnectionStatus::Connected,
-            client,
-            discovered_tools,
-            circuit_breaker: CircuitBreaker::new(),
-            stats: ServerStats::new(),
-            connected_at: Utc::now(),
-            server_protocol_version: Some(init_result.protocol_version),
-            server_name: server_name.clone(),
-        };
-
-        let summary = ServerSummary {
-            id: server_id.clone(),
-            display_name,
-            status: ConnectionStatus::Connected,
-            transport_type: connection.client.transport_name().to_string(),
-            tool_count: connection.discovered_tools.len(),
-            connected_at: connection.connected_at,
-            stats: connection.stats.clone(),
-            circuit_breaker_state: CircuitState::Closed,
-            server_name,
-        };
-
-        self.servers.insert(server_id, connection);
-
+        let summary = connection.summary();
+        self.servers.insert(connection.id.clone(), connection);
         Ok(summary)
     }
 
-    /// Disconnect from an MCP server.
-    pub async fn disconnect(&mut self, server_id: &str) -> Result<()> {
-        let connection = self
-            .servers
-            .remove(server_id)
-            .ok_or_else(|| anyhow!("MCP server '{}' is not connected", server_id))?;
-
-        info!(server_id = %server_id, "Disconnecting MCP server");
-
-        // Remove from tool index
+    /// Takes a server out, with its tools. It still runs.
+    fn take(&mut self, server_id: &str) -> Option<McpServerConnection> {
+        let connection = self.servers.remove(server_id)?;
         for tool in &connection.discovered_tools {
             self.tool_index.remove(&tool.fqn);
         }
-
-        // Graceful shutdown
-        if let Err(e) = connection.client.shutdown().await {
-            warn!(
-                server_id = %server_id,
-                error = %e,
-                "Error during MCP server shutdown (non-fatal)"
-            );
-        }
-
-        Ok(())
+        Some(connection)
     }
 
     /// Get a reference to a connected server.
@@ -439,22 +326,11 @@ impl McpServerRegistry {
         self.tool_index.get(fqn).map(|s| s.as_str())
     }
 
-    /// List all connected servers.
+    /// List all connected servers, by name.
     pub fn list(&self) -> Vec<ServerSummary> {
-        self.servers
-            .values()
-            .map(|conn| ServerSummary {
-                id: conn.id.clone(),
-                display_name: conn.display_name.clone(),
-                status: conn.status,
-                transport_type: conn.client.transport_name().to_string(),
-                tool_count: conn.discovered_tools.len(),
-                connected_at: conn.connected_at,
-                stats: conn.stats.clone(),
-                circuit_breaker_state: conn.circuit_breaker.state(),
-                server_name: conn.server_name.clone(),
-            })
-            .collect()
+        let mut servers: Vec<_> = self.servers.values().map(|conn| conn.summary()).collect();
+        servers.sort_by(|a, b| a.id.cmp(&b.id));
+        servers
     }
 
     /// List all discovered tools from all connected servers.
@@ -506,17 +382,11 @@ impl McpServerRegistry {
     /// Insert a pre-built connection directly (for testing without handshake).
     #[cfg(test)]
     pub fn insert_connection_for_test(&mut self, conn: McpServerConnection) {
-        let server_id = conn.id.clone();
-        for tool in &conn.discovered_tools {
-            self.tool_index.insert(tool.fqn.clone(), server_id.clone());
-        }
-        self.servers.insert(server_id, conn);
+        self.take(&conn.id);
+        self.keep(conn).expect("its name is free");
     }
 
-    /// Connect using a pre-built client (for testing without real transports).
-    ///
-    /// Runs the full connect flow (initialize, tools_list, introspect, probe)
-    /// but uses the provided client instead of creating one from a transport config.
+    /// Plug a pre-built client in (for testing without real transports).
     #[cfg(test)]
     pub async fn connect_with_client(
         &mut self,
@@ -525,61 +395,103 @@ impl McpServerRegistry {
         transport: McpTransport,
         client: Box<dyn McpClient>,
     ) -> Result<ServerSummary> {
-        if self.servers.contains_key(&server_id) {
-            return Err(anyhow!(
-                "MCP server '{}' is already connected. Disconnect first.",
-                server_id
-            ));
+        let config = McpTransportConfig {
+            server_id,
+            display_name,
+            transport,
+        };
+        let made = self.introduction().make(config, client.into()).await?;
+        let kept = self.keep(made);
+        kept.map_err(|refused| FederationError::Taken(refused.id).into())
+    }
+
+    #[cfg(test)]
+    pub async fn disconnect(&mut self, server_id: &str) -> Result<()> {
+        let gone = self.take(server_id);
+        let gone = gone.ok_or_else(|| FederationError::Unknown(server_id.to_string()))?;
+        gone.shut_down().await;
+        Ok(())
+    }
+}
+
+impl McpServerConnection {
+    fn summary(&self) -> ServerSummary {
+        ServerSummary {
+            id: self.id.clone(),
+            display_name: self.display_name.clone(),
+            status: self.status,
+            transport_type: self.client.transport_name().to_string(),
+            tool_count: self.discovered_tools.len(),
+            connected_at: self.connected_at,
+            stats: self.stats.clone(),
+            circuit_breaker_state: self.circuit_breaker.state(),
+            server_name: self.server_name.clone(),
+            protocol_version: self.server_protocol_version.clone(),
         }
+    }
 
-        info!(server_id = %server_id, "Connecting to MCP server (test)");
+    async fn shut_down(&self) {
+        if let Err(e) = self.client.shutdown().await {
+            warn!(server_id = %self.id, error = %e, "Error during MCP server shutdown (non-fatal)");
+        }
+    }
+}
 
-        // Initialize handshake
-        let init_result =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.initialize())
-                .await
-                .map_err(|_| anyhow!("Initialize handshake timed out (5s)"))?
-                .map_err(|e| anyhow!("Initialize handshake failed: {}", e))?;
+/// Making the acquaintance of a tool server: what it is, which tools it has, and which of them answer.
+struct Introduction {
+    embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
+    internal_tools: Vec<InternalToolDescriptor>,
+    config: RegistryConfig,
+}
 
-        // Send initialized notification
+/// How long a server has to say who it is, then which tools it has.
+const TO_INTRODUCE_ITSELF: Duration = Duration::from_secs(30);
+const TO_LIST_ITS_TOOLS: Duration = Duration::from_secs(15);
+
+impl Introduction {
+    /// initialize → tools/list → introspect → probe.
+    async fn make(
+        self,
+        config: McpTransportConfig,
+        client: Arc<dyn McpClient>,
+    ) -> Result<McpServerConnection> {
+        let McpTransportConfig {
+            server_id,
+            display_name,
+            transport,
+        } = config;
+        info!(server_id = %server_id, transport = client.transport_name(), "Connecting to MCP server");
+
+        let itself = tokio::time::timeout(TO_INTRODUCE_ITSELF, client.initialize())
+            .await
+            .map_err(|_| anyhow!("Initialize handshake timed out (30s)"))?
+            .map_err(|e| anyhow!("Initialize handshake failed: {}", e))?;
         if let Err(e) = client.initialized_notification().await {
             debug!(error = %e, "Failed to send initialized notification (non-fatal)");
         }
+        let tools = tokio::time::timeout(TO_LIST_ITS_TOOLS, client.tools_list())
+            .await
+            .map_err(|_| anyhow!("tools/list timed out (15s)"))?
+            .map_err(|e| anyhow!("tools/list failed: {}", e))?;
 
-        // List available tools
-        let tool_defs =
-            tokio::time::timeout(std::time::Duration::from_secs(5), client.tools_list())
-                .await
-                .map_err(|_| anyhow!("tools/list timed out (5s)"))?
-                .map_err(|e| anyhow!("tools/list failed: {}", e))?;
-
-        // Introspect tools
+        // Classified, compared with those of PO, and tried when they only read.
         let introspector = ToolIntrospector::new(
-            self.embedding_provider.clone(),
-            self.internal_tools.clone(),
-            self.config.introspector.clone(),
+            self.embedding_provider,
+            self.internal_tools,
+            self.config.introspector,
         );
-        let mut discovered_tools = introspector.introspect(&server_id, &tool_defs).await;
-
-        // Probe (optional)
+        let mut discovered_tools = introspector.introspect(&server_id, &tools).await;
         if self.config.probe_on_connect {
-            let prober = ToolProber::new(self.config.prober.clone());
+            let prober = ToolProber::new(self.config.prober);
             prober
                 .probe_batch(client.as_ref(), &mut discovered_tools)
                 .await;
         }
+        info!(server_id = %server_id, tool_count = discovered_tools.len(), "MCP server connected");
 
-        // Build index
-        for tool in &discovered_tools {
-            self.tool_index.insert(tool.fqn.clone(), server_id.clone());
-        }
-
-        let display = display_name.unwrap_or_else(|| server_id.clone());
-        let server_name = init_result.server_info.as_ref().map(|si| si.name.clone());
-
-        let connection = McpServerConnection {
-            id: server_id.clone(),
-            display_name: display.clone(),
+        Ok(McpServerConnection {
+            display_name: display_name.unwrap_or_else(|| server_id.clone()),
+            id: server_id,
             transport,
             status: ConnectionStatus::Connected,
             client,
@@ -587,25 +499,119 @@ impl McpServerRegistry {
             circuit_breaker: CircuitBreaker::new(),
             stats: ServerStats::new(),
             connected_at: Utc::now(),
-            server_protocol_version: Some(init_result.protocol_version),
-            server_name: server_name.clone(),
-        };
-
-        let summary = ServerSummary {
-            id: server_id.clone(),
-            display_name: display,
-            status: ConnectionStatus::Connected,
-            transport_type: connection.client.transport_name().to_string(),
-            tool_count: connection.discovered_tools.len(),
-            connected_at: connection.connected_at,
-            stats: connection.stats.clone(),
-            circuit_breaker_state: CircuitState::Closed,
-            server_name,
-        };
-
-        self.servers.insert(server_id, connection);
-        Ok(summary)
+            server_protocol_version: Some(itself.protocol_version),
+            server_name: itself.server_info.map(|info| info.name),
+        })
     }
+}
+
+/// Why a tool server is not plugged in, or out.
+#[derive(Debug, thiserror::Error)]
+pub enum FederationError {
+    #[error("MCP server '{0}' is already connected. Disconnect first.")]
+    Taken(ServerId),
+    #[error("MCP server '{0}' is not connected")]
+    Unknown(ServerId),
+    #[error("MCP server '{0}' could not be connected: {1:#}")]
+    Unreachable(ServerId, anyhow::Error),
+}
+
+type Federated<T> = std::result::Result<T, FederationError>;
+
+/// What a server is asked when it is plugged in, before the registry knows of it.
+async fn introduced(
+    introduction: Introduction,
+    config: McpTransportConfig,
+) -> Federated<McpServerConnection> {
+    let id = config.server_id.clone();
+    let made = async {
+        let client = create_client(&config.transport).await?;
+        introduction.make(config, client.into()).await
+    };
+    made.await
+        .map_err(|why| FederationError::Unreachable(id, why))
+}
+
+/// Plugs a tool server in. The registry is not held meanwhile: each conversation that opens reads it, and would wait for
+/// a server that is slow to answer.
+pub async fn connect(
+    registry: &SharedRegistry,
+    config: McpTransportConfig,
+) -> Federated<ServerSummary> {
+    let introduction = {
+        let registry = registry.read().await;
+        if registry.get(&config.server_id).is_some() {
+            return Err(FederationError::Taken(config.server_id));
+        }
+        registry.introduction()
+    };
+    let made = introduced(introduction, config).await?;
+    let kept = registry.write().await.keep(made);
+    match kept {
+        Ok(summary) => Ok(summary),
+        // Another of this name was plugged in meanwhile.
+        Err(refused) => {
+            refused.shut_down().await;
+            Err(FederationError::Taken(refused.id))
+        }
+    }
+}
+
+/// Takes a tool server out, and stops it.
+pub async fn disconnect(registry: &SharedRegistry, server_id: &str) -> Federated<()> {
+    let gone = registry.write().await.take(server_id);
+    let gone = gone.ok_or_else(|| FederationError::Unknown(server_id.to_string()))?;
+    info!(server_id = %server_id, "Disconnecting MCP server");
+    gone.shut_down().await;
+    Ok(())
+}
+
+/// Plugs a tool server in again, the way it was. While the new one has not answered, the one that is there stays.
+pub async fn reconnect(registry: &SharedRegistry, server_id: &str) -> Federated<ServerSummary> {
+    let unknown = || FederationError::Unknown(server_id.to_string());
+    let (introduction, config) = {
+        let registry = registry.read().await;
+        let there = registry.get(server_id).ok_or_else(unknown)?;
+        let config = McpTransportConfig {
+            server_id: there.id.clone(),
+            display_name: Some(there.display_name.clone()),
+            transport: there.transport.clone(),
+        };
+        (registry.introduction(), config)
+    };
+    let made = introduced(introduction, config).await?;
+    let mut held = registry.write().await;
+    let Some(old) = held.take(server_id) else {
+        // It was taken out meanwhile: it stays out.
+        drop(held);
+        made.shut_down().await;
+        return Err(unknown());
+    };
+    let kept = held.keep(made);
+    drop(held);
+    old.shut_down().await;
+    kept.map_err(|refused| FederationError::Taken(refused.id))
+}
+
+/// Tries again the tools of a server that only read: how many of them answered, and how many it has.
+pub async fn probe(registry: &SharedRegistry, server_id: &str) -> Federated<(usize, usize)> {
+    let (client, mut tools) = {
+        let registry = registry.read().await;
+        let there = registry.get(server_id);
+        let there = there.ok_or_else(|| FederationError::Unknown(server_id.to_string()))?;
+        (there.client.clone(), there.discovered_tools.clone())
+    };
+    let prober = ToolProber::new(ProberConfig::default());
+    prober.probe_batch(client.as_ref(), &mut tools).await;
+    let answered = tools.iter().filter(|tool| tool.profile.is_some()).count();
+    let counted = (answered, tools.len());
+    // Not those of another that was plugged in meanwhile.
+    if let Some(there) = registry.write().await.get_mut(server_id) {
+        if Arc::ptr_eq(&there.client, &client) {
+            there.discovered_tools = tools;
+        }
+    }
+    Ok(counted)
 }
 
 /// Thread-safe wrapper for the registry (used in AppState).
@@ -677,6 +683,7 @@ mod tests {
             stats: ServerStats::new(),
             circuit_breaker_state: CircuitState::Closed,
             server_name: Some("TestMCP".to_string()),
+            protocol_version: None,
         };
         let json = serde_json::to_string(&summary).unwrap();
         assert!(json.contains("\"status\":\"connected\""));
@@ -800,7 +807,7 @@ mod tests {
                 env: std::collections::HashMap::new(),
             },
             status: ConnectionStatus::Connected,
-            client: Box::new(MockLifecycleClient::new(false)),
+            client: Arc::new(MockLifecycleClient::new(false)),
             discovered_tools: tools,
             circuit_breaker: super::super::circuit_breaker::CircuitBreaker::default(),
             stats: ServerStats::new(),
@@ -996,32 +1003,25 @@ mod tests {
         assert_eq!(infos[0].description, "Mock tool 0");
     }
 
-    #[test]
-    fn test_connect_duplicate_server_rejected() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let mut registry = McpServerRegistry::new();
-            // Insert a connection manually
-            registry.insert_connection_for_test(mock_connection("dup-srv", 1));
-
-            // Try to connect with the same server_id via connect()
-            let config = McpTransportConfig {
-                server_id: "dup-srv".to_string(),
-                display_name: Some("Duplicate".to_string()),
-                transport: super::super::McpTransport::StreamableHttp {
-                    url: "https://example.com/mcp".to_string(),
-                    headers: std::collections::HashMap::new(),
-                },
-            };
-            let result = registry.connect(config).await;
-            assert!(result.is_err());
-            let err_msg = result.unwrap_err().to_string();
-            assert!(
-                err_msg.contains("already connected"),
-                "Expected 'already connected' in error, got: {}",
-                err_msg
-            );
-        });
+    /// Two of the same name: the second is refused, and nobody is called.
+    #[tokio::test]
+    async fn a_name_that_is_taken_is_refused() {
+        let registry = new_shared_registry();
+        let there = mock_connection("dup-srv", 1);
+        registry.write().await.insert_connection_for_test(there);
+        let config = McpTransportConfig {
+            server_id: "dup-srv".to_string(),
+            display_name: Some("Duplicate".to_string()),
+            transport: McpTransport::StreamableHttp {
+                url: "https://example.com/mcp".to_string(),
+                headers: std::collections::HashMap::new(),
+            },
+        };
+        let refused = connect(&registry, config).await.unwrap_err();
+        assert!(
+            matches!(&refused, FederationError::Taken(name) if name == "dup-srv"),
+            "{refused:?}"
+        );
     }
 
     #[test]

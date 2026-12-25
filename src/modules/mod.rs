@@ -35,6 +35,7 @@ mod episodes;
 mod epistemic;
 mod event_triggers;
 mod feature_graphs;
+mod federation;
 mod foundation;
 mod graphs;
 mod hooks;
@@ -42,6 +43,7 @@ mod impact;
 mod indexing;
 mod lifecycle_hooks;
 pub mod milestones;
+mod network_tools;
 mod neural_routing;
 pub(crate) mod neurons;
 mod notes;
@@ -70,6 +72,7 @@ mod topology;
 mod trajectories;
 mod triggers;
 mod upkeep;
+pub(crate) mod vault;
 pub mod workspace_milestones;
 mod workspaces;
 
@@ -161,6 +164,9 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         hooks::domain(state),
         delegations::domain(state),
         server::domain(state),
+        federation::domain(state),
+        network_tools::domain(state),
+        vault::domain(state),
     ];
     mounted(domains)
 }

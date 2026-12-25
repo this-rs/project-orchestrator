@@ -1,5 +1,5 @@
 %% name: po-provider-settings
-%% covers: backend:src/api/provider_handlers.rs backend:src/api/network_tools_handlers.rs backend:src/api/quota_handlers.rs backend:src/api/vault_handlers.rs
+%% covers: backend:src/api/provider_handlers.rs backend:src/api/quota_handlers.rs
 %% verified: 5c740ffeb
 %% ---
 %% PROUVE : les routes de réglages des providers (A15, A19, A24, A25, A28, A32, A37) : instances, test de
@@ -20,8 +20,8 @@
 %%                                   agent_grants, Surface, AgentGrant, require_known_caller ; src/auth/tool_profile.rs — /api/agent/providers fermé
 %%   AUTO-CODEX (etape 805757ca) — instance_view expose context_window dans les reponses get/update/list des deux surfaces ;
 %%                                   ajout SOURCE seulement : tests ecrits, qualification backend en cours, en-tete verified global inchange.
-%%   src/api/network_tools_handlers.rs — outils réseau d'une session native (P6) : consentement par origine, navigateur, moteurs de recherche ; écrit les documents que nexus_tools::GraphConsents lit (po-chat-provider)
-%%   src/api/vault_handlers.rs — init/unlock (la phrase de passe dans le corps, rend unlock_proof), require_proof (en-tête x-vault-proof), put_secret, create_grant
+%%   src/modules/network_tools.rs — outils réseau d'une session native (P6) : consentement par origine, navigateur, moteurs de recherche ; écrit les documents que nexus_tools::GraphConsents lit (po-chat-provider)
+%%   src/modules/vault.rs — init/unlock (la phrase de passe dans le corps, rend unlock_proof), require_proof (en-tête x-vault-proof), put_secret, create_grant
 %%                                   (fichier sans propriétaire : montré ici pour la chaîne clé → coffre → instance, V1)
 %%   src/lib.rs — start_setup_server : le serveur d'installation n'expose ni /api/vault ni /api/chat/providers (d'où l'étape coffre APRÈS le premier démarrage)
 %%   frontend@f5401ac (PR frontend #393) — ProviderWizard.tsx + ProviderWizardSteps.tsx (VaultFirst, VaultState, KeyStep), SettingsErrorCard.tsx,
@@ -92,7 +92,7 @@ flowchart TD
         RNOOP["🟠 STOCKÉ et MONTRÉ (GET /api/chat/providers.routing), PAS APPLIQUÉ : aucune décision n'est prise par cette tranche (B-R4) ; primary + shadow = identité (agent_e2e_tests inchangée)"]
     end
 
-    subgraph nettools["Outils réseau d'une session native (P6) — network_tools_handlers.rs"]
+    subgraph nettools["Outils réseau d'une session native (P6) — modules/network_tools.rs"]
         NTORIG["✅ PUT/DELETE /api/projects/{slug}/network-tools/origins : tool_origin:&lt;origine&gt; sous project:&lt;slug&gt;, lu par GraphConsents (B40) ; une URL est réduite à son origine (origin_of) ; http(s) sans identifiants, sinon 400 invalid_tool_origin ; projet inconnu 404 project_not_found ; N23b : l écriture est nexus_tools::record_origin_consent, l UNIQUE écrivain du document — la route ET la réponse always donnée dans le chat (agent_runtime::keep_origin_consents) passent par lui, un seul magasin, une seule clé ; la route reste réservée à un humain (require_human), la réponse always nomme la personne qui a répondu (propriétaire de la session)<br/>test : network_origin_consent_is_stored_where_the_gate_reads_it_and_revoked, network_origin_refuses_what_is_not_an_http_origin_with_a_typed_400_and_stores_nothing, network_tools_of_an_unknown_project_are_a_404"]
         NTBROW["✅ PUT /api/projects/{slug}/network-tools/browser {allowed} : document browser ; attaché si l'exécutable est trouvé (obscura sur le PATH, ou dsh-obscura-nav avec chat.obscura_browser: true)<br/>test : network_browser_authorisation_is_stored_read_by_the_gate_and_withdrawn"]
         NTSE["✅ GET/POST /api/chat/search-engines, DELETE /{id} : search_provider:&lt;id&gt; (global), clé par référence vault: seulement (secret_value_refused) ; grant Provider du tool &lt;id&gt; par POST /api/vault/grants nommant exactement la référence ; supprimer révoque ses grants<br/>test : search_engine_is_declared_by_vault_reference_listed_and_removed, search_engine_refuses_a_raw_key_and_invalid_drafts_with_typed_codes, search_engine_key_is_granted_under_tool_id_only_by_its_reference_and_revoked_with_it"]

@@ -20,6 +20,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -101,10 +102,22 @@ impl Api {
 
     /// The status, and the body: `null` when there is none, a text when it is no JSON.
     async fn ask(&self, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
+        self.prove("", method, uri, body).await
+    }
+
+    /// [`Api::ask`], by who has just opened the vault, and says so with `proof`.
+    async fn prove(
+        &self,
+        proof: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let request = Request::builder()
             .method(method)
             .uri(uri)
             .header("authorization", &self.who)
+            .header("x-vault-proof", proof)
             .header("content-type", "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .unwrap();
@@ -14042,5 +14055,334 @@ async fn a_task_given_to_an_agent() {
     assert_eq!(api.get(&pending).await.0, 403);
     for answer in &answers {
         assert_eq!(api.ask("POST", answer, shown()).await.0, 403, "{answer}");
+    }
+}
+
+/// A server that gives two tools, for others to plug in, and its address. It answers nobody while `awake` has no permit.
+async fn a_tool_server(awake: Arc<Semaphore>) -> String {
+    let answer = |Json(asked): Json<Value>| async move {
+        let _awake = awake.acquire().await.unwrap();
+        let kind = json!({"type": "object"});
+        let says = match asked["method"].as_str().unwrap() {
+            "initialize" => json!({
+                "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "a server"},
+            }),
+            "tools/list" => json!({"tools": [
+                {"name": "list_things", "description": "Lists the things", "inputSchema": kind},
+                {"name": "create_thing", "description": "Makes a thing", "inputSchema": kind},
+            ]}),
+            _ => json!({"content": [{"type": "text", "text": "[]"}]}),
+        };
+        Json(json!({"jsonrpc": "2.0", "id": asked["id"], "result": says}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let app = Router::new().route("/mcp", post(answer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{at}/mcp")
+}
+
+/// Those that are plugged in give their tools; those that do not answer are still known, and keep nobody waiting.
+#[tokio::test]
+async fn the_tools_of_other_servers() {
+    let graph = Arc::new(MockGraphStore::new());
+    let api = Api::new(graph.clone()).await;
+    let servers = "/api/mcp-federation/servers";
+    assert_eq!(api.get(servers).await, (200, json!([])));
+    let plug_in = async |api: &Api, id: &str, how: Value| {
+        let mut asked = json!({"server_id": id});
+        for (said, value) in how.as_object().unwrap() {
+            asked[said] = value.clone();
+        }
+        api.ask("POST", servers, Some(asked)).await
+    };
+    for (id, how, why) in [
+        (
+            "it",
+            json!({"transport": "pigeon"}),
+            "Unknown transport 'pigeon'. Expected: stdio, sse, streamable_http",
+        ),
+        (
+            "it",
+            json!({"transport": "stdio"}),
+            "'command' is required for stdio transport",
+        ),
+        (
+            "it",
+            json!({"transport": "sse"}),
+            "'url' is required for sse transport",
+        ),
+        (
+            "it",
+            json!({"transport": "streamable_http"}),
+            "'url' is required for streamable_http transport",
+        ),
+        (
+            " ",
+            json!({"transport": "stdio", "command": "it"}),
+            "server_id cannot be empty",
+        ),
+    ] {
+        let refused = error(StatusCode::BAD_REQUEST, why);
+        assert_eq!(plug_in(&api, id, how).await, refused);
+    }
+    // Who plugs in one that does not answer is told so, and which.
+    let nowhere = json!({"transport": "streamable_http", "url": "http://127.0.0.1:9/mcp"});
+    let (status, why) = plug_in(&api, "nowhere", nowhere).await;
+    let why = why["error"].as_str().unwrap();
+    assert_eq!(status, 502, "{why}");
+    let says = "MCP server 'nowhere' could not be connected: ";
+    assert!(why.starts_with(says), "{why}");
+    assert_eq!(api.get(servers).await, (200, json!([])));
+
+    let there = a_tool_server(Arc::new(Semaphore::new(9))).await;
+    let there = json!({"transport": "streamable_http", "url": there, "display_name": "There"});
+    let (status, plugged) = plug_in(&api, "there", there.clone()).await;
+    assert_eq!(status, 201, "{plugged}");
+    let kept = |of: &Value| {
+        [
+            "id",
+            "display_name",
+            "status",
+            "transport_type",
+            "tool_count",
+            "server_name",
+        ]
+        .map(|what| of[what].clone())
+    };
+    let is = |status: &str| {
+        let (id, name, how) = ("there", "There", "streamable_http");
+        json!([id, name, status, how, 2, "a server"])
+    };
+    assert_eq!(json!(kept(&plugged)), is("connected"));
+    assert_eq!(plugged["circuit_breaker_state"], "closed");
+    assert_eq!(plugged["stats"]["call_count"], 0);
+    let twice = "MCP server 'there' is already connected. Disconnect first.";
+    let twice = error(StatusCode::CONFLICT, twice);
+    assert_eq!(plug_in(&api, "there", there.clone()).await, twice);
+    let one = format!("{servers}/there");
+    assert_eq!(api.get(servers).await, (200, json!([plugged])));
+    assert_eq!(api.get(&one).await, (200, plugged.clone()));
+
+    // What it can do, and which of its tools only read: those are tried.
+    let (status, tools) = api.get(&format!("{one}/tools")).await;
+    assert_eq!(status, 200);
+    let tool = |of: &Value| ["name", "fqn", "category"].map(|what| of[what].clone());
+    let tools = tools.as_array().unwrap();
+    assert_eq!(
+        json!(tools.iter().map(tool).collect::<Vec<_>>()),
+        json!([
+            ["list_things", "there::list_things", "query"],
+            ["create_thing", "there::create_thing", "create"],
+        ])
+    );
+    assert!(tools[0]["profile"].is_object() && tools[1]["profile"].is_null());
+    let probe = format!("{one}/probe");
+    let probed = json!({"server_id": "there", "probed": 1, "total": 2});
+    assert_eq!(api.ask("POST", &probe, None).await, (200, probed));
+
+    // One that is slow to answer keeps nobody else waiting.
+    let asleep = a_tool_server(Arc::new(Semaphore::new(0))).await;
+    let asleep = json!({"transport": "streamable_http", "url": asleep});
+    tokio::select! {
+        answered = plug_in(&api, "asleep", asleep) => panic!("{answered:?}"),
+        others = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            api.get(servers).await
+        } => assert_eq!(others.0, 200),
+    }
+
+    // Another server over the same base has not plugged it in: it is known, gives nothing, and is plugged in when asked.
+    let api = Api::new(graph).await;
+    let (status, out) = api.get(servers).await;
+    assert_eq!(status, 200);
+    assert_eq!(json!(kept(&out[0])), is("disconnected"));
+    assert_eq!(api.get(&one).await, (200, out[0].clone()));
+    assert_eq!(api.get(&format!("{one}/tools")).await, (200, json!([])));
+    assert_eq!(api.ask("POST", &probe, None).await.0, 404);
+    let again = format!("{one}/reconnect");
+    let done = |says: &str| json!({"success": true, "server_id": "there", "message": says});
+    for _ in 0..2 {
+        let plugged = done("Server reconnected successfully");
+        assert_eq!(api.ask("POST", &again, None).await, (200, plugged));
+        let (_, server) = api.get(&one).await;
+        assert_eq!(json!(kept(&server)), is("connected"));
+    }
+    let gone = done("Server disconnected successfully");
+    assert_eq!(api.ask("DELETE", &one, None).await, (200, gone));
+    assert_eq!(api.get(servers).await, (200, json!([])));
+    let unknown = error(StatusCode::NOT_FOUND, "MCP server 'there' not found");
+    assert_eq!(api.get(&one).await, unknown);
+    assert_eq!(api.get(&format!("{one}/tools")).await, unknown);
+    let unknown = error(StatusCode::NOT_FOUND, "MCP server 'there' is not connected");
+    for (method, of) in [("DELETE", &one), ("POST", &probe), ("POST", &again)] {
+        assert_eq!(api.ask(method, of, None).await, unknown, "{of}");
+    }
+}
+
+/// A person keeps secrets, says who may read them, and until when. No answer says one.
+#[tokio::test]
+async fn the_secrets_that_somebody_keeps() {
+    let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let (vault, secrets, grants) = ("/api/vault", "/api/vault/secrets", "/api/vault/grants");
+    let nothing = json!({
+        "initialized": false, "unlocked_until": null, "secret_count": 0,
+        "unavailable": null, "secrets": [], "grants": [], "requests": [],
+    });
+    assert_eq!(api.get(vault).await, (200, nothing));
+    let phrase = |says: &str| Some(json!({"passphrase": says}));
+    let first = api.ask("POST", "/api/vault/unlock", phrase("a long passphrase"));
+    assert_eq!(first.await.0, 409);
+    let short = api.ask("POST", "/api/vault/init", phrase("short"));
+    assert_eq!(short.await.0, 400);
+    let (status, open) = api
+        .ask("POST", "/api/vault/init", phrase("a long passphrase"))
+        .await;
+    assert_eq!(status, 201, "{open}");
+    assert!(open["unlocked_until"].is_string());
+    let proof = open["unlock_proof"].as_str().unwrap();
+
+    // A login does not do: who widens what can be read has typed the passphrase.
+    let value = "a value that no answer says";
+    let secret = || Some(json!({"value": value, "description": "what it is for"}));
+    let it = format!("{secrets}/A_KEY");
+    assert_eq!(api.ask("PUT", &it, secret()).await.0, 403);
+    assert_eq!(
+        api.prove(proof, "PUT", &it, secret()).await,
+        (204, Value::Null)
+    );
+    let wrong = format!("{secrets}/not%20a%20name");
+    assert_eq!(api.prove(proof, "PUT", &wrong, secret()).await.0, 400);
+
+    // Whatever time is asked, a grant ends.
+    let grant = |minutes: i64| {
+        Some(json!({
+            "secrets": {"kind": "names", "names": ["A_KEY"]},
+            "scope": {"kind": "project", "value": "a-project"},
+            "minutes": minutes,
+        }))
+    };
+    assert_eq!(api.ask("POST", grants, grant(5)).await.0, 403);
+    let (status, granted) = api.prove(proof, "POST", grants, grant(i64::MAX)).await;
+    assert_eq!(status, 201, "{granted}");
+    let (_, now) = api.get(vault).await;
+    assert_eq!(now["secret_count"], 1);
+    assert_eq!(now["secrets"][0]["name"], "A_KEY");
+    assert_eq!(now["grants"], json!([granted]));
+    assert!(!now.to_string().contains(value), "{now}");
+    let it_granted = format!("{grants}/{}", granted["id"].as_str().unwrap());
+    let taken = (204, Value::Null);
+    assert_eq!(api.ask("DELETE", &it_granted, None).await, taken);
+    assert_eq!(api.ask("DELETE", &it_granted, None).await.0, 404);
+    assert_eq!(api.ask("DELETE", &it, None).await.0, 403);
+    assert_eq!(api.prove(proof, "DELETE", &it, None).await, taken);
+
+    // Once it is locked, the proof is worth nothing.
+    assert_eq!(api.ask("POST", "/api/vault/lock", None).await, taken);
+    assert_eq!(api.prove(proof, "PUT", &it, secret()).await.0, 409);
+    api.who = agent_bearer(Uuid::new_v4());
+    assert_eq!(api.get(vault).await.0, 403);
+}
+
+/// Where the conversations of a project may go, and with what they search: a person says so, and it goes with the project.
+#[tokio::test]
+async fn what_a_project_may_reach() {
+    let graph = Arc::new(MockGraphStore::new());
+    let project = test_project();
+    graph.create_project(&project).await.unwrap();
+    let mut api = Api::new(graph.clone()).await;
+    let tools = format!("/api/projects/{}/network-tools", project.slug);
+    let (origins, browser) = (format!("{tools}/origins"), format!("{tools}/browser"));
+    let nothing = json!({
+        "project": project.slug, "origins": [], "search_engines": [],
+        "browser": {"allowed": false, "available": false},
+    });
+    assert_eq!(api.get(&tools).await, (200, nothing.clone()));
+    let refused = async |api: &Api, method: &str, to: &str, body: Option<Value>| {
+        let (status, why) = api.ask(method, to, body).await;
+        (status, why["code"].as_str().unwrap().to_string())
+    };
+    let is = |status: u16, code: &str| (status, code.to_string());
+    let nobody = "/api/projects/nobody/network-tools";
+    let unknown = is(404, "project_not_found");
+    assert_eq!(refused(&api, "GET", nobody, None).await, unknown);
+
+    let site = |says: &str| Some(json!({"origin": says}));
+    let (status, allowed) = api
+        .ask("PUT", &origins, site("https://docs.rs/a/page"))
+        .await;
+    assert_eq!(
+        (status, &allowed["origin"]),
+        (200, &json!("https://docs.rs"))
+    );
+    for wrong in ["docs.rs", "https://me:secret@docs.rs", "ftp://docs.rs"] {
+        let why = refused(&api, "PUT", &origins, site(wrong)).await;
+        assert_eq!(why, is(400, "invalid_tool_origin"), "{wrong}");
+    }
+    let yes = || Some(json!({"allowed": true}));
+    let (status, allowed) = api.ask("PUT", &browser, yes()).await;
+    assert_eq!((status, &allowed["allowed"]), (200, &json!(true)));
+
+    let engines = "/api/chat/search-engines";
+    let engine =
+        |id: &str, url: &str| Some(json!({"id": id, "engine": "searxng", "base_url": url}));
+    let (status, first) = api
+        .ask("POST", engines, engine("one", "https://docs.rs/s"))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    assert_eq!(
+        api.ask("POST", engines, engine("two", "https://two.dev"))
+            .await
+            .0,
+        201
+    );
+    let twice = refused(&api, "POST", engines, engine("one", "https://one.dev")).await;
+    assert_eq!(twice, is(409, "search_engine_exists"));
+    let shown = json!({"id": "three", "engine": "brave", "api_key": "a key in clear"});
+    let shown = refused(&api, "POST", engines, Some(shown)).await;
+    assert_eq!(shown, is(400, "secret_value_refused"));
+    let order = |of: &[&str]| Some(json!({ "order": of }));
+    let (_, ordered) = api.ask("PUT", engines, order(&["two", "one"])).await;
+    let (_, for_it) = api
+        .get(&format!("{engines}?project={}", project.slug))
+        .await;
+    let ids = |of: &Value| [0, 1].map(|rank| of[rank]["id"].clone());
+    assert_eq!(
+        (ids(&ordered), ids(&for_it)),
+        (["two", "one"].map(Value::from), ids(&ordered))
+    );
+    let consented = [0, 1].map(|rank| for_it[rank]["origin_consented"].clone());
+    assert_eq!(consented, [false, true].map(Value::from));
+    let two = format!("{engines}/two");
+    assert_eq!(api.ask("DELETE", &two, None).await, (204, Value::Null));
+    let gone = refused(&api, "DELETE", &two, None).await;
+    assert_eq!(gone, is(404, "search_engine_not_found"));
+
+    // A project made later under this slug is another one: nobody allowed it anything, and it reads no secret of the first.
+    let phrase = Some(json!({"passphrase": "a long passphrase"}));
+    let (_, open) = api.ask("POST", "/api/vault/init", phrase).await;
+    let proof = open["unlock_proof"].as_str().unwrap();
+    let granted = Some(json!({
+        "secrets": {"kind": "all"}, "scope": {"kind": "project", "value": project.slug},
+    }));
+    let granted = api.prove(proof, "POST", "/api/vault/grants", granted).await;
+    assert_eq!(granted.0, 201, "{}", granted.1);
+    let it = format!("/api/projects/{}", project.slug);
+    assert_eq!(api.ask("DELETE", &it, None).await.0, 204);
+    let mut another = test_project();
+    another.slug = project.slug.clone();
+    graph.create_project(&another).await.unwrap();
+    let (_, mut now) = api.get(&tools).await;
+    now["search_engines"] = json!([]);
+    assert_eq!(now, nothing);
+    assert_eq!(api.get("/api/vault").await.1["grants"], json!([]));
+
+    api.who = agent_bearer(Uuid::new_v4());
+    for (method, to, body) in [
+        ("PUT", &origins, site("https://docs.rs")),
+        ("PUT", &browser, yes()),
+        ("DELETE", &two, None),
+    ] {
+        assert_eq!(api.ask(method, to, body).await.0, 403, "{to}");
     }
 }

@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::runner::{normalize_path, Orchestrator, SyncResult};
 use super::topology_hook::check_topology_post_sync;
 use crate::architecture::sync::spawn_derive_architecture;
+use crate::chat::provider::settings::project_scope;
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::graph::guard::Cooldown;
 use crate::neo4j::file_uid::PathPolicy;
@@ -153,8 +154,15 @@ impl Orchestrator {
 
     /// Takes a project away with all that it holds, once nothing reads its code any more: from the graph, where its
     /// notes and its decisions are archived, then from the search.
+    ///
+    /// What it was allowed goes first: where its conversations go, and what may be sent there, is kept under its slug,
+    /// and another project made later under the same one would have been allowed it too.
     pub async fn delete_project(&self, project: &ProjectNode) -> Result<()> {
         let _reading = self.code_sync.lock().await;
+        let allowed = project_scope(&project.slug);
+        for (what, _) in self.neo4j().list_llm_settings(&allowed, "").await? {
+            self.neo4j().delete_llm_setting(&allowed, &what).await?;
+        }
         self.neo4j()
             .delete_project(project.id, &project.name)
             .await?;

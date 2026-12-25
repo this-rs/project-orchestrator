@@ -616,6 +616,48 @@ scope `{"kind":"provider","value":"tool:<id>"}`, naming exactly the secret of `c
 
 ---
 
+## Tool Servers of Others -- Protected
+
+The MCP servers that this one is plugged into: their tools are given to the agents with its own, as
+`<server_id>::<tool>`. The base remembers them, and they are plugged in again when the server starts.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | /api/mcp-federation/servers | Those that are plugged in, and those that are known and did not answer (`status: "disconnected"`) |
+| POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should |
+| GET | /api/mcp-federation/servers/{id} | One of them |
+| DELETE | /api/mcp-federation/servers/{id} | Takes it out, and forgets it |
+| GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, and those of PO that look like it. None while it is disconnected |
+| POST | /api/mcp-federation/servers/{id}/probe | Tries again those of its tools that only read: `{server_id, probed, total}` |
+| POST | /api/mcp-federation/servers/{id}/reconnect | Plugs it in again, the way it was. While the new one has not answered, the one that is there stays |
+
+A server that is slow to answer keeps nobody else waiting: neither these routes nor the conversations.
+
+---
+
+## Vault -- Protected
+
+The secrets of a person, and what the agents may read of them. No answer says a value but `agent/read`.
+Every route but the last three asks for a person (403 for an agent); what widens what can be read also
+asks for the `x-vault-proof` header, which `init` and `unlock` give to who typed the passphrase.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | /api/vault | Whether it is open and until when, the names of the secrets, the grants, what agents ask for |
+| POST | /api/vault/init | `{passphrase, minutes?}` → 201 `{unlocked_until, unlock_proof}`; 409 if there is one |
+| POST | /api/vault/unlock | The same; 403 for a wrong passphrase, longer and longer after a few; 12 hours at most |
+| POST | /api/vault/lock | 204 |
+| PUT | /api/vault/secrets/{name} | `{value, description?}` → 204 (proof) |
+| DELETE | /api/vault/secrets/{name} | 204 (proof) |
+| POST | /api/vault/grants | `{secrets, scope, minutes?, note?}` → 201 (proof); 30 days at most. One to a project goes with the project |
+| DELETE | /api/vault/grants/{id} | 204 |
+| POST | /api/vault/requests/{id}/answer | `{action: "provide" \| "grant" \| "decline", ...}` (proof or passphrase, but to decline) |
+| POST | /api/vault/agent/read | `{name}` → the value, `text/plain` (token of an agent) |
+| POST | /api/vault/agent/requests | `{name, reason}`: a card in the conversation asks the person (token of an agent) |
+| GET | /api/vault/agent/available | What this conversation may read (token of an agent) |
+
+---
+
 ## Health Check
 
 ### GET /health -- Public
