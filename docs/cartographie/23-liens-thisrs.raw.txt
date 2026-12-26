@@ -1,0 +1,152 @@
+Essai du 26/12/2026 : ce que this-rs 4638d3d fait de trois liens de PO. Programme jetable, puis sa sortie.
+
+===== Cargo.toml
+[package]
+name = "liens"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+this-rs = { git = "https://github.com/this-rs/this.git", rev = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b", default-features = false, features = ["in-memory"] }
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
+anyhow = "1"
+[workspace]
+
+===== src/main.rs
+//! Ce que this-rs fait de nos liens, quand on les lui déclare. Jetable.
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::Duration;
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use serde_json::{json, Value};
+use this::prelude::*;
+use this::core::link::LinkEntity;
+use this::core::service::LinkService;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+static LECTURES: AtomicUsize = AtomicUsize::new(0);
+static ECRITS: AtomicUsize = AtomicUsize::new(0);
+
+struct Lit(&'static str);
+#[async_trait]
+impl EntityFetcher for Lit {
+    async fn fetch_as_json(&self, id: &Uuid) -> anyhow::Result<Value> {
+        LECTURES.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if id.is_nil() { anyhow::bail!("illisible") }
+        Ok(json!({"id": id, "title": self.0}))
+    }
+}
+/// Le service en mémoire, qui compte.
+#[derive(Clone)]
+struct Compte(Arc<InMemoryLinkService>);
+#[async_trait]
+impl LinkService for Compte {
+    async fn create(&self, l: LinkEntity) -> anyhow::Result<LinkEntity> { ECRITS.fetch_add(1, SeqCst); self.0.create(l).await }
+    async fn get(&self, id: &Uuid) -> anyhow::Result<Option<LinkEntity>> { self.0.get(id).await }
+    async fn list(&self) -> anyhow::Result<Vec<LinkEntity>> { self.0.list().await }
+    async fn find_by_source(&self, s: &Uuid, t: Option<&str>, x: Option<&str>) -> anyhow::Result<Vec<LinkEntity>> { self.0.find_by_source(s, t, x).await }
+    async fn find_by_target(&self, s: &Uuid, t: Option<&str>, x: Option<&str>) -> anyhow::Result<Vec<LinkEntity>> { self.0.find_by_target(s, t, x).await }
+    async fn update(&self, id: &Uuid, l: LinkEntity) -> anyhow::Result<LinkEntity> { self.0.update(id, l).await }
+    async fn delete(&self, id: &Uuid) -> anyhow::Result<()> { self.0.delete(id).await }
+    async fn delete_by_entity(&self, id: &Uuid) -> anyhow::Result<()> { self.0.delete_by_entity(id).await }
+}
+struct E(&'static str, &'static str);
+impl EntityDescriptor for E {
+    fn entity_type(&self) -> &str { self.0 }
+    fn plural(&self) -> &str { self.1 }
+    fn build_routes(&self) -> Router { Router::new() }
+}
+struct Po;
+fn lien(kind: &str, a: &str, b: &str, aller: &str, retour: &str) -> LinkDefinition {
+    serde_json::from_value(json!({"link_type": kind, "source_type": a, "target_type": b, "forward_route_name": aller, "reverse_route_name": retour, "description": null, "required_fields": null,
+        "auth": {"list": "public", "get": "public", "create": "public", "update": "public", "delete": "public"}})).unwrap()
+}
+impl Module for Po {
+    fn name(&self) -> &str { "po" }
+    fn entity_types(&self) -> Vec<&str> { vec!["plan", "task", "milestone", "file"] }
+    fn links_config(&self) -> anyhow::Result<LinksConfig> {
+        let e = |s: &str, p: &str| serde_json::from_value(json!({"singular": s, "plural": p, "auth": {"list": "public", "get": "public", "create": "public", "update": "public", "delete": "public", "list_links": "public", "create_link": "public", "update_link": "public", "delete_link": "public"}})).unwrap();
+        Ok(LinksConfig {
+            entities: vec![e("plan", "plans"), e("task", "tasks"), e("milestone", "milestones"), e("file", "files")],
+            links: vec![
+                lien("targets", "plan", "milestone", "objectives", "plans"),
+                lien("depends_on", "task", "task", "waits-for", "blocks"),
+                lien("affects", "plan", "file", "affects", "affected-by"),
+            ],
+            validation_rules: None, events: None, sinks: None, auth: None,
+        })
+    }
+    fn register_entities(&self, r: &mut EntityRegistry) {
+        for (a, b) in [("plan", "plans"), ("task", "tasks"), ("milestone", "milestones"), ("file", "files")] { r.register(Box::new(E(a, b))); }
+    }
+    fn get_entity_fetcher(&self, t: &str) -> Option<Arc<dyn EntityFetcher>> {
+        Some(Arc::new(Lit(match t { "plan" => "un plan", "task" => "une tâche", "milestone" => "un objectif", _ => return None })))
+    }
+}
+async fn dit(r: &Router, m: &str, p: &str, b: Value) -> (u16, Value) {
+    let q = Request::builder().method(m).uri(p).header("content-type", "application/json").body(Body::from(b.to_string())).unwrap();
+    let a = r.clone().oneshot(q).await.unwrap(); let s = a.status().as_u16();
+    let b = axum::body::to_bytes(a.into_body(), usize::MAX).await.unwrap();
+    (s, serde_json::from_slice(&b).unwrap_or(Value::String(String::from_utf8_lossy(&b).into())))
+}
+fn court(v: &Value) -> String { v.to_string().chars().take(330).collect() }
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let liens = Arc::new(InMemoryLinkService::new());
+    let r = ServerBuilder::new().with_link_service(Compte(liens.clone())).register_module(Po)?.build()?;
+    let (p, m) = (Uuid::new_v4(), Uuid::new_v4());
+    let non = json!({});
+    println!("1 introspection        {:?}", dit(&r, "GET", &format!("/plans/{p}/links"), non.clone()).await);
+    let (s, v) = dit(&r, "POST", &format!("/plans/{p}/objectives/{m}"), non.clone()).await; println!("2 lier                 {s} {}", court(&v));
+    let (s, v) = dit(&r, "POST", &format!("/plans/{p}/objectives/{m}"), non.clone()).await; println!("3 lier deux fois       {s} {}", v["id"]);
+    let (s, v) = dit(&r, "GET", &format!("/plans/{p}/objectives"), non.clone()).await; println!("4 lire                 {s} total={} {}", v["pagination"]["total"], court(&v["data"][0]));
+    let (s, v) = dit(&r, "GET", &format!("/milestones/{m}/plans"), non.clone()).await; println!("5 lire à l'envers      {s} total={}", v["pagination"]["total"]);
+    let q = Uuid::new_v4();
+    let (s, v) = dit(&r, "POST", &format!("/milestones/{m}/plans/{q}"), non.clone()).await; println!("6 lier depuis l'objectif {s} source={} (plan attendu {q}, objectif {m})", v["source_id"]);
+    let (s, v) = dit(&r, "GET", &format!("/milestones/{m}/plans"), non.clone()).await; println!("7 l'objectif le voit   {s} total={} (3 attendu si le 6 est bon)", v["pagination"]["total"]);
+    let (s, v) = dit(&r, "DELETE", &format!("/milestones/{m}/plans/{p}"), non.clone()).await; println!("8 délier depuis l'objectif {s} {}", court(&v));
+    let (s, v) = dit(&r, "DELETE", &format!("/plans/{p}/objectives/{m}"), non.clone()).await; println!("9 délier depuis le plan {s} {}", court(&v));
+    let (s, v) = dit(&r, "GET", &format!("/plans/{p}/objectives"), non.clone()).await; println!("10 il en reste         {s} total={}", v["pagination"]["total"]);
+    let (s, v) = dit(&r, "POST", &format!("/plans/{p}/affects/src%2Flib.rs"), non.clone()).await; println!("11 un fichier, par son chemin {s} {}", court(&v));
+    let (s, v) = dit(&r, "GET", "/plans/mon-plan/objectives", non.clone()).await; println!("12 un nom au lieu d'un id {s} {}", court(&v));
+    // une fiche illisible parmi les liées
+    let l = Uuid::new_v4(); liens.create(LinkEntity::new("targets", l, Uuid::nil(), None)).await?;
+    let (s, v) = dit(&r, "GET", &format!("/plans/{l}/objectives"), non.clone()).await; println!("13 une liée illisible  {s} {}", court(&v["data"][0]));
+    for n in [100, 1000] {
+        let a = Uuid::new_v4(); for _ in 0..n { liens.create(LinkEntity::new("depends_on", a, Uuid::new_v4(), None)).await?; }
+        LECTURES.store(0, SeqCst); let t = std::time::Instant::now();
+        let (s, v) = dit(&r, "GET", &format!("/tasks/{a}/waits-for?limit=20"), non.clone()).await;
+        println!("14 page de 20 sur {n}   {s} rendus={} lectures={} en {:?} (1 ms par lecture)", v["data"].as_array().map_or(0, Vec::len), LECTURES.load(SeqCst), t.elapsed());
+    }
+    let (s, v) = dit(&r, "GET", &format!("/plans/{p}/objectives?sort=title:asc&filter=%7B%22target.title%22%3A%22un%20objectif%22%7D"), non.clone()).await; println!("15 filtre et tri       {s} {}", v["pagination"]);
+    println!("écritures : {}", ECRITS.load(SeqCst));
+    Ok(())
+}
+
+===== sortie
+1 introspection        (200, Object {"available_routes": Array [Object {"connected_to": String("milestone"), "description": Null, "direction": String("Forward"), "link_type": String("targets"), "method": String("GET"), "path": String("/plans/274f0585-e6ca-4d7e-94cc-f3962d26ff5b/objectives")}, Object {"connected_to": String("file"), "description": Null, "direction": String("Forward"), "link_type": String("affects"), "
+2 lier                 201 {"created_at":"2026-12-26T20:31:00.123306716Z","deleted_at":null,"id":"96ae5c74-f448-4ab3-91e7-93af7791bfb8","link_type":"targets","metadata":null,"source_id":"274f0585-e6ca-4d7e-94cc-f3962d26ff5b","status":"active","target_id":"c1322628-bff7-4512-85fd-bf8e1689f242","type":"link","updated_at":"2026-12-26T20:31:00.123306716Z"}
+3 lier deux fois       201 "cfb968f7-3235-473a-b926-f2f4c1aa6871"
+4 lire                 200 total=2 {"created_at":"2026-12-26T20:31:00.123306716Z","id":"96ae5c74-f448-4ab3-91e7-93af7791bfb8","link_type":"targets","source_id":"274f0585-e6ca-4d7e-94cc-f3962d26ff5b","status":"active","target":{"id":"c1322628-bff7-4512-85fd-bf8e1689f242","title":"un objectif"},"target_id":"c1322628-bff7-4512-85fd-bf8e1689f242","type":"link","updat
+5 lire à l'envers      200 total=2
+6 lier depuis l'objectif 201 source="c1322628-bff7-4512-85fd-bf8e1689f242" (plan attendu 88ea53ee-22f9-4723-8f8f-f770ca310267, objectif c1322628-bff7-4512-85fd-bf8e1689f242)
+7 l'objectif le voit   200 total=2 (3 attendu si le 6 est bon)
+8 délier depuis l'objectif 404 {"code":"this.entity.not_found","detail":"link introuvable: -","error":"Link not found","fields":[],"kind":"not_found","message":"link introuvable: -","message_key":"this.entity.not_found","params":{"entity":"link","id":"-"},"status":404,"title":"Not found","type":"urn:this:error:this.entity.not_found"}
+9 délier depuis le plan 204 ""
+10 il en reste         200 total=1
+11 un fichier, par son chemin 400 {"code":"this.transport.bad_request","detail":"Requête invalide: Invalid URL: Cannot parse `target_id` with value `src/lib.rs`: UUID parsing failed: invalid character: found `s` at 0","error":"Requête invalide: Invalid URL: Cannot parse `target_id` with value `src/lib.rs`: UUID parsing failed: invalid character: found `s` at 0",
+12 un nom au lieu d'un id 400 {"code":"this.transport.bad_request","detail":"Requête invalide: Invalid URL: Cannot parse `entity_id` with value `mon-plan`: UUID parsing failed: invalid character: found `m` at 0","error":"Requête invalide: Invalid URL: Cannot parse `entity_id` with value `mon-plan`: UUID parsing failed: invalid character: found `m` at 0","fie
+13 une liée illisible  200 {"created_at":"2026-12-26T20:31:00.139879217Z","id":"fcd25bb6-c41b-46d6-aea2-d60a9e41e59b","link_type":"targets","source_id":"d1f4b7b4-7f63-44a7-b8f0-7e372fe29bad","status":"active","target_id":"00000000-0000-0000-0000-000000000000","type":"link","updated_at":"2026-12-26T20:31:00.139879217Z"}
+14 page de 20 sur 100   200 rendus=20 lectures=100 en 229.004727ms (1 ms par lecture)
+14 page de 20 sur 1000   200 rendus=20 lectures=1000 en 2.351441058s (1 ms par lecture)
+15 filtre et tri       200 {"has_next":false,"has_prev":false,"limit":20,"page":1,"total":1,"total_pages":1}
+écritures : 3
