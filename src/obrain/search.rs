@@ -8,8 +8,8 @@
 //! `RechercheNote`, with the properties `id`, `doc` (the whole document as JSON:
 //! the SINGLE source of truth), `texte` (the searchable fields of the document,
 //! concatenated: what the text index of obrain tokenizes) and `_lot` (the batch
-//! that created it, see "Atomicity"). `texte` is a pure function of `doc`, so open
-//! recomputes it and rewrites a node whose `texte` disagrees (an update cut between
+//! that created it, see "Atomicity"). `texte` is a pure function of `doc`, so reading a
+//! kind recomputes it and rewrites a node whose `texte` disagrees (an update cut between
 //! the two writes): the repair is counted in `RapportOuverture::recherches_reparees`.
 //!
 //! The searchable fields are Meilisearch's own (`configure_*_index`): code =
@@ -17,19 +17,18 @@
 //! `description`, `rationale`, `tags`; notes = `content`, `tags`, `scope_path`,
 //! `anchor_entities`.
 //!
-//! # The text index: built at open, never trusted from disk
+//! # The text index: built when a kind is first needed, never trusted from disk
 //!
 //! obrain persists a text index and reloads it at the next open when a fingerprint
 //! of the store (WAL offset, live node count) matches; it re-persists it at close
 //! when an epoch says nothing was written since. Neither signal is proven, for this
 //! adapter's writes through the direct API, to change on every write that matters
 //! (a full flush resets the WAL offset; the direct API does not advance the epoch).
-//! So the adapter never serves a persisted index: at open, BEFORE any writer can
-//! run, it drops whatever obrain loaded and builds each index from the documents
-//! (`create_text_index`). From then on obrain maintains it on every write (its
-//! write hooks), and every write of this adapter holds the writer lock. If an index
-//! is missing at search time anyway, it is built under the WRITER lock, so no write
-//! can slip between the scan and the hooks.
+//! So the adapter never serves a persisted index: the first time that a kind is needed
+//! (`search/lecture.rs`), and BEFORE any document of it can be written, it drops whatever
+//! obrain loaded and builds the index from the documents (`create_text_index`). From then
+//! on obrain maintains it on every write (its write hooks), and every write of this
+//! adapter holds the writer lock.
 //!
 //! # Filters: AFTER the search, by over-fetching, never wrong
 //!
@@ -98,7 +97,7 @@
 //! # Quarantine
 //!
 //! A node of a search label whose `doc` cannot be read, or whose id is already
-//! taken, is quarantined at open: never served. It is NOT left in the way: the
+//! taken, is quarantined when its kind is read: never served. It is NOT left in the way: the
 //! deletions remove it (by id when its `id` is readable; by project, task, orphan
 //! or "all" according to what of its JSON can still be read — a node whose JSON is
 //! unreadable has no readable project, so it is an orphan and goes with
@@ -128,9 +127,9 @@
 //! healthy base). `get_*_stats`: O(1). `search_decisions_in_projects(&[])`: O(1).
 //! A search: O(k) hits for the window, one node read per candidate.
 //!
-//! Proportional to the documents of the kind, and MEASURED (see the PR):
-//! - open: one scan per label to rebuild the in-memory map, and one build of each
-//!   text index (see above);
+//! Proportional to the documents of the kind, and MEASURED (`examples/obrain_echelle.rs`):
+//! - reading a kind, once after a start: one scan of its label to rebuild the in-memory map,
+//!   and one build of its text index (see above). Opening the base does not wait for it;
 //! - the placeholder search WITH a selective filter (it walks the ids in order
 //!   until `limit` pass; without a filter it stops after `limit`);
 //! - `delete_*_for_project`, `delete_decisions_for_task`,
@@ -141,7 +140,6 @@
 //! deletion succeeded, never before: one that refuses leaves the project its code index.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -166,7 +164,11 @@ use crate::neo4j::models::FileNode;
 use crate::neo4j::traits::CodeStore;
 use crate::parser::names_more_than_the_graph_keeps;
 
+mod lecture;
 mod messages;
+
+use lecture::Lu;
+pub(super) use lecture::{achever, oublier_les_index, Recherche};
 
 /// Legacy draft marker (a node carrying it is a draft at open).
 const BROUILLON: &str = "_brouillon";
@@ -419,159 +421,6 @@ impl Corpus {
     }
 }
 
-/// The indexes of the four corpora.
-#[derive(Default)]
-pub(super) struct IndexRecherche {
-    code: Corpus,
-    decisions: Corpus,
-    notes: Corpus,
-    messages: Corpus,
-}
-
-impl IndexRecherche {
-    fn corpus(&self, g: Genre) -> &Corpus {
-        match g {
-            Genre::Code => &self.code,
-            Genre::Decision => &self.decisions,
-            Genre::Note => &self.notes,
-            Genre::Message => &self.messages,
-        }
-    }
-
-    fn corpus_mut(&mut self, g: Genre) -> &mut Corpus {
-        match g {
-            Genre::Code => &mut self.code,
-            Genre::Decision => &mut self.decisions,
-            Genre::Note => &mut self.notes,
-            Genre::Message => &mut self.messages,
-        }
-    }
-
-    /// Rebuild the maps from the base, finish or undo what a crash left, and build
-    /// the text indexes from the documents (module doc). Runs at open, before any
-    /// writer.
-    pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
-        // Every lot node still there is a batch that never reached its commit point.
-        let mut lots_ouverts: HashSet<String> = HashSet::new();
-        let noeuds_lots = etiquettes::noeuds(db, LABEL_LOT);
-        for noeud in &noeuds_lots {
-            if let Some(id) = db.get_node(*noeud).and_then(|n| {
-                n.get_property(ID)
-                    .and_then(|v| v.as_str().map(str::to_string))
-            }) {
-                lots_ouverts.insert(id);
-            }
-        }
-        let mut index = Self::default();
-        reconstruire_genre::<CodeDocument>(db, rapport, &lots_ouverts, &mut index.code);
-        reconstruire_genre::<DecisionDocument>(db, rapport, &lots_ouverts, &mut index.decisions);
-        reconstruire_genre::<NoteDocument>(db, rapport, &lots_ouverts, &mut index.notes);
-        reconstruire_genre::<MessageDocument>(db, rapport, &lots_ouverts, &mut index.messages);
-        for noeud in noeuds_lots {
-            db.delete_node(noeud);
-        }
-        for g in GENRES {
-            // Whatever obrain reloaded from disk is not trusted (module doc).
-            db.drop_text_index(g.label(), TEXTE);
-            db.create_text_index(g.label(), TEXTE)
-                .map_err(|e| anyhow!("index texte de {} : {e}", g.label()))?;
-        }
-        Ok(index)
-    }
-}
-
-fn reconstruire_genre<D: Document>(
-    db: &ObrainDB,
-    rapport: &mut RapportOuverture,
-    lots_ouverts: &HashSet<String>,
-    corpus: &mut Corpus,
-) {
-    let label = D::GENRE.label();
-    let store = db.store();
-    for noeud in etiquettes::noeuds(db, label) {
-        let Some(n) = db.get_node(noeud) else {
-            rapport
-                .en_quarantaine
-                .push(format!("nœud {label} {noeud:?} : illisible"));
-            continue;
-        };
-        let get = |cle: &str| {
-            n.get_property(cle)
-                .filter(|v| !matches!(v, Value::Null))
-                .cloned()
-        };
-        let chaine = |cle: &str| get(cle).and_then(|v| v.as_str().map(str::to_string));
-        let de_lot_ouvert = chaine(LOT).is_some_and(|l| lots_ouverts.contains(&l));
-        // A document of an uncommitted batch, a legacy draft, or an empty node.
-        if de_lot_ouvert
-            || get(BROUILLON).is_some()
-            || (n.properties.is_empty() && store.out_degree(noeud) == 0)
-        {
-            db.delete_node(noeud);
-            rapport.brouillons_supprimes += 1;
-            continue;
-        }
-        let texte_ecrit = chaine(TEXTE);
-        let doc_json = chaine(DOC);
-        let id_ecrit = chaine(ID);
-        let lu = doc_json
-            .as_deref()
-            .ok_or_else(|| anyhow!("propriété `doc` absente"))
-            .and_then(|j| {
-                serde_json::from_str::<D>(j).map_err(|e| anyhow!("`doc` illisible : {e}"))
-            });
-        let doc = match lu {
-            Ok(d) if id_ecrit.as_deref() == Some(d.id()) => d,
-            autre => {
-                let raison = match autre {
-                    Ok(_) => "`id` différent de celui du document".to_string(),
-                    Err(e) => e.to_string(),
-                };
-                let cles = doc_json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
-                    .map(|v| D::GENRE.cles_tolerantes(&v));
-                corpus.quarantaine.push(Quarantaine {
-                    noeud,
-                    id: id_ecrit,
-                    cles,
-                });
-                rapport
-                    .en_quarantaine
-                    .push(format!("nœud {label} {noeud:?} : {raison}"));
-                continue;
-            }
-        };
-        let id = doc.id().to_string();
-        if corpus.docs.contains_key(&id) {
-            corpus.quarantaine.push(Quarantaine {
-                noeud,
-                id: Some(id.clone()),
-                cles: Some(doc.cles()),
-            });
-            rapport
-                .en_quarantaine
-                .push(format!("nœud {label} {noeud:?} : id {id} déjà pris"));
-            continue;
-        }
-        let texte = doc.texte();
-        if texte_ecrit.as_deref() != Some(texte.as_str()) {
-            // Open-time repair of a derived property, made durable by the flush that
-            // follows any non-empty opening report (`ouvrir`).
-            // hors-poser: derived text, rebuilt at open (see above).
-            db.set_node_property(noeud, TEXTE, Value::from(texte));
-            rapport.recherches_reparees += 1;
-        }
-        corpus.inscrire(
-            id,
-            Entree {
-                noeud,
-                cles: doc.cles(),
-            },
-        );
-    }
-}
-
 /// A refusal, by name, with the reason.
 fn refus<T>(methode: &'static str, raison: &'static str) -> Result<T> {
     Err(anyhow::Error::new(NonPorte(methode)).context(raison))
@@ -651,13 +500,12 @@ fn preparer<D: Document>(docs: &[D]) -> Result<Vec<Prepare>> {
     Ok(prepares.map(|p| p.expect("id vu")).collect())
 }
 
-/// Writes these documents of kind `g`, those apart that the base already holds word for word: a sync gives
+/// Writes these documents of a kind, those apart that the base already holds word for word: a sync gives
 /// every decision anew. Answers how many it wrote.
-fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> Result<usize> {
+fn ecrire_documents(w: &mut Ecriture<'_>, lu: &Lu, prepares: Vec<Prepare>) -> Result<usize> {
     // Under the writer lock: what exists, what is quarantined.
     let (a_ecrire, a_remplacer) = {
-        let etat = w.index()?;
-        let corpus = etat.recherche.corpus(g);
+        let corpus = lu.corpus()?;
         let a_remplacer: Vec<NodeId> = prepares
             .iter()
             .flat_map(|p| corpus.quarantaine_de(&p.id).collect::<Vec<_>>())
@@ -702,7 +550,7 @@ fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> R
             }
             None => {
                 let (_, id_lot) = lot.as_ref().expect("lot créé");
-                let noeud = etiquettes::nouveau(w, g.label());
+                let noeud = etiquettes::nouveau(w, lu.genre.label());
                 w.poser(noeud, LOT, Value::from(id_lot.clone()));
                 w.poser(noeud, ID, Value::from(p.id.clone()));
                 w.poser(noeud, DOC, Value::from(p.json.clone()));
@@ -721,8 +569,7 @@ fn ecrire_documents(w: &mut Ecriture<'_>, g: Genre, prepares: Vec<Prepare>) -> R
         }
     }
     w.rendre_durable()?;
-    let mut etat = w.index_mut()?;
-    let corpus = etat.recherche.corpus_mut(g);
+    let mut corpus = lu.corpus_mut()?;
     let remplaces: HashSet<NodeId> = a_remplacer.into_iter().collect();
     corpus.retirer_quarantaine(&remplaces);
     for ((_, p), noeud) in a_ecrire.into_iter().zip(cibles.iter().copied()) {
@@ -745,19 +592,28 @@ impl ObrainSearchStore {
         }
     }
 
+    /// The documents of a kind. The first who asks for them reads them (`lecture.rs`).
+    async fn lu(&self, genre: Genre) -> Result<Arc<Lu>> {
+        if let Some(lu) = self.interne.recherche.deja_lue(genre) {
+            return Ok(lu);
+        }
+        let interne = Arc::clone(&self.interne);
+        tokio::task::spawn_blocking(move || interne.genre_lu(genre))
+            .await
+            .context("tâche bloquante obrain interrompue")?
+    }
+
     /// All the documents of the base, `au_plus` in a section.
     pub(crate) fn sections(&self, au_plus: usize) -> Result<Vec<Section>> {
-        self.graphe().lire(|_, etat| {
-            let mut sections = Vec::new();
-            for genre in GENRES {
-                let documents = etat.recherche.corpus(genre).docs.values();
-                let mut noeuds: Vec<NodeId> = documents.map(|e| e.noeud).collect();
-                noeuds.sort_unstable();
-                let noeuds = noeuds.chunks(au_plus).map(<[NodeId]>::to_vec);
-                sections.extend(noeuds.map(|noeuds| Section { genre, noeuds }));
-            }
-            Ok(sections)
-        })
+        let mut sections = Vec::new();
+        for lu in self.interne.toute_la_recherche()? {
+            let (genre, corpus) = (lu.genre, lu.corpus()?);
+            let mut noeuds: Vec<NodeId> = corpus.docs.values().map(|e| e.noeud).collect();
+            noeuds.sort_unstable();
+            let noeuds = noeuds.chunks(au_plus).map(<[NodeId]>::to_vec);
+            sections.extend(noeuds.map(|noeuds| Section { genre, noeuds }));
+        }
+        Ok(sections)
     }
 
     pub(crate) fn documents(&self, section: &Section) -> Result<Documents> {
@@ -782,10 +638,11 @@ impl ObrainSearchStore {
             return Ok(());
         }
         let prepares = preparer(docs)?;
+        let lu = self.lu(D::GENRE).await?;
         self.graphe()
             .ecrire(
                 move || prepares,
-                move |prepares, w: &mut Ecriture<'_>| ecrire_documents(w, D::GENRE, prepares),
+                move |prepares, w: &mut Ecriture<'_>| ecrire_documents(w, &lu, prepares),
             )
             .await?;
         Ok(())
@@ -830,8 +687,9 @@ impl ObrainSearchStore {
         document: impl Fn(&ObrainDB, &Etat, &C) -> Result<Option<D>> + Copy + Send + 'static,
     ) -> Result<usize> {
         let mut ecrits = 0;
+        let lu = self.lu(D::GENRE).await?;
         for section in entites.chunks(PAR_SECTION) {
-            let section = section.to_vec();
+            let (section, lu) = (section.to_vec(), Arc::clone(&lu));
             let ecrire = move |section: Vec<C>, w: &mut Ecriture<'_>| {
                 let documents = {
                     let etat = w.index()?;
@@ -839,7 +697,7 @@ impl ObrainSearchStore {
                     lus.filter_map(Result::transpose)
                         .collect::<Result<Vec<D>>>()?
                 };
-                ecrire_documents(w, D::GENRE, preparer(&documents)?)
+                ecrire_documents(w, &lu, preparer(&documents)?)
             };
             ecrits += self.graphe().ecrire(move || section, ecrire).await?;
         }
@@ -849,13 +707,13 @@ impl ObrainSearchStore {
     /// Delete the document of this id, and any quarantined node carrying it.
     /// Absent: the no-op of Meilisearch. O(log N + Q).
     async fn supprimer_id(&self, g: Genre, quoi: &'static str, id: String) -> Result<()> {
+        let lu = self.lu(g).await?;
         self.graphe()
             .ecrire(
                 || (),
                 move |(), w: &mut Ecriture<'_>| {
                     let (doc, quarantaine): (Option<NodeId>, Vec<NodeId>) = {
-                        let etat = w.index()?;
-                        let corpus = etat.recherche.corpus(g);
+                        let corpus = lu.corpus()?;
                         (
                             corpus.docs.get(&id).map(|e| e.noeud),
                             corpus.quarantaine_de(&id).collect(),
@@ -867,8 +725,7 @@ impl ObrainSearchStore {
                     }
                     w.supprimer_noeuds(&noeuds, quoi)?;
                     w.rendre_durable()?;
-                    let mut etat = w.index_mut()?;
-                    let corpus = etat.recherche.corpus_mut(g);
+                    let mut corpus = lu.corpus_mut()?;
                     corpus.retirer(&id);
                     corpus.retirer_quarantaine(&noeuds.into_iter().collect());
                     Ok(())
@@ -886,13 +743,13 @@ impl ObrainSearchStore {
         quoi: &'static str,
         choisit: impl Fn(Option<&Cles>) -> bool + Send + 'static,
     ) -> Result<()> {
+        let lu = self.lu(g).await?;
         self.graphe()
             .ecrire(
                 || (),
                 move |(), w: &mut Ecriture<'_>| {
                     let (ids, mut noeuds, quarantaine): (Vec<String>, Vec<NodeId>, Vec<NodeId>) = {
-                        let etat = w.index()?;
-                        let corpus = etat.recherche.corpus(g);
+                        let corpus = lu.corpus()?;
                         let (ids, noeuds) = corpus
                             .docs
                             .iter()
@@ -913,8 +770,7 @@ impl ObrainSearchStore {
                     }
                     w.supprimer_noeuds(&noeuds, quoi)?;
                     w.rendre_durable()?;
-                    let mut etat = w.index_mut()?;
-                    let corpus = etat.recherche.corpus_mut(g);
+                    let mut corpus = lu.corpus_mut()?;
                     for id in ids {
                         corpus.retirer(&id);
                     }
@@ -925,33 +781,6 @@ impl ObrainSearchStore {
             .await
     }
 
-    /// The text index of kind `g`, built under the WRITER lock if it is missing:
-    /// no write can run between the scan and obrain's write hooks (module doc).
-    /// Called BEFORE taking the read lock of the indexes (a writer holds the writer
-    /// lock while it waits for the write lock of the indexes).
-    fn assurer_index_texte(interne: &Interne, g: Genre) -> Result<()> {
-        if interne.db.has_text_index(g.label(), TEXTE) {
-            return Ok(());
-        }
-        let _ecrivain = interne
-            .ecrivain
-            .lock()
-            .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
-        if interne.ferme.load(Ordering::Acquire) {
-            bail!(
-                "la base obrain {} est fermée : l'opération est refusée",
-                interne.chemin.display()
-            );
-        }
-        if !interne.db.has_text_index(g.label(), TEXTE) {
-            interne
-                .db
-                .create_text_index(g.label(), TEXTE)
-                .map_err(|e| anyhow!("index texte de {} : {e}", g.label()))?;
-        }
-        Ok(())
-    }
-
     /// The best `limite` documents of kind `D` for `requete` that pass `filtre`.
     async fn chercher<D: Document>(
         &self,
@@ -960,24 +789,22 @@ impl ObrainSearchStore {
         limite: usize,
         filtre: Filtre,
     ) -> Result<Vec<SearchHit<D>>> {
+        let lu = self.lu(D::GENRE).await?;
         let requete = requete.to_string();
         let store = self.graphe();
         // On the blocking pool: the search reads nodes and runs the BM25 scoring.
         tokio::task::spawn_blocking(move || {
-            store.garde()?;
-            Self::assurer_index_texte(&store.interne, D::GENRE)?;
-            store.lire(|db, etat| {
-                chercher_dans::<D>(db, &etat.recherche, methode, &requete, limite, &*filtre)
+            store.lire(|db, _| {
+                chercher_dans::<D>(db, &*lu.corpus()?, methode, &requete, limite, &*filtre)
             })
         })
         .await
         .context("tâche bloquante obrain interrompue")?
     }
 
-    fn stats(&self, g: Genre) -> Result<IndexStats> {
-        let total = self
-            .graphe()
-            .lire(|_, etat| Ok(etat.recherche.corpus(g).docs.len()))?;
+    async fn stats(&self, g: Genre) -> Result<IndexStats> {
+        let lu = self.lu(g).await?;
+        let total = self.graphe().lire(|_, _| Ok(lu.corpus()?.docs.len()))?;
         Ok(IndexStats {
             total_documents: total,
             is_indexing: false,
@@ -989,6 +816,7 @@ impl ObrainSearchStore {
     #[cfg(any(test, feature = "mock-store"))]
     #[doc(hidden)]
     pub fn noeuds_du_label(&self, label: &str) -> usize {
+        self.interne.toute_la_recherche().unwrap();
         etiquettes::noeuds(&self.interne.db, label).len()
     }
 
@@ -997,6 +825,7 @@ impl ObrainSearchStore {
     #[cfg(any(test, feature = "mock-store"))]
     #[doc(hidden)]
     pub fn bm25_brut(&self, label: &str, requete: &str, k: usize) -> Result<usize> {
+        self.interne.toute_la_recherche()?;
         self.interne
             .db
             .text_search(label, TEXTE, requete, k)
@@ -1025,14 +854,13 @@ fn document_lu<D: Document>(db: &ObrainDB, noeud: NodeId) -> Result<Option<D>> {
 
 fn chercher_dans<D: Document>(
     db: &ObrainDB,
-    index: &IndexRecherche,
+    corpus: &Corpus,
     methode: &'static str,
     requete: &str,
     limite: usize,
     filtre: &(dyn Fn(&Cles) -> bool + Send),
 ) -> Result<Vec<SearchHit<D>>> {
     let g = D::GENRE;
-    let corpus = index.corpus(g);
     let tokenizer = SimpleTokenizer::new();
     let termes: Vec<String> = {
         let mut t = tokenizer.tokenize(requete);
@@ -1247,7 +1075,7 @@ impl SearchStore for ObrainSearchStore {
     }
 
     async fn get_code_stats(&self) -> Result<IndexStats> {
-        self.stats(Genre::Code)
+        self.stats(Genre::Code).await
     }
 
     // ---- Decisions --------------------------------------------------------------
@@ -1391,18 +1219,14 @@ impl SearchStore for ObrainSearchStore {
 
     async fn update_note_status(&self, id: &str, status: &str) -> Result<()> {
         let (id, status) = (id.to_string(), status.to_string());
+        let lu = self.lu(Genre::Note).await?;
         self.graphe()
             .ecrire(
                 || (),
                 move |(), w: &mut Ecriture<'_>| {
-                    let noeud = {
-                        let etat = w.index()?;
-                        match etat.recherche.notes.docs.get(&id) {
-                            Some(e) => e.noeud,
-                            // Absent: the no-op of Meilisearch (`get_document` fails,
-                            // nothing indexed).
-                            None => return Ok(()),
-                        }
+                    // Absent: the no-op of Meilisearch (`get_document` fails, nothing indexed).
+                    let Some(noeud) = lu.corpus()?.docs.get(&id).map(|e| e.noeud) else {
+                        return Ok(());
                     };
                     w.verifier_vivants(&[noeud], "update_note_status")?;
                     let json =
@@ -1420,8 +1244,7 @@ impl SearchStore for ObrainSearchStore {
                     // `texte` does not hold the status: one write, nothing to tear.
                     w.poser(noeud, DOC, Value::from(serde_json::to_string(&doc)?));
                     w.rendre_durable()?;
-                    let mut etat = w.index_mut()?;
-                    etat.recherche.notes.inscrire(id, Entree { noeud, cles });
+                    lu.corpus_mut()?.inscrire(id, Entree { noeud, cles });
                     Ok(())
                 },
             )
@@ -1429,7 +1252,7 @@ impl SearchStore for ObrainSearchStore {
     }
 
     async fn get_notes_stats(&self) -> Result<IndexStats> {
-        self.stats(Genre::Note)
+        self.stats(Genre::Note).await
     }
 
     // ---- Health ------------------------------------------------------------------
@@ -1536,22 +1359,61 @@ mod tests {
         );
     }
 
-    /// The text index built at open is not served from obrain's persisted copy: a
-    /// document written after the copy was persisted is found after the reopen.
-    #[tokio::test]
-    async fn the_text_index_is_built_at_open_from_the_documents() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("b");
+    /// A base that holds these notes and has just been opened.
+    async fn rouverte(dossier: &std::path::Path, notes: &[NoteDocument]) -> ObrainGraphStore {
+        let base = dossier.join("b");
         let g = ObrainGraphStore::open(&base, super::super::Creation::Permise).unwrap();
-        let s = g.recherche();
-        s.index_note(&note("n1", "wombat")).await.unwrap();
-        assert_eq!(s.search_notes("wombat", 5).await.unwrap().len(), 1);
-        s.index_note(&note("n2", "wombat quokka")).await.unwrap();
+        for note in notes {
+            g.recherche().index_note(note).await.unwrap();
+        }
         g.close().await.unwrap();
-        drop((s, g));
-        let g = ObrainGraphStore::open(&base, super::super::Creation::Interdite).unwrap();
+        drop(g);
+        ObrainGraphStore::open(&base, super::super::Creation::Interdite).unwrap()
+    }
+
+    /// The text index is not served from obrain's persisted copy: a document written
+    /// after the copy was persisted is found after the reopen.
+    #[tokio::test]
+    async fn the_text_index_is_built_from_the_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = [note("n1", "wombat"), note("n2", "wombat quokka")];
+        let g = rouverte(dir.path(), &notes).await;
         let s = g.recherche();
         assert_eq!(s.bm25_brut("RechercheNote", "wombat", 10).unwrap(), 2);
         assert_eq!(s.search_notes("quokka", 5).await.unwrap().len(), 1);
+    }
+
+    /// Opening reads nothing of what is searched: who needs a kind first has it read, that one alone, and who writes
+    /// at the same moment waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_is_searched_is_read_when_it_is_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = rouverte(dir.path(), &[note("n1", "wombat"), note("n2", "wombat")]).await;
+        let s = g.recherche();
+        let lu = |genre| s.interne.recherche.deja_lue(genre).is_some();
+        assert!(!GENRES.into_iter().any(lu));
+        let (nouvelle, corrigee) = (note("n3", "wombat"), note("n1", "quokka"));
+        let (cherchees, ecrite, reecrite) = tokio::join!(
+            s.search_notes("wombat", 5),
+            s.index_note(&nouvelle),
+            s.index_note(&corrigee)
+        );
+        assert!(!cherchees.unwrap().is_empty());
+        ecrite.and(reecrite).unwrap();
+        assert_eq!(GENRES.map(lu), [false, false, true, false]);
+        let trouvees = s.search_notes("wombat", 5).await.unwrap();
+        let mut trouvees: Vec<&str> = trouvees.iter().map(|n| n.id.as_str()).collect();
+        trouvees.sort_unstable();
+        assert_eq!(trouvees, ["n2", "n3"]);
+        assert_eq!(s.noeuds_du_label("RechercheNote"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_closed_base_reads_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = rouverte(dir.path(), &[note("n1", "wombat")]).await;
+        g.close().await.unwrap();
+        let refus = g.recherche().search_notes("wombat", 5).await.unwrap_err();
+        assert!(format!("{refus:#}").contains("est fermée"), "{refus:#}");
     }
 }

@@ -91,7 +91,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use obrain_common::types::{NodeId, Value};
+use obrain_common::types::{NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use serde_json::json;
@@ -376,16 +376,10 @@ impl IndexCode {
         let mut chemin_de: HashMap<NodeId, String> = HashMap::new();
         let mut chemin_en_quarantaine: HashMap<NodeId, String> = HashMap::new();
         for noeud in etiquettes::noeuds(db, ETIQUETTE_FICHIER) {
-            let Some(n) = db.get_node(noeud) else {
-                rapport
-                    .en_quarantaine
-                    .push(format!("nœud File {noeud:?} : illisible"));
-                continue;
-            };
+            // One property at a time: the node also holds its vector, and all that the analysis wrote on it.
             let get = |cle: &str| {
-                n.get_property(cle)
-                    .filter(|v| !matches!(v, Value::Null))
-                    .cloned()
+                let valeur = db.store().get_node_property(noeud, &PropertyKey::new(cle));
+                valeur.filter(|v| !matches!(v, Value::Null))
             };
             if get(BROUILLON).is_some() {
                 // `reprendre` could not delete it: it is still there, and it is not a file.

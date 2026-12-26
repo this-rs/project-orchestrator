@@ -74,8 +74,9 @@ impl MemoryProvider for ObrainSearchStore {
     ) -> MemoryResult<PaginatedMessages> {
         let options = options.unwrap_or_default();
         let (limit, offset) = (options.effective_limit(), options.effective_offset());
-        let lire = |db: &ObrainDB, etat: &Etat| {
-            let corpus = &etat.recherche.messages;
+        let lu = self.lu(Genre::Message).await.map_err(erreur)?;
+        let lire = |db: &ObrainDB, _: &Etat| {
+            let corpus = lu.corpus()?;
             let places = corpus.conversations.get(conversation_id);
             let mut places: Vec<_> = places.into_iter().flatten().collect();
             if options.effective_sort() == MessageSort::TurnIndex {
@@ -100,8 +101,10 @@ impl MemoryProvider for ObrainSearchStore {
     }
 
     async fn count_conversation_messages(&self, conversation_id: &str) -> MemoryResult<usize> {
-        let compter = |_: &ObrainDB, etat: &Etat| {
-            let places = etat.recherche.messages.conversations.get(conversation_id);
+        let lu = self.lu(Genre::Message).await.map_err(erreur)?;
+        let compter = |_: &ObrainDB, _: &Etat| {
+            let corpus = lu.corpus()?;
+            let places = corpus.conversations.get(conversation_id);
             Ok(places.map_or(0, BTreeSet::len))
         };
         self.graphe().lire(compter).map_err(erreur)

@@ -95,21 +95,19 @@ fn relier(
     let tenus: HashSet<NodeId> = e.liens.iter().map(|l| l.cible).collect();
     let mut traces = 0;
     for (fichier, motif) in fichiers.into_iter().filter(|(f, _)| !tenus.contains(f)) {
-        let last_verified = Utc::now();
         let proprietes = vec![
             ("propagated", Value::from(true)),
             ("propagation_source", Value::from(source)),
             motif,
-            ("last_verified", Value::from(last_verified.to_rfc3339())),
+            ("last_verified", Value::from(Utc::now().to_rfc3339())),
         ];
         let arete = trace::tracer(w, e.noeud, fichier, LIEN, None, proprietes)?;
-        e.liens.push(Lien::propage(
-            EntityType::File,
-            None,
-            fichier,
+        e.liens.push(Lien {
+            entite: EntityType::File,
+            identifiant: None,
+            cible: fichier,
             arete,
-            last_verified,
-        ));
+        });
         traces += 1;
     }
     Ok(traces)
@@ -361,7 +359,7 @@ fn propager_une_section(
             };
             let liees = etat.notes.liees(fichier)?;
             let mut liees = liees
-                .filter(|e| e.est_liee_par_quelqu_un(fichier))
+                .filter(|e| e.est_liee_par_quelqu_un(w.db, fichier))
                 .peekable();
             if liees.peek().is_none() {
                 continue;

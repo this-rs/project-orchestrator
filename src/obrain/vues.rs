@@ -92,7 +92,12 @@ pub(super) fn nombre(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<f64> {
 }
 
 /// How many edges of this type a node has, when the engine keeps the count.
-fn degre_tenu(db: &ObrainDB, noeud: NodeId, sens: Direction, relation: &str) -> Option<usize> {
+pub(super) fn degre_tenu(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+    relation: &str,
+) -> Option<usize> {
     let store = db.store();
     let sortantes = || store.out_degree_by_type(noeud, Some(relation));
     let entrantes = || store.in_degree_by_type(noeud, Some(relation));

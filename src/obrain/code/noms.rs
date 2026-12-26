@@ -41,6 +41,9 @@ const NOMMES: [Genre; 4] = [
     Genre::Enumeration,
 ];
 
+/// How many names are read at a time.
+const LOT: usize = 4096;
+
 /// The hash of a name, and a node: the engine numbers them on 32 bits.
 pub(in crate::obrain) type Place = (u32, u32);
 
@@ -130,9 +133,20 @@ impl Noms {
 }
 
 fn lire(db: &ObrainDB) -> Vec<Place> {
-    let noeuds = NOMMES.map(|genre| etiquettes::noeuds(db, genre.etiquette()));
-    let noeuds = noeuds.into_iter().flatten();
-    let mut places: Vec<Place> = noeuds.filter_map(|n| Noms::place(db, n)).collect();
+    let mut places: Vec<Place> = Vec::new();
+    for genre in NOMMES {
+        for lot in etiquettes::noeuds(db, genre.etiquette()).chunks(LOT) {
+            let noms = db
+                .store()
+                .get_node_property_batch(lot, &PropertyKey::new(NOM));
+            let nommes = lot.iter().zip(&noms);
+            let siennes = nommes.filter_map(|(n, nom)| {
+                let nom = nom.as_ref()?.as_str()?;
+                Some((empreinte(nom), n.0 as u32))
+            });
+            places.extend(siennes);
+        }
+    }
     places.sort_unstable();
     places
 }

@@ -51,6 +51,7 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::lpg::Node;
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
@@ -581,70 +582,43 @@ impl IndexNotes {
     /// known once every domain is ([`ancres::resoudre`]). A scan of the notes and of their
     /// out-edges: O(notes + their links), paid at open only.
     pub(super) fn reconstruire(db: &ObrainDB, rapport: &mut RapportOuverture) -> Result<Self> {
-        let store = db.store();
         let mut index = Self::default();
         for noeud in etiquettes::noeuds(db, LABEL) {
-            let mut n = db.get_node(noeud);
-            let porte = |cle: &str| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
-            if porte(SUPPRESSION) {
+            let n = db.get_node(noeud);
+            let porte = |cle: &&str| n.as_ref().is_some_and(|n| n.get_property(cle).is_some());
+            let lue = match [SUPPRESSION, MAJ, trace::COMMENCE].iter().any(porte) {
+                false => Some(Lue::du_noeud(db, noeud, n)),
+                true => achever_une_note(db, noeud, rapport),
+            };
+            let Some(mut lue) = lue else {
+                continue;
+            };
+            if lue.brouillon {
                 supprimer_a_l_ouverture(db, noeud);
-                rapport.suppressions_achevees += 1;
+                rapport.brouillons_supprimes += 1;
                 continue;
             }
-            if porte(MAJ) || porte(trace::COMMENCE) {
-                if achever_la_mise_a_jour(db, noeud) {
-                    rapport.mises_a_jour_achevees += 1;
+            index.reserves.extend(lue.reserve);
+            if let Ok(e) = &lue.entree {
+                if index.par_id.contains_key(&e.note.id) {
+                    lue.entree = Err(anyhow!("id {} déjà pris", e.note.id));
                 }
-                trace::achever(db, noeud, rapport);
-                n = db.get_node(noeud);
             }
-            let lue = match n {
-                None => Err(anyhow!("illisible")),
-                Some(n) => {
-                    let get = |cle: &str| {
-                        n.get_property(cle)
-                            .filter(|v| !matches!(v, Value::Null))
-                            .cloned()
-                    };
-                    let vide = n.properties.is_empty() && store.out_degree(noeud) == 0;
-                    if get(BROUILLON).is_some() || vide {
-                        supprimer_a_l_ouverture(db, noeud);
+            match lue.entree {
+                Ok(entree) => {
+                    let note = entree.note.id;
+                    for (cible, arete) in lue.liens {
+                        index.aretes.push(ancres::Arete { note, cible, arete });
+                    }
+                    for coupee in lue.synapses_coupees {
+                        db.delete_edge(coupee);
                         rapport.brouillons_supprimes += 1;
-                        continue;
                     }
-                    let lue = sans_marqueur(&get, "note", |get| decoder_note(noeud, get, vec![]));
-                    if lue.is_err() {
-                        let id = get("id").and_then(|v| v.as_str()?.parse::<Uuid>().ok());
-                        index.reserves.extend(id);
-                    }
-                    lue.and_then(|e| match index.par_id.contains_key(&e.note.id) {
-                        true => Err(anyhow!("id {} déjà pris", e.note.id)),
-                        false => Ok(e),
-                    })
+                    index.inscrire(entree);
                 }
-            };
-            let note = lue.as_ref().ok().map(|e| e.note.id);
-            for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
-                let Some(e) = db.get_edge(arete) else {
-                    continue;
-                };
-                // A synapse whose creation was cut inside the engine (`synapse.rs`,
-                // "Atomicity"): this scan reads every out-edge of the note, so it finds it.
-                if note.is_some() && synapse::creation_coupee(&e) {
-                    db.delete_edge(arete);
-                    rapport.brouillons_supprimes += 1;
-                } else if &*e.edge_type == ancres::LIEN {
-                    match note {
-                        Some(note) => index.aretes.push(ancres::Arete { note, cible, arete }),
-                        None => {
-                            index.cibles_illisibles.insert(cible);
-                        }
-                    }
-                }
-            }
-            match lue {
-                Ok(entree) => index.inscrire(entree),
                 Err(e) => {
+                    let cibles = lue.liens.into_iter().map(|(cible, _)| cible);
+                    index.cibles_illisibles.extend(cibles);
                     index.en_quarantaine += 1;
                     rapport
                         .en_quarantaine
@@ -654,6 +628,68 @@ impl IndexNotes {
         }
         Ok(index)
     }
+}
+
+/// What opening reads of a note.
+struct Lue {
+    /// Its creation never reached its end.
+    brouillon: bool,
+    entree: Result<EntreeNote>,
+    /// The identifier of a note that cannot be read: nobody else takes it.
+    reserve: Option<Uuid>,
+    liens: Vec<(NodeId, EdgeId)>,
+    /// The synapses that were being made when the base stopped (`synapse.rs`, "Atomicity"): this reads every edge that
+    /// leaves the note, so it finds them.
+    synapses_coupees: Vec<EdgeId>,
+}
+
+impl Lue {
+    fn du_noeud(db: &ObrainDB, noeud: NodeId, n: Option<Node>) -> Self {
+        let store = db.store();
+        let get = |cle: &str| {
+            let valeur = n.as_ref()?.get_property(cle);
+            valeur.filter(|v| !matches!(v, Value::Null)).cloned()
+        };
+        let vide = |n: &Node| n.properties.is_empty() && store.out_degree(noeud) == 0;
+        let entree = match n {
+            None => Err(anyhow!("illisible")),
+            Some(_) => sans_marqueur(&get, "note", |get| decoder_note(noeud, get, vec![])),
+        };
+        let mut lue = Self {
+            brouillon: get(BROUILLON).is_some() || n.as_ref().is_some_and(vide),
+            reserve: get("id")
+                .filter(|_| entree.is_err())
+                .and_then(|id| id.as_str()?.parse().ok()),
+            entree,
+            liens: vec![],
+            synapses_coupees: vec![],
+        };
+        for (cible, arete) in store.edges_from(noeud, Direction::Outgoing) {
+            match store.edge_type(arete).as_deref() {
+                Some(ancres::LIEN) => lue.liens.push((cible, arete)),
+                Some(synapse::SYNAPSE) if synapse::creation_coupee(db, arete) => {
+                    lue.synapses_coupees.push(arete);
+                }
+                _ => {}
+            }
+        }
+        lue
+    }
+}
+
+/// Finishes what the stop of the base left half done on a note. None when that was to delete it.
+fn achever_une_note(db: &ObrainDB, noeud: NodeId, rapport: &mut RapportOuverture) -> Option<Lue> {
+    let en_suppression = |n: &Node| n.get_property(SUPPRESSION).is_some();
+    if db.get_node(noeud).as_ref().is_some_and(en_suppression) {
+        supprimer_a_l_ouverture(db, noeud);
+        rapport.suppressions_achevees += 1;
+        return None;
+    }
+    if achever_la_mise_a_jour(db, noeud) {
+        rapport.mises_a_jour_achevees += 1;
+    }
+    trace::achever(db, noeud, rapport);
+    Some(Lue::du_noeud(db, noeud, db.get_node(noeud)))
 }
 
 /// What the domains that point at a note (`skill.rs`, `sharing.rs`) may read of

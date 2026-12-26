@@ -172,7 +172,8 @@ pub use mesure::{Durabilite, Interruption, ValeurBrute};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -500,6 +501,19 @@ pub struct RapportOuverture {
     pub recherches_reparees: usize,
 }
 
+impl RapportOuverture {
+    fn reunir(&mut self, autre: &Self) {
+        self.brouillons_supprimes += autre.brouillons_supprimes;
+        self.suppressions_achevees += autre.suppressions_achevees;
+        self.chemins_repares += autre.chemins_repares;
+        self.mises_a_jour_achevees += autre.mises_a_jour_achevees;
+        self.en_quarantaine.extend_from_slice(&autre.en_quarantaine);
+        self.deliaisons_achevees += autre.deliaisons_achevees;
+        self.fichiers_a_relire += autre.fichiers_a_relire;
+        self.recherches_reparees += autre.recherches_reparees;
+    }
+}
+
 /// The graph store on obrain.
 pub struct ObrainGraphStore {
     interne: Arc<Interne>,
@@ -557,7 +571,11 @@ struct Interne {
     /// WAL does not recover). Not the one of `close`.
     flushs_complets: AtomicU64,
     durabilite: Durabilite,
+    /// What is searched, read when it is needed.
+    recherche: search::Recherche,
     rapport: RapportOuverture,
+    /// The same, with what reading what is searched found.
+    rapport_entier: OnceLock<RapportOuverture>,
     /// A test hook: the point where the next write stops (`mesure.rs`).
     #[cfg(any(test, feature = "mock-store"))]
     interruption: Mutex<Option<Interruption>>,
@@ -612,8 +630,6 @@ struct Etat {
     partage: sharing::IndexPartage,
 
     code: code::IndexCode,
-
-    recherche: search::IndexRecherche,
 
     analyse: analytics::IndexAnalyse,
     agents: agent::IndexAgents,
@@ -1005,6 +1021,27 @@ impl Ecriture<'_> {
     }
 }
 
+/// How long each part of the opening took: the journal says it.
+struct Durees {
+    dernier: Instant,
+    parts: Vec<(&'static str, Duration)>,
+}
+
+impl Durees {
+    fn apres(&mut self, part: &'static str) {
+        self.parts.push((part, self.dernier.elapsed()));
+        self.dernier = Instant::now();
+    }
+
+    fn dire(mut self, chemin: &Path) {
+        let total: Duration = self.parts.iter().map(|(_, duree)| *duree).sum();
+        self.parts
+            .retain(|(_, duree)| *duree >= Duration::from_millis(1));
+        let parts = &self.parts;
+        tracing::info!(chemin = %chemin.display(), ?total, ?parts, "the obrain base is open");
+    }
+}
+
 impl ObrainGraphStore {
     /// Open the obrain base at `chemin` and rebuild the indexes from what it
     /// holds. Synchronous: call it from the blocking pool.
@@ -1134,6 +1171,10 @@ impl ObrainGraphStore {
         } else {
             false
         };
+        let mut durees = Durees {
+            dernier: Instant::now(),
+            parts: Vec::new(),
+        };
         let ouvrir_le_moteur = |creer: bool| {
             let db = if creer {
                 ObrainDB::open(&chemin)
@@ -1157,6 +1198,7 @@ impl ObrainGraphStore {
             // anything else, and a failure here is an open failure.
             write_base_marker(&chemin)?;
         }
+        durees.apres("engine");
         let contexte = || {
             format!(
                 "reconstruction des index de la base obrain {}",
@@ -1167,29 +1209,36 @@ impl ObrainGraphStore {
         etiquettes::achever(&db, &mut inacheves);
         // Before the projects: what they were being given is written on them.
         code::changements::achever(&db, &mut inacheves);
+        search::achever(&db, &mut inacheves);
+        durees.apres("repairs");
         let (projets, mut rapport) =
             project::IndexProjets::reconstruire(&db).with_context(contexte)?;
-        rapport.brouillons_supprimes += inacheves.brouillons_supprimes;
-        rapport.mises_a_jour_achevees += inacheves.mises_a_jour_achevees;
-        rapport.suppressions_achevees += inacheves.suppressions_achevees;
-        rapport.en_quarantaine.extend(inacheves.en_quarantaine);
+        durees.apres("projects");
+        rapport.reunir(&inacheves);
         rapport.suppressions_achevees +=
             liens::achever_les_suppressions(&db, liens::SUPPRIMES_AVEC_LEURS_LIENS)
                 + plan::achever_les_suppressions(&db, &projets);
         constraint::achever_les_deliaisons(&db, &mut rapport);
+        durees.apres("deletions");
         let (plans, brouillons, quarantaine) =
             plan::IndexPlans::reconstruire(&db, &projets).with_context(contexte)?;
+        durees.apres("plans");
         rapport.brouillons_supprimes += brouillons;
         rapport.en_quarantaine.extend(quarantaine);
         let protocoles = protocol::IndexProtocoles::reconstruire(&db, &mut rapport);
         let runs = protocolrun::IndexRuns::reconstruire(&db, &protocoles, &mut rapport);
+        durees.apres("protocols");
 
         let contraintes = constraint::IndexContraintes::reconstruire(&db, &plans, &mut rapport);
+        durees.apres("constraints");
         let taches = task::IndexTaches::reconstruire(&db, &projets, &plans, &mut rapport)
             .with_context(contexte)?;
+        durees.apres("tasks");
         let auth = auth::IndexAuth::reconstruire(&db, &mut rapport);
+        durees.apres("auth");
         let (releases, rapport_releases) =
             release::IndexReleases::reconstruire(&db).with_context(contexte)?;
+        durees.apres("releases");
         rapport.brouillons_supprimes += rapport_releases.brouillons_supprimes;
         rapport.suppressions_achevees += rapport_releases.suppressions_achevees;
         rapport
@@ -1197,17 +1246,23 @@ impl ObrainGraphStore {
             .extend(rapport_releases.en_quarantaine);
         let espaces = workspace::IndexEspaces::reconstruire(&db, &projets, &mut rapport)
             .with_context(contexte)?;
+        durees.apres("workspaces");
         let notes = note::IndexNotes::reconstruire(&db, &mut rapport).with_context(contexte)?;
+        durees.apres("notes");
         conversations::achever_les_liens(&db, &mut rapport);
         let chat = chat::IndexChat::reconstruire(&db, &mut rapport).with_context(contexte)?;
+        durees.apres("conversations");
         let decisions =
             decision::IndexDecisions::reconstruire(&db, &projets, &taches, &mut rapport)
                 .with_context(contexte)?;
+        durees.apres("decisions");
         // After the notes and the decisions: the members of a skill are among them.
         let skills = skill::IndexSkills::reconstruire(&db, (&notes, &decisions), &mut rapport)
             .with_context(contexte)?;
+        durees.apres("skills");
         let partage =
             sharing::IndexPartage::reconstruire(&db, &mut rapport).with_context(contexte)?;
+        durees.apres("sharing");
         let (federation, brouillons, quarantaine) = federation::IndexFederation::reconstruire(&db)
             .with_context(|| {
                 format!(
@@ -1218,8 +1273,10 @@ impl ObrainGraphStore {
         rapport.brouillons_supprimes += brouillons;
         rapport.en_quarantaine.extend(quarantaine);
         let code = code::IndexCode::reconstruire(&db, &projets, &mut rapport);
+        durees.apres("code");
         let commits =
             commit::IndexCommits::reconstruire(&db, &mut rapport).with_context(contexte)?;
+        durees.apres("commits");
 
         let surveillance = trigger::IndexSurveillance::reconstruire(&db, &mut rapport);
         let analyse = analytics::IndexAnalyse::reconstruire(&db, &mut rapport);
@@ -1227,14 +1284,13 @@ impl ObrainGraphStore {
         let ombres = shadow::IndexOmbres::reconstruire(&db, &mut rapport);
         let executions = planrun::IndexExecutions::reconstruire(&db, &plans, &mut rapport)
             .with_context(contexte)?;
+        durees.apres("analytics, runs");
 
         let graphes = featuregraph::IndexGraphes::reconstruire(&db, &mut rapport);
         let documents = document::IndexDocuments::reconstruire(&db, &mut rapport);
         let trajectoires = trajectoire::IndexTrajectoires::reconstruire(&db, &mut rapport);
         let personas = persona::IndexPersonas::reconstruire(&db, &mut rapport);
-
-        let recherche =
-            search::IndexRecherche::reconstruire(&db, &mut rapport).with_context(contexte)?;
+        durees.apres("graphs, documents, personas");
 
         let mut etat = Etat {
             projets,
@@ -1264,8 +1320,6 @@ impl ObrainGraphStore {
 
             code,
 
-            recherche,
-
             analyse,
             agents,
             ombres,
@@ -1281,10 +1335,15 @@ impl ObrainGraphStore {
         // against the tasks, the plans and the commits, those of the sessions, against the
         // tasks, the plans and the runs, and those of the notes, against every domain.
         note::ancres::resoudre(&db, &mut etat, &mut rapport);
+        durees.apres("links of the notes");
         etat.epistemique = epistemique::IndexEpistemique::reconstruire(&db, &etat, &mut rapport);
+        durees.apres("epistemic");
         etat.liens = liens::IndexLiens::reconstruire(&db, &etat);
+        durees.apres("links");
         let aretes = std::mem::take(&mut etat.chat.aretes);
         etat.conversations = conversations::IndexConversations::reconstruire(&db, &etat, aretes);
+        durees.apres("links of the conversations");
+        durees.dire(&chemin);
         let store = Self {
             interne: Arc::new(Interne {
                 db,
@@ -1299,7 +1358,9 @@ impl ObrainGraphStore {
                 octets_depuis_flush: AtomicU64::new(0),
                 flushs_complets: AtomicU64::new(0),
                 durabilite,
+                recherche: search::Recherche::default(),
                 rapport,
+                rapport_entier: OnceLock::new(),
                 #[cfg(any(test, feature = "mock-store"))]
                 interruption: Mutex::new(None),
                 #[cfg(test)]
@@ -1333,9 +1394,21 @@ impl ObrainGraphStore {
         &self.interne.db
     }
 
-    /// What opening found and repaired.
-    pub fn rapport_d_ouverture(&self) -> &RapportOuverture {
+    /// What opening found and repaired, but for what is searched.
+    pub fn rapport_sans_la_recherche(&self) -> &RapportOuverture {
         &self.interne.rapport
+    }
+
+    /// What opening found and repaired, and what reading all that is searched did: this reads it if nobody has.
+    pub fn rapport_d_ouverture(&self) -> &RapportOuverture {
+        self.interne.rapport_entier.get_or_init(|| {
+            let mut entier = self.interne.rapport.clone();
+            match self.interne.toute_la_recherche() {
+                Ok(lus) => lus.iter().for_each(|lu| entier.reunir(&lu.rapport)),
+                Err(e) => entier.en_quarantaine.push(format!("recherche : {e:#}")),
+            }
+            entier
+        })
     }
 
     /// How many fsyncs the WAL has really run (obrain's oracle `wal_fsyncs`): between
@@ -1354,6 +1427,7 @@ impl ObrainGraphStore {
     pub async fn close(&self) -> Result<()> {
         let interne = self.interne.clone();
         tokio::task::spawn_blocking(move || {
+            let _lectures = interne.recherche.arreter();
             // The writers drain first: nothing is half-way when we flush.
             let _ecrivain = interne
                 .ecrivain
@@ -1362,6 +1436,7 @@ impl ObrainGraphStore {
             if interne.ferme.swap(true, Ordering::AcqRel) {
                 return Ok(());
             }
+            search::oublier_les_index(&interne.db);
             interne
                 .db
                 .close()
