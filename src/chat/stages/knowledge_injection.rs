@@ -569,7 +569,8 @@ async fn may_inject_referenced_decision(
 }
 
 /// Same check for decisions: only proposed/accepted decisions are injected
-/// (superseded and deprecated ones are dropped), with the recency factor.
+/// (superseded and deprecated ones are dropped), with the recency factor, and
+/// in the words that they have now: those of the search can be older.
 async fn keep_current_decisions(
     graph: &dyn crate::neo4j::traits::GraphStore,
     decisions: Vec<ScoredDecision>,
@@ -594,6 +595,8 @@ async fn keep_current_decisions(
                 return None;
             }
             scored.score *= recency_factor(decision.decided_at);
+            scored.description = decision.description;
+            scored.rationale = decision.rationale;
             Some(scored)
         })
         .collect()
@@ -1282,6 +1285,9 @@ impl KnowledgeInjectionStage {
             let dense_recorded = dense_recorded.clone();
             async move {
                 let provider = provider?;
+                // A requested project can fail to resolve. Ranked chat
+                // retrieval must never turn that into a global note scan.
+                let project_id = Some(project_id?);
                 let started = std::time::Instant::now();
                 let head: String = message.chars().take(embed_query_chars).collect();
                 let embedding = match provider.embed_text(&head).await {
@@ -1373,7 +1379,8 @@ impl KnowledgeInjectionStage {
                 // répondu dans le budget : une récupération qui a échoué — sauf si
                 // la recherche de notes avait déjà écrit sa ligne (le délai a
                 // expiré pendant la recherche de décisions qui la suit).
-                if self.embeddings.is_some()
+                if _project_id.is_some()
+                    && self.embeddings.is_some()
                     && !dense_recorded.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let head: String = message.chars().take(config.embed_query_chars).collect();
@@ -2388,7 +2395,7 @@ mod tests {
         }
         let sd = |id: Uuid| ScoredDecision {
             id: id.to_string(),
-            description: String::new(),
+            description: "what the search was told once".into(),
             rationale: String::new(),
             score: 1.0,
         };
@@ -2397,10 +2404,11 @@ mod tests {
             vec![sd(accepted.id), sd(superseded.id), sd(deprecated.id)],
         )
         .await;
-        assert_eq!(
-            kept.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
-            vec![accepted.id.to_string()]
-        );
+        let [kept] = &kept[..] else {
+            panic!("only the one that holds: {kept:?}");
+        };
+        let said = [&kept.id, &kept.description, &kept.rationale];
+        assert_eq!(said, [&accepted.id.to_string(), "use A", "because"]);
     }
 
     /// T0d-bis: entity lookups (file path, symbol name) and UUID references are
@@ -4195,6 +4203,29 @@ mod tests {
         assert_eq!(notes[0].source, "dense_search");
     }
 
+    #[tokio::test]
+    async fn dense_chat_retrieval_requires_a_resolved_project() {
+        let corpus = corpus(&["Consciousness is not computable"]).await;
+        let stage = hybrid_stage(&corpus, Some(Arc::new(ConceptProvider)));
+        let question = "how is the mind aware of itself?";
+        let (scoped, _) = retrieve(&stage, &corpus, question).await;
+        assert_eq!(scoped[0].source, "dense_search");
+
+        let (unresolved, _, _, _) = stage
+            .query_knowledge_with_config(
+                question,
+                Some("project-does-not-exist"),
+                None,
+                &[],
+                &[],
+                &stage.config,
+                false,
+                None,
+            )
+            .await;
+        assert!(unresolved.is_empty());
+    }
+
     // ── (c) no embedder -> BM25-only, byte for byte ─────────────────────
 
     #[tokio::test]
@@ -4329,7 +4360,6 @@ mod tests {
                 id: decision.id.to_string(),
                 description: decision.description.clone(),
                 rationale: decision.rationale.clone(),
-                task_id: None,
                 agent: "test".to_string(),
                 timestamp: chrono::Utc::now().to_rfc3339(),
                 tags: vec![],

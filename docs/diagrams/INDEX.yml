@@ -22,11 +22,10 @@ diagrams:
   - name: po-api
     owner: theotime
     status: planned
-    # Arbitrage : ws_auth.rs (authentification du socket, cookie/ticket) et ws_handlers.rs
-    # (multiplexage des flux CRUD et graphe) ne sont PAS du chat — ils restent ici.
+    # Les sockets sont un domaine comme les autres (src/modules/live), que po-modules possede ; ici, ce qui dit qui appelle.
     covers:
-      - "backend:src/api/{mod,routes,handlers,query,ws_auth,ws_handlers,hook_handlers,auth_handlers}.rs"
-      - "backend:src/auth/{mod,middleware,extractor}.rs"
+      - "backend:src/api/{mod,routes,handlers,query}.rs"
+      - "backend:src/auth/{mod,middleware,extractor,session,tickets}.rs"
   - name: po-autonomic
     owner: theotime
     status: planned
@@ -40,11 +39,11 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-ingress.mmd
-    # Arbitrage : le modele, le journal, les garde-fous et la route publique des evenements
-    # entrants appartiennent a l'ingestion, pas a po-autonomic (cycle automatique) ni a po-api
-    # (surface administrative ; po-api liste ses fichiers un par un, sans wildcard).
+    # Arbitrage : le modele, le journal et les garde-fous des evenements entrants appartiennent
+    # a l'ingestion, pas a po-autonomic (cycle automatique) ni a po-api (surface administrative ;
+    # po-api liste ses fichiers un par un, sans wildcard). La route publique est decrite ici, et
+    # son fichier (src/modules/ingress.rs) est a po-modules, comme tous les domaines.
     covers:
-      - "backend:src/api/ingress_handlers.rs"
       - "backend:src/ingress/**"
       - "backend:src/neo4j/ingress.rs"
   - name: po-event-ingestion
@@ -78,19 +77,18 @@ diagrams:
     file: docs/diagrams/po-activity-hub.mmd
     # Arbitrage : le flux d'activite n'appartient ni a po-api (surface HTTP administrative) ni a
     # po-autonomic (cycle automatique du PO). C'est un sujet propre — « tout ce qui tourne, vu
-    # d'un seul flux » — porte par deux fichiers de surface et l'anneau qui les alimente.
-    # Il n'emprunte pas po-api-* : ses deux handlers ne sont pas des routes d'entite.
+    # d'un seul flux » — porte par l'instantane et l'anneau qui l'alimente. Ce qui les sert est dans src/modules
+    # (cockpit, live/activity), que po-modules possede.
     covers:
       - "backend:src/events/activity.rs"
-      - "backend:src/api/activity_handlers.rs"
-      - "backend:src/api/ws_activity_handler.rs"
+      - "backend:src/cockpit/activity.rs"
   - name: po-chat-manager
     owner: theotime
     status: verified
     file: docs/diagrams/po-chat-manager.mmd
     covers:
       - "backend:src/chat/manager/recovery.rs"
-      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,subagent_takeover_agent_tests,subagent_legacy_empty_tests,auto_sub_live_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream}.rs"
+      - "backend:src/chat/{mod,manager,cost,anchor,anchor_resolver,eval_transverse,agent_e2e_tests,tree,drain,post_stream,control_pump,oob_listener,config,process_env,types,skill_hook,post_tool_hook,hook_ledger,cli_auth,cli_version,model_catalog,compaction_context,message_attachments,pending_queue,posture,relay,refs_wiring_tests,subagent_takeover_agent_tests,subagent_legacy_empty_tests,auto_sub_live_tests,untrusted,neutral_place,session_record,tool_clock,retrieval_trigger,segment_state,segment_tap,event_stream,discussed}.rs"
       - "backend:src/notes/coactivation.rs"
       # Arbitrage (PR registre de recuperation) : le registre est appele par
       # notes::manager (entree po-knowledge-notes encore `planned`, donc sans
@@ -119,16 +117,18 @@ diagrams:
     file: docs/diagrams/po-spawn-envelope.mmd
     # Arbitrage : auth/middleware.rs reste a po-api ; ici le jeton de session lie
     # (jwt.rs, jwt_crypto.rs, agent_tokens.rs) et l'enveloppe d'une session enfant (chat/envelope.rs).
+    # Une tâche déléguée (src/delegation/) est ici, sauf le dossier à part où elle écrit (place.rs).
     covers:
       - "backend:src/chat/{envelope,delegation_limits,subagents,subagent_takeover,subagent_types,subagent_type_policy_tests,auto_review,auto_review_regression_tests,subagent_review_durability_tests,mirror,session_pool,cancelled_parents}.rs"
       - "backend:src/auth/{agent_tokens,jwt,jwt_crypto,tool_profile,token_file,renewal}.rs"
+      - "backend:src/delegation/{mod,listen,end,tests}.rs"
   - name: po-execution-place
     owner: theotime
     status: verified
     file: docs/diagrams/po-execution-place.mmd
-    # T5 : « exécute dans X ». delegate_task (api/handlers.rs) reste a po-api, l'enveloppe a po-spawn-envelope.
+    # T5 : « exécute dans X ». La délégation elle-même et son enveloppe sont a po-spawn-envelope.
     covers:
-      - "backend:src/api/execution_place_handlers.rs"
+      - "backend:src/delegation/place.rs"
       - "backend:src/chat/place_confirmation.rs"
       - "backend:src/runner/ephemeral_worktree.rs"
       - "backend:src/neo4j/execution_place.rs"
@@ -137,10 +137,12 @@ diagrams:
     status: verified
     file: docs/diagrams/po-chat-agent-runtime.mmd
     covers:
-      - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,effort,effort_tests,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence}.rs"
+      # Arbitrage (H01, provenance) : provenance.rs decide l'auteur d'une parole directe et
+      # le contrat de la ligne attribuee ; son ecriture se fait dans emit_one du runtime
+      # d'agent, seul bras qui la porte. Il rejoint donc ce dessin, pas po-chat-manager.
+      - "backend:src/chat/{agent_runtime,agent_adoption_lifetime_tests,agent_hooks,cancel_relay,effort,effort_tests,session_grants,lasting_rules,manual_compaction,spill,team,turn_admission,renewal,renewal_store,residence,provenance}.rs"
       - "backend:src/chat/provider/{transcripts,hooks}.rs"
       - "backend:src/chat/manager/tests/effort.rs"
-      - "backend:src/api/team_handlers.rs"
       - "backend:src/chat/activation_registry.rs"
       # Arbitrage GEO (26/11) : le digest de resultat d'outil est la meme
       # preoccupation que `spill.rs` (externaliser une sortie d'outil trop
@@ -151,14 +153,11 @@ diagrams:
     owner: theotime
     status: verified
     file: docs/diagrams/po-provider-settings.mmd
-    # Arbitrage QUOTA : les ROUTES du quota (/api/chat/providers/{id}/quota, human-only comme les
-    # autres mutations de provider) vivent ici ; le REGISTRE lui-meme est dans po-chat-provider
-    # (src/chat/provider/quota.rs) et sa lecture par Auto est decrite dans po-cognitive-routing.
+    # Les routes sont servies par src/modules/{providers,vault,network_tools}, que po-modules possede ; ici, ce qu'elles
+    # gardent. Arbitrage QUOTA : le REGISTRE est dans po-chat-provider (src/chat/provider/quota.rs) et sa lecture par
+    # Auto est decrite dans po-cognitive-routing.
     covers:
-      - "backend:src/api/provider_handlers.rs"
-      - "backend:src/api/network_tools_handlers.rs"
-      - "backend:src/api/quota_handlers.rs"
-      - "backend:src/api/vault_handlers.rs"
+      - "backend:src/chat/provider/{settings,store}.rs"
   - name: po-chat-provider
     owner: theotime
     status: verified
@@ -166,7 +165,7 @@ diagrams:
     # Resolveur backend seulement : le registre des providers et la table de prix sont dans nexus (A1).
     # Arbitrage : src/chat/provider/cognitive/** (routage cognitif, R2) appartient a po-cognitive-routing.
     covers:
-      - "backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver,settings,store}.rs"
+      - "backend:src/chat/provider/{catalog,circuit_breaker,credentials,endpoint_guard,errors,event_map,listing,mod,native_factory,nexus_tools,oneshot,outage,policy,quota,resolver}.rs"
       - "backend:src/chat/provider/limits/**"
       - "backend:src/chat/deferred_tools.rs"
       # Arbitrage : src/logging.rs (journal persistant) existe pour garder les avis du harnais et les
@@ -181,11 +180,10 @@ diagrams:
     # sortent par le champ additif du rapport (classifiers) et par le heartbeat classifier_bench ; les
     # cartes des domaines mesures (po-skills-reasoning, po-neurons-embeddings, po-autonomic) sont planned.
     # Routage cognitif (RFC v2, decision R2) : reglages mode/stage (B-R1), puis signature, candidats,
-    # scorer, decisions, feedback, rapport (B-R2..). Les routes /api/chat/routing vivent dans routing_handlers.rs.
+    # scorer, decisions, feedback, rapport (B-R2..). Les routes /api/chat/routing vivent dans modules/routing.rs.
     covers:
       - "backend:src/chat/provider/cognitive/**"
       - "backend:src/chat/routing_modes_e2e_tests.rs"
-      - "backend:src/api/routing_handlers.rs"
       - "backend:src/neo4j/routing.rs"
       - "backend:src/neo4j/segment.rs"
       - "backend:src/runner/routing.rs"
@@ -195,9 +193,9 @@ diagrams:
     status: verified
     file: docs/diagrams/po-chat-transport.mmd
     covers:
-      - "backend:src/api/{ws_chat_handler,refs_ws_tests,keepalive_ws_tests}.rs"
       - "backend:src/chat/wire_contract.rs"
       - "backend:src/events/transport.rs"
+      - "backend:src/events/chat_transport.rs"
   - name: po-p2p-transport
     owner: theotime
     status: planned
@@ -243,7 +241,6 @@ diagrams:
     status: planned
     covers:
       - "backend:src/documents/**"
-      - "backend:src/api/{document,workspace,project}_handlers.rs"
       - "backend:src/neo4j/{document,workspace,milestone,release,project}.rs"
   - name: po-entry-deploy
     owner: theotime
@@ -334,14 +331,13 @@ diagrams:
     # protocole MCP — ils appartiennent a po-desktop-native-transport. Le glob
     # ne sait pas dire « sauf », donc le reste est enumere.
     covers:
-      - "backend:src/mcp/{formatter,handlers,http_client,http_transport,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
+      - "backend:src/mcp/{formatter,handlers,http_client,mod,pipeline_handler,protocol,response_budget,server,tools}.rs"
       - "backend:src/bin/mcp_server.rs"
   - name: po-mcp-federation
     owner: theotime
     status: planned
     covers:
       - "backend:src/mcp_federation/**"
-      - "backend:src/api/mcp_federation_handlers.rs"
       - "backend:src/chat/stages/mcp_federation_stage.rs"
   - name: po-neurons-embeddings
     owner: theotime
@@ -364,7 +360,6 @@ diagrams:
       - "backend:src/identity/**"
       - "backend:src/sharing/**"
       - "backend:src/profile/**"
-      - "backend:src/api/sharing_handlers.rs"
   - name: po-plan-lifecycle
     owner: theotime
     status: planned
@@ -438,7 +433,6 @@ diagrams:
     file: docs/diagrams/po-refs.mmd
     covers:
       - "backend:src/refs/**"
-      - "backend:src/api/refs_handlers.rs"
   - name: po-self-graph
     owner: theotime
     status: verified
@@ -479,7 +473,36 @@ diagrams:
     file: docs/diagrams/po-fd-guard.mmd
     covers:
       - "backend:src/fd_guard.rs"
-      - "backend:src/api/ws_liveness.rs"
+  - name: po-this-mount
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-this-mount.mmd
+    # Proprietaire unique : le montage This et tout ce qui vit dans son sous-arbre. Ne couvre
+    # volontairement PAS src/api/routes.rs (deja revendique par po-api) : la couture dans
+    # create_router_with_gate est citee dans les SOURCES LUES du diagramme.
+    # Lot T02 1 (#1362) : le descripteur effectif de task et la lecture gardee.
+    # Lot T02 5a (#1392) : la PREMIERE route metier du sous-arbre, route_projet.rs
+    # (`GET /_framework/projects/{project_id}/tasks`, contrat D1), montee par `merge` apres le
+    # build de This. Le glob revendique le repertoire : une ligne par nouveau fichier ferait
+    # courir le plafond d'orphelins apres chaque PR, alors que le sujet est le meme (le montage).
+    # Lot T02 5b : catalogue.rs (projection du descripteur de plan, GET /_framework/catalogue/plan)
+    # et auth_sous_arbre.rs (les deux couches D1, partagees par les deux routes) tombent sous le
+    # meme glob. Le diagramme les documente — et dit qu'aucune de leurs preuves n'est executee.
+    covers:
+      - "backend:src/api/this_mount.rs"
+      - "backend:src/api/this_mount/**"
+      - "backend:src/api/this_task_descripteur.rs"
+  - name: po-modules
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-modules.mmd
+    # Les domaines que this-rs sert (O-THISRS-2). Le routeur qui les monte reste a po-api, et le montage
+    # experimental sous /_framework a po-this-mount : ce sont trois sujets.
+    # Et ce qu'un domaine conclut de ce qu'il a lu, calcule hors du serveur.
+    covers:
+      - "backend:src/modules/**"
+      - "backend:src/graph/{drawing,impact,likeness,overview,projection}.rs"
+      - "backend:src/cockpit/{mod,agents,aggregate,alerts,attention}.rs"
   - name: po-supervision
     owner: theotime
     status: verified
@@ -489,7 +512,7 @@ diagrams:
     # src/lib.rs ni src/main.rs (deja possedes ailleurs) : seul le fichier neuf est
     # revendique, le cablage est cite dans les SOURCES LUES du diagramme.
     covers:
-      - "backend:src/single_instance.rs"
+      - "backend:src/{single_instance,stop}.rs"
   - name: po-yaml
     owner: theotime
     status: verified
@@ -511,10 +534,18 @@ diagrams:
     # ce qui porte le pool d'un domaine. Les fichiers de src/neo4j/ restent
     # couverts par leurs entrees existantes ; ces deux-la sont neufs.
     covers:
-      - "backend:src/storage.rs"
+      - "backend:src/storage/**"
       - "backend:src/neo4j/trajectory.rs"
       - "backend:docs/storage/**"
       - "backend:src/neo4j/graph_sampler.rs"
+      - "backend:src/obrain/**"
+      # Ce qu'on conclut de ce qu'un magasin a lu, ecrit une fois pour tous les adaptateurs. Le reste de
+      # src/graph/ est a po-code-intelligence (planned) et a po-self-graph.
+      - "backend:src/graph/{features,health,neighborhood,scores,topology}.rs"
+      # Les entrees Bolt des tests du migrateur : fabriquees cote adaptateur (frontiere
+      # de stockage, `xtask storage-boundary`), elles n'existent que pour la copie
+      # Neo4j -> obrain que ce diagramme porte. Aucune autre entree ne les revendique.
+      - "backend:src/neo4j/bolt_fixtures.rs"
       # Lecture des entiers non signes (compte, taille, duree) depuis le graphe : un
       # negatif est 0 ou None, jamais un geant. Transverse a tous les lecteurs src/neo4j/.
       - "backend:src/neo4j/unsigned.rs"
@@ -535,4 +566,3 @@ diagrams:
     covers:
       - "backend:src/epistemic/**"
       - "backend:src/neo4j/epistemic.rs"
-      - "backend:src/api/epistemic_handlers.rs"

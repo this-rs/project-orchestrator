@@ -12,73 +12,88 @@ use crate::neo4j::models::*;
 use crate::notes::{Note, NoteImportance, NoteScope, NoteType};
 use crate::plan::models::*;
 use crate::{AppState, AuthConfig};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use neural_routing_runtime::routing_error::Result as RoutingResult;
+use neural_routing_runtime::{Trajectory, TrajectoryFilter, TrajectoryStats, TrajectoryStore};
 use std::sync::Arc;
+use tower::ServiceExt;
 use uuid::Uuid;
 
-/// A no-op trajectory store for tests.
-pub struct NoopStore;
+/// The trajectories that a test keeps, in memory.
+#[derive(Default)]
+pub struct MockTrajectories(std::sync::Mutex<Vec<Trajectory>>);
+
 #[async_trait::async_trait]
-impl neural_routing_runtime::TrajectoryStore for NoopStore {
-    async fn store_trajectory(
-        &self,
-        _t: &neural_routing_runtime::Trajectory,
-    ) -> neural_routing_runtime::routing_error::Result<()> {
+impl TrajectoryStore for MockTrajectories {
+    async fn store_trajectory(&self, trajectory: &Trajectory) -> RoutingResult<()> {
+        self.0.lock().unwrap().push(trajectory.clone());
         Ok(())
     }
-    async fn get_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<Option<neural_routing_runtime::Trajectory>>
-    {
-        Ok(None)
+
+    async fn get_trajectory(&self, id: &Uuid) -> RoutingResult<Option<Trajectory>> {
+        let kept = self.0.lock().unwrap();
+        Ok(kept.iter().find(|it| it.id == *id).cloned())
     }
-    async fn list_trajectories(
-        &self,
-        _filter: &neural_routing_runtime::TrajectoryFilter,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<neural_routing_runtime::Trajectory>>
-    {
-        Ok(vec![])
+
+    async fn list_trajectories(&self, of: &TrajectoryFilter) -> RoutingResult<Vec<Trajectory>> {
+        let kept = self.0.lock().unwrap();
+        let wanted = kept.iter().filter(|it| {
+            let session = of.session_id.as_ref().is_none_or(|s| it.session_id == *s);
+            session && of.min_reward.is_none_or(|least| it.total_reward >= least)
+        });
+        let (from, most) = of.page();
+        Ok(wanted.skip(from).take(most).cloned().collect())
     }
+
     async fn search_similar(
         &self,
-        _embedding: &[f32],
-        _top_k: usize,
-        _min_sim: f32,
-    ) -> neural_routing_runtime::routing_error::Result<Vec<(neural_routing_runtime::Trajectory, f64)>>
-    {
-        Ok(vec![])
+        to: &[f32],
+        most: usize,
+        least: f32,
+    ) -> RoutingResult<Vec<(Trajectory, f64)>> {
+        let near = |it: &Trajectory| {
+            let both = it.query_embedding.iter().zip(to);
+            f64::from(both.map(|(a, b)| a * b).sum::<f32>())
+        };
+        let kept = self.0.lock().unwrap();
+        let mut found: Vec<_> = kept.iter().map(|it| (it.clone(), near(it))).collect();
+        found.retain(|(_, similarity)| *similarity >= f64::from(least));
+        found.sort_by(|a, b| b.1.total_cmp(&a.1));
+        found.truncate(most);
+        Ok(found)
     }
-    async fn get_stats(
-        &self,
-    ) -> neural_routing_runtime::routing_error::Result<neural_routing_runtime::TrajectoryStats>
-    {
-        Ok(neural_routing_runtime::TrajectoryStats {
-            total_count: 0,
+
+    async fn get_stats(&self) -> RoutingResult<TrajectoryStats> {
+        Ok(TrajectoryStats {
+            total_count: self.count().await?,
             avg_reward: 0.0,
             avg_step_count: 0.0,
             avg_duration_ms: 0.0,
             reward_distribution: Default::default(),
         })
     }
-    async fn count(&self) -> neural_routing_runtime::routing_error::Result<usize> {
-        Ok(0)
+
+    async fn count(&self) -> RoutingResult<usize> {
+        Ok(self.0.lock().unwrap().len())
     }
-    async fn delete_trajectory(
-        &self,
-        _id: &uuid::Uuid,
-    ) -> neural_routing_runtime::routing_error::Result<bool> {
-        Ok(false)
+
+    async fn delete_trajectory(&self, id: &Uuid) -> RoutingResult<bool> {
+        let mut kept = self.0.lock().unwrap();
+        let before = kept.len();
+        kept.retain(|it| it.id != *id);
+        Ok(kept.len() < before)
     }
 }
 
 /// Create a mock trajectory store for tests.
-pub fn mock_trajectory_store() -> Arc<dyn neural_routing_runtime::TrajectoryStore> {
-    Arc::new(NoopStore)
+pub fn mock_trajectory_store() -> Arc<dyn TrajectoryStore> {
+    Arc::new(MockTrajectories::default())
 }
 
 /// Create a mock neural router for tests (disabled by default, no real store).
 pub fn mock_neural_router() -> Arc<tokio::sync::RwLock<neural_routing_runtime::DualTrackRouter>> {
-    let store: Arc<dyn neural_routing_runtime::TrajectoryStore> = Arc::new(NoopStore);
+    let store = mock_trajectory_store();
     let config = neural_routing_runtime::NeuralRoutingConfig {
         enabled: false, // disabled in tests by default
         ..Default::default()
@@ -142,6 +157,13 @@ pub fn mock_app_state() -> AppState {
             registry_remote_url: None,
             documents_storage_dir: None,
             storage_backend: crate::storage::DEFAULT_BACKEND.to_string(),
+            storage_obrain_path: None,
+            storage_migration: crate::StorageMigrationConfig::default(),
+            read_only: false,
+            storage_obrain_create: false,
+            events_transport: crate::events::chat_transport::DEFAULT_TRANSPORT.to_string(),
+            events_journal_path: None,
+            events_max_events: crate::events::chat_transport::DEFAULT_MAX_EVENTS,
             log: Default::default(),
             neural_routing: Default::default(),
             config_yaml_path: None,
@@ -204,6 +226,13 @@ pub fn mock_app_state_with(graph: MockGraphStore, search: MockSearchStore) -> Ap
             registry_remote_url: None,
             documents_storage_dir: None,
             storage_backend: crate::storage::DEFAULT_BACKEND.to_string(),
+            storage_obrain_path: None,
+            storage_migration: crate::StorageMigrationConfig::default(),
+            read_only: false,
+            storage_obrain_create: false,
+            events_transport: crate::events::chat_transport::DEFAULT_TRANSPORT.to_string(),
+            events_journal_path: None,
+            events_max_events: crate::events::chat_transport::DEFAULT_MAX_EVENTS,
             log: Default::default(),
             neural_routing: Default::default(),
             config_yaml_path: None,
@@ -266,6 +295,13 @@ pub fn mock_app_state_with_graph(graph: Arc<MockGraphStore>) -> AppState {
             registry_remote_url: None,
             documents_storage_dir: None,
             storage_backend: crate::storage::DEFAULT_BACKEND.to_string(),
+            storage_obrain_path: None,
+            storage_migration: crate::StorageMigrationConfig::default(),
+            read_only: false,
+            storage_obrain_create: false,
+            events_transport: crate::events::chat_transport::DEFAULT_TRANSPORT.to_string(),
+            events_journal_path: None,
+            events_max_events: crate::events::chat_transport::DEFAULT_MAX_EVENTS,
             log: Default::default(),
             neural_routing: Default::default(),
             config_yaml_path: None,
@@ -333,6 +369,13 @@ pub fn mock_app_state_with_stores() -> (AppState, Arc<MockGraphStore>, Arc<MockS
             registry_remote_url: None,
             documents_storage_dir: None,
             storage_backend: crate::storage::DEFAULT_BACKEND.to_string(),
+            storage_obrain_path: None,
+            storage_migration: crate::StorageMigrationConfig::default(),
+            read_only: false,
+            storage_obrain_create: false,
+            events_transport: crate::events::chat_transport::DEFAULT_TRANSPORT.to_string(),
+            events_journal_path: None,
+            events_max_events: crate::events::chat_transport::DEFAULT_MAX_EVENTS,
             log: Default::default(),
             neural_routing: Default::default(),
             config_yaml_path: None,
@@ -369,6 +412,21 @@ pub fn test_auth_config() -> AuthConfig {
     }
 }
 
+/// The account that decides for everybody, on a server that names one.
+pub const ROOT_EMAIL: &str = "root@ffs.holdings";
+
+/// [`test_auth_config`], on a server that names [`ROOT_EMAIL`]: who holds a [`test_bearer_token`] is not it.
+pub fn test_auth_config_with_root() -> AuthConfig {
+    AuthConfig {
+        root_account: Some(crate::RootAccountConfig {
+            email: ROOT_EMAIL.to_string(),
+            name: "Root".to_string(),
+            password_hash: "unused".to_string(),
+        }),
+        ..test_auth_config()
+    }
+}
+
 /// Generate a valid Bearer token string for test requests.
 ///
 /// Returns the full header value: `"Bearer eyJ..."`.
@@ -383,6 +441,23 @@ pub fn test_bearer_token() -> String {
     )
     .expect("test token encoding should succeed");
     format!("Bearer {}", token)
+}
+
+/// [`test_bearer_token`], for the agent of this conversation: its token is bound to it, and alive.
+pub fn agent_bearer(session: Uuid) -> String {
+    use crate::auth::jwt::{generate_session_token, AgentSessionBinding, Claims};
+    let session = session.to_string();
+    let binding = AgentSessionBinding {
+        session_id: session.clone(),
+        ceiling: None,
+        tool_profile: None,
+        third_party: false,
+    };
+    let agent = Claims::service_account("agent");
+    let secret = &test_auth_config().jwt_secret;
+    let (token, jti) = generate_session_token(&agent, Some(&binding), secret, 3600).unwrap();
+    crate::auth::agent_tokens::register(&jti, Some(&session));
+    format!("Bearer {token}")
 }
 
 // ============================================================================
@@ -705,6 +780,17 @@ pub async fn server_state_with_chat(
     manager: Arc<crate::chat::manager::ChatManager>,
     graph: Arc<MockGraphStore>,
 ) -> Arc<crate::api::handlers::ServerState> {
+    server_state_with_chat_and_transport(manager, graph, None).await
+}
+
+/// [`server_state_with_chat`], with the chat transport the WebSocket replay and
+/// the NATS-relay paths read (`state.nats_emitter`): a test that exercises the
+/// journal reconnect hands the [`crate::events::JournalTransport`] here.
+pub async fn server_state_with_chat_and_transport(
+    manager: Arc<crate::chat::manager::ChatManager>,
+    graph: Arc<MockGraphStore>,
+    transport: Option<Arc<dyn crate::events::ChatTransport>>,
+) -> Arc<crate::api::handlers::ServerState> {
     use crate::api::handlers::ServerState;
     use crate::orchestrator::watcher::FileWatcher;
     use crate::orchestrator::Orchestrator;
@@ -721,7 +807,7 @@ pub async fn server_state_with_chat(
         event_bus: Arc::new(crate::events::HybridEmitter::new(Arc::new(
             crate::events::EventBus::default(),
         ))),
-        nats_emitter: None,
+        nats_emitter: transport,
         auth_config: None,
         serve_frontend: false,
         frontend_path: "./dist".to_string(),
@@ -730,7 +816,7 @@ pub async fn server_state_with_chat(
         public_url: None,
         remote_mcp: crate::RemoteMcpConfig::default(),
         ingress: Default::default(),
-        ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
+        tickets: Default::default(),
         registry_remote_url: None,
         oidc_client: None,
         neural_router: mock_neural_router(),
@@ -745,6 +831,87 @@ pub async fn server_state_with_chat(
     })
 }
 
+/// The state of a server over what the test has set, with neither accounts nor conversations.
+pub async fn server_state_from(state: AppState) -> Arc<crate::api::handlers::ServerState> {
+    use crate::api::handlers::ServerState;
+
+    let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
+        crate::events::EventBus::default(),
+    )));
+    let orchestrator = Arc::new(
+        crate::orchestrator::Orchestrator::with_event_bus(state, event_bus.clone())
+            .await
+            .unwrap(),
+    );
+    let watcher = crate::orchestrator::FileWatcher::new(orchestrator.clone());
+
+    Arc::new(ServerState {
+        orchestrator,
+        watcher: Arc::new(tokio::sync::RwLock::new(watcher)),
+        chat_manager: None,
+        event_bus,
+        nats_emitter: None,
+        auth_config: None,
+        serve_frontend: false,
+        frontend_path: "./dist".to_string(),
+        setup_completed: true,
+        server_port: 0,
+        public_url: None,
+        remote_mcp: crate::RemoteMcpConfig::default(),
+        ingress: Default::default(),
+        tickets: Default::default(),
+        registry_remote_url: None,
+        oidc_client: None,
+        neural_router: mock_neural_router(),
+        trajectory_collector: std::sync::RwLock::new(None),
+        trajectory_store: None,
+        identity: None,
+        reactor_counters: std::sync::OnceLock::new(),
+        confidence_tracker: Arc::new(crate::graph::confidence::ConfidenceTracker::default()),
+        mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
+        model_catalog: crate::chat::model_catalog::ModelCatalogCache::new(None),
+        vault: crate::vault::VaultService::ephemeral(),
+    })
+}
+
+/// [`server_state_from`], with who runs its conversations, and the accounts of `auth`.
+pub async fn server_state_with(
+    state: AppState,
+    chat: Option<Arc<crate::chat::manager::ChatManager>>,
+    auth: Option<AuthConfig>,
+) -> Arc<crate::api::handlers::ServerState> {
+    let mut state = server_state_from(state).await;
+    let set = Arc::get_mut(&mut state).expect("nobody else has it yet");
+    set.chat_manager = chat;
+    set.oidc_client = crate::auth::oidc::OidcClient::of(auth.as_ref());
+    set.auth_config = auth;
+    state
+}
+
+/// A request of who holds this token (`Bearer ...`), with what it says.
+pub fn asks(who: &str, method: &str, uri: &str, says: Option<&serde_json::Value>) -> Request<Body> {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", who);
+    let request = match says {
+        Some(says) => request
+            .header("content-type", "application/json")
+            .body(Body::from(says.to_string())),
+        None => request.body(Body::empty()),
+    };
+    request.unwrap()
+}
+
+/// What the server answers: its status, and the body as it is written.
+pub async fn answers(app: &axum::Router, asked: Request<Body>) -> (StatusCode, String) {
+    let answer = app.clone().oneshot(asked).await.unwrap();
+    let status = answer.status();
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX);
+    let body = String::from_utf8_lossy(&body.await.unwrap()).into_owned();
+    (status, body)
+}
+
 /// The real router (no-auth mode) on a loopback port, its chat served by
 /// `manager` over `graph`: what a WebSocket client of `/ws/chat/{id}` talks to
 /// in the tests.
@@ -752,7 +919,17 @@ pub async fn serve_chat(
     manager: Arc<crate::chat::manager::ChatManager>,
     graph: Arc<MockGraphStore>,
 ) -> std::net::SocketAddr {
-    let state = server_state_with_chat(manager, graph).await;
+    serve_chat_with_transport(manager, graph, None).await
+}
+
+/// [`serve_chat`], with the chat transport handed to the server state: a test
+/// that needs the WebSocket reconnect path to read from a [`crate::events::JournalTransport`].
+pub async fn serve_chat_with_transport(
+    manager: Arc<crate::chat::manager::ChatManager>,
+    graph: Arc<MockGraphStore>,
+    transport: Option<Arc<dyn crate::events::ChatTransport>>,
+) -> std::net::SocketAddr {
+    let state = server_state_with_chat_and_transport(manager, graph, transport).await;
     let app = crate::api::routes::create_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -774,22 +951,55 @@ pub async fn router_with_auth(graph: Arc<MockGraphStore>) -> axum::Router {
 pub async fn router_with_auth_and_events(
     graph: Arc<MockGraphStore>,
 ) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
-    use crate::api::handlers::ServerState;
-    use crate::orchestrator::watcher::FileWatcher;
-    use crate::orchestrator::Orchestrator;
+    router_over(mock_app_state_with_graph(graph)).await
+}
 
-    let app_state = mock_app_state_with_graph(graph);
-    let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
-    let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
-        orchestrator.clone(),
-    )));
+/// [`router_with_auth_and_events`], over what the test has set.
+pub async fn router_over(app_state: AppState) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    router_with(app_state, None).await
+}
+
+/// [`router_over`], on a server that can run a plan: it has conversations.
+pub async fn router_running(
+    app_state: AppState,
+) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    let (graph, search) = (app_state.neo4j.clone(), app_state.meili.clone());
+    let config = crate::chat::config::ChatConfig::default();
+    let chat = crate::chat::manager::ChatManager::new_without_memory(graph, search, config);
+    router_with(app_state, Some(Arc::new(chat))).await
+}
+
+/// The run that is under way is one for the whole process: a test that looks at it, or starts one, waits for its turn.
+pub async fn alone_with_the_runner() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::runner::runner::RUNNER_GLOBALS_TEST_LOCK.lock().await
+}
+
+async fn router_with(
+    app_state: AppState,
+    chat_manager: Option<Arc<crate::chat::manager::ChatManager>>,
+) -> (axum::Router, Arc<crate::events::HybridEmitter>) {
+    use crate::api::handlers::ServerState;
+    use crate::orchestrator::{spawn_project_watcher_bridge, FileWatcher, Orchestrator};
+
     let event_bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
         crate::events::EventBus::default(),
     )));
+    let registry_remote_url = app_state.config.registry_remote_url.clone();
+    let neural_router = app_state.neural_router.clone();
+    let trajectory_store = Some(app_state.trajectory_store.clone());
+    // As the server does: what the orchestrator writes is told on the same bus.
+    let orchestrator = Orchestrator::with_event_bus(app_state, event_bus.clone()).await;
+    let orchestrator = Arc::new(orchestrator.unwrap());
+    let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
+        orchestrator.clone(),
+    )));
+    // As the server does: a project that is made, or that goes elsewhere, is watched and read.
+    let events = event_bus.subscribe();
+    spawn_project_watcher_bridge(watcher.clone(), events, orchestrator.clone());
     let state = Arc::new(ServerState {
         orchestrator,
         watcher,
-        chat_manager: None,
+        chat_manager,
         event_bus: event_bus.clone(),
         nats_emitter: None,
         auth_config: Some(test_auth_config()),
@@ -800,13 +1010,14 @@ pub async fn router_with_auth_and_events(
         public_url: None,
         remote_mcp: crate::RemoteMcpConfig::default(),
         ingress: Default::default(),
-        ws_ticket_store: Arc::new(crate::api::ws_auth::WsTicketStore::new()),
-        registry_remote_url: None,
+        tickets: Default::default(),
+        registry_remote_url,
         oidc_client: None,
-        neural_router: mock_neural_router(),
+        neural_router,
         trajectory_collector: std::sync::RwLock::new(None),
-        trajectory_store: None,
-        identity: None,
+        trajectory_store,
+        // As the server does: what it lets out is signed.
+        identity: Some(Arc::new(crate::identity::InstanceIdentity::generate())),
         reactor_counters: std::sync::OnceLock::new(),
         confidence_tracker: Arc::new(crate::graph::confidence::ConfidenceTracker::default()),
         mcp_registry: crate::mcp_federation::registry::new_shared_registry(),
@@ -921,7 +1132,7 @@ mod tests {
         let nm = crate::notes::NoteManager::new(state.neo4j.clone(), state.meili.clone());
 
         let project = test_project();
-        // Store project first so note_to_document can find it
+        // Store project first: the search knows a note by the slug of its project
         state.neo4j.create_project(&project).await.unwrap();
 
         let req = crate::notes::CreateNoteRequest {

@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use super::models::DecisionNode;
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neurons::activation::{ActivatedNote, ActivationSource};
@@ -106,8 +106,8 @@ impl Neo4jClient {
     ///
     /// Uses a single Cypher query that first MATCHes the project, then
     /// CREATEs the skill and the BELONGS_TO relationship. If the project
-    /// does not exist, the MATCH produces zero rows and nothing is created,
-    /// preventing orphaned Skill nodes.
+    /// does not exist, nothing is created and this fails. A skill without a
+    /// project is that of every project.
     pub async fn create_skill(&self, skill: &SkillNode) -> Result<()> {
         // Storage-layer reliability gate (relocated from the activation hot-path):
         // unreliable triggers (quality < 0.3) are never persisted, so the matching
@@ -122,6 +122,7 @@ impl Neo4jClient {
         let q = query(
             r#"
             OPTIONAL MATCH (p:Project {id: $project_id})
+            WITH p WHERE p IS NOT NULL OR $project_id IS NULL
             CREATE (s:Skill {
                 id: $id,
                 project_id: $project_id,
@@ -207,9 +208,8 @@ impl Neo4jClient {
             .await
             .context("Failed to create Skill node")?;
 
-        // `OPTIONAL MATCH` yields a row even without a project: this branch only
-        // fires when a project WAS asked for and does not exist.
-        if skill.project_id.is_some() && result.next().await?.is_none() {
+        // Always read: Neo4j undoes a write whose answer nobody reads.
+        if result.next().await?.is_none() {
             anyhow::bail!(
                 "Cannot create skill: project {} does not exist",
                 skill
@@ -333,7 +333,7 @@ impl Neo4jClient {
             .context("Failed to update Skill node")?;
 
         if result.next().await?.is_none() {
-            anyhow::bail!("Skill not found: {}", skill.id);
+            anyhow::bail!(Missing::new("Skill", skill.id));
         }
 
         Ok(())
@@ -414,7 +414,7 @@ impl Neo4jClient {
               AND ($project_id IS NULL OR s.project_id = $project_id OR s.project_id IS NULL)
               AND ($project_id IS NOT NULL OR s.project_id IS NULL)
             RETURN s
-            ORDER BY s.energy DESC, s.name ASC
+            ORDER BY s.energy DESC, s.name ASC, s.id ASC
             SKIP $offset
             LIMIT $limit
             "#;
@@ -433,7 +433,9 @@ impl Neo4jClient {
         let mut skills = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("s")?;
-            skills.push(Self::node_to_skill(&node)?);
+            if still_there(&node) {
+                skills.push(Self::node_to_skill(&node)?);
+            }
         }
 
         Ok((skills, total))
@@ -449,7 +451,7 @@ impl Neo4jClient {
         &self,
         skill_id: Uuid,
     ) -> Result<(Vec<Note>, Vec<DecisionNode>)> {
-        use crate::notes::models::{EntityType as NoteEntityType, NoteAnchor};
+        use crate::notes::models::EntityType as NoteEntityType;
 
         // Get member notes WITH inline anchors (avoids N+1 queries).
         // OPTIONAL MATCH loads LINKED_TO targets in a single query.
@@ -457,7 +459,7 @@ impl Neo4jClient {
         let notes_q = query(
             r#"
             MATCH (n:Note)-[:MEMBER_OF]->(s:Skill {id: $skill_id})
-            OPTIONAL MATCH (n)-[:LINKED_TO]->(e)
+            OPTIONAL MATCH (n)-[r:LINKED_TO]->(e)
             WITH n, collect(DISTINCT {
                 entity_type: CASE
                     WHEN e:File THEN 'file'
@@ -467,10 +469,13 @@ impl Neo4jClient {
                     WHEN e:Enum THEN 'enum'
                     ELSE 'unknown'
                 END,
-                entity_id: coalesce(e.path, e.id, '')
+                entity_id: coalesce(e.path, e.id, ''),
+                signature_hash: r.signature_hash,
+                body_hash: r.body_hash,
+                last_verified: toString(r.last_verified)
             }) AS anchors
             RETURN n, anchors
-            ORDER BY n.energy DESC
+            ORDER BY n.energy DESC, n.id DESC
             LIMIT 500
             "#,
         )
@@ -488,14 +493,10 @@ impl Neo4jClient {
             if let Ok(anchors_val) = row.get::<serde_json::Value>("anchors") {
                 if let Some(anchor_list) = anchors_val.as_array() {
                     for anchor_val in anchor_list {
-                        let entity_type_str = anchor_val
-                            .get("entity_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        let entity_id = anchor_val
-                            .get("entity_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                        let said = |key: &str| anchor_val.get(key).and_then(|v| v.as_str());
+                        let text = |key: &str| said(key).map(str::to_string);
+                        let entity_type_str = said("entity_type").unwrap_or("unknown");
+                        let entity_id = said("entity_id").unwrap_or("");
                         // Skip empty/unknown anchors (from notes with no LINKED_TO)
                         if entity_id.is_empty() || entity_type_str == "unknown" {
                             continue;
@@ -508,8 +509,13 @@ impl Neo4jClient {
                             "enum" => NoteEntityType::Enum,
                             _ => continue,
                         };
-                        note.anchors
-                            .push(NoteAnchor::new(entity_type, entity_id.to_string()));
+                        note.anchors.push(super::note::an_anchor(
+                            entity_type,
+                            entity_id.to_string(),
+                            text("signature_hash"),
+                            text("body_hash"),
+                            text("last_verified"),
+                        ));
                     }
                 }
             }
@@ -522,7 +528,7 @@ impl Neo4jClient {
             r#"
             MATCH (d:Decision)-[:MEMBER_OF_SKILL]->(s:Skill {id: $skill_id})
             RETURN d
-            ORDER BY d.decided_at DESC
+            ORDER BY d.decided_at DESC, d.id DESC
             LIMIT 200
             "#,
         )
@@ -588,12 +594,10 @@ impl Neo4jClient {
         })?;
 
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Cannot add member: skill {} or {} {} not found",
-                skill_id,
-                entity_type,
-                entity_id
-            );
+            anyhow::bail!(match self.get_skill(skill_id).await? {
+                Some(_) => Missing::new(entity_type, entity_id),
+                None => Missing::new("Skill", skill_id),
+            });
         }
 
         Ok(())
@@ -701,7 +705,7 @@ impl Neo4jClient {
             r#"
             MATCH (n:Note {id: $note_id})-[:MEMBER_OF]->(s:Skill)
             RETURN s
-            ORDER BY s.energy DESC
+            ORDER BY s.energy DESC, s.id DESC
             LIMIT 100
             "#,
         )
@@ -722,7 +726,7 @@ impl Neo4jClient {
             r#"
             MATCH (s:Skill {project_id: $project_id})
             RETURN s
-            ORDER BY s.energy DESC, s.name ASC
+            ORDER BY s.energy DESC, s.name ASC, s.id ASC
             LIMIT 1000
             "#,
         )
@@ -780,7 +784,7 @@ impl Neo4jClient {
         let skill = self
             .get_skill(skill_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Skill not found: {}", skill_id))?;
+            .ok_or_else(|| Missing::new("Skill", skill_id))?;
 
         // Compute adaptive energy threshold from member note distribution
         let energy_threshold = {
@@ -828,7 +832,7 @@ impl Neo4jClient {
               // Current knowledge only (never archived/obsolete/superseded).
               AND n.status IN ['active', 'needs_review'] AND n.superseded_by IS NULL
             RETURN n
-            ORDER BY n.energy DESC
+            ORDER BY n.energy DESC, n.id DESC
             LIMIT 500
             "#,
         )
@@ -855,7 +859,7 @@ impl Neo4jClient {
             MATCH (d:Decision)-[:MEMBER_OF_SKILL]->(s:Skill {id: $skill_id})
             WHERE coalesce(d.status, 'accepted') IN ['proposed', 'accepted']
             RETURN d
-            ORDER BY d.decided_at DESC
+            ORDER BY d.decided_at DESC, d.id DESC
             LIMIT 200
             "#,
         )

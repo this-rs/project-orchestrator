@@ -329,14 +329,14 @@ async fn a_scoped_decision_runs_the_persona_growth_hook() {
 /// cannot answer is non-fatal. (Point 7.)
 #[tokio::test]
 async fn the_growth_hook_links_relevant_personas_and_survives_a_failing_graph() {
-    use crate::api::handlers::link_decision_to_relevant_personas;
+    use crate::modules::decisions::teach_personas;
     let fx = fixture().await;
     let decision = Uuid::new_v4();
     let (strong, weak) = (Uuid::new_v4(), Uuid::new_v4());
 
     // No relevant persona: nothing linked.
     assert_eq!(
-        link_decision_to_relevant_personas(fx.graph.as_ref(), decision, fx.project_id).await,
+        teach_personas(fx.graph.as_ref(), decision, fx.project_id).await,
         0
     );
 
@@ -346,7 +346,7 @@ async fn the_growth_hook_links_relevant_personas_and_survives_a_failing_graph() 
         .await
         .insert(fx.project_id, vec![(strong, 1.0), (weak, 0.1)]);
     assert_eq!(
-        link_decision_to_relevant_personas(fx.graph.as_ref(), decision, fx.project_id).await,
+        teach_personas(fx.graph.as_ref(), decision, fx.project_id).await,
         2
     );
     let links = fx.graph.persona_decisions.read().await;
@@ -360,7 +360,7 @@ async fn the_growth_hook_links_relevant_personas_and_survives_a_failing_graph() 
         .unwrap()
         .insert("find_relevant_personas_for_decision");
     assert_eq!(
-        link_decision_to_relevant_personas(fx.graph.as_ref(), decision, fx.project_id).await,
+        teach_personas(fx.graph.as_ref(), decision, fx.project_id).await,
         0,
         "a failing graph is logged, not propagated"
     );
@@ -386,7 +386,7 @@ fn debug_tracing() -> tracing::subscriber::DefaultGuard {
 /// Un lien décision → persona qui échoue est consigné, et le crochet continue.
 #[tokio::test]
 async fn the_growth_hook_survives_a_failing_persona_link() {
-    use crate::api::handlers::link_decision_to_relevant_personas;
+    use crate::modules::decisions::teach_personas;
     let _tracing = debug_tracing();
     let fx = fixture().await;
     let decision = Uuid::new_v4();
@@ -401,7 +401,7 @@ async fn the_growth_hook_survives_a_failing_persona_link() {
         .unwrap()
         .insert("auto_link_decision_to_persona");
     assert_eq!(
-        link_decision_to_relevant_personas(fx.graph.as_ref(), decision, fx.project_id).await,
+        teach_personas(fx.graph.as_ref(), decision, fx.project_id).await,
         1,
         "the persona counts as relevant even when its link failed"
     );
@@ -499,23 +499,4 @@ async fn a_global_decision_naming_a_run_links_it_and_survives_a_failing_link() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK, "the link is best-effort");
-}
-
-/// Le rapport de santé cherche l'ancienne note `health-check` (lecture système
-/// du registre de récupération) pour en tirer un delta.
-#[tokio::test]
-async fn the_health_report_looks_up_the_previous_health_check_note() {
-    let fx = fixture().await;
-    let response = fx
-        .app
-        .clone()
-        .oneshot(post(
-            "/api/admin/persist-health-report",
-            json!({"project_id": fx.project_id}),
-        ))
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = body_json(response).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
 }

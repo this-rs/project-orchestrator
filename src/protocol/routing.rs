@@ -57,6 +57,19 @@ impl Default for ContextVector {
     }
 }
 
+/// Where a phase of the work stands, from its beginning (0) to its end (1), whether it is told as a phase or as the state
+/// of a plan. None: it is neither.
+pub fn phase_of(said: &str) -> Option<f64> {
+    match said {
+        "warmup" | "draft" => Some(0.0),
+        "planning" | "approved" => Some(0.25),
+        "execution" | "in_progress" => Some(0.5),
+        "review" | "testing" => Some(0.75),
+        "closure" | "completed" => Some(1.0),
+        _ => None,
+    }
+}
+
 impl ContextVector {
     /// Create a context vector from plan/task metrics.
     pub fn from_plan_context(
@@ -66,20 +79,11 @@ impl ContextVector {
         affected_files_count: usize,
         completion_pct: f64,
     ) -> Self {
-        let phase_score = match phase {
-            "warmup" | "draft" => 0.0,
-            "planning" | "approved" => 0.25,
-            "execution" | "in_progress" => 0.5,
-            "review" | "testing" => 0.75,
-            "closure" | "completed" => 1.0,
-            _ => 0.5,
-        };
-
         // Structure: normalized complexity from task/dep/file counts
         let structure = Self::compute_structure(task_count, dependency_count, affected_files_count);
 
         Self {
-            phase: phase_score,
+            phase: phase_of(phase).unwrap_or(0.5),
             structure,
             domain: 0.5, // Default; can be overridden by embedding similarity
             resource: 1.0,

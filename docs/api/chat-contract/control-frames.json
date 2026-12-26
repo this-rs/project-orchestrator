@@ -23,7 +23,7 @@
         "type": "number"
       }
     },
-    "source": "api::ws_chat_handler::handle_ws_chat_loop"
+    "source": "chat::event_stream"
   },
   "frames": {
     "auth_ok": {
@@ -62,7 +62,7 @@
           "type": "object"
         }
       },
-      "source": "api::ws_auth::auth_ok_frame"
+      "source": "modules::live::auth_ok"
     },
     "events_lagged": {
       "examples": {
@@ -85,7 +85,7 @@
           "type": "string"
         }
       },
-      "source": "api::ws_chat_handler::handle_ws_chat_loop"
+      "source": "modules::live::conversation::talks"
     },
     "partial_text": {
       "examples": {
@@ -120,7 +120,7 @@
           "type": "string"
         }
       },
-      "source": "api::ws_chat_handler::handle_ws_chat_loop"
+      "source": "chat::event_stream::catch_up"
     },
     "replay_complete": {
       "examples": {
@@ -137,7 +137,7 @@
           "type": "string"
         }
       },
-      "source": "api::ws_chat_handler::handle_ws_chat_loop"
+      "source": "chat::event_stream::catch_up"
     },
     "session_dormant": {
       "examples": {
@@ -160,7 +160,7 @@
           "type": "string"
         }
       },
-      "source": "api::ws_chat_handler::handle_ws_chat_loop"
+      "source": "modules::live::conversation::talks"
     }
   }
 }

@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use super::models::ReasoningTree;
+use super::models::{ReasoningTree, ReasoningTreeConfig};
 
 // ============================================================================
 // Configuration
@@ -71,15 +71,21 @@ impl CacheEntry {
 // Cache key
 // ============================================================================
 
-/// Compute a deterministic cache key from a request string and optional project_id.
+/// Compute a deterministic cache key from what is asked, for which project, and how far it is looked for: a tree that
+/// stopped early is no answer to who asks for more.
 ///
 /// Uses SHA-256 to produce a fixed-size key regardless of request length.
-fn compute_cache_key(request: &str, project_id: Option<Uuid>) -> String {
+fn compute_cache_key(
+    request: &str,
+    project_id: Option<Uuid>,
+    within: &ReasoningTreeConfig,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(request.as_bytes());
     if let Some(pid) = project_id {
         hasher.update(pid.as_bytes());
     }
+    hasher.update(format!("{within:?}").as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -95,10 +101,10 @@ fn compute_cache_key(request: &str, project_id: Option<Uuid>) -> String {
 /// let cache = ReasoningTreeCache::new();
 ///
 /// // Insert a tree
-/// cache.insert(tree).await;
+/// cache.insert(tree, &config).await;
 ///
 /// // Lookup by request
-/// if let Some(tree) = cache.get("how does chat work?", None).await {
+/// if let Some(tree) = cache.get("how does chat work?", None, &config).await {
 ///     // Cache hit — return directly
 /// }
 ///
@@ -141,11 +147,16 @@ impl ReasoningTreeCache {
         }
     }
 
-    /// Look up a cached tree by request string and optional project_id.
+    /// Look up a cached tree by request string, optional project_id, and how far it was looked for.
     ///
     /// Returns `None` if not found or expired.
-    pub async fn get(&self, request: &str, project_id: Option<Uuid>) -> Option<ReasoningTree> {
-        let key = compute_cache_key(request, project_id);
+    pub async fn get(
+        &self,
+        request: &str,
+        project_id: Option<Uuid>,
+        within: &ReasoningTreeConfig,
+    ) -> Option<ReasoningTree> {
+        let key = compute_cache_key(request, project_id, within);
         let mut cache = self.inner.write().await;
 
         if let Some(entry) = cache.get(&key) {
@@ -167,31 +178,19 @@ impl ReasoningTreeCache {
     /// Insert a reasoning tree into the cache.
     ///
     /// If the cache is at capacity, the least recently used entry is evicted.
-    pub async fn insert(&self, tree: ReasoningTree) {
-        let key = compute_cache_key(&tree.request, tree.project_id);
+    pub async fn insert(&self, tree: ReasoningTree, within: &ReasoningTreeConfig) {
+        let key = compute_cache_key(&tree.request, tree.project_id, within);
         let tree_id = tree.id;
-
         let entry = CacheEntry {
             tree,
             inserted_at: Instant::now(),
         };
 
-        let mut cache = self.inner.write().await;
-
-        // If evicting, collect the evicted tree id while still holding the lock
-        let evicted_id = if cache.len() == cache.cap().get() {
-            cache.peek_lru().map(|(_, entry)| entry.tree.id)
-        } else {
-            None
-        };
-
-        cache.put(key.clone(), entry);
-        drop(cache);
-
-        // Now update id_index atomically: remove evicted + insert new
+        // Its feedback names a tree: the one that leaves, evicted or replaced, is not found by its id any more.
+        let left = self.inner.write().await.push(key.clone(), entry);
         let mut id_idx = self.id_index.write().await;
-        if let Some(evicted_id) = evicted_id {
-            id_idx.remove(&evicted_id);
+        if let Some((_, left)) = left {
+            id_idx.remove(&left.tree.id);
         }
         id_idx.insert(tree_id, key);
     }
@@ -303,15 +302,44 @@ mod tests {
         ReasoningTree::new(request, project_id)
     }
 
+    fn usual() -> ReasoningTreeConfig {
+        ReasoningTreeConfig::default()
+    }
+
+    /// Who asks for more is not given the tree of who asked for less, and one that is made again takes the place of the
+    /// one before, not of another.
+    #[tokio::test]
+    async fn a_tree_answers_what_was_asked_and_no_more() {
+        let cache = ReasoningTreeCache::with_config(2, Duration::from_secs(60));
+        let deeper = ReasoningTreeConfig {
+            max_depth: 9,
+            ..usual()
+        };
+        let near = make_tree("q", None);
+        cache.insert(near.clone(), &usual()).await;
+        assert!(cache.get("q", None, &deeper).await.is_none());
+        let far = make_tree("q", None);
+        cache.insert(far.clone(), &deeper).await;
+        let found = cache.get("q", None, &usual()).await.unwrap();
+        assert_eq!(found.id, near.id);
+
+        let again = make_tree("q", None);
+        cache.insert(again.clone(), &usual()).await;
+        assert!(cache.get_by_id(near.id).await.is_none());
+        for kept in [again.id, far.id] {
+            assert!(cache.get_by_id(kept).await.is_some());
+        }
+    }
+
     #[tokio::test]
     async fn test_insert_and_get() {
         let cache = ReasoningTreeCache::with_config(10, Duration::from_secs(60));
         let tree = make_tree("how does chat work?", None);
         let tree_id = tree.id;
 
-        cache.insert(tree).await;
+        cache.insert(tree, &usual()).await;
 
-        let result = cache.get("how does chat work?", None).await;
+        let result = cache.get("how does chat work?", None, &usual()).await;
         assert!(result.is_some());
         assert_eq!(result.unwrap().id, tree_id);
     }
@@ -320,7 +348,7 @@ mod tests {
     async fn test_cache_miss() {
         let cache = ReasoningTreeCache::with_config(10, Duration::from_secs(60));
 
-        let result = cache.get("nonexistent query", None).await;
+        let result = cache.get("nonexistent query", None, &usual()).await;
         assert!(result.is_none());
     }
 
@@ -335,12 +363,12 @@ mod tests {
         let id_a = tree_a.id;
         let id_b = tree_b.id;
 
-        cache.insert(tree_a).await;
-        cache.insert(tree_b).await;
+        cache.insert(tree_a, &usual()).await;
+        cache.insert(tree_b, &usual()).await;
 
         // Same request, different project → different cache entries
-        let result_a = cache.get("same query", Some(project_a)).await;
-        let result_b = cache.get("same query", Some(project_b)).await;
+        let result_a = cache.get("same query", Some(project_a), &usual()).await;
+        let result_b = cache.get("same query", Some(project_b), &usual()).await;
 
         assert_eq!(result_a.unwrap().id, id_a);
         assert_eq!(result_b.unwrap().id, id_b);
@@ -351,13 +379,13 @@ mod tests {
         let cache = ReasoningTreeCache::with_config(10, Duration::from_millis(50));
         let tree = make_tree("expiring query", None);
 
-        cache.insert(tree).await;
-        assert!(cache.get("expiring query", None).await.is_some());
+        cache.insert(tree, &usual()).await;
+        assert!(cache.get("expiring query", None, &usual()).await.is_some());
 
         // Wait for TTL
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        assert!(cache.get("expiring query", None).await.is_none());
+        assert!(cache.get("expiring query", None, &usual()).await.is_none());
     }
 
     #[tokio::test]
@@ -366,13 +394,19 @@ mod tests {
         let tree = make_tree("to be invalidated", None);
         let tree_id = tree.id;
 
-        cache.insert(tree).await;
-        assert!(cache.get("to be invalidated", None).await.is_some());
+        cache.insert(tree, &usual()).await;
+        assert!(cache
+            .get("to be invalidated", None, &usual())
+            .await
+            .is_some());
 
         let removed = cache.invalidate(tree_id).await;
         assert!(removed);
 
-        assert!(cache.get("to be invalidated", None).await.is_none());
+        assert!(cache
+            .get("to be invalidated", None, &usual())
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -386,9 +420,9 @@ mod tests {
     async fn test_invalidate_all() {
         let cache = ReasoningTreeCache::with_config(10, Duration::from_secs(60));
 
-        cache.insert(make_tree("q1", None)).await;
-        cache.insert(make_tree("q2", None)).await;
-        cache.insert(make_tree("q3", None)).await;
+        cache.insert(make_tree("q1", None), &usual()).await;
+        cache.insert(make_tree("q2", None), &usual()).await;
+        cache.insert(make_tree("q3", None), &usual()).await;
 
         assert_eq!(cache.len().await, 3);
 
@@ -405,26 +439,26 @@ mod tests {
         let tree2 = make_tree("query 2", None);
         let tree3 = make_tree("query 3", None);
 
-        cache.insert(tree1).await;
-        cache.insert(tree2).await;
+        cache.insert(tree1, &usual()).await;
+        cache.insert(tree2, &usual()).await;
 
         // Cache is full (2 entries). Inserting a 3rd evicts the LRU (query 1).
-        cache.insert(tree3).await;
+        cache.insert(tree3, &usual()).await;
 
-        assert!(cache.get("query 1", None).await.is_none()); // evicted
-        assert!(cache.get("query 2", None).await.is_some());
-        assert!(cache.get("query 3", None).await.is_some());
+        assert!(cache.get("query 1", None, &usual()).await.is_none()); // evicted
+        assert!(cache.get("query 2", None, &usual()).await.is_some());
+        assert!(cache.get("query 3", None, &usual()).await.is_some());
     }
 
     #[test]
     fn test_cache_key_determinism() {
-        let key1 = compute_cache_key("hello", None);
-        let key2 = compute_cache_key("hello", None);
+        let key1 = compute_cache_key("hello", None, &usual());
+        let key2 = compute_cache_key("hello", None, &usual());
         assert_eq!(key1, key2);
 
         let pid = Uuid::new_v4();
-        let key3 = compute_cache_key("hello", Some(pid));
-        let key4 = compute_cache_key("hello", Some(pid));
+        let key3 = compute_cache_key("hello", Some(pid), &usual());
+        let key4 = compute_cache_key("hello", Some(pid), &usual());
         assert_eq!(key3, key4);
 
         // Different project → different key
@@ -433,8 +467,8 @@ mod tests {
 
     #[test]
     fn test_cache_key_different_requests() {
-        let key1 = compute_cache_key("query A", None);
-        let key2 = compute_cache_key("query B", None);
+        let key1 = compute_cache_key("query A", None, &usual());
+        let key2 = compute_cache_key("query B", None, &usual());
         assert_ne!(key1, key2);
     }
 }

@@ -7,8 +7,17 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+mod code;
+mod processes;
+mod scores;
+mod shapes;
+mod topology;
+
+use self::code::Call;
 use crate::events::trigger::EventTrigger;
+use crate::graph::features;
 use crate::lifecycle::{LifecycleHook, LifecycleScope, UpdateLifecycleHookRequest};
+use crate::neo4j::client::{snake_to_pascal_case, status_variants};
 use crate::neo4j::document::{Document, DocumentChunk, DocumentChunkHit};
 use crate::neo4j::models::*;
 #[allow(unused_imports)]
@@ -19,7 +28,7 @@ use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, Upd
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -114,7 +123,9 @@ pub struct MockGraphStore {
     pub steps: RwLock<HashMap<Uuid, StepNode>>,
     pub decisions: RwLock<HashMap<Uuid, DecisionNode>>,
     /// Sharing policy per project (what `Project.sharing_policy` holds in Neo4j).
-    pub sharing_policies: RwLock<HashMap<Uuid, crate::episodes::distill_models::SharingPolicy>>,
+    pub sharing_events: RwLock<Vec<crate::episodes::distill_models::SharingEvent>>,
+    /// By the hash of what was taken back.
+    pub tombstones: RwLock<BTreeMap<String, crate::reception::anchor::SignedTombstone>>,
     /// Pairwise project coupling (sorted key), the mock's stand-in for the four
     /// signals computed by `Neo4jClient::get_pairwise_coupling`. Unset pair = 0.0.
     pub pairwise_coupling: RwLock<HashMap<(Uuid, Uuid), f64>>,
@@ -152,6 +163,8 @@ pub struct MockGraphStore {
     pub consult_runs: RwLock<HashMap<Uuid, MockConsultRun>>,
     /// Ids of the reasoning trees `persist_reasoning_tree` wrote.
     pub persisted_trees: RwLock<std::collections::HashSet<Uuid>>,
+    /// `(Note|Decision)-[:PRODUCED_DURING]->(ProtocolRun)`: run → entity → when.
+    pub produced_during: RwLock<HashMap<Uuid, HashMap<Uuid, chrono::DateTime<chrono::Utc>>>>,
     /// Revision state, and when each journal entry was recorded (same order).
     pub epistemic_beliefs: RwLock<(
         crate::epistemic::BeliefNetwork,
@@ -193,9 +206,14 @@ pub struct MockGraphStore {
     /// Log of the grouped reads the cockpit aggregator performs, in order
     /// (query-count assertions: one entry per store call).
     pub read_log: std::sync::Mutex<Vec<&'static str>>,
-    /// Names of the reads that must fail (see `log_read`, and `list_all_triggers`).
+    /// Names of the reads that must fail (see `log_read`, `list_all_triggers` and
+    /// `count_project_files`).
     pub fail_reads: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     pub chat_events: RwLock<HashMap<Uuid, Vec<ChatEventRecord>>>,
+    /// The private provenance of attributed events, by `(session, event)`: written in the
+    /// same critical section as the record (`store_attributed_chat_event`).
+    pub chat_event_provenance:
+        RwLock<HashMap<(Uuid, Uuid), crate::chat::provenance::StoredProvenance>>,
     /// What each recorded turn ran at, by session and `result` event seq.
     pub turn_efforts: RwLock<HashMap<(Uuid, i64), crate::chat::effort::TurnEffort>>,
     /// The `shell_moved` flag of each chat session (absent: never written).
@@ -255,6 +273,8 @@ pub struct MockGraphStore {
     /// Makes `get_session_links` and `get_session_links_batch` fail (a graph error: the
     /// objective reminder stays silent).
     pub fail_session_links: std::sync::atomic::AtomicBool,
+    /// Makes `revoke_refresh_token` fail: the cookie of whoever signs out stays good.
+    pub fail_revocations: std::sync::atomic::AtomicBool,
     /// Tasks whose `get_task_steps` fails (a graph error, not an empty list).
     pub fail_task_steps: std::sync::Mutex<std::collections::HashSet<Uuid>>,
     /// Stall injection: `search_decisions_by_vector` sleeps this long before
@@ -354,6 +374,8 @@ pub struct MockGraphStore {
     /// nothing (the default). Seeded by tests that need a session attached to a task and
     /// a plan — the close of a session reads exactly this to link its commits (RM-4).
     pub plan_commits: RwLock<HashMap<Uuid, Vec<String>>>,
+    /// `TOUCHES`: the files that each commit changed.
+    pub commit_files: RwLock<HashMap<String, Vec<String>>>,
     pub project_releases: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub project_milestones: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub release_tasks: RwLock<HashMap<Uuid, Vec<Uuid>>>,
@@ -373,10 +395,15 @@ pub struct MockGraphStore {
     pub resource_consumers: RwLock<HashMap<Uuid, Vec<Uuid>>>,
     pub import_relationships: RwLock<HashMap<String, Vec<String>>>,
     pub call_relationships: RwLock<HashMap<String, Vec<String>>>,
+    /// How sure the analysis is of a call, and why: by the caller, then the name of the callee.
+    pub call_reasons: RwLock<HashMap<(String, String), (f64, String)>>,
     /// Paths written by `batch_update_fabric_file_analytics` (test observability)
     pub fabric_written_paths: RwLock<Vec<String>>,
     /// Project ids passed to `delete_project_processes` (test observability)
     pub processes_purged_for: RwLock<Vec<Uuid>>,
+    pub processes: RwLock<HashMap<String, processes::KeptProcess>>,
+    pub file_scores: RwLock<HashMap<String, scores::FileScores>>,
+    pub file_shapes: RwLock<HashMap<String, shapes::FileShape>>,
     pub note_anchors: RwLock<HashMap<Uuid, Vec<NoteAnchor>>>,
     pub note_supersedes: RwLock<HashMap<Uuid, Uuid>>,
     pub users: RwLock<HashMap<Uuid, UserNode>>,
@@ -492,12 +519,6 @@ pub struct MockGraphStore {
     pub mcp_server_tools: RwLock<HashMap<String, Vec<Uuid>>>,
     /// project_id -> Vec<server_id (uuid)>
     pub mcp_project_servers: RwLock<HashMap<Uuid, Vec<Uuid>>>,
-    /// fqn -> fqn -> score (SIMILAR_TO)
-    pub mcp_similar_to: RwLock<HashMap<(String, String), f64>>,
-    /// fqn -> fqn -> count (CO_ACTIVATED_WITH)
-    pub mcp_co_activated: RwLock<HashMap<(String, String), i64>>,
-    /// fqn -> fqn -> (count, avg_delta_ms) (OFTEN_FOLLOWS)
-    pub mcp_often_follows: RwLock<HashMap<(String, String), (i64, f64)>>,
     /// ProtocolRun id -> reasoning tree id (REASONING_FOR links)
     pub run_reasoning_trees: RwLock<HashMap<Uuid, Uuid>>,
 
@@ -506,6 +527,10 @@ pub struct MockGraphStore {
     pub mock_has_context_cards: std::sync::atomic::AtomicBool,
     /// When true, `set_watch_enabled()` returns an error (default: false)
     pub mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_function_upsert: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_call_batch: std::sync::atomic::AtomicBool,
     /// Generic graph served by `get_entity_neighborhood` (seeded by tests).
     pub neighborhood_graph: RwLock<crate::graph::neighborhood::InMemoryGraph>,
     /// Owners and consents of the nodes of `neighborhood_graph` (scoped walk).
@@ -594,6 +619,18 @@ impl Default for MockGraphStore {
 }
 
 impl MockGraphStore {
+    /// As the stores do whenever a member comes or goes: a skill says how many it holds of each kind.
+    async fn count_skill_members(&self, skill_id: Uuid) {
+        let members = self.skill_members.read().await;
+        let its = members.get(&skill_id).cloned().unwrap_or_default();
+        drop(members);
+        let held = |kind: &str| its.iter().filter(|(of, _)| of == kind).count() as i64;
+        if let Some(skill) = self.skills.write().await.get_mut(&skill_id) {
+            skill.note_count = held("note");
+            skill.decision_count = held("decision");
+        }
+    }
+
     /// One counted read of a store the anchor resolver goes through.
     pub fn count_read(&self) {
         self.store_reads
@@ -612,7 +649,8 @@ impl MockGraphStore {
             day_plans: RwLock::new(HashMap::new()),
             steps: RwLock::new(HashMap::new()),
             decisions: RwLock::new(HashMap::new()),
-            sharing_policies: RwLock::new(HashMap::new()),
+            sharing_events: RwLock::new(Vec::new()),
+            tombstones: RwLock::new(BTreeMap::new()),
             pairwise_coupling: RwLock::new(HashMap::new()),
             isomorphic_groups: RwLock::new(Vec::new()),
             constraints: RwLock::new(HashMap::new()),
@@ -641,6 +679,7 @@ impl MockGraphStore {
             deduction_producers: RwLock::new(HashMap::new()),
             consult_runs: RwLock::new(HashMap::new()),
             persisted_trees: RwLock::new(std::collections::HashSet::new()),
+            produced_during: RwLock::new(HashMap::new()),
             epistemic_beliefs: RwLock::new(Default::default()),
             discussed_calls: RwLock::new(Vec::new()),
             document_links: RwLock::new(HashMap::new()),
@@ -659,6 +698,7 @@ impl MockGraphStore {
             read_log: std::sync::Mutex::new(Vec::new()),
             fail_reads: std::sync::Mutex::new(std::collections::HashSet::new()),
             chat_events: RwLock::new(HashMap::new()),
+            chat_event_provenance: RwLock::new(HashMap::new()),
             turn_efforts: RwLock::new(HashMap::new()),
             session_shell_moved: RwLock::new(HashMap::new()),
             plan_runs: RwLock::new(HashMap::new()),
@@ -686,6 +726,7 @@ impl MockGraphStore {
             fail_mark_read: std::sync::atomic::AtomicBool::new(false),
             fail_vector_search: std::sync::atomic::AtomicBool::new(false),
             fail_session_links: std::sync::atomic::AtomicBool::new(false),
+            fail_revocations: std::sync::atomic::AtomicBool::new(false),
             fail_task_steps: std::sync::Mutex::new(std::collections::HashSet::new()),
             slow_decision_vector_search: std::sync::Mutex::new(None),
             slow_chat_session_update: std::sync::Mutex::new(None),
@@ -727,6 +768,7 @@ impl MockGraphStore {
             task_commits: RwLock::new(HashMap::new()),
             session_links: RwLock::new(HashMap::new()),
             plan_commits: RwLock::new(HashMap::new()),
+            commit_files: RwLock::new(HashMap::new()),
             project_releases: RwLock::new(HashMap::new()),
             project_milestones: RwLock::new(HashMap::new()),
             release_tasks: RwLock::new(HashMap::new()),
@@ -745,8 +787,12 @@ impl MockGraphStore {
             resource_consumers: RwLock::new(HashMap::new()),
             import_relationships: RwLock::new(HashMap::new()),
             call_relationships: RwLock::new(HashMap::new()),
+            call_reasons: RwLock::new(HashMap::new()),
             fabric_written_paths: RwLock::new(Vec::new()),
             processes_purged_for: RwLock::new(Vec::new()),
+            processes: RwLock::new(HashMap::new()),
+            file_scores: RwLock::new(HashMap::new()),
+            file_shapes: RwLock::new(HashMap::new()),
             note_anchors: RwLock::new(HashMap::new()),
             note_supersedes: RwLock::new(HashMap::new()),
             users: RwLock::new(HashMap::new()),
@@ -803,12 +849,13 @@ impl MockGraphStore {
             mcp_tools: RwLock::new(HashMap::new()),
             mcp_server_tools: RwLock::new(HashMap::new()),
             mcp_project_servers: RwLock::new(HashMap::new()),
-            mcp_similar_to: RwLock::new(HashMap::new()),
-            mcp_co_activated: RwLock::new(HashMap::new()),
-            mcp_often_follows: RwLock::new(HashMap::new()),
             run_reasoning_trees: RwLock::new(HashMap::new()),
             mock_has_context_cards: std::sync::atomic::AtomicBool::new(false),
             mock_fail_set_watch_enabled: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_function_upsert: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_call_batch: std::sync::atomic::AtomicBool::new(false),
             neighborhood_graph: RwLock::new(Default::default()),
             neighborhood_ownership: RwLock::new(Default::default()),
         }
@@ -961,6 +1008,54 @@ impl MockGraphStore {
 }
 
 // ============================================================================
+// Helpers: how the Neo4j queries filter and order plans and tasks
+// ============================================================================
+
+/// `ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC`.
+fn by_priority_then_age(
+    t: &TaskNode,
+) -> (std::cmp::Reverse<i32>, chrono::DateTime<Utc>, uuid::Uuid) {
+    (
+        std::cmp::Reverse(t.priority.unwrap_or(0)),
+        t.created_at,
+        t.id,
+    )
+}
+
+/// One key of an `ORDER BY`: descending unless the direction says exactly `asc`.
+fn directed(key: std::cmp::Ordering, sort_order: &str) -> std::cmp::Ordering {
+    if sort_order == "asc" {
+        key
+    } else {
+        key.reverse()
+    }
+}
+
+/// The filters of the lists of plans and of tasks (`WhereBuilder`): a status in either
+/// spelling, an empty list of them filtering nothing; both bounds of the priority included.
+struct ListFilter {
+    statuses: Option<Vec<String>>,
+    priority: (Option<i32>, Option<i32>),
+}
+
+impl ListFilter {
+    fn new(statuses: Option<Vec<String>>, min: Option<i32>, max: Option<i32>) -> Self {
+        let stored = |s: Vec<String>| s.iter().map(|x| snake_to_pascal_case(x)).collect();
+        Self {
+            statuses: statuses.filter(|s| !s.is_empty()).map(stored),
+            priority: (min, max),
+        }
+    }
+
+    fn keeps(&self, status: &impl std::fmt::Debug, priority: i32) -> bool {
+        let status = format!("{status:?}");
+        self.statuses.as_ref().is_none_or(|s| s.contains(&status))
+            && self.priority.0.is_none_or(|min| priority >= min)
+            && self.priority.1.is_none_or(|max| priority <= max)
+    }
+}
+
+// ============================================================================
 // Helpers: the tasks of a milestone (project or workspace)
 // ============================================================================
 
@@ -1000,14 +1095,27 @@ impl MockGraphStore {
         ids.dedup();
         let tasks = self.tasks.read().await;
         let mut out: Vec<TaskNode> = ids.iter().filter_map(|id| tasks.get(id).cloned()).collect();
-        out.sort_by_key(|t| {
-            (
-                std::cmp::Reverse(t.priority.unwrap_or(0)),
-                t.created_at,
-                t.id,
-            )
-        });
+        out.sort_by_key(by_priority_then_age);
         out
+    }
+
+    /// The conversations that are linked to something in this way, and how each came to be: the last one first.
+    async fn sessions_that(
+        &self,
+        are_linked: impl Fn(&LinkedSessionInfo) -> Option<String>,
+    ) -> Result<Vec<SessionWithLinks>> {
+        let links = self.session_links.read().await;
+        let sessions = self.chat_sessions.read().await;
+        let found = links.iter().filter_map(|(id, links)| {
+            Some(SessionWithLinks {
+                source: are_linked(links)?,
+                session: sessions.get(id)?.clone(),
+                links: LinkedSessionInfo::default(),
+            })
+        });
+        let mut found: Vec<_> = found.collect();
+        found.sort_by_key(|it| std::cmp::Reverse((it.session.created_at, it.session.id)));
+        Ok(found)
     }
 
     /// Each task with the plan that owns it.
@@ -1035,6 +1143,26 @@ impl MockGraphStore {
                 }
             })
             .collect()
+    }
+
+    /// The milestones of one workspace, or of every workspace, in no order; `status` in either
+    /// spelling.
+    async fn milestones_of_workspaces(
+        &self,
+        workspace_id: Option<Uuid>,
+        status: Option<&str>,
+    ) -> Vec<WorkspaceMilestoneNode> {
+        let accepted = status.map(status_variants);
+        let workspaces = self.workspaces.read().await;
+        let milestones = self.workspace_milestones.read().await;
+        let of = |m: &&WorkspaceMilestoneNode| {
+            workspaces.contains_key(&m.workspace_id)
+                && workspace_id.is_none_or(|id| m.workspace_id == id)
+                && accepted
+                    .as_ref()
+                    .is_none_or(|a| a.contains(&m.status.to_string()))
+        };
+        milestones.values().filter(of).cloned().collect()
     }
 
     /// The steps of these tasks, in their order; a task without any is not a key.
@@ -1084,6 +1212,25 @@ impl MockGraphStore {
             .collect()
     }
 
+    /// Whether it has this one, of the kinds that go by a UUID. The others are linked as they are told.
+    async fn keeps(&self, kind: &EntityType, id: &str) -> bool {
+        let Ok(id) = id.parse::<Uuid>() else {
+            return true;
+        };
+        match kind {
+            EntityType::Project => self.projects.read().await.contains_key(&id),
+            EntityType::Plan => self.plans.read().await.contains_key(&id),
+            EntityType::Task => self.tasks.read().await.contains_key(&id),
+            EntityType::Step => self.steps.read().await.contains_key(&id),
+            EntityType::Milestone => self.milestones.read().await.contains_key(&id),
+            EntityType::Release => self.releases.read().await.contains_key(&id),
+            EntityType::Decision => self.decisions.read().await.contains_key(&id),
+            EntityType::Note => self.notes.read().await.contains_key(&id),
+            EntityType::ChatSession => self.chat_sessions.read().await.contains_key(&id),
+            _ => true,
+        }
+    }
+
     /// `project_id` wins over `workspace_slug`; `None` means "no scope".
     async fn scope_projects(
         &self,
@@ -1097,6 +1244,22 @@ impl MockGraphStore {
         } else {
             None
         }
+    }
+
+    /// The runs of a project in a status: those that say it, and those that say none, of a protocol that is its.
+    async fn protocol_runs_of(
+        &self,
+        project: Uuid,
+        status: crate::protocol::RunStatus,
+    ) -> Vec<crate::protocol::ProtocolRun> {
+        let protocols = self.protocols.read().await;
+        let runs = self.protocol_runs.read().await;
+        let its = runs.values().filter(|run| {
+            let of = protocols.get(&run.protocol_id);
+            run.status == status
+                && of.is_some_and(|of| run.project_id.or(of.project_id) == Some(project))
+        });
+        its.cloned().collect()
     }
 
     /// The plans of the projects in scope ([`Self::scope_projects`]); `None` means "no scope".
@@ -1113,6 +1276,136 @@ impl MockGraphStore {
 }
 
 impl MockGraphStore {
+    /// What surrounds a function, as `(kind, name, role)`, as far as its graph asks: `None` when no function has this
+    /// name.
+    async fn surroundings(
+        &self,
+        graph: &FeatureGraphNode,
+        entry: &str,
+    ) -> Result<Option<Vec<(String, String, Option<String>)>>> {
+        let depth = graph.build_depth.unwrap_or(2).clamp(1, 5);
+        let bounded = graph.filter_community.unwrap_or(true);
+        let follows = |relation| features::follows(graph.include_relations.as_deref(), relation);
+
+        // Those that it calls, by as many steps as asked, and those that call it.
+        let mut functions = BTreeSet::from([entry.to_string()]);
+        let mut direct = BTreeSet::new();
+        {
+            let calls = self.call_relationships.read().await;
+            let mut front = functions.clone();
+            for step in 0..depth {
+                let mut next = BTreeSet::new();
+                for (caller, callees) in calls.iter() {
+                    // A caller may be said with its file.
+                    let name = caller.rsplit("::").next().unwrap_or(caller);
+                    if front.contains(caller) || front.contains(name) {
+                        next.extend(callees.iter().cloned());
+                    }
+                }
+                if step == 0 {
+                    direct = next.clone();
+                }
+                next.retain(|function| functions.insert(function.clone()));
+                front = next;
+            }
+            let callers = calls.iter().filter(|(_, to)| to.iter().any(|f| f == entry));
+            direct.extend(callers.map(|(caller, _)| caller.clone()));
+        }
+        functions.extend(direct.iter().cloned());
+
+        // In its community, except for what is one call away.
+        let communities = self.function_analytics.read().await;
+        let community = |name: &str| communities.get(name).map(|a| a.community_id);
+        let its = community(entry).filter(|_| bounded);
+        let elsewhere =
+            |name: &str| its.is_some() && community(name).is_some_and(|c| Some(c) != its);
+        functions.retain(|f| f == entry || direct.contains(f) || !elsewhere(f));
+
+        let known = self.functions.read().await;
+        if functions.len() == 1 && !known.values().any(|f| f.name == entry) {
+            return Ok(None);
+        }
+        let of_them = known.values().filter(|f| functions.contains(&f.name));
+        let mut files: BTreeSet<String> = of_them.clone().map(|f| f.file_path.clone()).collect();
+
+        // The types of these files, and the traits that they implement.
+        let (mut types, mut traits) = (BTreeSet::new(), BTreeSet::new());
+        if follows("implements_trait") || follows("implements_for") {
+            let structs = self.structs_map.read().await;
+            let enums = self.enums_map.read().await;
+            let structs = structs.values().map(|s| ("struct", &s.name, &s.file_path));
+            let enums = enums.values().map(|e| ("enum", &e.name, &e.file_path));
+            let theirs = structs
+                .chain(enums)
+                .filter(|(.., file)| files.contains(*file));
+            types.extend(theirs.map(|(kind, name, _)| (kind, name.clone())));
+            let impls = self.impls_map.read().await;
+            let of_types = impls
+                .values()
+                .filter(|i| types.iter().any(|(_, name)| *name == i.for_type));
+            let named = of_types.filter_map(|i| i.trait_name.clone());
+            traits.extend(named.filter(|name| !features::is_common_trait(name)));
+        }
+        if follows("imports") {
+            let imports = self.import_relationships.read().await;
+            let theirs = files.iter().filter_map(|file| imports.get(file)).flatten();
+            let imported: Vec<String> = theirs.cloned().collect();
+            files.extend(imported);
+        }
+
+        // The functions that say something alike, and the most central files of the communities that it touches.
+        let mut alike = BTreeSet::new();
+        let embeddings = self.function_embeddings.read().await;
+        for function in of_them {
+            let key = format!("{}::{}", function.file_path, function.name);
+            let Some((embedding, _)) = embeddings.get(&key) else {
+                continue;
+            };
+            let near = self.vector_search_functions(embedding, 5, Some(graph.project_id));
+            for (name, file, score) in near.await? {
+                if score >= 0.8 && !functions.contains(&name) && !elsewhere(&name) {
+                    alike.insert(name);
+                    files.insert(file);
+                }
+            }
+        }
+        let central = self.file_analytics.read().await;
+        let touched = files.iter().filter_map(|file| central.get(file));
+        let touched: BTreeSet<_> = touched.map(|a| a.community_id).collect();
+        for community in touched {
+            let others = central
+                .iter()
+                .filter(|(path, a)| a.community_id == community && !files.contains(*path));
+            let mut others: Vec<_> = others.map(|(path, a)| (a.pagerank, path.clone())).collect();
+            others.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+            files.extend(others.into_iter().take(5).map(|(_, path)| path));
+        }
+
+        let functions = functions.into_iter().map(|name| {
+            let role = if name == entry {
+                "entry_point"
+            } else {
+                "core_logic"
+            };
+            ("function", name, role)
+        });
+        let alike = alike.into_iter().map(|name| ("function", name, "support"));
+        let files = files.into_iter().map(|path| ("file", path, "support"));
+        let types = types
+            .into_iter()
+            .map(|(kind, name)| (kind, name, "data_model"));
+        let traits = traits
+            .into_iter()
+            .map(|name| ("trait", name, "trait_contract"));
+        let all = functions
+            .chain(alike)
+            .chain(files)
+            .chain(types)
+            .chain(traits);
+        let told = all.map(|(kind, name, role)| (kind.to_string(), name, Some(role.to_string())));
+        Ok(Some(told.collect()))
+    }
+
     /// Record a store read; fails when the test asked this read to fail
     /// (`fail_reads`), to exercise "a source in error does not sink the response".
     fn log_read(&self, name: &'static str) -> Result<()> {
@@ -2179,94 +2472,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_find_callers_basic() {
-        let store = MockGraphStore::new();
-        let project = test_project();
-        seed_project(
-            &store,
-            &project,
-            &[("src/lib.rs", &["caller_a", "caller_b", "target"])],
-        )
-        .await;
-
-        store
-            .create_call_relationship(
-                "src/lib.rs::caller_a",
-                "target",
-                Some(project.id),
-                0.50,
-                "unscored",
-            )
-            .await
-            .unwrap();
-        store
-            .create_call_relationship(
-                "src/lib.rs::caller_b",
-                "target",
-                Some(project.id),
-                0.50,
-                "unscored",
-            )
-            .await
-            .unwrap();
-
-        let callers = store
-            .find_callers("src/lib.rs::target", None)
-            .await
-            .unwrap();
-        assert_eq!(callers.len(), 2);
-
-        let names: Vec<&str> = callers.iter().map(|f| f.name.as_str()).collect();
-        assert!(names.contains(&"caller_a"));
-        assert!(names.contains(&"caller_b"));
-    }
-
-    #[tokio::test]
-    async fn test_find_callers_scoped_by_project() {
-        let store = MockGraphStore::new();
-        let project_a = test_project_named("project-a");
-        let project_b = test_project_named("project-b");
-
-        seed_project(
-            &store,
-            &project_a,
-            &[("a/src/lib.rs", &["caller_a", "target"])],
-        )
-        .await;
-        seed_project(
-            &store,
-            &project_b,
-            &[("b/src/lib.rs", &["caller_b", "target"])],
-        )
-        .await;
-
-        // Both call "target" but via None (unscoped create)
-        store
-            .create_call_relationship("a/src/lib.rs::caller_a", "target", None, 0.50, "unscored")
-            .await
-            .unwrap();
-        store
-            .create_call_relationship("b/src/lib.rs::caller_b", "target", None, 0.50, "unscored")
-            .await
-            .unwrap();
-
-        // Scoped to project_a: only caller_a
-        let callers_a = store
-            .find_callers("a/src/lib.rs::target", Some(project_a.id))
-            .await
-            .unwrap();
-        assert_eq!(callers_a.len(), 1);
-        assert_eq!(callers_a[0].name, "caller_a");
-
-        // Unscoped: both callers
-        let callers_all = store
-            .find_callers("a/src/lib.rs::target", None)
-            .await
-            .unwrap();
-        assert_eq!(callers_all.len(), 2);
-    }
-
-    #[tokio::test]
     async fn test_get_function_callers_by_name_scoped() {
         let store = MockGraphStore::new();
         let project_a = test_project_named("project-a");
@@ -2299,8 +2504,8 @@ mod tests {
             .get_function_callers_by_name("target", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callers.len(), 1);
-        assert!(callers[0].contains("caller_a"));
+        let place = |name: &str, file: &str| (name.to_string(), file.to_string());
+        assert_eq!(callers, [place("caller_a", "a/src/lib.rs")]);
 
         // Unscoped: both
         let callers_all = store
@@ -2343,8 +2548,7 @@ mod tests {
             .get_function_callees_by_name("process", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callees.len(), 1);
-        assert_eq!(callees[0], "helper");
+        assert_eq!(callees, [("helper".into(), "a/src/lib.rs".into())]);
 
         // Unscoped: callees from both process functions
         let callees_all = store
@@ -2529,16 +2733,15 @@ mod tests {
             .get_function_callers_by_name("validate", 2, Some(project_a.id))
             .await
             .unwrap();
-        assert_eq!(callers_a.len(), 1);
-        assert!(callers_a[0].contains("a/src/handler.rs"));
+        let handler = |file: &str| ("handle_request".to_string(), file.to_string());
+        assert_eq!(callers_a, [handler("a/src/handler.rs")]);
 
         // Verify: callers scoped to project B = only handle_request from B
         let callers_b = store
             .get_function_callers_by_name("validate", 2, Some(project_b.id))
             .await
             .unwrap();
-        assert_eq!(callers_b.len(), 1);
-        assert!(callers_b[0].contains("b/src/handler.rs"));
+        assert_eq!(callers_b, [handler("b/src/handler.rs")]);
 
         // Verify: caller_count scoped
         let count_a = store
@@ -2876,6 +3079,7 @@ mod tests {
         let built = store
             .auto_build_feature_graph("fg", None, pid, "build_system_prompt", 1, None, None)
             .await
+            .unwrap()
             .unwrap();
         let detail = store
             .get_feature_graph_detail(built.graph.id)
@@ -2886,7 +3090,7 @@ mod tests {
         let f = detail
             .entities
             .iter()
-            .find(|e| e.entity_type == "function")
+            .find(|e| e.entity_type == "Function")
             .expect("function entity");
         assert_eq!(
             f.signature.as_deref(),
@@ -2897,7 +3101,7 @@ mod tests {
         assert_eq!(f.line_start, Some(42));
         assert_eq!(f.visibility.as_deref(), Some("public"));
 
-        if let Some(file) = detail.entities.iter().find(|e| e.entity_type == "file") {
+        if let Some(file) = detail.entities.iter().find(|e| e.entity_type == "File") {
             assert_eq!(file.file_path.as_deref(), Some(file.entity_id.as_str()));
             assert!(file.signature.is_none());
         }
@@ -2921,20 +3125,23 @@ mod tests {
             .or_default()
             .push("src/handler.rs".to_string());
 
-        // Seed: struct "Request" in same file, implements trait "Serialize"
+        // Seed: struct "Request" in same file, implements trait "Answered", and one that every project has.
         let s = make_fg_struct("Request", "src/handler.rs");
         store.upsert_struct(&s).await.unwrap();
 
-        let t = make_fg_trait("Serialize", "src/serde.rs");
+        let t = make_fg_trait("Answered", "src/answer.rs");
         store.upsert_trait(&t).await.unwrap();
 
-        let imp = make_fg_impl("Request", Some("Serialize"), "src/handler.rs");
-        store.upsert_impl(&imp).await.unwrap();
+        for name in ["Answered", "Serialize"] {
+            let imp = make_fg_impl("Request", Some(name), "src/handler.rs");
+            store.upsert_impl(&imp).await.unwrap();
+        }
 
         // Build the feature graph
         let detail = store
             .auto_build_feature_graph("test-fg", None, pid, "handle_request", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         let entity_types: Vec<&str> = detail
@@ -2960,7 +3167,7 @@ mod tests {
         );
         // Should include the struct via IMPLEMENTS_FOR
         assert!(
-            entity_types.contains(&"struct"),
+            entity_types.contains(&"Struct"),
             "should include struct entities, got: {:?}",
             entity_types
         );
@@ -2970,13 +3177,17 @@ mod tests {
         );
         // Should include the trait via IMPLEMENTS_TRAIT
         assert!(
-            entity_types.contains(&"trait"),
+            entity_types.contains(&"Trait"),
             "should include trait entities, got: {:?}",
             entity_types
         );
         assert!(
-            entity_ids.contains(&"Serialize"),
-            "should include Serialize trait"
+            entity_ids.contains(&"Answered"),
+            "should include Answered trait"
+        );
+        assert!(
+            !entity_ids.contains(&"Serialize"),
+            "should leave out what every project has"
         );
     }
 
@@ -3008,12 +3219,13 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-imports", None, pid, "process", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         let file_entities: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "file")
+            .filter(|e| e.entity_type == "File")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3025,66 +3237,6 @@ mod tests {
             file_entities.contains(&"src/utils.rs"),
             "should include imported file, got: {:?}",
             file_entities
-        );
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_does_not_cross_projects() {
-        let project_a = test_project_named("project-a");
-        let project_b = test_project_named("project-b");
-        let pid_a = project_a.id;
-        let pid_b = project_b.id;
-        let store = MockGraphStore::new();
-        store.create_project(&project_a).await.unwrap();
-        store.create_project(&project_b).await.unwrap();
-
-        // Project A: function "shared_func" in "a/src/lib.rs"
-        let func_a = make_function("shared_func", "a/src/lib.rs", 1);
-        store.upsert_function(&func_a).await.unwrap();
-        store
-            .project_files
-            .write()
-            .await
-            .entry(pid_a)
-            .or_default()
-            .push("a/src/lib.rs".to_string());
-
-        // Project B: function "shared_func" in "b/src/lib.rs" (same name, different project)
-        let func_b = make_function("shared_func", "b/src/lib.rs", 1);
-        store.upsert_function(&func_b).await.unwrap();
-        store
-            .project_files
-            .write()
-            .await
-            .entry(pid_b)
-            .or_default()
-            .push("b/src/lib.rs".to_string());
-
-        // Build feature graph for project A
-        let detail = store
-            .auto_build_feature_graph("test-no-cross", None, pid_a, "shared_func", 2, None, None)
-            .await
-            .unwrap();
-
-        let file_entities: Vec<&str> = detail
-            .entities
-            .iter()
-            .filter(|e| e.entity_type == "file")
-            .map(|e| e.entity_id.as_str())
-            .collect();
-
-        // Should include project A's file
-        assert!(
-            file_entities.contains(&"a/src/lib.rs"),
-            "should include project A file"
-        );
-        // Should NOT include project B's file
-        // Note: The mock currently matches by function name, not by project.
-        // This test documents the expected behavior once project scoping is implemented in the mock.
-        // For now, we verify the feature graph was built successfully.
-        assert!(
-            detail.entities.len() >= 2,
-            "should have at least function + file"
         );
     }
 
@@ -3105,7 +3257,7 @@ mod tests {
             .extend(vec![
                 "src/handler.rs".to_string(),
                 "src/processor.rs".to_string(),
-                "src/serde.rs".to_string(),
+                "src/answer.rs".to_string(),
             ]);
 
         // Seed: entry function "handle_request" calls "process_data"
@@ -3124,18 +3276,19 @@ mod tests {
             .await
             .unwrap();
 
-        // Seed: struct "Request" in handler.rs, implements trait "Serialize"
+        // Seed: struct "Request" in handler.rs, implements trait "Answered"
         let s = make_fg_struct("Request", "src/handler.rs");
         store.upsert_struct(&s).await.unwrap();
-        let t = make_fg_trait("Serialize", "src/serde.rs");
+        let t = make_fg_trait("Answered", "src/answer.rs");
         store.upsert_trait(&t).await.unwrap();
-        let imp = make_fg_impl("Request", Some("Serialize"), "src/handler.rs");
+        let imp = make_fg_impl("Request", Some("Answered"), "src/handler.rs");
         store.upsert_impl(&imp).await.unwrap();
 
         // Build the feature graph
         let detail = store
             .auto_build_feature_graph("test-roles", None, pid, "handle_request", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
 
         // Helper: find entity by id and return its role
@@ -3177,7 +3330,7 @@ mod tests {
 
         // Trait should have role "trait_contract"
         assert_eq!(
-            find_role("Serialize"),
+            find_role("Answered"),
             Some("trait_contract".to_string()),
             "trait should have trait_contract role"
         );
@@ -3206,93 +3359,6 @@ mod tests {
             find_stored_role("Request"),
             Some("data_model".to_string()),
             "stored struct role should persist"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_add_entity_with_role() {
-        let store = MockGraphStore::new();
-
-        // Create a feature graph
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "test-manual".to_string(),
-            description: None,
-            project_id: Uuid::new_v4(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-
-        // Add entity without role
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_a", None, None)
-            .await
-            .unwrap();
-
-        // Add entity with role
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_b", Some("entry_point"), None)
-            .await
-            .unwrap();
-
-        // Verify via get_feature_graph_detail
-        let detail = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .expect("should exist");
-
-        let func_a = detail
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_a")
-            .unwrap();
-        assert_eq!(func_a.role, None, "func_a should have no role");
-
-        let func_b = detail
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_b")
-            .unwrap();
-        assert_eq!(
-            func_b.role,
-            Some("entry_point".to_string()),
-            "func_b should have entry_point role"
-        );
-
-        // Update role on existing entity
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "func_a", Some("core_logic"), None)
-            .await
-            .unwrap();
-
-        let detail2 = store
-            .get_feature_graph_detail(fg.id)
-            .await
-            .unwrap()
-            .expect("should exist");
-
-        let func_a2 = detail2
-            .entities
-            .iter()
-            .find(|e| e.entity_id == "func_a")
-            .unwrap();
-        assert_eq!(
-            func_a2.role,
-            Some("core_logic".to_string()),
-            "func_a should now have core_logic role after update"
-        );
-
-        // Verify count is still 2 (not duplicated)
-        assert_eq!(
-            detail2.entities.len(),
-            2,
-            "should still have 2 entities, not duplicated"
         );
     }
 
@@ -3390,12 +3456,13 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-community", None, pid, "entry_fn", 2, None, Some(true))
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3432,12 +3499,13 @@ mod tests {
                 Some(true), // filter enabled but no community data
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3497,12 +3565,13 @@ mod tests {
                 Some(false), // filtering disabled
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3562,12 +3631,13 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_names: Vec<&str> = detail
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -3615,6 +3685,7 @@ mod tests {
         let detail = store
             .auto_build_feature_graph("test-refresh", None, pid, "process", 2, None, None)
             .await
+            .unwrap()
             .unwrap();
         let fg_id = detail.graph.id;
         let original_entity_count = detail.entities.len();
@@ -3696,10 +3767,13 @@ mod tests {
             entry_function: None,
             build_depth: None,
             include_relations: None,
+            filter_community: None,
         };
         store.create_feature_graph(&fg).await.unwrap();
 
         // Add an entity manually
+        let func = make_function("my_func", "src/a.rs", 1);
+        store.upsert_function(&func).await.unwrap();
         store
             .add_entity_to_feature_graph(fg.id, "function", "my_func", Some("entry_point"), None)
             .await
@@ -3746,349 +3820,6 @@ mod tests {
     // ========================================================================
     // Feature Graph — Statistics, Compare, Overlapping
     // ========================================================================
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-stats");
-        seed_project(
-            &store,
-            &project,
-            &[
-                ("src/a.rs", &["fn_a", "fn_b"]),
-                ("src/b.rs", &["fn_outside"]),
-            ],
-        )
-        .await;
-
-        // fn_a -> fn_b (will be internal), fn_a -> fn_outside (will be external)
-        store
-            .create_call_relationship("src/a.rs::fn_a", "fn_b", Some(project.id), 0.9, "scored")
-            .await
-            .unwrap();
-        store
-            .create_call_relationship(
-                "src/a.rs::fn_a",
-                "fn_outside",
-                Some(project.id),
-                0.9,
-                "scored",
-            )
-            .await
-            .unwrap();
-
-        // Create a feature graph with fn_a and fn_b only (fn_outside is external)
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "stats-test".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "fn_a", Some("entry_point"), None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg.id, "function", "fn_b", Some("core_logic"), None)
-            .await
-            .unwrap();
-
-        let stats = store
-            .get_feature_graph_statistics(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(stats.entity_count, 2);
-        assert_eq!(stats.entity_breakdown.get("function"), Some(&2));
-        assert_eq!(stats.role_breakdown.get("entry_point"), Some(&1));
-        assert_eq!(stats.role_breakdown.get("core_logic"), Some(&1));
-        // fn_a calls fn_outside which is not in the graph → external edge
-        assert!(stats.external_edge_count > 0);
-        assert!(stats.cohesion >= 0.0);
-        assert!(stats.coupling >= 0.0 && stats.coupling <= 1.0);
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics_empty() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-empty");
-        seed_project(&store, &project, &[]).await;
-
-        let fg = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "empty-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg).await.unwrap();
-
-        let stats = store
-            .get_feature_graph_statistics(fg.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stats.entity_count, 0);
-        assert_eq!(stats.cohesion, 0.0);
-        assert_eq!(stats.coupling, 0.0);
-    }
-
-    #[tokio::test]
-    async fn test_feature_graph_statistics_not_found() {
-        let store = MockGraphStore::new();
-        let result = store
-            .get_feature_graph_statistics(Uuid::new_v4())
-            .await
-            .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_compare_feature_graphs() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-compare");
-        seed_project(
-            &store,
-            &project,
-            &[("src/a.rs", &["fn_shared", "fn_only_a", "fn_only_b"])],
-        )
-        .await;
-
-        // Graph A: fn_shared + fn_only_a
-        let fg_a = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "graph-a".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_a).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_a.id, "function", "fn_shared", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_a.id, "function", "fn_only_a", None, None)
-            .await
-            .unwrap();
-
-        // Graph B: fn_shared + fn_only_b
-        let fg_b = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "graph-b".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_b).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_b.id, "function", "fn_shared", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_b.id, "function", "fn_only_b", None, None)
-            .await
-            .unwrap();
-
-        let cmp = store
-            .compare_feature_graphs(fg_a.id, fg_b.id)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(cmp.shared_entities.len(), 1);
-        assert_eq!(cmp.shared_entities[0].entity_id, "fn_shared");
-        assert_eq!(cmp.unique_to_a.len(), 1);
-        assert_eq!(cmp.unique_to_a[0].entity_id, "fn_only_a");
-        assert_eq!(cmp.unique_to_b.len(), 1);
-        assert_eq!(cmp.unique_to_b[0].entity_id, "fn_only_b");
-        // Jaccard: 1 shared / 3 union = 0.333...
-        assert!((cmp.similarity - 1.0 / 3.0).abs() < 0.01);
-    }
-
-    #[tokio::test]
-    async fn test_compare_feature_graphs_not_found() {
-        let store = MockGraphStore::new();
-        let result = store
-            .compare_feature_graphs(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_find_overlapping_feature_graphs() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-overlap");
-        seed_project(&store, &project, &[("src/a.rs", &["fn_x", "fn_y", "fn_z"])]).await;
-
-        // Reference graph: fn_x, fn_y
-        let fg_ref = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "ref-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_ref).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_ref.id, "function", "fn_x", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_ref.id, "function", "fn_y", None, None)
-            .await
-            .unwrap();
-
-        // Overlapping graph: fn_x, fn_z (shares fn_x)
-        let fg_overlap = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "overlap-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_overlap).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_overlap.id, "function", "fn_x", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg_overlap.id, "function", "fn_z", None, None)
-            .await
-            .unwrap();
-
-        // Disjoint graph: fn_z only (no overlap with ref)
-        let fg_disjoint = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "disjoint-graph".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg_disjoint).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg_disjoint.id, "function", "fn_z", None, None)
-            .await
-            .unwrap();
-
-        // Find overlapping with min_overlap = 0.1 (low threshold)
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg_ref.id, 0.1)
-            .await
-            .unwrap();
-
-        // Should find the overlapping graph (fn_x shared), not the disjoint one
-        assert_eq!(overlaps.len(), 1);
-        assert_eq!(overlaps[0].id, fg_overlap.id);
-        assert_eq!(overlaps[0].shared_count, 1);
-        // overlap_ratio = 1 / min(2, 2) = 0.5
-        assert!((overlaps[0].overlap_ratio - 0.5).abs() < 0.01);
-    }
-
-    #[tokio::test]
-    async fn test_find_overlapping_feature_graphs_high_threshold() {
-        let store = MockGraphStore::new();
-        let project = test_project_named("test-high-thresh");
-        seed_project(&store, &project, &[("src/a.rs", &["fn_a", "fn_b"])]).await;
-
-        let fg1 = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "g1".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg1).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg1.id, "function", "fn_a", None, None)
-            .await
-            .unwrap();
-        store
-            .add_entity_to_feature_graph(fg1.id, "function", "fn_b", None, None)
-            .await
-            .unwrap();
-
-        let fg2 = FeatureGraphNode {
-            id: Uuid::new_v4(),
-            name: "g2".to_string(),
-            description: None,
-            project_id: project.id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-            entity_count: None,
-            entry_function: None,
-            build_depth: None,
-            include_relations: None,
-        };
-        store.create_feature_graph(&fg2).await.unwrap();
-        store
-            .add_entity_to_feature_graph(fg2.id, "function", "fn_a", None, None)
-            .await
-            .unwrap();
-
-        // overlap_ratio = 1 shared / min(2, 1) = 1.0, so it passes 0.9
-        // Use threshold > 1.0 to guarantee filtering
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg1.id, 1.1)
-            .await
-            .unwrap();
-        assert!(
-            overlaps.is_empty(),
-            "threshold > 1.0 should filter everything"
-        );
-
-        // With 0.9 threshold, the overlap (ratio=1.0) should still be found
-        let overlaps = store
-            .find_overlapping_feature_graphs(fg1.id, 0.9)
-            .await
-            .unwrap();
-        assert_eq!(overlaps.len(), 1);
-        assert!((overlaps[0].overlap_ratio - 1.0).abs() < 0.01);
-    }
 
     // ========================================================================
     // Feature Graph — Vector expansion & community expansion tests
@@ -4185,6 +3916,7 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let entity_ids: Vec<&str> = result
@@ -4295,12 +4027,13 @@ mod tests {
                 Some(false), // disable community filtering to keep all call graph results
             )
             .await
+            .unwrap()
             .unwrap();
 
         let file_entities: Vec<&str> = result
             .entities
             .iter()
-            .filter(|e| e.entity_type == "file")
+            .filter(|e| e.entity_type == "File")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -4359,12 +4092,13 @@ mod tests {
                 Some(true),
             )
             .await
+            .unwrap()
             .unwrap();
 
         let func_ids: Vec<&str> = result
             .entities
             .iter()
-            .filter(|e| e.entity_type == "function")
+            .filter(|e| e.entity_type == "Function")
             .map(|e| e.entity_id.as_str())
             .collect();
 
@@ -4388,7 +4122,7 @@ mod tests {
 
         // All functions should have core_logic or entry_point role (no "support")
         for entity in &result.entities {
-            if entity.entity_type == "function" {
+            if entity.entity_type == "Function" {
                 let role = entity.role.as_deref().unwrap_or("none");
                 assert!(
                     role == "entry_point" || role == "core_logic",
@@ -5578,68 +5312,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mcp_create_similar_to() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("server-a::read", "server-b::fetch", 0.92)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map
-            .get(&("server-a::read".to_string(), "server-b::fetch".to_string()))
-            .copied();
-        assert_eq!(score, Some(0.92));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_co_activated() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_co_activated("server-a::read", "server-a::write", 17)
-            .await
-            .unwrap();
-
-        let map = store.mcp_co_activated.read().await;
-        let count = map
-            .get(&("server-a::read".to_string(), "server-a::write".to_string()))
-            .copied();
-        assert_eq!(count, Some(17));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_create_often_follows() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_often_follows("server-x::init", "server-x::run", 42, 150.5)
-            .await
-            .unwrap();
-
-        let map = store.mcp_often_follows.read().await;
-        let entry = map
-            .get(&("server-x::init".to_string(), "server-x::run".to_string()))
-            .copied();
-        assert_eq!(entry, Some((42, 150.5)));
-    }
-
-    #[tokio::test]
-    async fn test_mcp_similar_to_overwrites() {
-        let store = MockGraphStore::new();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.5)
-            .await
-            .unwrap();
-        store
-            .create_mcp_similar_to("a::x", "b::y", 0.99)
-            .await
-            .unwrap();
-
-        let map = store.mcp_similar_to.read().await;
-        let score = map.get(&("a::x".to_string(), "b::y".to_string())).copied();
-        assert_eq!(score, Some(0.99), "Later insert should overwrite earlier");
-    }
-
-    #[tokio::test]
     async fn test_set_watch_enabled() {
         let store = MockGraphStore::new();
         let pid = Uuid::new_v4();
@@ -6416,6 +6088,25 @@ mod cross_project_parity {
     }
 }
 
+impl MockGraphStore {
+    /// The plans of a project, each with its tasks.
+    async fn work_of(&self, project_id: Uuid) -> Vec<(PlanNode, Vec<TaskNode>)> {
+        let (linked, plans) = (self.project_plans.read().await, self.plans.read().await);
+        let (of_plans, tasks) = (self.plan_tasks.read().await, self.tasks.read().await);
+        let linked = linked.get(&project_id).into_iter().flatten();
+        let its_own = linked.filter_map(|id| plans.get(id));
+        its_own
+            .map(|plan| {
+                let ids = of_plans.get(&plan.id).into_iter().flatten();
+                (
+                    plan.clone(),
+                    ids.filter_map(|id| tasks.get(id).cloned()).collect(),
+                )
+            })
+            .collect()
+    }
+}
+
 /// What a session's `spawned_by` JSON says about its parent (mock-side reading of the
 /// `SPAWNED_BY` edge): the parent id and the spawn type, plus the run and task when the
 /// JSON names them. Anything unreadable is simply absent.
@@ -6913,7 +6604,12 @@ impl ProjectStore for MockGraphStore {
         {
             anyhow::bail!("list_projects is set to fail (test)");
         }
-        Ok(self.projects.read().await.values().cloned().collect())
+        // Neo4j: `ORDER BY p.name, p.id ASC` — a total order, where the map
+        // order differed on every run.
+        let mut projects: Vec<ProjectNode> = self.projects.read().await.values().cloned().collect();
+        // `Uuid` order is the order of its canonical string (fixed-width lowercase hex).
+        projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Ok(projects)
     }
 
     async fn update_project(
@@ -6985,6 +6681,9 @@ impl ProjectStore for MockGraphStore {
         for env_id in env_ids {
             self.delete_environment(env_id).await?;
         }
+        self.forget_processes_of(id).await;
+        let mut rules = self.topology_rules.write().await;
+        rules.retain(|_, rule| rule.project_id != id.to_string());
         Ok(())
     }
 }
@@ -7199,31 +6898,18 @@ impl WorkspaceStore for MockGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<(WorkspaceMilestoneNode, String, String, String)>> {
-        let milestones = self.workspace_milestones.read().await;
+        let mut found = self.milestones_of_workspaces(workspace_id, status).await;
+        // ORDER BY wm.target_date, wm.title, wm.id: an absent date is stored as "".
+        found.sort_by_cached_key(|m| {
+            let date = m.target_date.map(|d| d.to_rfc3339()).unwrap_or_default();
+            (date, m.title.clone(), m.id)
+        });
         let workspaces = self.workspaces.read().await;
-        let mut results: Vec<(WorkspaceMilestoneNode, String, String, String)> = Vec::new();
-        for m in milestones.values() {
-            if let Some(ws_id) = workspace_id {
-                if m.workspace_id != ws_id {
-                    continue;
-                }
-            }
-            if let Some(s) = status {
-                let ms = serde_json::to_string(&m.status)
-                    .unwrap_or_default()
-                    .trim_matches('"')
-                    .to_string();
-                if ms != s {
-                    continue;
-                }
-            }
-            let ws = workspaces.get(&m.workspace_id);
-            let ws_id_str = m.workspace_id.to_string();
-            let ws_name = ws.map(|w| w.name.clone()).unwrap_or_default();
-            let ws_slug = ws.map(|w| w.slug.clone()).unwrap_or_default();
-            results.push((m.clone(), ws_id_str, ws_name, ws_slug));
-        }
-        Ok(paginate(&results, limit, offset))
+        let named = found.into_iter().filter_map(|m| {
+            let w = workspaces.get(&m.workspace_id)?;
+            Some((m, w.id.to_string(), w.name.clone(), w.slug.clone()))
+        });
+        Ok(named.skip(offset).take(limit).collect())
     }
 
     async fn count_all_workspace_milestones(
@@ -7231,28 +6917,8 @@ impl WorkspaceStore for MockGraphStore {
         workspace_id: Option<Uuid>,
         status: Option<&str>,
     ) -> Result<usize> {
-        let milestones = self.workspace_milestones.read().await;
-        let count = milestones
-            .values()
-            .filter(|m| {
-                if let Some(ws_id) = workspace_id {
-                    if m.workspace_id != ws_id {
-                        return false;
-                    }
-                }
-                if let Some(s) = status {
-                    let ms = serde_json::to_string(&m.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if ms != s {
-                        return false;
-                    }
-                }
-                true
-            })
-            .count();
-        Ok(count)
+        let found = self.milestones_of_workspaces(workspace_id, status).await;
+        Ok(found.len())
     }
 
     async fn update_workspace_milestone(
@@ -7261,7 +6927,7 @@ impl WorkspaceStore for MockGraphStore {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> Result<bool> {
         let mut milestones = self.workspace_milestones.write().await;
         let Some(m) = milestones.get_mut(&id) else {
@@ -7276,9 +6942,7 @@ impl WorkspaceStore for MockGraphStore {
         if let Some(s) = status {
             m.status = s;
         }
-        if let Some(td) = target_date {
-            m.target_date = Some(td);
-        }
+        target_date.apply(&mut m.target_date);
         Ok(true)
     }
 
@@ -7750,6 +7414,8 @@ impl CodeStore for MockGraphStore {
 
     async fn delete_file(&self, path: &str) -> Result<()> {
         self.files.write().await.remove(path);
+        self.file_scores.write().await.remove(path);
+        self.file_shapes.write().await.remove(path);
         // Remove from project_files
         let mut pf = self.project_files.write().await;
         for paths in pf.values_mut() {
@@ -7828,12 +7494,11 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn link_file_to_project(&self, file_path: &str, project_id: Uuid) -> Result<()> {
-        self.project_files
-            .write()
-            .await
-            .entry(project_id)
-            .or_default()
-            .push(file_path.to_string());
+        let mut files = self.project_files.write().await;
+        let files = files.entry(project_id).or_default();
+        if !files.iter().any(|path| path == file_path) {
+            files.push(file_path.to_string());
+        }
         Ok(())
     }
 
@@ -7854,9 +7519,12 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn batch_upsert_files(&self, files: &[FileNode]) -> Result<()> {
-        let mut store = self.files.write().await;
         for file in files {
-            store.insert(file.path.clone(), file.clone());
+            self.upsert_file(file).await?;
+            // What a sync writes is of its project for every read of this store.
+            if let Some(project_id) = file.project_id {
+                self.link_file_to_project(&file.path, project_id).await?;
+            }
         }
         Ok(())
     }
@@ -7925,20 +7593,33 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn count_project_files(&self, project_id: Uuid) -> Result<i64> {
+        let read = "count_project_files";
+        if self.fail_reads.lock().is_ok_and(|f| f.contains(read)) {
+            anyhow::bail!("injected failure of {read}");
+        }
         let pf = self.project_files.read().await;
         Ok(pf.get(&project_id).map(|p| p.len() as i64).unwrap_or(0))
     }
 
-    async fn count_orphan_files(&self, _project_id: Uuid) -> Result<i64> {
-        Ok(0)
+    async fn count_orphan_files(&self, project_id: Uuid) -> Result<i64> {
+        Ok(self.orphans_of(project_id).await.len() as i64)
     }
 
     async fn count_co_change_pairs(&self, _project_id: Uuid, _min_count: i64) -> Result<i64> {
         Ok(0)
     }
 
-    async fn count_protocol_states_transitions(&self, _project_id: Uuid) -> Result<(i64, i64)> {
-        Ok((0, 0))
+    async fn count_protocol_states_transitions(&self, project_id: Uuid) -> Result<(i64, i64)> {
+        let protocols = self.protocols.read().await;
+        let its = |id: &Uuid| {
+            let protocol = protocols.get(id);
+            protocol.is_some_and(|p| p.project_id.is_none_or(|of| of == project_id))
+        };
+        let states = self.protocol_states.read().await;
+        let transitions = self.protocol_transitions.read().await;
+        let states = states.values().filter(|s| its(&s.protocol_id));
+        let transitions = transitions.values().filter(|t| its(&t.protocol_id));
+        Ok((states.count() as i64, transitions.count() as i64))
     }
 
     async fn invalidate_computed_properties(
@@ -7955,6 +7636,13 @@ impl CodeStore for MockGraphStore {
     // ========================================================================
 
     async fn upsert_function(&self, func: &FunctionNode) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_function_upsert
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("mock: première écriture de Function interrompue");
+        }
         let id = format!("{}::{}", func.file_path, func.name);
         self.file_symbols
             .write()
@@ -8063,8 +7751,8 @@ impl CodeStore for MockGraphStore {
         caller_id: &str,
         callee_name: &str,
         project_id: Option<Uuid>,
-        _confidence: f64,
-        _reason: &str,
+        confidence: f64,
+        reason: &str,
     ) -> Result<()> {
         // When project_id is provided, only create the relationship if the callee
         // belongs to a file in the same project (mirrors the Cypher join via File→Project)
@@ -8094,6 +7782,9 @@ impl CodeStore for MockGraphStore {
             .entry(caller_id.to_string())
             .or_default()
             .push(callee_name.to_string());
+        let call = (caller_id.to_string(), callee_name.to_string());
+        let mut reasons = self.call_reasons.write().await;
+        reasons.insert(call, (confidence, reason.to_string()));
         Ok(())
     }
 
@@ -8170,6 +7861,14 @@ impl CodeStore for MockGraphStore {
         calls: &[crate::parser::FunctionCall],
         project_id: Option<Uuid>,
     ) -> Result<()> {
+        #[cfg(test)]
+        if !calls.is_empty()
+            && self
+                .fail_next_call_batch
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("écriture de CALLS interrompue");
+        }
         for call in calls {
             self.create_call_relationship(
                 &call.caller_id,
@@ -8344,15 +8043,10 @@ impl CodeStore for MockGraphStore {
 
     async fn get_type_traits(&self, type_name: &str) -> Result<Vec<String>> {
         let impls = self.impls_map.read().await;
-        let mut result = Vec::new();
-        for imp in impls.values() {
-            if imp.for_type == type_name {
-                if let Some(t) = &imp.trait_name {
-                    result.push(t.clone());
-                }
-            }
-        }
-        Ok(result)
+        let of_the_type = impls.values().filter(|imp| imp.for_type == type_name);
+        let traits: std::collections::BTreeSet<_> =
+            of_the_type.filter_map(|i| i.trait_name.clone()).collect();
+        Ok(traits.into_iter().collect())
     }
 
     async fn get_impl_blocks(&self, type_name: &str) -> Result<Vec<serde_json::Value>> {
@@ -8379,44 +8073,61 @@ impl CodeStore for MockGraphStore {
     async fn get_class_hierarchy(
         &self,
         type_name: &str,
-        _max_depth: u32,
+        max_depth: u32,
     ) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
             "type_name": type_name,
-            "parents": [],
-            "children": [],
+            "parents": self.classes_around(type_name, true, max_depth).await,
+            "children": self.classes_around(type_name, false, max_depth).await,
         }))
     }
 
-    async fn find_subclasses(&self, _class_name: &str) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+    async fn find_subclasses(&self, class_name: &str) -> Result<Vec<serde_json::Value>> {
+        let mut classes = self.classes_around(class_name, false, 10).await;
+        for class in &mut classes {
+            class["direct"] = (class["depth"] == 1).into();
+        }
+        Ok(classes)
     }
 
     async fn find_interface_implementors(
         &self,
-        _interface_name: &str,
+        interface_name: &str,
     ) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+        let links = self.call_relationships.read().await;
+        let named = |name: &String| name == interface_name;
+        let links = links.iter().filter(|(_, faces)| faces.iter().any(named));
+        let mut types: Vec<&str> = links
+            .filter_map(|(link, _)| link.strip_prefix("implements:"))
+            .collect();
+        types.sort_unstable();
+        let structs = self.structs_map.read().await;
+        let place = |name: &str| structs.values().find(|s| s.name == name);
+        let say = |name: &str| {
+            let path = place(name).map(|s| s.file_path.clone());
+            serde_json::json!({"name": name, "path": path})
+        };
+        Ok(types.into_iter().map(say).collect())
     }
 
     // ========================================================================
     // Process queries
     // ========================================================================
 
-    async fn list_processes(&self, _project_id: uuid::Uuid) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+    async fn list_processes(&self, project_id: uuid::Uuid) -> Result<Vec<serde_json::Value>> {
+        Ok(self.processes_of(project_id).await)
     }
 
-    async fn get_process_detail(&self, _process_id: &str) -> Result<Option<serde_json::Value>> {
-        Ok(None)
+    async fn get_process_detail(&self, process_id: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self.process_named(process_id).await)
     }
 
     async fn get_entry_points(
         &self,
-        _project_id: uuid::Uuid,
-        _limit: usize,
+        project_id: uuid::Uuid,
+        limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        Ok(Vec::new())
+        Ok(self.entry_points_of(project_id, limit).await)
     }
 
     // ========================================================================
@@ -8502,7 +8213,8 @@ impl CodeStore for MockGraphStore {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<SymbolReferenceNode>> {
-        let mut references = Vec::new();
+        let mut references = self.calls_of(symbol, project_id).await;
+        references.truncate(limit);
 
         // If project_id provided, get the set of file paths belonging to this project
         let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
@@ -8511,30 +8223,6 @@ impl CodeStore for MockGraphStore {
         } else {
             None
         };
-
-        // Find function callers (via call_relationships)
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        for (caller_id, callees) in cr.iter() {
-            if callees.contains(&symbol.to_string()) {
-                if let Some(caller_fn) = functions.get(caller_id) {
-                    if let Some(ref paths) = project_file_paths {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    }
-                    references.push(SymbolReferenceNode {
-                        file_path: caller_fn.file_path.clone(),
-                        line: caller_fn.line_start,
-                        context: format!("called from {}", caller_fn.name),
-                        reference_type: "call".to_string(),
-                    });
-                    if references.len() >= limit {
-                        return Ok(references);
-                    }
-                }
-            }
-        }
 
         // Find struct import usages (via imports)
         let imports = self.imports.read().await;
@@ -8586,111 +8274,93 @@ impl CodeStore for MockGraphStore {
     async fn get_function_callers_by_name(
         &self,
         function_name: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callers = Vec::new();
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&function_name.to_string()) {
-                if let Some(ref paths) = project_file_paths {
-                    if let Some(caller_fn) = functions.get(caller) {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                callers.push(caller.clone());
-            }
-        }
-        Ok(callers)
+    ) -> Result<Vec<(String, String)>> {
+        let calls = self.calls_around(function_name, true, depth, project_id);
+        Ok(calls.await.into_iter().map(Call::place).collect())
     }
 
     async fn get_function_callees_by_name(
         &self,
         function_name: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callees_result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if caller_id.ends_with(&format!("::{}", function_name)) {
-                // If scoped, check that the caller belongs to the project
-                if let Some(ref paths) = project_file_paths {
-                    if let Some(caller_fn) = functions.get(caller_id) {
-                        if !paths.contains(&caller_fn.file_path) {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                callees_result.extend(callees.clone());
-            }
-        }
-        Ok(callees_result)
+    ) -> Result<Vec<(String, String)>> {
+        let calls = self.calls_around(function_name, false, depth, project_id);
+        Ok(calls.await.into_iter().map(Call::place).collect())
     }
 
     async fn get_callers_with_confidence(
         &self,
         function_name: &str,
-        _project_id: Option<Uuid>,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        // Mock: return callers with default confidence
-        let cr = self.call_relationships.read().await;
-        let mut result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if callees.iter().any(|c| c == function_name) {
-                let file = caller_id.rsplitn(3, ':').last().unwrap_or(caller_id);
-                result.push((
-                    caller_id.clone(),
-                    file.to_string(),
-                    0.50,
-                    "unscored".to_string(),
-                ));
-            }
-        }
-        Ok(result)
+        let calls = self.calls_around(function_name, true, 1, project_id);
+        Ok(calls.await.into_iter().map(Call::said).collect())
     }
 
     async fn get_callees_with_confidence(
         &self,
         function_name: &str,
-        _project_id: Option<Uuid>,
+        project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>> {
-        let cr = self.call_relationships.read().await;
-        let mut result = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if caller_id.ends_with(&format!("::{}", function_name))
-                || caller_id.ends_with(&format!(":{}", function_name))
-            {
-                for callee in callees {
-                    result.push((callee.clone(), String::new(), 0.50, "unscored".to_string()));
-                }
-            }
-        }
-        Ok(result)
+        let calls = self.calls_around(function_name, false, 1, project_id);
+        Ok(calls.await.into_iter().map(Call::said).collect())
+    }
+
+    async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>> {
+        self.log_read("describe_files")?;
+        let functions = self.functions.read().await;
+        let structs = self.structs_map.read().await;
+        let imports = self.import_relationships.read().await;
+        let files = self.files.read().await;
+        let files = files
+            .values()
+            .filter(|f| project_id.is_none() || f.project_id == project_id);
+        let mut shapes: Vec<_> = files
+            .map(|file| FileShapeNode {
+                path: file.path.clone(),
+                project_id: file.project_id,
+                language: file.language.clone(),
+                functions: functions
+                    .values()
+                    .filter(|f| f.file_path == file.path)
+                    .count(),
+                structs: structs
+                    .values()
+                    .filter(|s| s.file_path == file.path)
+                    .count(),
+                linked: imports.get(&file.path).is_some_and(|to| !to.is_empty())
+                    || imports.values().flatten().any(|to| *to == file.path),
+            })
+            .collect();
+        shapes.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(shapes)
+    }
+
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>> {
+        let contained = self.project_files.read().await;
+        let contained = project_id.map(|id| contained.get(&id).cloned().unwrap_or_default());
+        let functions = self.functions.read().await;
+        let named = functions.values().filter(|f| {
+            f.name == name
+                && contained
+                    .as_ref()
+                    .is_none_or(|its| its.contains(&f.file_path))
+        });
+        let mut places: Vec<_> = named
+            .map(|f| FunctionPlaceNode {
+                file_path: f.file_path.clone(),
+                line: f.line_start,
+            })
+            .collect();
+        places.sort_by(|a, b| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+        Ok(places)
     }
 
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>> {
@@ -8855,44 +8525,32 @@ impl CodeStore for MockGraphStore {
     }
 
     async fn get_project_communities(&self, project_id: Uuid) -> Result<Vec<CommunityRow>> {
-        let files = self.files.read().await;
-        let fa = self.file_analytics.read().await;
-
-        // Collect files belonging to this project that have analytics
-        let project_paths: Vec<String> = files
-            .values()
-            .filter(|f| f.project_id == Some(project_id))
-            .map(|f| f.path.clone())
-            .collect();
-
-        // Group by community_id
-        let mut communities: HashMap<u32, (String, Vec<String>)> = HashMap::new();
-        for path in &project_paths {
-            if let Some(analytics) = fa.get(path) {
-                let entry = communities
-                    .entry(analytics.community_id)
-                    .or_insert_with(|| (analytics.community_label.clone(), Vec::new()));
-                entry.1.push(path.clone());
+        let files = self.project_files.read().await;
+        let measured = self.file_analytics.read().await;
+        let its = files.get(&project_id).into_iter().flatten();
+        let mut its: Vec<_> = its.filter_map(|path| measured.get(path)).collect();
+        its.sort_by(|a, b| {
+            let central = b.pagerank.total_cmp(&a.pagerank);
+            central.then_with(|| a.path.cmp(&b.path))
+        });
+        let mut communities: HashMap<u32, CommunityRow> = HashMap::new();
+        for file in its {
+            let community = communities.entry(file.community_id);
+            let community = community.or_insert_with(|| CommunityRow {
+                community_id: file.community_id.into(),
+                community_label: file.community_label.clone(),
+                file_count: 0,
+                key_files: Vec::new(),
+                unique_fingerprints: 0,
+            });
+            community.file_count += 1;
+            if community.file_count <= 3 {
+                community.key_files.push(file.path.clone());
             }
         }
-
-        // Build result sorted by file_count descending
-        let mut result: Vec<CommunityRow> = communities
-            .into_iter()
-            .map(|(cid, (label, paths))| {
-                let key_files: Vec<String> = paths.iter().take(3).cloned().collect();
-                CommunityRow {
-                    community_id: cid as i64,
-                    community_label: label,
-                    file_count: paths.len(),
-                    key_files,
-                    unique_fingerprints: 0,
-                }
-            })
-            .collect();
-
-        result.sort_by(|a, b| b.file_count.cmp(&a.file_count));
-        Ok(result)
+        let mut communities: Vec<_> = communities.into_values().collect();
+        communities.sort_by_key(|c| std::cmp::Reverse((c.file_count, c.community_id)));
+        Ok(communities)
     }
 
     async fn get_node_analytics(
@@ -8941,53 +8599,19 @@ impl CodeStore for MockGraphStore {
         project_id: Uuid,
         god_function_threshold: usize,
     ) -> Result<CodeHealthReport> {
+        let mut god_functions = self
+            .most_called_of(project_id, god_function_threshold)
+            .await;
+        let god_function_count = god_functions.len();
+        god_functions.truncate(10);
+        let mut orphan_files = self.orphans_of(project_id).await;
+        let orphan_file_count = orphan_files.len();
+        orphan_files.truncate(20);
+
         let pf = self.project_files.read().await;
         let project_paths: Vec<String> = pf.get(&project_id).cloned().unwrap_or_default();
         let project_paths_set: std::collections::HashSet<&str> =
             project_paths.iter().map(|s| s.as_str()).collect();
-
-        // --- God functions ---
-        let functions = self.functions.read().await;
-        let cr = self.call_relationships.read().await;
-
-        // Only consider functions that belong to project files
-        let project_functions: Vec<&FunctionNode> = functions
-            .values()
-            .filter(|f| project_paths_set.contains(f.file_path.as_str()))
-            .collect();
-
-        let mut god_functions = Vec::new();
-        for func in &project_functions {
-            // in_degree: how many other functions call this one
-            let in_degree = cr
-                .iter()
-                .filter(|(_, callees)| callees.contains(&func.name))
-                .count();
-            // out_degree: how many functions this one calls
-            let out_degree = cr.get(&func.name).map(|callees| callees.len()).unwrap_or(0);
-            if in_degree >= god_function_threshold {
-                god_functions.push(GodFunction {
-                    name: func.name.clone(),
-                    file: func.file_path.clone(),
-                    in_degree,
-                    out_degree,
-                });
-            }
-        }
-        god_functions.sort_by(|a, b| b.in_degree.cmp(&a.in_degree));
-
-        // --- Orphan files ---
-        let ir = self.import_relationships.read().await;
-        let mut orphan_files = Vec::new();
-        for path in &project_paths {
-            // Orphan = no imports AND no other file imports it AND no functions
-            let has_imports = ir.get(path).map(|v| !v.is_empty()).unwrap_or(false);
-            let is_imported = ir.values().any(|targets| targets.contains(path));
-            let has_functions = project_functions.iter().any(|f| f.file_path == *path);
-            if !has_imports && !is_imported && !has_functions {
-                orphan_files.push(path.clone());
-            }
-        }
 
         // --- Coupling metrics ---
         let fa = self.file_analytics.read().await;
@@ -9023,7 +8647,9 @@ impl CodeStore for MockGraphStore {
 
         Ok(CodeHealthReport {
             god_functions,
+            god_function_count,
             orphan_files,
+            orphan_file_count,
             coupling_metrics,
             prediction_accuracy: None,
         })
@@ -9145,7 +8771,7 @@ impl CodeStore for MockGraphStore {
 
         let (level, label, recommended_steps) = if let Some(ovr) = scaffolding_override {
             let ovr = ovr.min(4);
-            crate::neo4j::analytics::level_info(ovr)
+            crate::graph::health::level_info(ovr)
         } else {
             let auto_level = if competence_score >= 0.9 {
                 4
@@ -9158,7 +8784,7 @@ impl CodeStore for MockGraphStore {
             } else {
                 0
             };
-            crate::neo4j::analytics::level_info(auto_level)
+            crate::graph::health::level_info(auto_level)
         };
 
         Ok(crate::neo4j::models::ScaffoldingLevel {
@@ -9209,92 +8835,33 @@ impl CodeStore for MockGraphStore {
         &self,
         project_id: Uuid,
     ) -> Result<crate::neo4j::models::StagnationReport> {
-        // Mock: check task statuses in this project's plans
         let plans = self.plans.read().await;
         let tasks = self.tasks.read().await;
         let plan_tasks = self.plan_tasks.read().await;
-
-        let mut completed_recent = 0i64;
-        let mut total_frustration = 0.0f64;
-        let mut frustration_count = 0i64;
-
-        for (plan_id, plan) in plans.iter() {
-            if plan.project_id != Some(project_id) {
-                continue;
-            }
-            if let Some(task_ids) = plan_tasks.get(plan_id) {
-                for task_id in task_ids {
-                    if let Some(t) = tasks.get(task_id) {
-                        if t.status == crate::neo4j::models::TaskStatus::Completed {
-                            completed_recent += 1;
-                        }
-                        if t.status == crate::neo4j::models::TaskStatus::InProgress
-                            && t.frustration_score > 0.0
-                        {
-                            total_frustration += t.frustration_score;
-                            frustration_count += 1;
-                        }
-                    }
-                }
-            }
-        }
-
-        let avg_frustration = if frustration_count > 0 {
-            total_frustration / frustration_count as f64
-        } else {
-            0.0
-        };
-
-        let notes = self.notes.read().await;
-        let note_count = notes
-            .values()
-            .filter(|n| n.project_id == Some(project_id))
+        let of_project = plans.values().filter(|p| p.project_id == Some(project_id));
+        let of_project: Vec<&TaskNode> = of_project
+            .filter_map(|p| plan_tasks.get(&p.id))
+            .flatten()
+            .filter_map(|id| tasks.get(id))
+            .collect();
+        let of_status = |status: TaskStatus| of_project.iter().filter(move |t| t.status == status);
+        let since = Utc::now() - chrono::Duration::hours(48);
+        let completed = of_status(TaskStatus::Completed)
+            .filter(|t| t.completed_at.is_some_and(|at| at > since))
             .count() as i64;
-        let mean_energy = if note_count > 0 {
-            notes
-                .values()
-                .filter(|n| n.project_id == Some(project_id))
-                .map(|n| n.energy)
-                .sum::<f64>()
-                / note_count as f64
-        } else {
-            1.0
+        let mean = |values: Vec<f64>, none: f64| match values.len() {
+            0 => none,
+            n => values.iter().sum::<f64>() / n as f64,
         };
-        let energy_trend = mean_energy - 0.5;
-
-        let mut signals: u8 = 0;
-        let mut recommendations = Vec::new();
-
-        if completed_recent == 0 {
-            signals += 1;
-            recommendations.push("No tasks completed recently.".to_string());
-        }
-        if avg_frustration > 0.6 {
-            signals += 1;
-            recommendations.push(format!("High frustration: {:.2}", avg_frustration));
-        }
-        if energy_trend < 0.0 {
-            signals += 1;
-            recommendations.push("Note energy declining.".to_string());
-        }
-        // Mock: no commit tracking, assume 0
-        signals += 1;
-        recommendations.push("No commits tracked in mock.".to_string());
-
-        let is_stagnating = signals >= 3;
-        if is_stagnating {
-            recommendations.push("⚠️ Global stagnation detected.".to_string());
-        }
-
-        Ok(crate::neo4j::models::StagnationReport {
-            is_stagnating,
-            tasks_completed_48h: completed_recent,
-            avg_frustration,
-            energy_trend,
-            commits_48h: 0,
-            signals_triggered: signals,
-            recommendations,
-        })
+        let frustration = of_status(TaskStatus::InProgress).map(|t| t.frustration_score);
+        let frustration = mean(frustration.collect(), 0.0);
+        let notes = self.notes.read().await;
+        let active = notes
+            .values()
+            .filter(|n| n.project_id == Some(project_id) && n.status == NoteStatus::Active);
+        let energy = mean(active.map(|n| n.energy).collect(), 1.0);
+        // It links no commit to a file.
+        Ok(StagnationReport::of(completed, frustration, energy, 0))
     }
 
     async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>> {
@@ -9362,184 +8929,80 @@ impl CodeStore for MockGraphStore {
         node_type: &str,
         project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>> {
-        let pf = self.project_files.read().await;
-        let project_paths = pf.get(&project_id).cloned().unwrap_or_default();
-
-        match node_type {
-            "function" => {
-                let functions = self.functions.read().await;
-                // Functions are keyed by "file_path::name", so find by name
-                let func = functions
-                    .values()
-                    .find(|f| f.name == node_path && project_paths.contains(&f.file_path));
-                if func.is_none() {
-                    return Ok(None);
+        let unmeasured = NodeGdsMetrics {
+            node_path: node_path.to_string(),
+            node_type: node_type.to_string(),
+            pagerank: None,
+            betweenness: None,
+            clustering_coefficient: None,
+            community_id: None,
+            community_label: None,
+            in_degree: 0,
+            out_degree: 0,
+            fabric_pagerank: None,
+            fabric_betweenness: None,
+            fabric_community_id: None,
+            fabric_community_label: None,
+        };
+        if node_type == "function" {
+            let its = self.most_called_of(project_id, 0).await;
+            let measured = self.function_analytics.read().await;
+            let function = its.into_iter().find(|f| f.name == node_path);
+            return Ok(function.map(|function| {
+                let measured = measured.get(node_path);
+                NodeGdsMetrics {
+                    pagerank: measured.map(|m| m.pagerank),
+                    betweenness: measured.map(|m| m.betweenness),
+                    clustering_coefficient: measured.map(|m| m.clustering_coefficient),
+                    community_id: measured.map(|m| m.community_id.into()),
+                    in_degree: function.in_degree as i64,
+                    out_degree: function.out_degree as i64,
+                    ..unmeasured
                 }
-
-                let fa = self.function_analytics.read().await;
-                let cr = self.call_relationships.read().await;
-
-                let in_degree = cr
-                    .iter()
-                    .filter(|(_, callees)| callees.contains(&node_path.to_string()))
-                    .count() as i64;
-                let out_degree = cr.get(node_path).map(|c| c.len()).unwrap_or(0) as i64;
-
-                if let Some(analytics) = fa.get(node_path) {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "function".to_string(),
-                        pagerank: Some(analytics.pagerank),
-                        betweenness: Some(analytics.betweenness),
-                        clustering_coefficient: Some(analytics.clustering_coefficient),
-                        community_id: Some(analytics.community_id as i64),
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                } else {
-                    // Node exists but no GDS metrics
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "function".to_string(),
-                        pagerank: None,
-                        betweenness: None,
-                        clustering_coefficient: None,
-                        community_id: None,
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                }
-            }
-            _ => {
-                // File
-                if !project_paths.contains(&node_path.to_string()) {
-                    return Ok(None);
-                }
-
-                let fa = self.file_analytics.read().await;
-                let ir = self.import_relationships.read().await;
-
-                let in_degree = ir
-                    .iter()
-                    .filter(|(_, targets)| targets.contains(&node_path.to_string()))
-                    .count() as i64;
-                let out_degree = ir.get(node_path).map(|t| t.len()).unwrap_or(0) as i64;
-
-                if let Some(analytics) = fa.get(node_path) {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "file".to_string(),
-                        pagerank: Some(analytics.pagerank),
-                        betweenness: Some(analytics.betweenness),
-                        clustering_coefficient: Some(analytics.clustering_coefficient),
-                        community_id: Some(analytics.community_id as i64),
-                        community_label: Some(analytics.community_label.clone()),
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                } else {
-                    Ok(Some(NodeGdsMetrics {
-                        node_path: node_path.to_string(),
-                        node_type: "file".to_string(),
-                        pagerank: None,
-                        betweenness: None,
-                        clustering_coefficient: None,
-                        community_id: None,
-                        community_label: None,
-                        in_degree,
-                        out_degree,
-                        fabric_pagerank: None,
-                        fabric_betweenness: None,
-                        fabric_community_id: None,
-                        fabric_community_label: None,
-                    }))
-                }
-            }
+            }));
         }
+        let files = self.project_files.read().await;
+        let its = files.get(&project_id).into_iter().flatten();
+        if !its.into_iter().any(|path| path == node_path) {
+            return Ok(None);
+        }
+        let imports = self.import_relationships.read().await;
+        let importers = imports
+            .values()
+            .filter(|to| to.iter().any(|to| to == node_path));
+        let measured = self.file_analytics.read().await;
+        let measured = measured.get(node_path);
+        Ok(Some(NodeGdsMetrics {
+            pagerank: measured.map(|m| m.pagerank),
+            betweenness: measured.map(|m| m.betweenness),
+            clustering_coefficient: measured.map(|m| m.clustering_coefficient),
+            community_id: measured.map(|m| m.community_id.into()),
+            community_label: measured.map(|m| m.community_label.clone()),
+            in_degree: importers.count() as i64,
+            out_degree: imports.get(node_path).map_or(0, |to| to.len() as i64),
+            ..unmeasured
+        }))
     }
 
-    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles> {
-        let pf = self.project_files.read().await;
-        let project_paths = pf.get(&project_id).cloned().unwrap_or_default();
-
-        let fa = self.file_analytics.read().await;
-        let fna = self.function_analytics.read().await;
-
-        let mut pageranks: Vec<f64> = Vec::new();
-        let mut betweennesses: Vec<f64> = Vec::new();
-
-        // Collect from file analytics
-        for path in &project_paths {
-            if let Some(a) = fa.get(path) {
-                pageranks.push(a.pagerank);
-                betweennesses.push(a.betweenness);
-            }
-        }
-
-        // Collect from function analytics (functions belonging to project files)
-        let functions = self.functions.read().await;
-        for func in functions.values() {
-            if project_paths.contains(&func.file_path) {
-                if let Some(a) = fna.get(&func.name) {
-                    pageranks.push(a.pagerank);
-                    betweennesses.push(a.betweenness);
-                }
-            }
-        }
-
-        if pageranks.is_empty() {
-            return Ok(ProjectPercentiles {
-                pagerank_p50: 0.0,
-                pagerank_p80: 0.0,
-                pagerank_p95: 0.0,
-                betweenness_p50: 0.0,
-                betweenness_p80: 0.0,
-                betweenness_p95: 0.0,
-                betweenness_mean: 0.0,
-                betweenness_stddev: 0.0,
-            });
-        }
-
-        pageranks.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        betweennesses.sort_by(|a, b| a.partial_cmp(b).unwrap());
-
-        let cnt = pageranks.len();
-        let percentile = |sorted: &[f64], p: f64| -> f64 {
-            let idx = ((cnt as f64 * p) as usize).min(cnt - 1);
-            sorted[idx]
+    async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles> {
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).map_or(&[][..], |files| files);
+        let ranks: Vec<(f64, f64)> = if node_type == "function" {
+            let functions = self.functions.read().await;
+            let measured = self.function_analytics.read().await;
+            let its = functions.values().filter(|f| files.contains(&f.file_path));
+            let its = its.filter_map(|f| measured.get(&f.name));
+            its.map(|f| (f.pagerank, f.betweenness)).collect()
+        } else {
+            let measured = self.file_analytics.read().await;
+            let its = files.iter().filter_map(|path| measured.get(path));
+            its.map(|f| (f.pagerank, f.betweenness)).collect()
         };
-
-        let bw_mean: f64 = betweennesses.iter().sum::<f64>() / cnt as f64;
-        let bw_var: f64 = betweennesses
-            .iter()
-            .map(|x| (x - bw_mean).powi(2))
-            .sum::<f64>()
-            / cnt as f64;
-
-        Ok(ProjectPercentiles {
-            pagerank_p50: percentile(&pageranks, 0.5),
-            pagerank_p80: percentile(&pageranks, 0.8),
-            pagerank_p95: percentile(&pageranks, 0.95),
-            betweenness_p50: percentile(&betweennesses, 0.5),
-            betweenness_p80: percentile(&betweennesses, 0.8),
-            betweenness_p95: percentile(&betweennesses, 0.95),
-            betweenness_mean: bw_mean,
-            betweenness_stddev: bw_var.sqrt(),
-        })
+        Ok(crate::graph::scores::percentiles(&ranks))
     }
 
     async fn get_top_bridges_by_betweenness(
@@ -9939,6 +9402,7 @@ impl PlanStore for MockGraphStore {
             }
         }
         self.plan_commits.write().await.remove(&plan_id);
+        self.plan_third_party_writes.write().await.remove(&plan_id);
         if self.plans.write().await.remove(&plan_id).is_some() {
             // DETACH DELETE drops every HAS_PLAN, not only plan.project_id's.
             for ids in self.project_plans.write().await.values_mut() {
@@ -10104,14 +9568,6 @@ impl PlanStore for MockGraphStore {
         t.interrupted_reason = Some(reason.to_owned());
         t.updated_at = Some(Utc::now());
         Ok(true)
-    }
-
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()> {
-        if let Some(t) = self.tasks.write().await.get_mut(&task_id) {
-            t.assigned_to = Some(agent_id.to_string());
-            t.updated_at = Some(Utc::now());
-        }
-        Ok(())
     }
 
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
@@ -10879,12 +10335,13 @@ impl PlanStore for MockGraphStore {
 
     async fn create_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()> {
         if !self.plans.read().await.contains_key(&plan_id) {
-            anyhow::bail!(
-                "Failed to create constraint: Plan {} not found in Neo4j",
-                plan_id
-            );
+            anyhow::bail!(Missing::new("Plan", plan_id));
         }
         let cid = constraint.id;
+        // Neo4j: `CREATE CONSTRAINT constraint_id ... REQUIRE c.id IS UNIQUE`.
+        if self.constraints.read().await.contains_key(&cid) {
+            anyhow::bail!("Constraint {cid} already exists (Constraint.id is unique)");
+        }
         self.plan_constraints
             .write()
             .await
@@ -10902,10 +10359,10 @@ impl PlanStore for MockGraphStore {
         let pc = self.plan_constraints.read().await;
         let constraints = self.constraints.read().await;
         let ids = pc.get(&plan_id).cloned().unwrap_or_default();
-        Ok(ids
-            .iter()
-            .filter_map(|id| constraints.get(id).cloned())
-            .collect())
+        let theirs = ids.iter().filter_map(|id| constraints.get(id).cloned());
+        let mut theirs: Vec<_> = theirs.collect();
+        theirs.sort_by_cached_key(ConstraintNode::rank);
+        Ok(theirs)
     }
 
     async fn get_constraint(&self, constraint_id: Uuid) -> Result<Option<ConstraintNode>> {
@@ -10951,10 +10408,7 @@ impl DecisionStore for MockGraphStore {
 
     async fn create_decision(&self, task_id: Uuid, decision: &DecisionNode) -> Result<()> {
         if !self.tasks.read().await.contains_key(&task_id) {
-            anyhow::bail!(
-                "Failed to create decision: Task {} not found in Neo4j",
-                task_id
-            );
+            anyhow::bail!(Missing::new("Task", task_id));
         }
         let did = decision.id;
         self.task_decisions
@@ -10975,10 +10429,7 @@ impl DecisionStore for MockGraphStore {
         self.log_read("create_decision_global")?;
         if let Some(pid) = project_id {
             if !self.projects.read().await.contains_key(&pid) {
-                anyhow::bail!(
-                    "Failed to create decision: Project {} not found in Neo4j",
-                    pid
-                );
+                anyhow::bail!(Missing::new("Project", pid));
             }
             self.project_decisions
                 .write()
@@ -11052,7 +10503,8 @@ impl DecisionStore for MockGraphStore {
                 None => true,
             })
             .collect();
-        items.sort_by(|a, b| b.decision.decided_at.cmp(&a.decision.decided_at));
+        // ORDER BY d.decided_at DESC, d.id DESC
+        items.sort_by_key(|i| std::cmp::Reverse((i.decision.decided_at, i.decision.id)));
         let total = items.len();
         let page = items.into_iter().skip(offset).take(limit).collect();
         Ok((page, total))
@@ -11190,18 +10642,11 @@ impl DecisionStore for MockGraphStore {
             .map(|emb| emb.iter().map(|&x| x as f32).collect()))
     }
 
-    async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
+    async fn list_every_decision(&self) -> Result<Vec<DecisionNode>> {
         let decisions = self.decisions.read().await;
-        let td = self.task_decisions.read().await;
-        let mut result = Vec::new();
-        for (&task_id, decision_ids) in td.iter() {
-            for did in decision_ids {
-                if let Some(d) = decisions.get(did) {
-                    result.push((d.clone(), task_id));
-                }
-            }
-        }
-        Ok(result)
+        let mut all: Vec<_> = decisions.values().cloned().collect();
+        all.sort_by_key(|d| std::cmp::Reverse((d.decided_at, d.id)));
+        Ok(all)
     }
 
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>> {
@@ -11232,11 +10677,26 @@ impl DecisionStore for MockGraphStore {
 
     async fn get_decisions_affecting(
         &self,
-        _entity_type: &str,
-        _entity_id: &str,
-        _status_filter: Option<&str>,
+        entity_type: &str,
+        entity_id: &str,
+        status_filter: Option<&str>,
     ) -> Result<Vec<DecisionNode>> {
-        Ok(vec![])
+        let kind = crate::notes::models::EntityType::from_str(entity_type)
+            .map_err(|e| anyhow::anyhow!("get_decisions_affecting: invalid entity_type: {e}"))?;
+        let affects = self.decision_affects.read().await;
+        let of_it = |d: &&DecisionNode| {
+            let affects = affects.get(&d.id).into_iter().flatten();
+            let mut to = affects.map(|a| (a.entity_type.as_str(), a.entity_id.as_str()));
+            to.any(|to| to == (kind.to_string().as_str(), entity_id))
+        };
+        let decisions = self.decisions.read().await;
+        let mut found: Vec<&DecisionNode> = decisions
+            .values()
+            .filter(of_it)
+            .filter(|d| d.status.to_string() == status_filter.unwrap_or("accepted"))
+            .collect();
+        latest_first(&mut found);
+        Ok(found.into_iter().cloned().collect())
     }
 
     async fn add_decision_affects(
@@ -11247,12 +10707,15 @@ impl DecisionStore for MockGraphStore {
         impact_description: Option<&str>,
     ) -> Result<()> {
         // Mirror the real implementation's validation: reject unknown
-        // entity_types up front. The mock has no graph to MATCH against, so it
-        // cannot reproduce the "entity not found" error — but it CAN catch the
-        // case-mismatch / typo class of bug (gotcha e3f9a882), which is the
+        // entity_types and decisions up front. The mock has no graph to MATCH
+        // against, so it cannot say that the entity is missing — but it CAN catch
+        // the case-mismatch / typo class of bug (gotcha e3f9a882), which is the
         // regression this method previously hid by accepting anything.
         let etype = crate::notes::models::EntityType::from_str(entity_type)
             .map_err(|e| anyhow::anyhow!("add_decision_affects: invalid entity_type: {e}"))?;
+        if !self.decisions.read().await.contains_key(&decision_id) {
+            anyhow::bail!(Missing::new("Decision", decision_id));
+        }
         let relation = AffectsRelation {
             // Normalize to the canonical snake_case form so stored relations are
             // consistent regardless of input casing.
@@ -11279,8 +10742,13 @@ impl DecisionStore for MockGraphStore {
         // Validate entity_type for symmetry with add_decision_affects.
         crate::notes::models::EntityType::from_str(entity_type)
             .map_err(|e| anyhow::anyhow!("remove_decision_affects: invalid entity_type: {e}"))?;
-        if let Some(affects) = self.decision_affects.write().await.get_mut(&decision_id) {
-            affects.retain(|a| a.entity_id != entity_id);
+        let mut affects = self.decision_affects.write().await;
+        let affects = affects.entry(decision_id).or_default();
+        let before = affects.len();
+        affects.retain(|a| a.entity_id != entity_id);
+        if affects.len() == before {
+            let link = format!("{decision_id} to {entity_type} {entity_id}");
+            anyhow::bail!(Missing::new("AFFECTS link from decision", link));
         }
         Ok(())
     }
@@ -11376,16 +10844,10 @@ impl CommitStore for MockGraphStore {
     async fn find_dependent_files(
         &self,
         file_path: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let ir = self.import_relationships.read().await;
-        let mut dependents = Vec::new();
-        for (from, tos) in ir.iter() {
-            if tos.contains(&file_path.to_string()) {
-                dependents.push(from.clone());
-            }
-        }
+        let mut dependents = self.importers(file_path, depth).await;
 
         // Filter by project if project_id is provided
         if let Some(pid) = project_id {
@@ -11403,40 +10865,13 @@ impl CommitStore for MockGraphStore {
     async fn find_impacted_files(
         &self,
         file_path: &str,
-        _depth: u32,
+        depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>> {
-        let mut impacted: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        // Axis 1: files that import the target (same as find_dependent_files)
-        let ir = self.import_relationships.read().await;
-        for (from, tos) in ir.iter() {
-            if tos.contains(&file_path.to_string()) {
-                impacted.insert(from.clone());
-            }
-        }
-
-        // Axis 2: files whose functions call functions defined in the target file
-        let functions = self.functions.read().await;
-        let cr = self.call_relationships.read().await;
-
-        // Collect function names defined in the target file
-        let target_func_names: Vec<String> = functions
-            .values()
-            .filter(|f| f.file_path == file_path)
-            .map(|f| f.name.clone())
-            .collect();
-
-        // Find callers of those functions and their files
-        for (caller_id, callees) in cr.iter() {
-            if callees.iter().any(|c| target_func_names.contains(c)) {
-                if let Some(caller_fn) = functions.get(caller_id) {
-                    if caller_fn.file_path != file_path {
-                        impacted.insert(caller_fn.file_path.clone());
-                    }
-                }
-            }
-        }
+        // Those that import it, near or far, and those that call it.
+        let importers = self.importers(file_path, depth).await;
+        let callers = self.calling_files(file_path).await;
+        let impacted: BTreeSet<String> = importers.into_iter().chain(callers).collect();
 
         // Filter by project if project_id is provided
         let mut result: Vec<String> = impacted.into_iter().collect();
@@ -11450,41 +10885,6 @@ impl CommitStore for MockGraphStore {
         }
 
         Ok(result)
-    }
-
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        // Extract function name from id
-        let func_name = function_id.rsplit("::").next().unwrap_or(function_id);
-
-        // If project_id provided, get the set of file paths belonging to this project
-        let project_file_paths: Option<Vec<String>> = if let Some(pid) = project_id {
-            let pf = self.project_files.read().await;
-            Some(pf.get(&pid).cloned().unwrap_or_default())
-        } else {
-            None
-        };
-
-        let mut callers = Vec::new();
-        for (caller_id, callees) in cr.iter() {
-            if callees.contains(&func_name.to_string()) {
-                if let Some(f) = functions.get(caller_id) {
-                    // If scoped by project, only include callers whose file is in the project
-                    if let Some(ref paths) = project_file_paths {
-                        if !paths.contains(&f.file_path) {
-                            continue;
-                        }
-                    }
-                    callers.push(f.clone());
-                }
-            }
-        }
-        Ok(callers)
     }
 
     // ========================================================================
@@ -11518,12 +10918,18 @@ impl CommitStore for MockGraphStore {
     }
 
     async fn link_commit_to_task(&self, commit_hash: &str, task_id: Uuid) -> Result<()> {
-        self.task_commits
-            .write()
-            .await
-            .entry(task_id)
-            .or_default()
-            .push(commit_hash.to_string());
+        // As the two `MATCH` and the `MERGE` of Neo4j: an unknown end links nothing, a second
+        // link of the same pair changes nothing.
+        if !self.commits.read().await.contains_key(commit_hash)
+            || !self.tasks.read().await.contains_key(&task_id)
+        {
+            return Ok(());
+        }
+        let mut links = self.task_commits.write().await;
+        let hashes = links.entry(task_id).or_default();
+        if !hashes.iter().any(|h| h == commit_hash) {
+            hashes.push(commit_hash.to_string());
+        }
         Ok(())
     }
 
@@ -11541,10 +10947,13 @@ impl CommitStore for MockGraphStore {
         let tc = self.task_commits.read().await;
         let commits = self.commits.read().await;
         let hashes = tc.get(&task_id).cloned().unwrap_or_default();
-        Ok(hashes
+        let mut of_the_task: Vec<CommitNode> = hashes
             .iter()
             .filter_map(|h| commits.get(h).cloned())
-            .collect())
+            .collect();
+        // ORDER BY c.timestamp DESC, c.hash DESC
+        of_the_task.sort_by(|a, b| (b.timestamp, &b.hash).cmp(&(a.timestamp, &a.hash)));
+        Ok(of_the_task)
     }
 
     async fn get_plan_commits(&self, plan_id: Uuid) -> Result<Vec<CommitNode>> {
@@ -11571,15 +10980,20 @@ impl CommitStore for MockGraphStore {
     }
 
     // ========================================================================
-    // TOUCHES operations (Commit → File) — mock stubs
+    // TOUCHES operations (Commit → File) — kept for the graph of a project only
     // ========================================================================
 
     async fn create_commit_touches(
         &self,
-        _commit_hash: &str,
-        _files: &[FileChangedInfo],
+        commit_hash: &str,
+        files: &[FileChangedInfo],
     ) -> Result<()> {
-        // Mock: no-op (TOUCHES relations not tracked in mock)
+        // As a MATCH does: a file that is not there is not touched.
+        let known = self.files.read().await;
+        let files = files.iter().filter(|f| known.contains_key(&f.path));
+        let mut touched = self.commit_files.write().await;
+        let touched = touched.entry(commit_hash.to_string()).or_default();
+        touched.extend(files.map(|f| f.path.clone()));
         Ok(())
     }
 
@@ -11641,11 +11055,11 @@ impl CommitStore for MockGraphStore {
 
     async fn get_co_change_graph(
         &self,
-        _project_id: Uuid,
-        _min_count: i64,
-        _limit: i64,
+        project_id: Uuid,
+        min_count: i64,
+        limit: i64,
     ) -> Result<Vec<CoChangePair>> {
-        Ok(vec![])
+        Ok(self.together_in(project_id, min_count, limit).await)
     }
 
     async fn get_file_co_changers(
@@ -11685,10 +11099,7 @@ impl ReleaseStore for MockGraphStore {
     async fn create_release(&self, release: &ReleaseNode) -> Result<()> {
         let pid = release.project_id;
         if !self.projects.read().await.contains_key(&pid) {
-            anyhow::bail!(
-                "Failed to create release: Project {} not found in Neo4j",
-                pid
-            );
+            anyhow::bail!(Missing::new("Project", pid));
         }
         let rid = release.id;
         self.project_releases
@@ -11709,18 +11120,25 @@ impl ReleaseStore for MockGraphStore {
         let pr = self.project_releases.read().await;
         let releases = self.releases.read().await;
         let ids = pr.get(&project_id).cloned().unwrap_or_default();
-        Ok(ids
+        let mut out: Vec<ReleaseNode> = ids
             .iter()
             .filter_map(|id| releases.get(id).cloned())
-            .collect())
+            .collect();
+        // ORDER BY r.created_at DESC, r.id DESC, as Neo4j does.
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(out)
     }
 
     async fn update_release(
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -11728,12 +11146,8 @@ impl ReleaseStore for MockGraphStore {
             if let Some(s) = status {
                 r.status = s;
             }
-            if let Some(td) = target_date {
-                r.target_date = Some(td);
-            }
-            if let Some(ra) = released_at {
-                r.released_at = Some(ra);
-            }
+            target_date.apply(&mut r.target_date);
+            released_at.apply(&mut r.released_at);
             if let Some(t) = title {
                 r.title = Some(t);
             }
@@ -11745,22 +11159,31 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn add_task_to_release(&self, release_id: Uuid, task_id: Uuid) -> Result<()> {
-        self.release_tasks
-            .write()
-            .await
-            .entry(release_id)
-            .or_default()
-            .push(task_id);
+        // As the two `MATCH` of Neo4j: an unknown end links nothing.
+        if !self.releases.read().await.contains_key(&release_id)
+            || !self.tasks.read().await.contains_key(&task_id)
+        {
+            return Ok(());
+        }
+        let mut links = self.release_tasks.write().await;
+        let ids = links.entry(release_id).or_default();
+        if !ids.contains(&task_id) {
+            ids.push(task_id);
+        }
         Ok(())
     }
 
     async fn add_commit_to_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
-        self.release_commits
-            .write()
-            .await
-            .entry(release_id)
-            .or_default()
-            .push(commit_hash.to_string());
+        if !self.releases.read().await.contains_key(&release_id)
+            || !self.commits.read().await.contains_key(commit_hash)
+        {
+            return Ok(());
+        }
+        let mut links = self.release_commits.write().await;
+        let hashes = links.entry(release_id).or_default();
+        if !hashes.iter().any(|h| h == commit_hash) {
+            hashes.push(commit_hash.to_string());
+        }
         Ok(())
     }
 
@@ -11782,18 +11205,7 @@ impl ReleaseStore for MockGraphStore {
             Some(r) => r,
             None => return Ok(None),
         };
-        let task_ids = self
-            .release_tasks
-            .read()
-            .await
-            .get(&release_id)
-            .cloned()
-            .unwrap_or_default();
-        let tasks_map = self.tasks.read().await;
-        let tasks: Vec<TaskNode> = task_ids
-            .iter()
-            .filter_map(|id| tasks_map.get(id).cloned())
-            .collect();
+        let tasks = self.get_release_tasks(release_id).await?;
         let commit_hashes = self
             .release_commits
             .read()
@@ -11913,10 +11325,7 @@ impl ReleaseStore for MockGraphStore {
             .await
             .contains_key(&deployment.environment_id)
         {
-            anyhow::bail!(
-                "Cannot create deployment: environment {} not found",
-                deployment.environment_id
-            );
+            anyhow::bail!(Missing::new("Environment", deployment.environment_id));
         }
         self.deployments
             .write()
@@ -11999,7 +11408,7 @@ impl ReleaseStore for MockGraphStore {
         let pid = milestone.project_id;
         // Verify project exists (mirrors Neo4j MATCH behavior)
         if !self.projects.read().await.contains_key(&pid) {
-            anyhow::bail!("Failed to create milestone: Project {} not found", pid);
+            anyhow::bail!(Missing::new("Project", pid));
         }
         self.project_milestones
             .write()
@@ -12019,18 +11428,30 @@ impl ReleaseStore for MockGraphStore {
         let pm = self.project_milestones.read().await;
         let milestones = self.milestones.read().await;
         let ids = pm.get(&project_id).cloned().unwrap_or_default();
-        Ok(ids
+        let mut out: Vec<MilestoneNode> = ids
             .iter()
             .filter_map(|id| milestones.get(id).cloned())
-            .collect())
+            .collect();
+        // ORDER BY m.target_date ASC, m.created_at ASC, m.id ASC — target_date compared
+        // as the stored string (`""` when absent, so first), as Neo4j does.
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        out.sort_by(|a, b| {
+            raw(a.target_date)
+                .cmp(&raw(b.target_date))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     async fn update_milestone(
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -12038,12 +11459,8 @@ impl ReleaseStore for MockGraphStore {
             if let Some(s) = status {
                 m.status = s;
             }
-            if let Some(td) = target_date {
-                m.target_date = Some(td);
-            }
-            if let Some(ca) = closed_at {
-                m.closed_at = Some(ca);
-            }
+            target_date.apply(&mut m.target_date);
+            closed_at.apply(&mut m.closed_at);
             if let Some(t) = title {
                 m.title = t;
             }
@@ -12129,10 +11546,12 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn get_release_tasks(&self, release_id: Uuid) -> Result<Vec<TaskNode>> {
-        let rt = self.release_tasks.read().await;
+        let links = self.release_tasks.read().await;
         let tasks = self.tasks.read().await;
-        let ids = rt.get(&release_id).cloned().unwrap_or_default();
-        Ok(ids.iter().filter_map(|id| tasks.get(id).cloned()).collect())
+        let ids = links.get(&release_id).into_iter().flatten();
+        let mut found: Vec<TaskNode> = ids.filter_map(|id| tasks.get(id).cloned()).collect();
+        found.sort_by_key(by_priority_then_age);
+        Ok(found)
     }
 
     // ========================================================================
@@ -12156,26 +11575,14 @@ impl ReleaseStore for MockGraphStore {
     }
 
     async fn get_project_tasks(&self, project_id: Uuid) -> Result<Vec<TaskNode>> {
-        let plan_ids = self
-            .project_plans
-            .read()
-            .await
-            .get(&project_id)
-            .cloned()
-            .unwrap_or_default();
-        let pt = self.plan_tasks.read().await;
+        let plans = self.project_plans.read().await;
+        let plan_tasks = self.plan_tasks.read().await;
         let tasks = self.tasks.read().await;
-
-        let mut result = Vec::new();
-        for plan_id in &plan_ids {
-            let task_ids = pt.get(plan_id).cloned().unwrap_or_default();
-            for tid in &task_ids {
-                if let Some(t) = tasks.get(tid) {
-                    result.push(t.clone());
-                }
-            }
-        }
-        Ok(result)
+        let of_plans = plans.get(&project_id).into_iter().flatten();
+        let ids = of_plans.filter_map(|p| plan_tasks.get(p)).flatten();
+        let mut found: Vec<TaskNode> = ids.filter_map(|id| tasks.get(id).cloned()).collect();
+        found.sort_by_key(by_priority_then_age);
+        Ok(found)
     }
 
     // ========================================================================
@@ -12193,50 +11600,37 @@ impl ReleaseStore for MockGraphStore {
         search: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<PlanNode>, usize)> {
         self.log_read("list_plans_filtered")?;
         let in_scope = self.plans_in_scope(project_id, workspace_slug).await;
+        let filter = ListFilter::new(statuses, priority_min, priority_max);
+        let needle = search
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_lowercase);
         let plans = self.plans.read().await;
-
-        let filtered: Vec<PlanNode> = plans
+        let mut filtered: Vec<PlanNode> = plans
             .values()
             .filter(|p| {
-                if in_scope.as_ref().is_some_and(|ids| !ids.contains(&p.id)) {
-                    return false;
-                }
-                if let Some(ref sts) = statuses {
-                    let ps = serde_json::to_string(&p.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if !sts.contains(&ps) {
-                        return false;
-                    }
-                }
-                if let Some(min) = priority_min {
-                    if p.priority < min {
-                        return false;
-                    }
-                }
-                if let Some(max) = priority_max {
-                    if p.priority > max {
-                        return false;
-                    }
-                }
-                if let Some(q) = search {
-                    let q = q.to_lowercase();
-                    if !p.title.to_lowercase().contains(&q)
-                        && !p.description.to_lowercase().contains(&q)
-                    {
-                        return false;
-                    }
-                }
-                true
+                in_scope.as_ref().is_none_or(|ids| ids.contains(&p.id))
+                    && filter.keeps(&p.status, p.priority)
+                    && needle.as_ref().is_none_or(|n| {
+                        p.title.to_lowercase().contains(n)
+                            || p.description.to_lowercase().contains(n)
+                    })
             })
             .cloned()
             .collect();
+        filtered.sort_by(|a, b| {
+            let key = match sort_by {
+                Some("priority") => a.priority.cmp(&b.priority),
+                Some("title") => a.title.cmp(&b.title),
+                Some("status") => format!("{:?}", a.status).cmp(&format!("{:?}", b.status)),
+                _ => a.created_at.cmp(&b.created_at),
+            };
+            directed(key, sort_order).then_with(|| a.id.cmp(&b.id))
+        });
 
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
@@ -12255,8 +11649,8 @@ impl ReleaseStore for MockGraphStore {
         assigned_to: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<TaskWithPlan>, usize)> {
         self.log_read("list_all_tasks_filtered")?;
         // The narrowest scope given is the one that counts: the plan, else the project, else
@@ -12265,6 +11659,7 @@ impl ReleaseStore for MockGraphStore {
             Some(id) => Some([id].into_iter().collect()),
             None => self.plans_in_scope(project_id, workspace_slug).await,
         };
+        let filter = ListFilter::new(statuses, priority_min, priority_max);
         let pt = self.plan_tasks.read().await;
         let tasks = self.tasks.read().await;
         let plans = self.plans.read().await;
@@ -12277,7 +11672,7 @@ impl ReleaseStore for MockGraphStore {
             }
         }
 
-        let filtered: Vec<TaskWithPlan> = tasks
+        let mut filtered: Vec<TaskWithPlan> = tasks
             .values()
             .filter(|t| {
                 if let Some(ref ids) = in_scope {
@@ -12285,29 +11680,11 @@ impl ReleaseStore for MockGraphStore {
                         return false;
                     }
                 }
-                if let Some(ref sts) = statuses {
-                    let ts = serde_json::to_string(&t.status)
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_string();
-                    if !sts.contains(&ts) {
-                        return false;
-                    }
+                if !filter.keeps(&t.status, t.priority.unwrap_or(0)) {
+                    return false;
                 }
-                if let Some(min) = priority_min {
-                    if t.priority.unwrap_or(0) < min {
-                        return false;
-                    }
-                }
-                if let Some(max) = priority_max {
-                    if t.priority.unwrap_or(0) > max {
-                        return false;
-                    }
-                }
-                if let Some(ref tag_filter) = tags {
-                    if !tag_filter.iter().any(|tg| t.tags.contains(tg)) {
-                        return false;
-                    }
+                if !tags.iter().flatten().all(|tag| t.tags.contains(tag)) {
+                    return false;
                 }
                 if let Some(agent) = assigned_to {
                     if t.assigned_to.as_deref() != Some(agent) {
@@ -12332,6 +11709,30 @@ impl ReleaseStore for MockGraphStore {
                 })
             })
             .collect();
+        filtered.sort_by(|a, b| {
+            let (a, b) = (&a.task, &b.task);
+            let priority = |t: &TaskNode| t.priority.unwrap_or(0);
+            let title = |t: &TaskNode| t.title.clone().unwrap_or_default();
+            let status = |t: &TaskNode| format!("{:?}", t.status);
+            let key = match sort_by {
+                None => return by_priority_then_age(a).cmp(&by_priority_then_age(b)),
+                Some("priority") => directed(priority(a).cmp(&priority(b)), sort_order),
+                Some("title") => directed(title(a).cmp(&title(b)), sort_order),
+                Some("status") => directed(status(a).cmp(&status(b)), sort_order),
+                Some("created_at") => directed(a.created_at.cmp(&b.created_at), sort_order),
+                // Neo4j's null sorts after every value.
+                Some("updated_at") => directed(
+                    (a.updated_at.is_none(), a.updated_at)
+                        .cmp(&(b.updated_at.is_none(), b.updated_at)),
+                    sort_order,
+                ),
+                // `COALESCE(t.priority, 0) DESC, t.created_at <direction>`.
+                Some(_) => priority(b)
+                    .cmp(&priority(a))
+                    .then_with(|| directed(a.created_at.cmp(&b.created_at), sort_order)),
+            };
+            key.then_with(|| a.id.cmp(&b.id))
+        });
 
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
@@ -12343,11 +11744,11 @@ impl ReleaseStore for MockGraphStore {
         statuses: Option<Vec<String>>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<ReleaseNode>, usize)> {
         let all = self.list_project_releases(project_id).await?;
-        let filtered: Vec<ReleaseNode> = all
+        let mut filtered: Vec<ReleaseNode> = all
             .into_iter()
             .filter(|r| {
                 if let Some(ref sts) = statuses {
@@ -12361,6 +11762,26 @@ impl ReleaseStore for MockGraphStore {
                 }
             })
             .collect();
+        // ORDER BY <field> <dir>, r.id ASC. Date fields compare as their stored strings.
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("version") => a.version.cmp(&b.version),
+                Some("target_date") => raw(a.target_date).cmp(&raw(b.target_date)),
+                Some("released_at") => raw(a.released_at).cmp(&raw(b.released_at)),
+                Some("title") => a
+                    .title
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.title.as_deref().unwrap_or("")),
+                _ => a.created_at.cmp(&b.created_at),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -12371,11 +11792,11 @@ impl ReleaseStore for MockGraphStore {
         statuses: Option<Vec<String>>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<MilestoneNode>, usize)> {
         let all = self.list_project_milestones(project_id).await?;
-        let filtered: Vec<MilestoneNode> = all
+        let mut filtered: Vec<MilestoneNode> = all
             .into_iter()
             .filter(|m| {
                 if let Some(ref sts) = statuses {
@@ -12389,6 +11810,20 @@ impl ReleaseStore for MockGraphStore {
                 }
             })
             .collect();
+        // ORDER BY <field> <dir>, m.id ASC. The default key is target_date (stored string).
+        let raw = |d: Option<chrono::DateTime<chrono::Utc>>| {
+            d.map(|d| d.to_rfc3339()).unwrap_or_default()
+        };
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("title") => a.title.cmp(&b.title),
+                Some("created_at") => a.created_at.cmp(&b.created_at),
+                _ => raw(a.target_date).cmp(&raw(b.target_date)),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -12398,28 +11833,41 @@ impl ReleaseStore for MockGraphStore {
         search: Option<&str>,
         limit: usize,
         offset: usize,
-        _sort_by: Option<&str>,
-        _sort_order: &str,
+        sort_by: Option<&str>,
+        sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
         let projects = self.projects.read().await;
-        let filtered: Vec<ProjectNode> = projects
+        // As in Neo4j: a blank search is no search.
+        let recherche = search
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_lowercase());
+        let mut filtered: Vec<ProjectNode> = projects
             .values()
-            .filter(|p| {
-                if let Some(q) = search {
-                    let q = q.to_lowercase();
-                    p.name.to_lowercase().contains(&q)
-                        || p.slug.to_lowercase().contains(&q)
-                        || p.description
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_lowercase()
-                            .contains(&q)
-                } else {
-                    true
-                }
+            .filter(|p| match &recherche {
+                None => true,
+                Some(q) => [Some(&p.name), Some(&p.slug), p.description.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|said| said.to_lowercase().contains(q.as_str())),
             })
             .cloned()
             .collect();
+        // ORDER BY <field> <dir>, p.id ASC. `last_synced` absent sorts last ascending.
+        let desc = sort_order != "asc";
+        filtered.sort_by(|a, b| {
+            let primaire = match sort_by {
+                Some("created_at") => a.created_at.cmp(&b.created_at),
+                Some("last_synced") => match (a.last_synced, b.last_synced) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                _ => a.name.cmp(&b.name),
+            };
+            let primaire = if desc { primaire.reverse() } else { primaire };
+            primaire.then_with(|| a.id.cmp(&b.id))
+        });
         let total = filtered.len();
         Ok((paginate(&filtered, limit, offset), total))
     }
@@ -12551,30 +11999,21 @@ impl NoteStore for MockGraphStore {
     }
 
     async fn create_deduction(&self, deduction: &crate::epistemic::Deduction) -> Result<()> {
-        let missing: Vec<String> = {
+        use crate::epistemic::RevisionError;
+        let missing: std::collections::BTreeSet<Uuid> = {
             let observations = self.epistemic_observations.read().await;
             let deductions = self.epistemic_deductions.read().await;
-            deduction
-                .premises
-                .iter()
-                .filter(|p| !observations.contains_key(p) && !deductions.contains_key(p))
-                .map(Uuid::to_string)
-                .collect()
+            let here = |p: &Uuid| observations.contains_key(p) || deductions.contains_key(p);
+            let premises = deduction.premises.iter().copied();
+            premises.filter(|p| !here(p)).collect()
         };
         if !missing.is_empty() {
-            anyhow::bail!(
-                "deduction {} refused: premises not in the graph: {}",
-                deduction.id,
-                missing.join(", ")
-            );
+            let missing = missing.into_iter().collect();
+            anyhow::bail!(RevisionError::MissingPremises(missing));
         }
         if let Some(session) = deduction.produced_by {
             if !self.chat_sessions.read().await.contains_key(&session) {
-                anyhow::bail!(
-                    "deduction {} refused: producing session {} is not in the graph",
-                    deduction.id,
-                    session
-                );
+                anyhow::bail!(RevisionError::MissingProducer(session));
             }
         }
         self.epistemic_deductions
@@ -13121,14 +12560,18 @@ impl NoteStore for MockGraphStore {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let there = self.documents.read().await.contains_key(&document_id);
+        if !there || !self.keeps(entity_type, entity_id).await {
+            return Ok(false);
+        }
         let mut links = self.document_links.write().await;
         let edges = links.entry(document_id).or_default();
         let edge = (entity_type.clone(), entity_id.to_string());
         if !edges.contains(&edge) {
             edges.push(edge);
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn unlink_document_from_entity(
@@ -13167,7 +12610,8 @@ impl NoteStore for MockGraphStore {
         // The Cypher writes (:Note)-[:LINKED_TO]->(:Document); reads are
         // undirected, so the mock records the same edge once.
         self.link_document_to_entity(document_id, &EntityType::Note, &note_id.to_string())
-            .await
+            .await?;
+        Ok(())
     }
 
     // ========================================================================
@@ -13229,7 +12673,7 @@ impl NoteStore for MockGraphStore {
                 note.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("note {} not found", note_id),
+            None => anyhow::bail!(Missing::new("Note", note_id)),
         }
     }
 
@@ -13262,7 +12706,7 @@ impl NoteStore for MockGraphStore {
             self.scope_projects(project_id, workspace_slug).await
         };
         let notes = self.notes.read().await;
-        let filtered: Vec<Note> = notes
+        let mut filtered: Vec<Note> = notes
             .values()
             .filter(|n| {
                 if filters.global_only == Some(true) {
@@ -13315,6 +12759,14 @@ impl NoteStore for MockGraphStore {
             })
             .cloned()
             .collect();
+        // By importance or by date, whatever other field is asked for: the first or the last of them first.
+        match filters.sort_by.as_deref() {
+            Some("importance") => filtered.sort_by_key(|n| (n.importance, n.id)),
+            _ => filtered.sort_by_key(|n| (n.created_at, n.id)),
+        }
+        if filters.sort_order.as_deref() != Some("asc") {
+            filtered.reverse();
+        }
         let total = filtered.len();
         let limit = filters.limit.unwrap_or(50) as usize;
         let offset = filters.offset.unwrap_or(0) as usize;
@@ -13328,7 +12780,7 @@ impl NoteStore for MockGraphStore {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let anchor = NoteAnchor {
             entity_type: entity_type.clone(),
             entity_id: entity_id.to_string(),
@@ -13343,7 +12795,7 @@ impl NoteStore for MockGraphStore {
             .entry(note_id)
             .or_default()
             .push(anchor);
-        Ok(())
+        Ok(true)
     }
 
     async fn unlink_note_from_entity(
@@ -13425,6 +12877,7 @@ impl NoteStore for MockGraphStore {
                 }
             }
         }
+        result.sort_by_key(|n| std::cmp::Reverse((n.importance, n.created_at, n.id)));
         Ok(result)
     }
 
@@ -13556,8 +13009,11 @@ impl NoteStore for MockGraphStore {
         let mut notes = self.notes.write().await;
         if let Some(n) = notes.get_mut(&note_id) {
             n.confirm(confirmed_by);
-            // Energy boost: +0.3, capped at 1.0
-            n.energy = (n.energy + 0.3).min(1.0);
+            // As the real stores: it holds again, unless a newer one took its place.
+            if n.superseded_by.is_none() {
+                n.status = NoteStatus::Active;
+                n.energy = (n.energy + 0.3).min(1.0);
+            }
             n.last_activated = Some(chrono::Utc::now());
             Ok(Some(n.clone()))
         } else {
@@ -13573,7 +13029,7 @@ impl NoteStore for MockGraphStore {
         self.log_read("get_notes_needing_review")?;
         let scope = self.scope_projects(project_id, workspace_slug).await;
         let notes = self.notes.read().await;
-        Ok(notes
+        let mut waiting: Vec<Note> = notes
             .values()
             .filter(|n| {
                 if let Some(ref scope) = scope {
@@ -13584,7 +13040,12 @@ impl NoteStore for MockGraphStore {
                 matches!(n.status, NoteStatus::NeedsReview | NoteStatus::Stale)
             })
             .cloned()
-            .collect())
+            .collect();
+        waiting.sort_by(|a, b| {
+            let staleness = b.staleness_score.total_cmp(&a.staleness_score);
+            staleness.then_with(|| (b.importance, b.id).cmp(&(a.importance, a.id)))
+        });
+        Ok(waiting)
     }
 
     async fn update_staleness_scores(&self) -> Result<usize> {
@@ -14810,7 +14271,8 @@ impl AnalyticsStore for MockGraphStore {
             task.frustration_score = (task.frustration_score + delta).min(1.0);
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -14820,7 +14282,8 @@ impl AnalyticsStore for MockGraphStore {
             task.frustration_score = (task.frustration_score - delta).max(0.0);
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -14829,7 +14292,8 @@ impl AnalyticsStore for MockGraphStore {
         if let Some(task) = tasks.get(&task_id) {
             Ok(task.frustration_score)
         } else {
-            anyhow::bail!("Task not found: {}", task_id)
+            // Neo4j's `MATCH (t:Task {id})` finds no row: 0.0, not an error.
+            Ok(0.0)
         }
     }
 
@@ -15024,7 +14488,7 @@ impl AnalyticsStore for MockGraphStore {
                     (*target_id, source_id)
                 };
                 if seen.insert(key) {
-                    result.push((source_id.to_string(), target_id.to_string(), *weight));
+                    result.push((key.0.to_string(), key.1.to_string(), *weight));
                 }
             }
         }
@@ -15033,13 +14497,30 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_decisions_for_graph(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> Result<Vec<(DecisionNode, Vec<AffectsRelation>)>> {
-        // Mock: return all decisions with empty affects (simplified)
+        // Those that it holds, and those of the tasks of its plans, each once.
+        let held = self.project_decisions.read().await;
+        let mut ids: std::collections::BTreeSet<Uuid> = held
+            .get(&project_id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        for (_, tasks) in self.work_of(project_id).await {
+            let of_tasks = self.task_decisions.read().await;
+            let taken = tasks.iter().filter_map(|t| of_tasks.get(&t.id));
+            ids.extend(taken.flatten());
+        }
         let decisions = self.decisions.read().await;
-        let results: Vec<(DecisionNode, Vec<AffectsRelation>)> =
-            decisions.values().map(|d| (d.clone(), vec![])).collect();
-        Ok(results)
+        let affects = self.decision_affects.read().await;
+        let mut shown: Vec<_> = ids
+            .iter()
+            .filter_map(|id| Some((decisions.get(id)?.clone(), affects.get(id).cloned())))
+            .map(|(decision, affects)| (decision, affects.unwrap_or_default()))
+            .collect();
+        shown.sort_by_key(|(d, _)| (d.decided_at, d.id));
+        Ok(shown)
     }
 
     // ========================================================================
@@ -15634,20 +15115,243 @@ impl AnalyticsStore for MockGraphStore {
 
     // Chat anchors — same rules as the Neo4j store (both call `anchor::apply_op`).
 
+    async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts> {
+        self.log_read("count_project")?;
+        let Some(project) = self.projects.read().await.get(&project_id).cloned() else {
+            return Ok(ProjectCounts::default());
+        };
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).cloned().unwrap_or_default();
+        let functions = self.functions.read().await;
+        let functions = functions.values().filter(|f| files.contains(&f.file_path));
+        let (mut notes, mut to_review) = (std::collections::BTreeMap::new(), 0);
+        for note in self.notes.read().await.values() {
+            if note.project_id == Some(project_id) {
+                *notes.entry(note.note_type.to_string()).or_insert(0) += 1;
+                let again = matches!(note.status, NoteStatus::NeedsReview | NoteStatus::Stale);
+                to_review += usize::from(again);
+            }
+        }
+        let work = self.work_of(project_id).await;
+        let mut steps = 0;
+        for (_, tasks) in &work {
+            for task in tasks {
+                steps += self.get_task_steps(task.id).await?.len();
+            }
+        }
+        let sessions = self.chat_sessions.read().await;
+        let its_own = |s: &&ChatSessionNode| s.project_slug.as_ref() == Some(&project.slug);
+        let sessions: Vec<_> = sessions.values().filter(its_own).cloned().collect();
+        let discussed = self.discussed_calls.read().await;
+        let discussed = discussed
+            .iter()
+            .filter(|(of, _)| sessions.iter().any(|s| s.id == *of));
+        let discussed: std::collections::HashSet<_> =
+            discussed.flat_map(|(_, entities)| entities).collect();
+        Ok(ProjectCounts {
+            files: files.len(),
+            functions: functions.count(),
+            notes,
+            to_review,
+            decisions: self
+                .get_project_decisions_for_graph(project_id)
+                .await?
+                .len(),
+            plans: work.len(),
+            tasks: TaskCounts::from_tasks(work.iter().flat_map(|(_, tasks)| tasks)),
+            steps,
+            milestones: self.list_project_milestones(project_id).await?.len(),
+            releases: self.list_project_releases(project_id).await?.len(),
+            conversations: sessions.len(),
+            messages: sessions.iter().map(|s| s.message_count).sum(),
+            cost_usd: crate::utils::total(sessions.iter().filter_map(|s| s.total_cost_usd)),
+            discussed: discussed.len(),
+        })
+    }
+
     async fn get_pm_graph_data(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
-        Ok((Vec::new(), Vec::new()))
+        // A status is spelled as the other stores keep it, and each kind has its own limit.
+        let kept = |status: &dyn std::fmt::Debug| Some(format!("{status:?}"));
+        let named = |status: serde_json::Value| status.as_str().map(str::to_string);
+        let date = |d: Option<chrono::DateTime<chrono::Utc>>| d.map(|d| d.to_rfc3339());
+        let (mut plans, mut tasks, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        let mut edges = Vec::new();
+        let mut edge = |source: String, target: String, rel_type: &str| {
+            edges.push(PmGraphEdge {
+                source,
+                target,
+                rel_type: rel_type.to_string(),
+                attributes: None,
+            });
+        };
+        let mut commits = std::collections::BTreeMap::new();
+        for (plan, of_plan) in self.work_of(project_id).await {
+            let id = plan.id.to_string();
+            for commit in self.get_plan_commits(plan.id).await? {
+                edge(id.clone(), commit.hash.clone(), "RESULTED_IN");
+                commits.insert((commit.timestamp, commit.hash.clone()), commit);
+            }
+            for task in of_plan {
+                let of_task = task.id.to_string();
+                edge(id.clone(), of_task.clone(), "HAS_TASK");
+                let waits = self.task_dependencies.read().await;
+                for on in waits.get(&task.id).into_iter().flatten() {
+                    edge(of_task.clone(), on.to_string(), "DEPENDS_ON");
+                }
+                for commit in self.get_task_commits(task.id).await? {
+                    edge(of_task.clone(), commit.hash.clone(), "RESOLVED_BY");
+                    commits.insert((commit.timestamp, commit.hash.clone()), commit);
+                }
+                for step in self.get_task_steps(task.id).await? {
+                    edge(of_task.clone(), step.id.to_string(), "HAS_STEP");
+                    let details = PmGraphDetails {
+                        status: kept(&step.status),
+                        order: Some(step.order.into()),
+                        ..Default::default()
+                    };
+                    steps.push(PmGraphNode::new(
+                        step.id,
+                        "step",
+                        &step.description,
+                        details,
+                    ));
+                }
+                let details = PmGraphDetails {
+                    status: kept(&task.status),
+                    priority: task.priority.map(Into::into).or(Some(0)),
+                    ..Default::default()
+                };
+                let title = task.title.as_deref().unwrap_or_default();
+                tasks.push(PmGraphNode::new(task.id, "task", title, details));
+            }
+            for (milestone, aimed_at_by) in self.milestone_plans.read().await.iter() {
+                if aimed_at_by.contains(&plan.id) {
+                    edge(id.clone(), milestone.to_string(), "TARGETS_MILESTONE");
+                }
+            }
+            let details = PmGraphDetails {
+                status: kept(&plan.status),
+                priority: Some(plan.priority.into()),
+                ..Default::default()
+            };
+            plans.push((
+                plan.priority,
+                PmGraphNode::new(plan.id, "plan", &plan.title, details),
+            ));
+        }
+        plans.sort_by(|(a, x), (b, y)| (b, &y.id).cmp(&(a, &x.id)));
+        let milestones = self.list_project_milestones(project_id).await?.into_iter();
+        let milestones = milestones.map(|m| {
+            let details = PmGraphDetails {
+                status: named(serde_json::json!(m.status)),
+                target_date: date(m.target_date),
+                ..Default::default()
+            };
+            PmGraphNode::new(m.id, "milestone", &m.title, details)
+        });
+        let releases = self.list_project_releases(project_id).await?.into_iter();
+        let releases = releases.map(|r| {
+            let details = PmGraphDetails {
+                status: named(serde_json::json!(r.status)),
+                target_date: date(r.target_date),
+                version: Some(r.version),
+                ..Default::default()
+            };
+            PmGraphNode::new(r.id, "release", &r.title.unwrap_or_default(), details)
+        });
+        let shown: Vec<CommitNode> = commits.into_values().rev().take(limit).collect();
+        let touched = self.commit_files.read().await;
+        for commit in &shown {
+            for file in touched.get(&commit.hash).into_iter().flatten() {
+                edge(commit.hash.clone(), file.clone(), "TOUCHES");
+            }
+        }
+        let shown = shown.into_iter().map(|c| {
+            let details = PmGraphDetails {
+                created_at: date(Some(c.timestamp)),
+                ..Default::default()
+            };
+            PmGraphNode::new(c.hash, "commit", &c.message, details)
+        });
+        let nodes = plans.into_iter().map(|(_, plan)| plan).take(limit);
+        let nodes = nodes.chain(tasks.into_iter().take(limit));
+        let nodes = nodes.chain(steps.into_iter().take(limit));
+        let nodes = nodes.chain(milestones.take(limit));
+        let nodes = nodes.chain(releases.take(limit));
+        Ok((nodes.chain(shown).collect(), edges))
     }
 
     async fn get_chat_graph_data(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> Result<(Vec<ChatGraphSession>, Vec<ChatGraphDiscussed>)> {
-        Ok((Vec::new(), Vec::new()))
+        let project = self.projects.read().await.get(&project_id).cloned();
+        let mut said: HashMap<Uuid, Vec<ChatGraphDiscussed>> = HashMap::new();
+        for (session, entities) in self.discussed_calls.read().await.iter() {
+            let of_it = said.entry(*session).or_default();
+            for (kind, id) in entities {
+                let known =
+                    |d: &&mut ChatGraphDiscussed| (&d.entity_type, &d.entity_id) == (kind, id);
+                match of_it.iter_mut().find(known) {
+                    Some(again) => again.mention_count += 1,
+                    None => of_it.push(ChatGraphDiscussed {
+                        session_id: session.to_string(),
+                        entity_type: kind.clone(),
+                        entity_id: id.clone(),
+                        mention_count: 1,
+                    }),
+                }
+            }
+        }
+        let all = self.chat_sessions.read().await;
+        let its_own = |s: &&ChatSessionNode| {
+            let slug = project.as_ref().map(|p| p.slug.as_str());
+            slug.is_some() && s.project_slug.as_deref() == slug && said.contains_key(&s.id)
+        };
+        let latest = |s: &&ChatSessionNode| std::cmp::Reverse((s.updated_at, s.id));
+        let mut shown: Vec<&ChatSessionNode> = all.values().filter(its_own).collect();
+        shown.sort_by_key(latest);
+        shown.truncate(limit);
+        // Their family: those that they come from, and those that come from them.
+        let parent = |s: &ChatSessionNode| spawned_by_of(s).parent.and_then(|p| p.parse().ok());
+        loop {
+            let ids: Vec<Uuid> = shown.iter().map(|s| s.id).collect();
+            let parents: Vec<Uuid> = shown.iter().filter_map(|s| parent(s)).collect();
+            let near = |s: &&ChatSessionNode| {
+                let child = parent(s).is_some_and(|p| ids.contains(&p));
+                !ids.contains(&s.id) && (child || parents.contains(&s.id))
+            };
+            let mut family: Vec<&ChatSessionNode> = all.values().filter(near).collect();
+            if family.is_empty() {
+                break;
+            }
+            family.sort_by_key(latest);
+            shown.extend(family);
+        }
+        shown.truncate(limit.saturating_mul(3));
+        let mut discussed = Vec::new();
+        for session in &shown {
+            let mut of_it = said.remove(&session.id).unwrap_or_default();
+            of_it.sort_by(|a, b| {
+                (b.mention_count, &b.entity_id).cmp(&(a.mention_count, &a.entity_id))
+            });
+            discussed.extend(of_it.into_iter().take(10));
+        }
+        let sessions = shown.iter().map(|s| ChatGraphSession {
+            id: s.id.to_string(),
+            title: s.title.clone().unwrap_or_else(|| "Untitled".to_string()),
+            model: Some(s.model.clone()),
+            message_count: s.message_count,
+            total_cost_usd: s.total_cost_usd.unwrap_or(0.0),
+            created_at: s.created_at.to_rfc3339(),
+            parent_session_id: spawned_by_of(s).parent,
+        });
+        Ok((sessions.collect(), discussed))
     }
 
     // Feature Graphs
@@ -15671,7 +15375,7 @@ impl AnalyticsStore for MockGraphStore {
 
         for (source, targets) in ir.iter() {
             if project_paths.contains(source) {
-                for target in targets {
+                for target in targets.iter().filter(|target| *target != source) {
                     if project_paths.contains(target) {
                         edges.push((source.clone(), target.clone()));
                     }
@@ -15686,48 +15390,7 @@ impl AnalyticsStore for MockGraphStore {
         &self,
         project_id: Uuid,
     ) -> anyhow::Result<Vec<(String, String)>> {
-        let pf = self.project_files.read().await;
-        let project_paths: std::collections::HashSet<&String> = pf
-            .get(&project_id)
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-
-        if project_paths.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let cr = self.call_relationships.read().await;
-        let functions = self.functions.read().await;
-        let mut edges = Vec::new();
-
-        for (caller_id, callees) in cr.iter() {
-            // Check caller belongs to project and get its id
-            let caller_fn = match functions.get(caller_id) {
-                Some(f) if project_paths.contains(&f.file_path) => f,
-                _ => continue,
-            };
-            // Build function id matching Neo4j format: "file_path:name:line_start"
-            let caller_func_id = format!(
-                "{}:{}:{}",
-                caller_fn.file_path, caller_fn.name, caller_fn.line_start
-            );
-            for callee_name in callees {
-                // Check callee belongs to project and get its id
-                if let Some(callee_fn) = functions
-                    .values()
-                    .find(|f| f.name == *callee_name && project_paths.contains(&f.file_path))
-                {
-                    let callee_func_id = format!(
-                        "{}:{}:{}",
-                        callee_fn.file_path, callee_fn.name, callee_fn.line_start
-                    );
-                    // Return function IDs (matching the real Cypher: f1.id, f2.id)
-                    edges.push((caller_func_id.clone(), callee_func_id));
-                }
-            }
-        }
-
-        Ok(edges)
+        Ok(self.calls_within(project_id).await)
     }
 
     async fn get_project_extends_edges(
@@ -15858,38 +15521,48 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn batch_update_structural_dna(
         &self,
-        _updates: &[crate::graph::models::StructuralDnaUpdate],
+        updates: &[crate::graph::models::StructuralDnaUpdate],
     ) -> anyhow::Result<()> {
-        // Mock: structural DNA not stored separately in tests
+        self.write_shapes(updates, |u| &u.path, |shape, u| shape.dna = u.dna.clone())
+            .await;
         Ok(())
     }
 
     async fn batch_update_structural_fingerprints(
         &self,
-        _updates: &[crate::graph::models::StructuralFingerprintUpdate],
+        updates: &[crate::graph::models::StructuralFingerprintUpdate],
     ) -> anyhow::Result<()> {
-        // Mock: structural fingerprints not stored separately in tests
+        let write = |shape: &mut shapes::FileShape, u: &_| {
+            let u: &crate::graph::models::StructuralFingerprintUpdate = u;
+            shape.fingerprint = u.fingerprint.clone();
+        };
+        self.write_shapes(updates, |u| &u.path, write).await;
         Ok(())
     }
 
     async fn get_project_structural_fingerprints(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<f64>)>> {
-        // Mock: no structural fingerprints in tests by default
-        Ok(vec![])
+        let written = |shape: &shapes::FileShape| Some(shape.fingerprint.clone());
+        let mut written = self.shapes_of(project_id, written).await;
+        written.retain(|(_, fingerprint)| !fingerprint.is_empty());
+        Ok(written)
     }
 
     async fn get_project_file_signals(
         &self,
         project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::FileSignalRecord>> {
-        // Mock: none unless a test seeded `file_signals`.
-        let signals = self.file_signals.read().await;
-        Ok(Uuid::parse_str(project_id)
+        // Those that a test seeded, or what the analysis wrote.
+        let seeded = self.file_signals.read().await;
+        let seeded = Uuid::parse_str(project_id)
             .ok()
-            .and_then(|id| signals.get(&id).cloned())
-            .unwrap_or_default())
+            .and_then(|id| seeded.get(&id).cloned());
+        match seeded {
+            Some(seeded) => Ok(seeded),
+            None => Ok(self.signals_of(project_id).await),
+        }
     }
 
     async fn write_predicted_links(
@@ -15903,19 +15576,22 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_structural_dna(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<(String, Vec<f64>)>> {
-        // Mock: no structural DNA in tests by default
-        Ok(vec![])
+        let written = |shape: &shapes::FileShape| Some(shape.dna.clone());
+        let mut written = self.shapes_of(project_id, written).await;
+        written.retain(|(_, dna)| !dna.is_empty());
+        Ok(written)
     }
 
     async fn get_file_structural_dna(
         &self,
-        _project_id: &str,
-        _path: &str,
+        project_id: &str,
+        path: &str,
     ) -> anyhow::Result<Option<Vec<f64>>> {
-        // Mock: no structural DNA in tests by default
-        Ok(None)
+        let all = self.get_project_structural_dna(project_id).await?;
+        let its = all.into_iter().find(|(file, _)| file == path);
+        Ok(its.map(|(_, dna)| dna))
     }
 
     async fn get_import_edges_among(
@@ -15972,86 +15648,90 @@ impl AnalyticsStore for MockGraphStore {
         })
     }
 
-    // T5.5 — Churn score
     async fn compute_churn_scores(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileChurnScore>> {
-        Ok(vec![])
+        Ok(self.churn_of(project_id).await)
     }
 
     async fn batch_update_churn_scores(
         &self,
-        _updates: &[crate::neo4j::models::FileChurnScore],
+        updates: &[crate::neo4j::models::FileChurnScore],
     ) -> anyhow::Result<()> {
+        self.write_churn(updates).await;
         Ok(())
     }
 
     async fn get_top_hotspots(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileChurnScore>> {
-        Ok(vec![])
+        Ok(self.hotspots_of(project_id, limit).await)
     }
 
-    // T5.6 — Knowledge density
     async fn compute_knowledge_density(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileKnowledgeDensity>> {
-        Ok(vec![])
+        self.log_read("compute_knowledge_density")?;
+        Ok(self.knowledge_of(project_id).await)
     }
 
     async fn batch_update_knowledge_density(
         &self,
-        _updates: &[crate::neo4j::models::FileKnowledgeDensity],
+        updates: &[crate::neo4j::models::FileKnowledgeDensity],
     ) -> anyhow::Result<()> {
+        self.write_knowledge(updates).await;
         Ok(())
     }
 
     async fn get_top_knowledge_gaps(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileKnowledgeDensity>> {
-        Ok(vec![])
+        self.log_read("get_top_knowledge_gaps")?;
+        Ok(self.gaps_of(project_id, limit).await)
     }
 
-    // T5.7 — Risk score composite
     async fn compute_risk_scores(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::models::FileRiskScore>> {
-        Ok(vec![])
+        self.log_read("compute_risk_scores")?;
+        Ok(self.risks_of(project_id).await)
     }
 
     async fn batch_update_risk_scores(
         &self,
-        _updates: &[crate::neo4j::models::FileRiskScore],
+        updates: &[crate::neo4j::models::FileRiskScore],
     ) -> anyhow::Result<()> {
+        self.write_risks(updates).await;
         Ok(())
     }
 
-    async fn get_risk_summary(&self, _project_id: Uuid) -> anyhow::Result<serde_json::Value> {
-        Ok(serde_json::json!(null))
+    async fn get_risk_summary(&self, project_id: Uuid) -> anyhow::Result<serde_json::Value> {
+        Ok(self.risk_summary_of(project_id).await)
     }
 
-    async fn batch_upsert_processes(&self, _processes: &[ProcessNode]) -> anyhow::Result<()> {
-        // No-op in mock — process persistence is tested via integration tests
+    async fn batch_upsert_processes(&self, processes: &[ProcessNode]) -> anyhow::Result<()> {
+        self.keep_processes(processes).await;
         Ok(())
     }
 
     async fn batch_create_step_relationships(
         &self,
-        _steps: &[(String, String, u32)],
+        steps: &[(String, String, u32)],
     ) -> anyhow::Result<()> {
+        self.keep_steps(steps).await;
         Ok(())
     }
 
     async fn delete_project_processes(&self, project_id: Uuid) -> anyhow::Result<u64> {
         self.processes_purged_for.write().await.push(project_id);
-        Ok(0)
+        Ok(self.forget_processes_of(project_id).await as u64)
     }
 
     // ========================================================================
@@ -16086,18 +15766,16 @@ impl AnalyticsStore for MockGraphStore {
         Ok(result)
     }
 
-    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<()> {
-        let mut rules = self.topology_rules.write().await;
-        rules.remove(rule_id);
-        Ok(())
+    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<Option<String>> {
+        let gone = self.topology_rules.write().await.remove(rule_id);
+        Ok(gone.map(|rule| rule.project_id))
     }
 
     async fn check_topology_rules(
         &self,
-        _project_id: &str,
+        project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::TopologyViolation>> {
-        // Mock: no graph traversal, return empty violations
-        Ok(Vec::new())
+        self.breaches_of(project_id.parse()?).await
     }
 
     async fn check_file_topology(
@@ -16106,63 +15784,18 @@ impl AnalyticsStore for MockGraphStore {
         file_path: &str,
         new_imports: &[String],
     ) -> anyhow::Result<Vec<crate::graph::models::TopologyViolation>> {
-        use crate::graph::models::{
-            glob_to_regex, TopologyRuleType, TopologySeverity, TopologyViolation,
+        let rules = self.list_topology_rules(project_id).await?;
+        let project = match project_id.parse() {
+            Ok(id) => self.get_project(id).await?,
+            Err(_) => None,
         };
-
-        if new_imports.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let rules = self.topology_rules.read().await;
-        let mut violations = Vec::new();
-        let fallback_re = regex::Regex::new("^$").unwrap();
-
-        for rule in rules.values() {
-            if rule.project_id != project_id {
-                continue;
-            }
-            if !matches!(
-                rule.rule_type,
-                TopologyRuleType::MustNotImport | TopologyRuleType::MustNotCall
-            ) {
-                continue;
-            }
-
-            let source_re = regex::Regex::new(&glob_to_regex(&rule.source_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-            if !source_re.is_match(file_path) {
-                continue;
-            }
-
-            let target_pattern = rule.target_pattern.as_deref().unwrap_or("**");
-            let target_re = regex::Regex::new(&glob_to_regex(target_pattern))
-                .unwrap_or_else(|_| fallback_re.clone());
-
-            for import_path in new_imports {
-                if target_re.is_match(import_path) {
-                    let severity_weight = match rule.severity {
-                        TopologySeverity::Error => 1.0,
-                        TopologySeverity::Warning => 0.5,
-                    };
-                    violations.push(TopologyViolation {
-                        rule_id: rule.id.clone(),
-                        rule_description: rule.description.clone(),
-                        rule_type: rule.rule_type.clone(),
-                        violator_path: file_path.to_string(),
-                        target_path: Some(import_path.clone()),
-                        severity: rule.severity.clone(),
-                        details: format!(
-                            "{} would import {} which violates rule: {}",
-                            file_path, import_path, rule.description
-                        ),
-                        violation_score: severity_weight,
-                    });
-                }
-            }
-        }
-
-        Ok(violations)
+        let root = project.and_then(|p| p.expanded_root_path());
+        Ok(crate::graph::topology::new_imports(
+            &rules,
+            root.as_deref(),
+            file_path,
+            new_imports,
+        ))
     }
 
     async fn health_check(&self) -> anyhow::Result<bool> {
@@ -16414,7 +16047,7 @@ impl AnalyticsStore for MockGraphStore {
                 protocol.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("protocol {} not found", protocol_id),
+            None => anyhow::bail!(Missing::new("Protocol", protocol_id)),
         }
     }
 
@@ -16433,52 +16066,73 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn batch_save_context_cards(
         &self,
-        _cards: &[crate::graph::models::ContextCard],
+        cards: &[crate::graph::models::ContextCard],
     ) -> anyhow::Result<()> {
-        // Mock: no-op (context cards not persisted in mock store)
+        self.write_shapes(
+            cards,
+            |card| &card.path,
+            |shape, card| shape.card = Some(card.clone()),
+        )
+        .await;
         Ok(())
     }
 
     async fn invalidate_context_cards(
         &self,
-        _paths: &[String],
+        paths: &[String],
         _project_id: &str,
     ) -> anyhow::Result<()> {
-        // Mock: no-op (no context cards to invalidate in mock store)
+        // The cards of the files that these import or that import them too.
+        let imports = self.import_relationships.read().await;
+        let around = imports.iter().flat_map(|(from, to)| {
+            let named = |file: &String| paths.contains(file);
+            let leans = to.iter().any(named).then_some(from);
+            let leant_on = to.iter().filter(move |_| paths.contains(from));
+            leans.into_iter().chain(leant_on)
+        });
+        let around: std::collections::HashSet<&String> = around.chain(paths).collect();
+        let mut written = self.file_shapes.write().await;
+        for (path, shape) in written.iter_mut() {
+            if let Some(card) = shape.card.as_mut().filter(|_| around.contains(path)) {
+                card.cc_version = -1;
+            }
+        }
         Ok(())
     }
 
     async fn get_context_card(
         &self,
-        _path: &str,
-        _project_id: &str,
+        path: &str,
+        project_id: &str,
     ) -> anyhow::Result<Option<crate::graph::models::ContextCard>> {
-        // Mock: no context cards stored
-        Ok(None)
+        Ok(self.card_of(path, project_id).await)
     }
 
     async fn get_context_cards_batch(
         &self,
-        _paths: &[String],
-        _project_id: &str,
+        paths: &[String],
+        project_id: &str,
     ) -> anyhow::Result<Vec<crate::graph::models::ContextCard>> {
-        // Mock: no context cards stored
-        Ok(Vec::new())
+        let cards = self.shapes_of(project_id, |shape| shape.card.clone()).await;
+        let asked = cards.into_iter().filter(|(path, _)| paths.contains(path));
+        Ok(asked.map(|(_, card)| card).collect())
     }
 
     async fn find_isomorphic_groups(
         &self,
-        _project_id: &str,
-        _min_group_size: usize,
+        project_id: &str,
+        min_group_size: usize,
     ) -> anyhow::Result<Vec<crate::graph::models::IsomorphicGroup>> {
-        // Mock: the groups declared with `isomorphic_groups` (none by default)
-        Ok(self.isomorphic_groups.read().await.clone())
+        // Those that a test declared, or what the analysis wrote.
+        let declared = self.isomorphic_groups.read().await;
+        match declared.is_empty() {
+            false => Ok(declared.clone()),
+            true => Ok(self.alike_in(project_id, min_group_size).await),
+        }
     }
 
-    async fn has_context_cards(&self, _project_id: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .mock_has_context_cards
-            .load(std::sync::atomic::Ordering::Relaxed))
+    async fn has_context_cards(&self, project_id: &str) -> anyhow::Result<bool> {
+        Ok(self.has_cards(project_id).await)
     }
 
     async fn get_note_embeddings_for_project(
@@ -16489,10 +16143,13 @@ impl AnalyticsStore for MockGraphStore {
         let notes = self.notes.read().await;
         let embeddings = self.note_embeddings.read().await;
         let mut points = Vec::new();
-        for note in notes.values() {
-            if note.project_id != Some(project_id) {
-                continue;
-            }
+        let current = |n: &&crate::notes::Note| {
+            matches!(n.status, NoteStatus::Active | NoteStatus::NeedsReview)
+        };
+        let of_it = |n: &&crate::notes::Note| n.project_id == Some(project_id);
+        let mut notes: Vec<_> = notes.values().filter(of_it).filter(current).collect();
+        notes.sort_by_key(|n| n.id);
+        for note in notes {
             if points.len() >= limit {
                 break;
             }
@@ -16522,20 +16179,43 @@ impl AnalyticsStore for MockGraphStore {
     // SI — System Inference: audit knowledge gaps
     async fn audit_knowledge_gaps(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<crate::neo4j::models::AuditGapsReport> {
-        Ok(crate::neo4j::models::AuditGapsReport {
-            total_gaps: 0,
-            orphan_notes: vec![],
-            orphan_notes_total: 0,
-            decisions_without_affects: vec![],
-            decisions_without_affects_total: 0,
-            commits_without_touches: vec![],
-            commits_without_touches_total: 0,
-            skills_without_members: vec![],
-            skills_without_members_total: 0,
-            relationship_type_counts: vec![],
-        })
+        self.log_read("audit_knowledge_gaps")?;
+        let mut alone: [Vec<(String, String)>; 4] = Default::default();
+        let anchors = self.note_anchors.read().await.clone();
+        for note in self.notes.read().await.values() {
+            let about_nothing = anchors.get(&note.id).is_none_or(Vec::is_empty);
+            if note.project_id == Some(project_id) && about_nothing {
+                alone[0].push((note.id.to_string(), note.content.clone()));
+            }
+        }
+        for (decision, affects) in self.get_project_decisions_for_graph(project_id).await? {
+            if affects.is_empty() {
+                alone[1].push((decision.id.to_string(), decision.description));
+            }
+        }
+        let (work, links) = self.get_pm_graph_data(project_id, usize::MAX).await?;
+        let commits = work.into_iter().filter(|n| n.node_type == "commit");
+        let touches = |hash: &str| {
+            let mut links = links.iter().filter(|e| e.rel_type == "TOUCHES");
+            links.any(|e| e.source == hash)
+        };
+        let commits = commits.filter(|c| !touches(&c.id));
+        alone[2] = commits.map(|c| (c.id, c.label)).collect();
+        let skills = self.skills.read().await.clone();
+        for skill in skills.values().filter(|s| s.project_id == Some(project_id)) {
+            let (notes, decisions) = self.get_skill_members(skill.id).await?;
+            if notes.is_empty() && decisions.is_empty() {
+                alone[3].push((skill.id.to_string(), skill.name.clone()));
+            }
+        }
+        Ok(crate::graph::health::gaps(alone))
+    }
+
+    // This store has no census.
+    async fn count_relationships(&self) -> anyhow::Result<Vec<crate::neo4j::models::RelTypeCount>> {
+        Ok(vec![])
     }
 
     // ========================================================================
@@ -16548,15 +16228,18 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn list_project_symbols(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<(String, String, String, String, Option<String>, Option<i64>)>> {
         // Mock: return symbols from functions stored in mock
         let functions = self.functions.read().await;
+        let files = self.project_files.read().await;
+        let files = files.get(&project_id).map(Vec::as_slice).unwrap_or(&[]);
         let mut symbols = Vec::new();
-        for (id, func) in functions.iter() {
+        for func in functions.values().filter(|f| files.contains(&f.file_path)) {
             symbols.push((
-                id.clone(),
+                // As the real stores make it, and as the calls name it.
+                format!("{}:{}:{}", func.file_path, func.name, func.line_start),
                 func.name.clone(),
                 "function".to_string(),
                 func.file_path.clone(),
@@ -16564,6 +16247,9 @@ impl AnalyticsStore for MockGraphStore {
                 Some(func.line_start as i64),
             ));
         }
+        // ORDER BY f.path, s.line_start, s.id ASC
+        symbols.sort_by(|a, b| (&a.3, a.5, &a.0).cmp(&(&b.3, b.5, &b.0)));
+        symbols.truncate(limit);
         Ok(symbols)
     }
 
@@ -16576,9 +16262,15 @@ impl AnalyticsStore for MockGraphStore {
 
     async fn get_project_constraints(
         &self,
-        _project_id: Uuid,
+        project_id: Uuid,
     ) -> anyhow::Result<Vec<(crate::neo4j::models::ConstraintNode, Uuid)>> {
-        Ok(vec![])
+        let mut bound = Vec::new();
+        for (plan, _) in self.work_of(project_id).await {
+            let of_plan = self.get_plan_constraints(plan.id).await?;
+            bound.extend(of_plan.into_iter().map(|c| (c, plan.id)));
+        }
+        bound.sort_by_key(|(constraint, plan)| (constraint.id.to_string(), *plan));
+        Ok(bound)
     }
 
     // ========================================================================
@@ -16602,7 +16294,12 @@ impl AnalyticsStore for MockGraphStore {
         class: &str,
     ) -> anyhow::Result<Vec<crate::chat::provider::cognitive::store::ArmStats>> {
         use crate::chat::provider::cognitive::store::RoutingArmStore;
-        self.routing.arms_of_class(class).await
+        let mut arms = self.routing.arms_of_class(class).await?;
+        // Neo4j: `ORDER BY a.provider_id, a.model`.
+        arms.sort_by(|a, b| {
+            (&a.key.provider_id, &a.key.model).cmp(&(&b.key.provider_id, &b.key.model))
+        });
+        Ok(arms)
     }
 
     async fn observe_routing_arm(
@@ -16987,15 +16684,20 @@ impl ChatStore for MockGraphStore {
         let deps = self.task_dependencies.read().await;
         let mut graph = PlansTaskGraph::default();
         for pid in plan_ids {
-            for tid in plan_tasks.get(pid).into_iter().flatten() {
+            let of_plan: Vec<Uuid> = plan_tasks.get(pid).cloned().unwrap_or_default();
+            for tid in &of_plan {
                 if let Some(t) = tasks.get(tid) {
                     graph.tasks.push((*pid, t.clone()));
                 }
-                for d in deps.get(tid).into_iter().flatten() {
-                    graph.edges.push((*tid, *d));
-                }
+                let siblings = deps.get(tid).into_iter().flatten();
+                let siblings = siblings.filter(|d| of_plan.contains(d));
+                graph.edges.extend(siblings.map(|d| (*tid, *d)));
             }
         }
+        graph.tasks.sort_by(|(_, a), (_, b)| {
+            let key = |t: &TaskNode| (-i64::from(t.priority.unwrap_or(0)), t.created_at, t.id);
+            key(a).cmp(&key(b))
+        });
         Ok(graph)
     }
 
@@ -17909,6 +17611,64 @@ impl ChatStore for MockGraphStore {
         Ok(())
     }
 
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        // One critical section for both: the record never exists without its provenance.
+        let mut store = self.chat_events.write().await;
+        let mut provenance = self.chat_event_provenance.write().await;
+        provenance.insert(
+            (session_id, event.record.id),
+            crate::chat::provenance::StoredProvenance {
+                provenance: event.provenance,
+                visible_text: event.visible_text,
+            },
+        );
+        store.entry(session_id).or_default().push(event.record);
+        Ok(())
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
+        // Proof of the line: the provenance is read only through exactly one stored line
+        // of the pair (same lock order as the write: events, then provenance).
+        let events = self.chat_events.read().await;
+        let lines: Vec<&ChatEventRecord> = events
+            .get(&session_id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.id == event_id)
+            .collect();
+        let line = match lines.as_slice() {
+            [] => return Ok(None),
+            [line] => *line,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                lines.len()
+            ),
+        };
+        let stored = self
+            .chat_event_provenance
+            .read()
+            .await
+            .get(&(session_id, event_id))
+            .cloned();
+        match stored {
+            None => decode_stored_provenance(&line.event_type, RawProp::Absent, RawProp::Absent),
+            Some(p) => decode_stored_provenance(
+                &line.event_type,
+                RawProp::Text(p.provenance.actor.to_string()),
+                RawProp::Text(p.visible_text),
+            ),
+        }
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,
@@ -17954,6 +17714,18 @@ impl ChatStore for MockGraphStore {
         }
         out.sort_by_key(|e| (e.session_id, e.seq));
         Ok(out)
+    }
+
+    async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>> {
+        self.log_read("get_turn_results")?;
+        let store = self.chat_events.read().await;
+        let events = store.get(&session_id).into_iter().flatten();
+        let mut results: Vec<_> = events
+            .filter(|e| e.event_type == "result")
+            .cloned()
+            .collect();
+        results.sort_by_key(|e| e.seq);
+        Ok(results)
     }
 
     async fn get_chat_events_paginated(
@@ -18008,7 +17780,13 @@ impl ChatStore for MockGraphStore {
     }
 
     async fn delete_chat_events(&self, session_id: Uuid) -> Result<()> {
-        self.chat_events.write().await.remove(&session_id);
+        // The provenance goes with its lines (same lock order as the write).
+        let mut events = self.chat_events.write().await;
+        events.remove(&session_id);
+        self.chat_event_provenance
+            .write()
+            .await
+            .retain(|(session, _), _| *session != session_id);
         Ok(())
     }
 
@@ -18056,11 +17834,39 @@ impl ChatStore for MockGraphStore {
 
     async fn create_associated_with(
         &self,
-        _session_id: Uuid,
-        _entity_type: &str,
-        _entity_id: Uuid,
-        _source: &str,
+        session_id: Uuid,
+        entity_type: &str,
+        entity_id: Uuid,
+        source: &str,
     ) -> Result<bool> {
+        let title = match entity_type {
+            "Plan" => {
+                let plans = self.plans.read().await;
+                plans.get(&entity_id).map(|it| Some(it.title.clone()))
+            }
+            "Task" => {
+                let tasks = self.tasks.read().await;
+                tasks.get(&entity_id).map(|it| it.title.clone())
+            }
+            other => anyhow::bail!("Invalid entity_type for ASSOCIATED_WITH: {other}"),
+        };
+        let known = self.chat_sessions.read().await.contains_key(&session_id);
+        let Some(title) = title.filter(|_| known) else {
+            return Ok(false);
+        };
+        let (id, title, source) = (entity_id, title.unwrap_or_default(), source.to_string());
+        let mut links = self.session_links.write().await;
+        let links = links.entry(session_id).or_default();
+        // The first link stays as it is.
+        if entity_type == "Plan" && links.linked_plans.iter().all(|it| it.id != id) {
+            links
+                .linked_plans
+                .push(LinkedPlanInfo { id, title, source });
+        } else if entity_type == "Task" && links.linked_tasks.iter().all(|it| it.id != id) {
+            links
+                .linked_tasks
+                .push(LinkedTaskInfo { id, title, source });
+        }
         Ok(true)
     }
 
@@ -18080,12 +17886,25 @@ impl ChatStore for MockGraphStore {
             .unwrap_or_default())
     }
 
-    async fn get_sessions_for_plan(&self, _plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        Ok(Vec::new())
+    /// Those of its tasks too.
+    async fn get_sessions_for_plan(&self, plan_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        let tasks = self.plan_tasks.read().await;
+        let tasks = tasks.get(&plan_id).cloned().unwrap_or_default();
+        self.sessions_that(|links| {
+            let direct = links.linked_plans.iter().find(|it| it.id == plan_id);
+            let of_task = links.linked_tasks.iter().find(|it| tasks.contains(&it.id));
+            let source = direct.map(|it| &it.source);
+            source.or(of_task.map(|it| &it.source)).cloned()
+        })
+        .await
     }
 
-    async fn get_sessions_for_task(&self, _task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
-        Ok(Vec::new())
+    async fn get_sessions_for_task(&self, task_id: Uuid) -> Result<Vec<SessionWithLinks>> {
+        self.sessions_that(|links| {
+            let task = links.linked_tasks.iter().find(|it| it.id == task_id);
+            task.map(|it| it.source.clone())
+        })
+        .await
     }
 
     /// The same answer as [`Self::get_session_links`], per session (the list and the
@@ -18107,13 +17926,6 @@ impl ChatStore for MockGraphStore {
             .collect())
     }
 
-    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
-        let pt = self.plan_tasks.read().await;
-        Ok(pt
-            .iter()
-            .find(|(_, ids)| ids.contains(&task_id))
-            .map(|(plan_id, _)| *plan_id))
-    }
     async fn put_segments(
         &self,
         conversation: &str,
@@ -18155,6 +17967,10 @@ impl AuthStore for MockGraphStore {
     async fn upsert_user(&self, user: &UserNode) -> Result<UserNode> {
         use crate::neo4j::models::AuthProvider;
 
+        // As the Neo4j adapter: an OIDC user has no MERGE key without it.
+        if user.auth_provider == AuthProvider::Oidc && user.external_id.is_none() {
+            anyhow::bail!("OIDC user must have external_id");
+        }
         let mut users = self.users.write().await;
 
         // Find existing user based on auth provider strategy
@@ -18264,7 +18080,10 @@ impl AuthStore for MockGraphStore {
     }
 
     async fn list_users(&self) -> Result<Vec<UserNode>> {
-        Ok(self.users.read().await.values().cloned().collect())
+        let mut users: Vec<UserNode> = self.users.read().await.values().cloned().collect();
+        // ORDER BY u.created_at DESC, u.id DESC, as the Cypher.
+        users.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.id.cmp(&a.id)));
+        Ok(users)
     }
 
     // Refresh Tokens
@@ -18281,10 +18100,10 @@ impl AuthStore for MockGraphStore {
             created_at: chrono::Utc::now(),
             revoked: false,
         };
-        self.refresh_tokens
-            .write()
-            .await
-            .insert(token_hash.to_string(), token);
+        let mut tokens = self.refresh_tokens.write().await;
+        let now = token.created_at;
+        tokens.retain(|_, old| old.user_id != user_id || !(old.revoked || old.expires_at < now));
+        tokens.insert(token_hash.to_string(), token);
         Ok(())
     }
 
@@ -18302,6 +18121,12 @@ impl AuthStore for MockGraphStore {
     }
 
     async fn revoke_refresh_token(&self, token_hash: &str) -> Result<bool> {
+        if self
+            .fail_revocations
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("the revocation fails on demand");
+        }
         let mut tokens = self.refresh_tokens.write().await;
         match tokens.get_mut(token_hash) {
             Some(token) => {
@@ -18329,11 +18154,13 @@ impl AuthStore for MockGraphStore {
                 return Ok(None);
             };
             let was_valid = !token.revoked && token.expires_at > chrono::Utc::now();
+            // The state observed BEFORE the revoke, as the Neo4j statement returns it.
+            let observed = token.clone();
             token.revoked = true;
             if !was_valid {
                 return Ok(None);
             }
-            token.clone()
+            observed
         };
 
         let user = self.users.read().await.get(&consumed.user_id).cloned();
@@ -18397,11 +18224,15 @@ impl AuthStore for MockGraphStore {
         user_id: Uuid,
     ) -> Result<Vec<crate::neo4j::models::McpTokenNode>> {
         let tokens = self.mcp_tokens.read().await;
-        Ok(tokens
+        let mut tokens: Vec<_> = tokens
             .values()
             .filter(|t| t.user_id == user_id)
             .cloned()
-            .collect())
+            .collect();
+        // ORDER BY mt.created_at DESC, as the Cypher (its tie-break on `mt.id`, a
+        // property never written, is undefined: `jti` here, as the obrain adapter).
+        tokens.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(b.jti.cmp(&a.jti)));
+        Ok(tokens)
     }
 
     async fn purge_mcp_tokens(&self, user_id: Uuid) -> Result<u64> {
@@ -18432,7 +18263,7 @@ impl PersonaStore for MockGraphStore {
             e.insert(persona.clone());
             Ok(())
         } else {
-            anyhow::bail!("Persona {} not found", persona.id)
+            anyhow::bail!(Missing::new("Persona", persona.id))
         }
     }
     async fn delete_persona(&self, id: Uuid) -> Result<bool> {
@@ -18623,7 +18454,7 @@ impl PersonaStore for MockGraphStore {
         let persona = self
             .get_persona(persona_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Persona {} not found", persona_id))?;
+            .ok_or_else(|| Missing::new("Persona", persona_id))?;
 
         let files: Vec<PersonaWeightedRelation> = self
             .persona_files
@@ -18918,10 +18749,7 @@ impl SkillStore for MockGraphStore {
         if let Some(pid) = skill.project_id {
             let projects = self.projects.read().await;
             if !projects.is_empty() && !projects.contains_key(&pid) {
-                anyhow::bail!(
-                    "Project not found: {}. Cannot create skill in non-existent project.",
-                    pid
-                );
+                anyhow::bail!(Missing::new("Project", pid));
             }
         }
         self.skills.write().await.insert(skill.id, skill.clone());
@@ -18936,7 +18764,7 @@ impl SkillStore for MockGraphStore {
             e.insert(skill.clone());
             Ok(())
         } else {
-            anyhow::bail!("Skill not found: {}", skill.id)
+            anyhow::bail!(Missing::new("Skill", skill.id))
         }
     }
     async fn delete_skill(&self, id: Uuid) -> anyhow::Result<bool> {
@@ -18953,7 +18781,7 @@ impl SkillStore for MockGraphStore {
                 skill.project_id = project_id;
                 Ok(())
             }
-            None => anyhow::bail!("skill {} not found", skill_id),
+            None => anyhow::bail!(Missing::new("Skill", skill_id)),
         }
     }
     async fn list_skills(
@@ -18991,14 +18819,23 @@ impl SkillStore for MockGraphStore {
         let members = self.skill_members.read().await;
         let entries = members.get(&skill_id).cloned().unwrap_or_default();
         let notes_store = self.notes.read().await;
+        let anchors = self.note_anchors.read().await;
         let decisions_store = self.decisions.read().await;
+        let of_code = |a: &&NoteAnchor| {
+            use EntityType::{Enum, File, Function, Struct, Trait};
+            matches!(a.entity_type, File | Function | Struct | Trait | Enum)
+        };
         let mut notes = Vec::new();
         let mut decisions = Vec::new();
         for (entity_type, entity_id) in &entries {
             match entity_type.as_str() {
                 "note" => {
                     if let Some(n) = notes_store.get(entity_id) {
-                        notes.push(n.clone());
+                        // The code it is linked to comes with it, besides what a test wrote on it.
+                        let mut note = n.clone();
+                        let linked = anchors.get(entity_id).into_iter().flatten();
+                        note.anchors.extend(linked.filter(of_code).cloned());
+                        notes.push(note);
                     }
                 }
                 "decision" => {
@@ -19022,17 +18859,9 @@ impl SkillStore for MockGraphStore {
         let list = members.entry(skill_id).or_default();
         if !list.contains(&entry) {
             list.push(entry);
-            // Update counters on the skill (consistent with Neo4j behavior)
-            drop(members);
-            let mut skills = self.skills.write().await;
-            if let Some(skill) = skills.get_mut(&skill_id) {
-                match entity_type {
-                    "note" => skill.note_count += 1,
-                    "decision" => skill.decision_count += 1,
-                    _ => {}
-                }
-            }
         }
+        drop(members);
+        self.count_skill_members(skill_id).await;
         Ok(())
     }
     async fn remove_skill_member(
@@ -19043,21 +18872,20 @@ impl SkillStore for MockGraphStore {
     ) -> anyhow::Result<bool> {
         let entry = (entity_type.to_string(), entity_id);
         let mut members = self.skill_members.write().await;
-        if let Some(list) = members.get_mut(&skill_id) {
-            let len_before = list.len();
-            list.retain(|e| e != &entry);
-            Ok(list.len() < len_before)
-        } else {
-            Ok(false)
-        }
+        let Some(list) = members.get_mut(&skill_id) else {
+            return Ok(false);
+        };
+        let len_before = list.len();
+        list.retain(|e| e != &entry);
+        let removed = list.len() < len_before;
+        drop(members);
+        self.count_skill_members(skill_id).await;
+        Ok(removed)
     }
     async fn remove_all_skill_members(&self, skill_id: Uuid) -> anyhow::Result<i64> {
-        let mut members = self.skill_members.write().await;
-        if let Some(list) = members.remove(&skill_id) {
-            Ok(list.len() as i64)
-        } else {
-            Ok(0)
-        }
+        let removed = self.skill_members.write().await.remove(&skill_id);
+        self.count_skill_members(skill_id).await;
+        Ok(removed.map_or(0, |list| list.len() as i64))
     }
     async fn get_skills_for_note(
         &self,
@@ -19100,7 +18928,7 @@ impl SkillStore for MockGraphStore {
         let skill = self
             .get_skill(skill_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Skill not found: {}", skill_id))?;
+            .ok_or_else(|| Missing::new("Skill", skill_id))?;
         // Return actual member notes/decisions (consistent with Neo4j behavior)
         let (member_notes, relevant_decisions) = self.get_skill_members(skill_id).await?;
         // Wrap notes as ActivatedNote
@@ -19292,7 +19120,7 @@ impl SkillStore for MockGraphStore {
             ps.import_count += 1;
             Ok(())
         } else {
-            anyhow::bail!("PublishedSkill not found: {}", id)
+            anyhow::bail!(Missing::new("Published skill", id))
         }
     }
     async fn create_used_skill_relation(
@@ -19315,20 +19143,13 @@ impl ProtocolStore for MockGraphStore {
         // Validate project exists
         let projects = self.projects.read().await;
         // A transverse protocol has no project, by design: nothing to validate.
-        if !projects.is_empty()
-            && protocol
-                .project_id
-                .is_some_and(|pid| !projects.contains_key(&pid))
-        {
-            anyhow::bail!(
-                "Project not found: {}. Cannot create protocol in non-existent project.",
-                protocol
-                    .project_id
-                    .map(|id| id.to_string())
-                    .unwrap_or_default()
-            );
-        }
+        let lost = protocol
+            .project_id
+            .filter(|pid| !projects.is_empty() && !projects.contains_key(pid));
         drop(projects);
+        if let Some(project) = lost {
+            anyhow::bail!(Missing::new("Project", project));
+        }
         self.protocols
             .write()
             .await
@@ -19591,56 +19412,6 @@ impl FederationStore for MockGraphStore {
         }
         Ok(())
     }
-
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()> {
-        self.mcp_similar_to
-            .write()
-            .await
-            .insert((tool_fqn.to_string(), similar_to_fqn.to_string()), score);
-        Ok(())
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()> {
-        self.mcp_co_activated
-            .write()
-            .await
-            .insert((tool_fqn_a.to_string(), tool_fqn_b.to_string()), count);
-        Ok(())
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()> {
-        self.mcp_often_follows.write().await.insert(
-            (tool_fqn_a.to_string(), tool_fqn_b.to_string()),
-            (count, avg_delta_ms),
-        );
-        Ok(())
-    }
-
-    async fn backfill_co_activated_with(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
-    }
-
-    async fn backfill_often_follows(&self) -> Result<usize> {
-        // Mock: no chat event records to scan, return 0
-        Ok(0)
-    }
 }
 
 #[async_trait]
@@ -19651,12 +19422,12 @@ impl ProtocolRunStore for MockGraphStore {
         // Atomic concurrency guard: reject if a Running run already exists
         // for this protocol. Check and insert happen within the same write
         // lock, so there's no TOCTOU window.
-        // Child runs (with parent_run_id) are exempt — the parent manages exclusion.
-        if run.parent_run_id.is_none() {
+        // A child is exempt (its parent manages the exclusion), and so is the run of an RFC.
+        if run.is_exclusive() {
             let has_running = store.values().any(|r| {
                 r.protocol_id == run.protocol_id
                     && r.status == crate::protocol::RunStatus::Running
-                    && r.parent_run_id.is_none()
+                    && r.is_exclusive()
             });
             if has_running {
                 anyhow::bail!(
@@ -19817,24 +19588,67 @@ impl ProtocolRunStore for MockGraphStore {
     }
     async fn create_produced_during(
         &self,
-        _entity_type: &str,
-        _entity_id: Uuid,
-        _run_id: Uuid,
+        entity_type: &str,
+        entity_id: Uuid,
+        run_id: Uuid,
     ) -> anyhow::Result<bool> {
         // Succeeds, unless the test asked this write to fail (`fail_reads`).
         self.log_read("create_produced_during")?;
+        let known = match entity_type {
+            "note" | "Note" => self.notes.read().await.contains_key(&entity_id),
+            "decision" | "Decision" => self.decisions.read().await.contains_key(&entity_id),
+            other => anyhow::bail!("PRODUCED_DURING only supports Note and Decision, got: {other}"),
+        };
+        if !known || !self.protocol_runs.read().await.contains_key(&run_id) {
+            return Ok(false);
+        }
+        self.produced_during
+            .write()
+            .await
+            .entry(run_id)
+            .or_default()
+            .entry(entity_id)
+            .or_insert_with(chrono::Utc::now);
         Ok(true)
     }
     async fn get_run_outcomes(
         &self,
-        _run_id: Uuid,
+        run_id: Uuid,
     ) -> anyhow::Result<Vec<crate::neo4j::protocol::ProducedArtefact>> {
-        // Mock: return empty
-        Ok(Vec::new())
+        let produced = self.produced_during.read().await;
+        let notes = self.notes.read().await;
+        let decisions = self.decisions.read().await;
+        let mut artefacts: Vec<_> = produced
+            .get(&run_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, produced_at)| {
+                let (entity_type, text) = match (notes.get(id), decisions.get(id)) {
+                    (Some(n), _) => ("note", &n.content),
+                    (None, Some(d)) => ("decision", &d.description),
+                    (None, None) => return None,
+                };
+                let end = crate::utils::floor_char_boundary(text, 200);
+                Some(crate::neo4j::protocol::ProducedArtefact {
+                    entity_type: entity_type.to_string(),
+                    entity_id: *id,
+                    produced_at: *produced_at,
+                    summary: if end < text.len() {
+                        format!("{}...", &text[..end])
+                    } else {
+                        text.clone()
+                    },
+                })
+            })
+            .collect();
+        artefacts.sort_by_key(|a| (a.produced_at, a.entity_id));
+        Ok(artefacts)
     }
-    async fn find_active_run_for_project(&self, _project_id: Uuid) -> anyhow::Result<Option<Uuid>> {
-        // Mock: no active run
-        Ok(None)
+    async fn find_active_run_for_project(&self, project_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+        use crate::protocol::RunStatus::Running;
+        let active = self.protocol_runs_of(project_id, Running).await;
+        let last = active.iter().max_by_key(|run| (run.started_at, run.id));
+        Ok(last.map(|run| run.id))
     }
     async fn persist_reasoning_tree(
         &self,
@@ -19857,11 +19671,14 @@ impl ProtocolRunStore for MockGraphStore {
     }
     async fn list_completed_runs_for_project(
         &self,
-        _project_id: Uuid,
-        _limit: usize,
+        project_id: Uuid,
+        limit: usize,
     ) -> anyhow::Result<Vec<crate::protocol::models::ProtocolRun>> {
-        // Mock: no completed runs
-        Ok(Vec::new())
+        use crate::protocol::RunStatus::Completed;
+        let mut over = self.protocol_runs_of(project_id, Completed).await;
+        over.sort_by_key(|run| std::cmp::Reverse((run.completed_at, run.id)));
+        over.truncate(limit);
+        Ok(over)
     }
     async fn create_runtime_state(
         &self,
@@ -19948,18 +19765,18 @@ impl PlanRunStore for MockGraphStore {
         limit: i64,
         offset: i64,
         status: Option<&str>,
-        _workspace_slug: Option<&str>,
+        workspace_slug: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::RunnerState>> {
         self.log_read("list_all_plan_runs")?;
+        let plans = self.plans_in_scope(None, workspace_slug).await;
         let runs = self.plan_runs.read().await;
         let mut result: Vec<_> = runs
             .values()
-            .filter(|s| {
-                if let Some(st) = status {
-                    format!("{:?}", s.status) == st
-                } else {
-                    true
-                }
+            .filter(|run| status.is_none_or(|status| run.status.to_string() == status))
+            .filter(|run| {
+                plans
+                    .as_ref()
+                    .is_none_or(|plans| plans.contains(&run.plan_id))
             })
             .cloned()
             .collect();
@@ -20276,9 +20093,32 @@ impl PlanRunStore for MockGraphStore {
                 ae.id
             );
         }
-        // Like the Cypher `MATCH ... SET`: updating a node that is absent is a no-op.
+        // Like the Cypher `MATCH ... SET`: updating a node that is absent is a no-op, what was
+        // decided at launch stays, and an outcome the caller does not give erases nothing.
         if let Some(slot) = self.agent_executions.write().await.get_mut(&ae.id) {
-            *slot = ae.clone();
+            let (known, ae) = (slot.clone(), ae.clone());
+            *slot = crate::neo4j::agent_execution::AgentExecutionNode {
+                cost_usd: ae.cost_usd,
+                duration_secs: ae.duration_secs,
+                status: ae.status,
+                tools_used: ae.tools_used,
+                files_modified: ae.files_modified,
+                commits: ae.commits,
+                completed_at: ae.completed_at.or(known.completed_at),
+                vector_json: ae.vector_json.or(known.vector_json),
+                report_json: ae.report_json.or(known.report_json),
+                model: ae.model.or(known.model),
+                fallback_reason: ae.fallback_reason.or(known.fallback_reason),
+                tokens_in: ae.tokens_in.or(known.tokens_in),
+                tokens_out: ae.tokens_out.or(known.tokens_out),
+                tokens_cache_read: ae.tokens_cache_read.or(known.tokens_cache_read),
+                tokens_cache_write: ae.tokens_cache_write.or(known.tokens_cache_write),
+                cost_basis: ae.cost_basis.or(known.cost_basis),
+                num_turns: ae.num_turns.or(known.num_turns),
+                verification_json: ae.verification_json.or(known.verification_json),
+                verification_passed: ae.verification_passed.or(known.verification_passed),
+                ..known
+            };
         }
         Ok(())
     }
@@ -20294,7 +20134,7 @@ impl PlanRunStore for MockGraphStore {
             .filter(|ae| ae.run_id == run_id)
             .cloned()
             .collect();
-        v.sort_by_key(|ae| ae.started_at);
+        v.sort_by_key(|ae| (ae.started_at, ae.id));
         Ok(v)
     }
     async fn list_running_agent_executions(
@@ -20308,7 +20148,7 @@ impl PlanRunStore for MockGraphStore {
             .filter(|ae| ae.status == crate::neo4j::agent_execution::AgentExecutionStatus::Running)
             .cloned()
             .collect();
-        v.sort_by_key(|ae| ae.started_at);
+        v.sort_by_key(|ae| (ae.started_at, ae.id));
         Ok(v)
     }
     async fn record_agent_execution_verification(
@@ -20364,17 +20204,18 @@ impl SharingStore for MockGraphStore {
         project_id: Uuid,
     ) -> anyhow::Result<Option<crate::episodes::distill_models::SharingPolicy>> {
         self.count_read();
-        Ok(self.sharing_policies.read().await.get(&project_id).cloned())
+        let projects = self.projects.read().await;
+        let project = projects.get(&project_id);
+        Ok(project.and_then(|project| project.sharing_policy.clone()))
     }
     async fn update_sharing_policy(
         &self,
         project_id: Uuid,
         policy: &crate::episodes::distill_models::SharingPolicy,
     ) -> anyhow::Result<()> {
-        self.sharing_policies
-            .write()
-            .await
-            .insert(project_id, policy.clone());
+        if let Some(project) = self.projects.write().await.get_mut(&project_id) {
+            project.sharing_policy = Some(policy.clone());
+        }
         Ok(())
     }
     async fn get_sharing_consent(
@@ -20423,31 +20264,47 @@ impl SharingStore for MockGraphStore {
     }
     async fn create_sharing_event(
         &self,
-        _event: &crate::episodes::distill_models::SharingEvent,
+        event: &crate::episodes::distill_models::SharingEvent,
     ) -> anyhow::Result<()> {
+        self.sharing_events.write().await.push(event.clone());
         Ok(())
     }
     async fn list_sharing_events(
         &self,
-        _project_id: Uuid,
-        _limit: i64,
-        _offset: i64,
+        project_id: Uuid,
+        limit: i64,
+        offset: i64,
     ) -> anyhow::Result<Vec<crate::episodes::distill_models::SharingEvent>> {
-        Ok(Vec::new())
+        let (limit, offset) = (usize::try_from(limit)?, usize::try_from(offset)?);
+        let events = self.sharing_events.read().await;
+        let told = events
+            .iter()
+            .filter(|event| event.project_id.is_none_or(|its| its == project_id));
+        let mut told: Vec<_> = told.cloned().collect();
+        told.sort_by(|a, b| (b.timestamp, &b.id).cmp(&(a.timestamp, &a.id)));
+        Ok(told.into_iter().skip(offset).take(limit).collect())
     }
     async fn persist_tombstone(
         &self,
-        _tombstone: &crate::reception::anchor::SignedTombstone,
+        tombstone: &crate::reception::anchor::SignedTombstone,
     ) -> anyhow::Result<()> {
+        let hash = tombstone.content_hash.clone();
+        self.tombstones
+            .write()
+            .await
+            .insert(hash, tombstone.clone());
         Ok(())
     }
     async fn list_tombstones(
         &self,
     ) -> anyhow::Result<Vec<crate::reception::anchor::SignedTombstone>> {
-        Ok(Vec::new())
+        Ok(self.tombstones.read().await.values().cloned().collect())
     }
-    async fn is_tombstoned(&self, _content_hash: &str) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn is_tombstoned(&self, content_hash: &str) -> anyhow::Result<bool> {
+        use crate::sharing::tombstone::is_legacy_placeholder;
+        let tombstones = self.tombstones.read().await;
+        let its = tombstones.get(content_hash);
+        Ok(its.is_some_and(|tombstone| !is_legacy_placeholder(tombstone)))
     }
 }
 
@@ -20478,8 +20335,10 @@ impl FeatureGraphStore for MockGraphStore {
             .map(|ents| {
                 ents.iter()
                     .map(|(et, eid, role)| {
+                        // As the graph writes it.
+                        let label = et[..1].to_uppercase() + &et[1..];
                         let mut ent = FeatureGraphEntity {
-                            entity_type: et.clone(),
+                            entity_type: label,
                             entity_id: eid.clone(),
                             name: Some(eid.clone()),
                             role: role.clone(),
@@ -20582,31 +20441,56 @@ impl FeatureGraphStore for MockGraphStore {
         entity_type: &str,
         entity_id: &str,
         role: Option<&str>,
-        _project_id: Option<Uuid>,
-    ) -> Result<()> {
-        let mut entities = self.feature_graph_entities.write().await;
-        let list = entities.entry(feature_graph_id).or_default();
-        // Check if entity already exists (by type + id)
-        if let Some(existing) = list
-            .iter_mut()
-            .find(|(et, eid, _)| et == entity_type && eid == entity_id)
-        {
-            // Update role if provided
-            if role.is_some() {
-                existing.2 = role.map(|r| r.to_string());
+        project_id: Option<Uuid>,
+    ) -> Result<bool> {
+        // A symbol is where its file is: anywhere, when nothing says whose it is.
+        let files = self.files.read().await;
+        let is_its = |path: &String| {
+            let of = files.get(path).and_then(|file| file.project_id);
+            project_id.is_none() || of.is_none() || of == project_id
+        };
+        let kind = entity_type.to_lowercase();
+        let known = match kind.as_str() {
+            "file" => files.contains_key(entity_id),
+            "function" => {
+                let all = self.functions.read().await;
+                all.values()
+                    .any(|f| f.name == entity_id && is_its(&f.file_path))
             }
-        } else {
-            list.push((
-                entity_type.to_string(),
-                entity_id.to_string(),
-                role.map(|r| r.to_string()),
-            ));
+            "struct" => {
+                let all = self.structs_map.read().await;
+                all.values()
+                    .any(|s| s.name == entity_id && is_its(&s.file_path))
+            }
+            "trait" => {
+                let all = self.traits_map.read().await;
+                all.values()
+                    .any(|t| t.name == entity_id && is_its(&t.file_path))
+            }
+            "enum" => {
+                let all = self.enums_map.read().await;
+                all.values()
+                    .any(|e| e.name == entity_id && is_its(&e.file_path))
+            }
+            _ => anyhow::bail!("Unsupported entity type: {entity_type}"),
+        };
+        let mut graphs = self.feature_graphs.write().await;
+        let Some(graph) = graphs.get_mut(&feature_graph_id).filter(|_| known) else {
+            return Ok(false);
+        };
+        graph.updated_at = Utc::now();
+        let mut entities = self.feature_graph_entities.write().await;
+        let its = entities.entry(feature_graph_id).or_default();
+        let role = role.map(str::to_string);
+        match its
+            .iter_mut()
+            .find(|(k, id, _)| *k == kind && id == entity_id)
+        {
+            // No role leaves the one that it had.
+            Some((_, _, had)) => *had = role.or(had.take()),
+            None => its.push((kind, entity_id.to_string(), role)),
         }
-        // Update updated_at
-        if let Some(fg) = self.feature_graphs.write().await.get_mut(&feature_graph_id) {
-            fg.updated_at = chrono::Utc::now();
-        }
-        Ok(())
+        Ok(true)
     }
     async fn remove_entity_from_feature_graph(
         &self,
@@ -20632,588 +20516,44 @@ impl FeatureGraphStore for MockGraphStore {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail> {
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true,
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
-        let filter_community = filter_community.unwrap_or(true);
-        let depth = depth.clamp(1, 5);
-
-        // Collect callees from the mock call_relationships
-        let cr = self.call_relationships.read().await;
-        let mut all_functions = std::collections::HashSet::new();
-        all_functions.insert(entry_function.to_string());
-
-        // Track direct (depth=1) connections for community filtering
-        let mut direct_connections: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
-        // Simple BFS traversal for callees
-        let mut queue: Vec<String> = vec![entry_function.to_string()];
-        for current_depth in 0..depth {
-            let mut next_queue = Vec::new();
-            for func in &queue {
-                // Check direct name match
-                if let Some(callees) = cr.get(func) {
-                    for callee in callees {
-                        if current_depth == 0 {
-                            direct_connections.insert(callee.clone());
-                        }
-                        if all_functions.insert(callee.clone()) {
-                            next_queue.push(callee.clone());
-                        }
-                    }
-                }
-                // Check qualified name match (e.g. "module::func")
-                for (caller_id, callees) in cr.iter() {
-                    if caller_id.ends_with(&format!("::{}", func)) {
-                        for callee in callees {
-                            if current_depth == 0 {
-                                direct_connections.insert(callee.clone());
-                            }
-                            if all_functions.insert(callee.clone()) {
-                                next_queue.push(callee.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            queue = next_queue;
-        }
-
-        // Collect callers (all are direct connections)
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&entry_function.to_string()) {
-                all_functions.insert(caller.clone());
-                direct_connections.insert(caller.clone());
-            }
-        }
-        drop(cr);
-
-        // Community-based filtering
-        if filter_community {
-            let fa = self.function_analytics.read().await;
-            let entry_community = fa.get(entry_function).map(|a| a.community_id as i64);
-
-            if let Some(entry_cid) = entry_community {
-                all_functions.retain(|fname| {
-                    fname == entry_function
-                        || direct_connections.contains(fname)
-                        || fa
-                            .get(fname)
-                            .map(|a| a.community_id as i64)
-                            .map(|c| c == entry_cid)
-                            .unwrap_or(true) // no analytics → keep
-                });
-            }
-            drop(fa);
-        }
-
-        if all_functions.len() <= 1 {
-            // Only entry function found — check it even exists in functions
-            let funcs = self.functions.read().await;
-            let exists = funcs.values().any(|f| f.name == entry_function);
-            if !exists {
-                return Err(anyhow::anyhow!(
-                    "No function found matching '{}'",
-                    entry_function
-                ));
-            }
-        }
-
-        // Collect file paths from known functions
-        let funcs = self.functions.read().await;
-        let mut files = std::collections::HashSet::new();
-        for func in &all_functions {
-            for f in funcs.values() {
-                if f.name == *func {
-                    files.insert(f.file_path.clone());
-                }
-            }
-        }
-        drop(funcs);
-
-        // Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR for structs/enums in collected files
-        let mut discovered_structs = std::collections::HashSet::new();
-        let mut discovered_traits = std::collections::HashSet::new();
-
-        if should_include("implements_trait") || should_include("implements_for") {
-            // Find structs in collected files
-            let structs_map = self.structs_map.read().await;
-            for s in structs_map.values() {
-                if files.contains(&s.file_path) {
-                    discovered_structs.insert(s.name.clone());
-                }
-            }
-            drop(structs_map);
-
-            // Find enums in collected files
-            let enums_map = self.enums_map.read().await;
-            for e in enums_map.values() {
-                if files.contains(&e.file_path) {
-                    discovered_structs.insert(e.name.clone());
-                }
-            }
-            drop(enums_map);
-
-            // Find traits via impls (IMPLEMENTS_TRAIT + IMPLEMENTS_FOR)
-            let impls_map = self.impls_map.read().await;
-            for imp in impls_map.values() {
-                if discovered_structs.contains(&imp.for_type) {
-                    if let Some(ref trait_name) = imp.trait_name {
-                        discovered_traits.insert(trait_name.clone());
-                    }
-                }
-            }
-            drop(impls_map);
-        } // end if should_include implements_trait/implements_for
-
-        // Expand via IMPORTS — include files imported by the feature's files
-        if should_include("imports") {
-            let ir = self.import_relationships.read().await;
-            let original_files: Vec<String> = files.iter().cloned().collect();
-            for file_path in &original_files {
-                if let Some(imported) = ir.get(file_path) {
-                    for imp in imported {
-                        files.insert(imp.clone());
-                    }
-                }
-            }
-            drop(ir);
-        } // end if should_include imports
-
-        // Step 1d: Expand via vector similarity (best-effort)
-        // For each function with an embedding, find semantically similar functions
-        let mut vector_expanded_funcs: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        {
-            let func_embeddings = self.function_embeddings.read().await;
-            let funcs_map = self.functions.read().await;
-
-            // Collect embeddings for all current functions
-            let mut func_with_embeddings: Vec<Vec<f32>> = Vec::new();
-            for func_name in all_functions.iter() {
-                if let Some(func) = funcs_map.values().find(|f| f.name == *func_name) {
-                    let key = format!("{}::{}", func.file_path, func_name);
-                    if let Some((emb, _)) = func_embeddings.get(&key) {
-                        func_with_embeddings.push(emb.clone());
-                    }
-                }
-            }
-            drop(func_embeddings);
-            drop(funcs_map);
-
-            let entry_cid = if filter_community {
-                let fa = self.function_analytics.read().await;
-                fa.get(entry_function).map(|a| a.community_id)
-            } else {
-                None
-            };
-
-            for embedding in &func_with_embeddings {
-                let neighbors = self
-                    .vector_search_functions(embedding, 5, Some(project_id))
-                    .await
-                    .unwrap_or_default();
-                for (neighbor_name, neighbor_path, score) in neighbors {
-                    if score < 0.8 || all_functions.contains(&neighbor_name) {
-                        continue;
-                    }
-                    // Community filter
-                    if let Some(target_cid) = entry_cid {
-                        let fa = self.function_analytics.read().await;
-                        if let Some(analytics) = fa.get(&neighbor_name) {
-                            if analytics.community_id != target_cid {
-                                continue;
-                            }
-                        }
-                    }
-                    vector_expanded_funcs.insert(neighbor_name.clone());
-                    all_functions.insert(neighbor_name);
-                    files.insert(neighbor_path);
-                }
-            }
-        }
-
-        // Step 1e: Expand via community — find related files in same Louvain cluster (best-effort)
-        {
-            let fa = self.file_analytics.read().await;
-            let mut seen_communities: std::collections::HashSet<u32> =
-                std::collections::HashSet::new();
-            for file_path in files.iter() {
-                if let Some(analytics) = fa.get(file_path) {
-                    seen_communities.insert(analytics.community_id);
-                }
-            }
-            let original_files: std::collections::HashSet<String> = files.clone();
-            for cid in &seen_communities {
-                let mut peers: Vec<(String, f64)> = Vec::new();
-                for (path, analytics) in fa.iter() {
-                    if analytics.community_id == *cid && !original_files.contains(path) {
-                        peers.push((path.clone(), analytics.pagerank));
-                    }
-                }
-                peers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                for (path, _) in peers.into_iter().take(5) {
-                    files.insert(path);
-                }
-            }
-            drop(fa);
-        }
-
-        // Create the feature graph (with build params for refresh)
-        let fg = FeatureGraphNode {
+    ) -> Result<Option<FeatureGraphDetail>> {
+        let now = Utc::now();
+        let graph = FeatureGraphNode {
             id: Uuid::new_v4(),
             name: name.to_string(),
-            description: description.map(|d| d.to_string()),
+            description: description.map(str::to_string),
             project_id,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: now,
+            updated_at: now,
             entity_count: None,
             entry_function: Some(entry_function.to_string()),
-            build_depth: Some(depth),
-            include_relations: include_relations.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            build_depth: Some(depth.clamp(1, 5)),
+            include_relations: include_relations.map(<[_]>::to_vec),
+            filter_community,
         };
-        self.create_feature_graph(&fg).await?;
-
-        // Add entities with auto-assigned roles
-        let mut entities = Vec::new();
-        for func_name in &all_functions {
-            let role = if func_name == entry_function {
-                "entry_point"
-            } else if vector_expanded_funcs.contains(func_name) {
-                "support"
-            } else {
-                "core_logic"
-            };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add structs/enums discovered via IMPLEMENTS_FOR with role: data_model
-        for struct_name in &discovered_structs {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "struct",
-                    struct_name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Add traits discovered via IMPLEMENTS_TRAIT with role: trait_contract
-        for trait_name in &discovered_traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    fg.id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        Ok(FeatureGraphDetail {
-            graph: fg,
-            entities,
-            relations: vec![],
-        })
+        let Some(found) = self.surroundings(&graph, entry_function).await? else {
+            return Ok(None);
+        };
+        self.create_feature_graph(&graph).await?;
+        let mut entities = self.feature_graph_entities.write().await;
+        entities.insert(graph.id, found);
+        drop(entities);
+        self.get_feature_graph_detail(graph.id).await
     }
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>> {
-        // 1. Load the existing feature graph
-        let fg = {
-            let fgs = self.feature_graphs.read().await;
-            fgs.get(&id).cloned()
+        let graph = self.get_feature_graph(id).await?;
+        let graph = graph.ok_or_else(|| Missing::new("Feature graph", id))?;
+        let Some(entry) = &graph.entry_function else {
+            return Ok(None);
         };
-        let fg = match fg {
-            Some(fg) => fg,
-            None => return Err(anyhow::anyhow!("Feature graph {} not found", id)),
-        };
-
-        // 2. Check if it was auto-built (has entry_function)
-        let entry_function = match &fg.entry_function {
-            Some(ef) => ef.clone(),
-            None => return Ok(None), // manually created, skip refresh
-        };
-
-        let depth = fg.build_depth.unwrap_or(2);
-        let include_relations = fg.include_relations.clone();
-        let project_id = fg.project_id;
-
-        let should_include = |rel: &str| -> bool {
-            match &include_relations {
-                None => true,
-                Some(rels) => rels.iter().any(|r| r.eq_ignore_ascii_case(rel)),
-            }
-        };
-
-        // 3. Delete all existing INCLUDES_ENTITY relationships
-        {
-            let mut fge = self.feature_graph_entities.write().await;
-            fge.remove(&id);
+        let found = self.surroundings(&graph, entry).await?;
+        let gone = || anyhow::anyhow!("No function found matching '{entry}' during refresh");
+        let found = found.ok_or_else(gone)?;
+        self.feature_graph_entities.write().await.insert(id, found);
+        if let Some(graph) = self.feature_graphs.write().await.get_mut(&id) {
+            graph.updated_at = Utc::now();
         }
-
-        // 4. Re-run BFS traversal (same logic as auto_build)
-        let depth = depth.clamp(1, 5);
-
-        let cr = self.call_relationships.read().await;
-        let mut all_functions = std::collections::HashSet::new();
-        all_functions.insert(entry_function.clone());
-
-        let mut queue: Vec<String> = vec![entry_function.clone()];
-        for _ in 0..depth {
-            let mut next_queue = Vec::new();
-            for func in &queue {
-                if let Some(callees) = cr.get(func) {
-                    for callee in callees {
-                        if all_functions.insert(callee.clone()) {
-                            next_queue.push(callee.clone());
-                        }
-                    }
-                }
-                for (caller_id, callees) in cr.iter() {
-                    if caller_id.ends_with(&format!("::{}", func)) {
-                        for callee in callees {
-                            if all_functions.insert(callee.clone()) {
-                                next_queue.push(callee.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            queue = next_queue;
-        }
-
-        for (caller, callees) in cr.iter() {
-            if callees.contains(&entry_function) {
-                all_functions.insert(caller.clone());
-            }
-        }
-        drop(cr);
-
-        if all_functions.len() <= 1 {
-            let funcs = self.functions.read().await;
-            let exists = funcs.values().any(|f| f.name == entry_function);
-            if !exists {
-                return Err(anyhow::anyhow!(
-                    "No function found matching '{}' during refresh",
-                    entry_function
-                ));
-            }
-        }
-
-        let funcs = self.functions.read().await;
-        let mut files = std::collections::HashSet::new();
-        for func in &all_functions {
-            for f in funcs.values() {
-                if f.name == *func {
-                    files.insert(f.file_path.clone());
-                }
-            }
-        }
-        drop(funcs);
-
-        // Expand via IMPLEMENTS_TRAIT + IMPLEMENTS_FOR
-        let mut discovered_structs = std::collections::HashSet::new();
-        let mut discovered_traits = std::collections::HashSet::new();
-
-        if should_include("implements_trait") || should_include("implements_for") {
-            let structs_map = self.structs_map.read().await;
-            for s in structs_map.values() {
-                if files.contains(&s.file_path) {
-                    discovered_structs.insert(s.name.clone());
-                }
-            }
-            drop(structs_map);
-
-            let enums_map = self.enums_map.read().await;
-            for e in enums_map.values() {
-                if files.contains(&e.file_path) {
-                    discovered_structs.insert(e.name.clone());
-                }
-            }
-            drop(enums_map);
-
-            let impls_map = self.impls_map.read().await;
-            for imp in impls_map.values() {
-                if discovered_structs.contains(&imp.for_type) {
-                    if let Some(ref trait_name) = imp.trait_name {
-                        discovered_traits.insert(trait_name.clone());
-                    }
-                }
-            }
-            drop(impls_map);
-        }
-
-        // Expand via IMPORTS
-        if should_include("imports") {
-            let ir = self.import_relationships.read().await;
-            let original_files: Vec<String> = files.iter().cloned().collect();
-            for file_path in &original_files {
-                if let Some(imported) = ir.get(file_path) {
-                    for imp in imported {
-                        files.insert(imp.clone());
-                    }
-                }
-            }
-            drop(ir);
-        }
-
-        // 5. Update timestamp
-        {
-            let mut fgs = self.feature_graphs.write().await;
-            if let Some(fg) = fgs.get_mut(&id) {
-                fg.updated_at = chrono::Utc::now();
-            }
-        }
-
-        // 6. Re-add entities with auto-assigned roles
-        let mut entities = Vec::new();
-        for func_name in &all_functions {
-            let role = if *func_name == entry_function {
-                "entry_point"
-            } else {
-                "core_logic"
-            };
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "function",
-                    func_name,
-                    Some(role),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "function".to_string(),
-                entity_id: func_name.clone(),
-                name: Some(func_name.clone()),
-                role: Some(role.to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for file_path in &files {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "file",
-                    file_path,
-                    Some("support"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "file".to_string(),
-                entity_id: file_path.clone(),
-                name: Some(file_path.clone()),
-                role: Some("support".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for struct_name in &discovered_structs {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "struct",
-                    struct_name,
-                    Some("data_model"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "struct".to_string(),
-                entity_id: struct_name.clone(),
-                name: Some(struct_name.clone()),
-                role: Some("data_model".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-        for trait_name in &discovered_traits {
-            let _ = self
-                .add_entity_to_feature_graph(
-                    id,
-                    "trait",
-                    trait_name,
-                    Some("trait_contract"),
-                    Some(project_id),
-                )
-                .await;
-            entities.push(FeatureGraphEntity {
-                entity_type: "trait".to_string(),
-                entity_id: trait_name.clone(),
-                name: Some(trait_name.clone()),
-                role: Some("trait_contract".to_string()),
-                importance_score: None,
-                ..Default::default()
-            });
-        }
-
-        // Re-read the full detail (converts tuples to FeatureGraphEntity)
-        let detail = self
-            .get_feature_graph_detail(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Feature graph {} disappeared after refresh", id))?;
-
-        Ok(Some(detail))
+        self.get_feature_graph_detail(id).await
     }
     async fn get_top_entry_functions(&self, project_id: Uuid, limit: usize) -> Result<Vec<String>> {
         // Collect file paths that belong to this project
@@ -21267,263 +20607,77 @@ impl FeatureGraphStore for MockGraphStore {
         &self,
         id: Uuid,
     ) -> Result<Option<FeatureGraphStatistics>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(detail) = self.get_feature_graph_detail(id).await? else {
+            return Ok(None);
         };
-
-        let entity_count = detail.entities.len();
-        if entity_count == 0 {
-            return Ok(Some(FeatureGraphStatistics {
-                id,
-                name: detail.graph.name.clone(),
-                entity_count: 0,
-                entity_breakdown: std::collections::HashMap::new(),
-                role_breakdown: std::collections::HashMap::new(),
-                internal_edge_count: 0,
-                external_edge_count: 0,
-                cohesion: 0.0,
-                coupling: 0.0,
-                avg_importance: None,
-                entry_points: vec![],
-                exit_points: vec![],
-            }));
-        }
-
-        let mut entity_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut role_breakdown: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
-        let mut importance_sum = 0.0_f64;
-        let mut importance_count = 0_usize;
-
-        let entity_ids: std::collections::HashSet<String> = detail
-            .entities
-            .iter()
-            .map(|e| e.entity_id.clone())
-            .collect();
-
-        for e in &detail.entities {
-            *entity_breakdown.entry(e.entity_type.clone()).or_insert(0) += 1;
-            if let Some(role) = &e.role {
-                *role_breakdown.entry(role.clone()).or_insert(0) += 1;
-            }
-            if let Some(score) = e.importance_score {
-                importance_sum += score;
-                importance_count += 1;
-            }
-        }
-
-        let internal_edge_count = detail.relations.len();
-
-        // External edges: count call relationships going outside the graph
-        let cr = self.call_relationships.read().await;
-        let mut external_edge_count = 0_usize;
-        let mut entry_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut exit_points_set: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-
-        for e in &detail.entities {
-            if e.entity_type == "function" || e.entity_type == "Function" {
-                // Outgoing calls to outside
-                if let Some(callees) = cr.get(&e.entity_id) {
-                    for callee in callees {
-                        if !entity_ids.contains(callee) {
-                            external_edge_count += 1;
-                            exit_points_set.insert(e.entity_id.clone());
-                        }
-                    }
-                }
-                // Incoming calls from outside
-                for (caller, callees) in cr.iter() {
-                    if !entity_ids.contains(caller) && callees.contains(&e.entity_id) {
-                        external_edge_count += 1;
-                        entry_points_set.insert(e.entity_id.clone());
-                    }
+        let ids: std::collections::HashSet<&String> =
+            detail.entities.iter().map(|e| &e.entity_id).collect();
+        let mut border = features::Border::default();
+        let calls = self.call_relationships.read().await;
+        for (caller, callees) in calls.iter() {
+            for callee in callees {
+                match (ids.contains(caller), ids.contains(callee)) {
+                    (true, false) => border.cross(caller.clone(), true),
+                    (false, true) => border.cross(callee.clone(), false),
+                    _ => {}
                 }
             }
         }
-        drop(cr);
-
-        let max_possible = if entity_count > 1 {
-            entity_count * (entity_count - 1) / 2
-        } else {
-            1
-        };
-        let cohesion = internal_edge_count as f64 / max_possible as f64;
-        let total_edges = internal_edge_count + external_edge_count;
-        let coupling = if total_edges > 0 {
-            external_edge_count as f64 / total_edges as f64
-        } else {
-            0.0
-        };
-
-        let avg_importance = if importance_count > 0 {
-            Some(importance_sum / importance_count as f64)
-        } else {
-            None
-        };
-
-        Ok(Some(FeatureGraphStatistics {
-            id,
-            name: detail.graph.name,
-            entity_count,
-            entity_breakdown,
-            role_breakdown,
-            internal_edge_count,
-            external_edge_count,
-            cohesion,
-            coupling,
-            avg_importance,
-            entry_points: entry_points_set.into_iter().collect(),
-            exit_points: exit_points_set.into_iter().collect(),
-        }))
+        Ok(Some(features::statistics(detail, border)))
     }
     async fn compare_feature_graphs(
         &self,
         id_a: Uuid,
         id_b: Uuid,
     ) -> Result<Option<FeatureGraphComparison>> {
-        let detail_a = match self.get_feature_graph_detail(id_a).await? {
-            Some(d) => d,
-            None => return Ok(None),
+        let Some(a) = self.get_feature_graph_detail(id_a).await? else {
+            return Ok(None);
         };
-        let detail_b = match self.get_feature_graph_detail(id_b).await? {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
-        let set_a: std::collections::HashSet<(String, String)> = detail_a
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let set_b: std::collections::HashSet<(String, String)> = detail_b
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-
-        let shared_keys: std::collections::HashSet<_> = set_a.intersection(&set_b).collect();
-        let union_count = set_a.union(&set_b).count();
-
-        let shared_entities: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| shared_keys.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_a: Vec<FeatureGraphEntity> = detail_a
-            .entities
-            .iter()
-            .filter(|e| !set_b.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let unique_to_b: Vec<FeatureGraphEntity> = detail_b
-            .entities
-            .iter()
-            .filter(|e| !set_a.contains(&(e.entity_type.clone(), e.entity_id.clone())))
-            .cloned()
-            .collect();
-
-        let similarity = if union_count > 0 {
-            shared_keys.len() as f64 / union_count as f64
-        } else {
-            0.0
-        };
-
-        Ok(Some(FeatureGraphComparison {
-            graph_a: FeatureGraphComparisonSide {
-                id: id_a,
-                name: detail_a.graph.name,
-                entity_count: detail_a.entities.len(),
-            },
-            graph_b: FeatureGraphComparisonSide {
-                id: id_b,
-                name: detail_b.graph.name,
-                entity_count: detail_b.entities.len(),
-            },
-            shared_entities,
-            unique_to_a,
-            unique_to_b,
-            similarity,
-        }))
+        let b = self.get_feature_graph_detail(id_b).await?;
+        Ok(b.map(|b| features::comparison(&a, &b)))
     }
     async fn find_overlapping_feature_graphs(
         &self,
         id: Uuid,
         min_overlap: f64,
     ) -> Result<Vec<FeatureGraphOverlap>> {
-        let detail = match self.get_feature_graph_detail(id).await? {
-            Some(d) => d,
-            None => return Ok(vec![]),
-        };
-        let ref_set: std::collections::HashSet<(String, String)> = detail
-            .entities
-            .iter()
-            .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-            .collect();
-        let ref_count = ref_set.len();
-        if ref_count == 0 {
+        let Some(reference) = self.get_feature_graph_detail(id).await? else {
             return Ok(vec![]);
+        };
+        let project = Some(reference.graph.project_id);
+        let mut others = Vec::new();
+        for other in self.list_feature_graphs(project).await? {
+            others.extend(self.get_feature_graph_detail(other.id).await?);
         }
-
-        let others = self
-            .list_feature_graphs(Some(detail.graph.project_id))
-            .await?;
-
-        let mut overlaps = Vec::new();
-        for other in others {
-            if other.id == id {
-                continue;
-            }
-            let other_detail = match self.get_feature_graph_detail(other.id).await? {
-                Some(d) => d,
-                None => continue,
-            };
-            let other_set: std::collections::HashSet<(String, String)> = other_detail
-                .entities
-                .iter()
-                .map(|e| (e.entity_type.clone(), e.entity_id.clone()))
-                .collect();
-
-            let shared: Vec<String> = ref_set
-                .intersection(&other_set)
-                .map(|(t, id)| format!("{}:{}", t, id))
-                .collect();
-            let shared_count = shared.len();
-            if shared_count == 0 {
-                continue;
-            }
-
-            let min_count = ref_count.min(other_set.len());
-            let overlap_ratio = shared_count as f64 / min_count as f64;
-
-            if overlap_ratio >= min_overlap {
-                overlaps.push(FeatureGraphOverlap {
-                    id: other.id,
-                    name: other.name,
-                    entity_count: other_set.len(),
-                    shared_count,
-                    shared_entities: shared,
-                    overlap_ratio,
-                });
-            }
-        }
-
-        overlaps.sort_by(|a, b| b.overlap_ratio.partial_cmp(&a.overlap_ratio).unwrap());
-        Ok(overlaps)
+        Ok(features::overlaps(&reference, &others, min_overlap))
     }
+}
+
+fn the_most_pressing_alert_first(a: &AlertNode, b: &AlertNode) -> std::cmp::Ordering {
+    let met = |alert: &AlertNode| alert.last_seen.unwrap_or(alert.created_at);
+    let press = b.priority.total_cmp(&a.priority);
+    press.then_with(|| (met(b), b.id).cmp(&(met(a), a.id)))
 }
 
 #[async_trait]
 impl TriggerStore for MockGraphStore {
-    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<()> {
-        self.alerts.write().await.insert(alert.id, alert.clone());
-        Ok(())
+    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<AlertNode> {
+        let mut alerts = self.alerts.write().await;
+        let same = |known: &&mut AlertNode| known.dedup_key == alert.dedup_key;
+        let kept = match alerts.values_mut().find(same) {
+            Some(known) => {
+                (known.severity, known.message) = (alert.severity, alert.message.clone());
+                known.occurrence_count += 1;
+                let now = Utc::now();
+                known.last_seen = Some(now);
+                let (times, seen) = (known.occurrence_count, known.acknowledged);
+                known.priority = AlertNode::compute_priority(known.severity, times, now, seen, now);
+                known.clone()
+            }
+            None => alert.clone(),
+        };
+        alerts.insert(kept.id, kept.clone());
+        Ok(kept)
     }
     async fn list_pending_alerts(
         &self,
@@ -21540,7 +20694,7 @@ impl TriggerStore for MockGraphStore {
             })
             .cloned()
             .collect();
-        result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        result.sort_by(the_most_pressing_alert_first);
         result.truncate(limit);
         Ok(result)
     }
@@ -21550,6 +20704,7 @@ impl TriggerStore for MockGraphStore {
             alert.acknowledged = true;
             alert.acknowledged_by = Some(acknowledged_by.to_string());
             alert.acknowledged_at = Some(Utc::now());
+            alert.priority = 0.0;
         }
         Ok(())
     }
@@ -21574,7 +20729,7 @@ impl TriggerStore for MockGraphStore {
             })
             .cloned()
             .collect();
-        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        all.sort_by(the_most_pressing_alert_first);
         let total = all.len();
         let page = all.into_iter().skip(offset).take(limit).collect();
         Ok((page, total))
@@ -21584,15 +20739,20 @@ impl TriggerStore for MockGraphStore {
         project_scope: Option<Uuid>,
         enabled_only: bool,
     ) -> Result<Vec<EventTrigger>> {
-        Ok(self
-            .event_triggers
-            .read()
-            .await
+        let triggers = self.event_triggers.read().await;
+        let mut found: Vec<EventTrigger> = triggers
             .values()
             .filter(|t| !enabled_only || t.enabled)
-            .filter(|t| project_scope.is_none() || t.project_scope == project_scope)
+            // Those of every project come with those of one.
+            .filter(|t| {
+                project_scope.is_none()
+                    || t.project_scope.is_none()
+                    || t.project_scope == project_scope
+            })
             .cloned()
-            .collect())
+            .collect();
+        found.sort_by_key(|t| std::cmp::Reverse((t.created_at, t.id)));
+        Ok(found)
     }
     async fn create_event_trigger(&self, trigger: &EventTrigger) -> Result<Uuid> {
         self.event_triggers
@@ -21601,24 +20761,46 @@ impl TriggerStore for MockGraphStore {
             .insert(trigger.id, trigger.clone());
         Ok(trigger.id)
     }
-    async fn get_event_trigger(&self, _id: Uuid) -> Result<Option<EventTrigger>> {
-        Ok(None)
+    async fn get_event_trigger(&self, id: Uuid) -> Result<Option<EventTrigger>> {
+        Ok(self.event_triggers.read().await.get(&id).cloned())
     }
     async fn update_event_trigger(
         &self,
-        _id: Uuid,
-        _enabled: Option<bool>,
-        _name: Option<String>,
-        _entity_type_pattern: Option<Option<String>>,
-        _action_pattern: Option<Option<String>>,
-        _payload_conditions: Option<Option<serde_json::Value>>,
-        _cooldown_secs: Option<u32>,
-        _project_scope: Option<Option<Uuid>>,
+        id: Uuid,
+        enabled: Option<bool>,
+        name: Option<String>,
+        entity_type_pattern: Option<Option<String>>,
+        action_pattern: Option<Option<String>>,
+        payload_conditions: Option<Option<serde_json::Value>>,
+        cooldown_secs: Option<u32>,
+        project_scope: Option<Option<Uuid>>,
     ) -> Result<bool> {
-        Ok(false)
+        let mut triggers = self.event_triggers.write().await;
+        let Some(trigger) = triggers.get_mut(&id) else {
+            return Ok(false);
+        };
+        trigger.enabled = enabled.unwrap_or(trigger.enabled);
+        trigger.cooldown_secs = cooldown_secs.unwrap_or(trigger.cooldown_secs);
+        if let Some(name) = name {
+            trigger.name = name;
+        }
+        if let Some(pattern) = entity_type_pattern {
+            trigger.entity_type_pattern = pattern;
+        }
+        if let Some(pattern) = action_pattern {
+            trigger.action_pattern = pattern;
+        }
+        if let Some(conditions) = payload_conditions {
+            trigger.payload_conditions = conditions;
+        }
+        if let Some(scope) = project_scope {
+            trigger.project_scope = scope;
+        }
+        trigger.updated_at = Utc::now();
+        Ok(true)
     }
-    async fn delete_event_trigger(&self, _id: Uuid) -> Result<bool> {
-        Ok(false)
+    async fn delete_event_trigger(&self, id: Uuid) -> Result<bool> {
+        Ok(self.event_triggers.write().await.remove(&id).is_some())
     }
     async fn create_lifecycle_hook(&self, hook: &LifecycleHook) -> Result<()> {
         self.lifecycle_hooks

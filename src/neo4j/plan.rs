@@ -182,6 +182,302 @@ pub(crate) fn plan_status_clause(values: Option<&[String]>) -> String {
     }
 }
 
+/// The wave computation itself, on a plan's dependency graph as
+/// `get_plan_dependency_graph` returns it (`edges` are `(from, to)` where `from`
+/// DEPENDS_ON `to`). Shared by every backend that ports `compute_waves`, so the
+/// waves, their order, the conflict split and the summary are computed by ONE
+/// algorithm (Kahn's, with level grouping).
+///
+/// Returns an error if the dependency graph contains cycles.
+pub fn compute_waves_from_graph(
+    tasks: &[TaskNode],
+    edges: Vec<(Uuid, Uuid)>,
+) -> Result<WaveComputationResult> {
+    if tasks.is_empty() {
+        return Ok(WaveComputationResult {
+            waves: vec![],
+            summary: WaveSummary {
+                total_tasks: 0,
+                total_waves: 0,
+                max_parallel: 0,
+                critical_path_length: 0,
+                dependency_edges: 0,
+                conflicts_detected: 0,
+            },
+            conflicts: vec![],
+            edges: vec![],
+        });
+    }
+
+    // 2. Build adjacency list + in-degree map
+    // edges are (from, to) where `from` DEPENDS_ON `to`
+    // meaning `to` must complete before `from` can start
+    let task_map: HashMap<Uuid, &TaskNode> = tasks.iter().map(|t| (t.id, t)).collect();
+
+    // Dependencies: task -> set of tasks it depends on
+    let mut deps_of: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    // Reverse: task -> set of tasks that depend on it
+    let mut dependents_of: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    // In-degree: number of unresolved dependencies
+    let mut in_degree: HashMap<Uuid, usize> = HashMap::new();
+
+    // Initialize all tasks with zero in-degree
+    for task in tasks {
+        in_degree.insert(task.id, 0);
+        deps_of.insert(task.id, HashSet::new());
+        dependents_of.insert(task.id, HashSet::new());
+    }
+
+    // Build edges
+    for &(from, to) in &edges {
+        // `from` depends on `to`
+        if task_map.contains_key(&from) && task_map.contains_key(&to) {
+            deps_of.entry(from).or_default().insert(to);
+            dependents_of.entry(to).or_default().insert(from);
+            *in_degree.entry(from).or_default() += 1;
+        }
+    }
+
+    // 3. Kahn's algorithm with level grouping
+    // Start with all tasks that have zero in-degree (no dependencies)
+    let mut queue: VecDeque<Uuid> = in_degree
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+
+    // Sort initial queue deterministically: by priority desc, then title asc
+    let mut initial: Vec<Uuid> = queue.drain(..).collect();
+    initial.sort_by(|a, b| {
+        let pa = task_map[a].priority.unwrap_or(0);
+        let pb = task_map[b].priority.unwrap_or(0);
+        pb.cmp(&pa).then_with(|| {
+            let ta = task_map[a].title.as_deref().unwrap_or("");
+            let tb = task_map[b].title.as_deref().unwrap_or("");
+            ta.cmp(tb)
+        })
+    });
+    queue.extend(initial);
+
+    let mut waves: Vec<Wave> = Vec::new();
+    let mut processed_count = 0;
+    let mut task_wave: HashMap<Uuid, usize> = HashMap::new(); // task_id -> wave_number
+
+    while !queue.is_empty() {
+        // All tasks in the current queue form one wave
+        let current_level: Vec<Uuid> = queue.drain(..).collect();
+        let wave_number = waves.len() + 1; // 1-indexed
+
+        let mut wave_tasks: Vec<WaveTask> = Vec::new();
+        let mut next_queue: Vec<Uuid> = Vec::new();
+
+        for &task_id in &current_level {
+            processed_count += 1;
+            task_wave.insert(task_id, wave_number);
+
+            if let Some(task) = task_map.get(&task_id) {
+                wave_tasks.push(WaveTask {
+                    id: task.id,
+                    title: task.title.clone(),
+                    status: task.status.clone(),
+                    priority: task.priority,
+                    affected_files: task.affected_files.clone(),
+                    depends_on: deps_of
+                        .get(&task_id)
+                        .map(|s| s.iter().copied().collect())
+                        .unwrap_or_default(),
+                });
+            }
+
+            // Decrement in-degree for all dependents
+            if let Some(dependents) = dependents_of.get(&task_id) {
+                for &dep_id in dependents {
+                    if let Some(deg) = in_degree.get_mut(&dep_id) {
+                        *deg -= 1;
+                        if *deg == 0 {
+                            next_queue.push(dep_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sort wave tasks deterministically
+        wave_tasks.sort_by(|a, b| {
+            let pa = a.priority.unwrap_or(0);
+            let pb = b.priority.unwrap_or(0);
+            pb.cmp(&pa).then_with(|| {
+                let ta = a.title.as_deref().unwrap_or("");
+                let tb = b.title.as_deref().unwrap_or("");
+                ta.cmp(tb)
+            })
+        });
+
+        let task_count = wave_tasks.len();
+        waves.push(Wave {
+            wave_number,
+            tasks: wave_tasks,
+            task_count,
+            split_from_conflicts: false,
+        });
+
+        // Sort next queue deterministically before adding
+        next_queue.sort_by(|a, b| {
+            let pa = task_map[a].priority.unwrap_or(0);
+            let pb = task_map[b].priority.unwrap_or(0);
+            pb.cmp(&pa).then_with(|| {
+                let ta = task_map[a].title.as_deref().unwrap_or("");
+                let tb = task_map[b].title.as_deref().unwrap_or("");
+                ta.cmp(tb)
+            })
+        });
+        queue.extend(next_queue);
+    }
+
+    // 4. Cycle detection: if we didn't process all tasks, there's a cycle
+    if processed_count < tasks.len() {
+        let cycle_tasks: Vec<String> = tasks
+            .iter()
+            .filter(|t| !task_wave.contains_key(&t.id))
+            .map(|t| format!("{} ({})", t.title.as_deref().unwrap_or("untitled"), t.id))
+            .collect();
+        bail!(
+            "Cycle detected in dependency graph! Tasks involved: {}",
+            cycle_tasks.join(", ")
+        );
+    }
+
+    // 5. Conflict splitting — detect affected_files intersections within each wave
+    let mut all_conflicts: Vec<FileConflict> = Vec::new();
+    let mut split_waves: Vec<Wave> = Vec::new();
+    let mut wave_counter = 0usize;
+
+    for wave in &waves {
+        // Build conflict graph for tasks in this wave
+        let mut conflicts_in_wave: Vec<(usize, usize, Vec<String>)> = Vec::new();
+
+        for i in 0..wave.tasks.len() {
+            let files_a: HashSet<&str> = wave.tasks[i]
+                .affected_files
+                .iter()
+                .map(|s| s.as_str())
+                .collect();
+            if files_a.is_empty() {
+                continue;
+            }
+            for j in (i + 1)..wave.tasks.len() {
+                let shared: Vec<String> = wave.tasks[j]
+                    .affected_files
+                    .iter()
+                    .filter(|f| files_a.contains(f.as_str()))
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() {
+                    conflicts_in_wave.push((i, j, shared.clone()));
+                    all_conflicts.push(FileConflict {
+                        task_a: wave.tasks[i].id,
+                        task_b: wave.tasks[j].id,
+                        shared_files: shared,
+                    });
+                }
+            }
+        }
+
+        if conflicts_in_wave.is_empty() {
+            // No conflicts — keep wave as-is
+            wave_counter += 1;
+            split_waves.push(Wave {
+                wave_number: wave_counter,
+                tasks: wave.tasks.clone(),
+                task_count: wave.task_count,
+                split_from_conflicts: false,
+            });
+        } else {
+            // Greedy graph coloring to partition into conflict-free groups
+            let n = wave.tasks.len();
+            let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+            for &(i, j, _) in &conflicts_in_wave {
+                adj[i].insert(j);
+                adj[j].insert(i);
+            }
+
+            let mut colors: Vec<Option<usize>> = vec![None; n];
+            // Sort by degree descending for better coloring
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|a, b| adj[*b].len().cmp(&adj[*a].len()));
+
+            for idx in order {
+                let used: HashSet<usize> = adj[idx]
+                    .iter()
+                    .filter_map(|&neighbor| colors[neighbor])
+                    .collect();
+                let mut color = 0;
+                while used.contains(&color) {
+                    color += 1;
+                }
+                colors[idx] = Some(color);
+            }
+
+            // Group tasks by color → each color = one sub-wave
+            let max_color = colors.iter().filter_map(|c| *c).max().unwrap_or(0);
+            for color in 0..=max_color {
+                let group_tasks: Vec<WaveTask> = wave
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| colors[*i] == Some(color))
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                if !group_tasks.is_empty() {
+                    wave_counter += 1;
+                    let task_count = group_tasks.len();
+                    split_waves.push(Wave {
+                        wave_number: wave_counter,
+                        tasks: group_tasks,
+                        task_count,
+                        split_from_conflicts: true,
+                    });
+                }
+            }
+        }
+    }
+
+    // 6. Compute critical path length (longest chain)
+    let mut longest_path: HashMap<Uuid, usize> = HashMap::new();
+    for wave in &split_waves {
+        for task in &wave.tasks {
+            let max_dep_path = task
+                .depends_on
+                .iter()
+                .filter_map(|dep_id| longest_path.get(dep_id))
+                .max()
+                .copied()
+                .unwrap_or(0);
+            longest_path.insert(task.id, max_dep_path + 1);
+        }
+    }
+    let critical_path_length = longest_path.values().max().copied().unwrap_or(0);
+
+    // 7. Compute summary
+    let max_parallel = split_waves.iter().map(|w| w.task_count).max().unwrap_or(0);
+
+    let summary = WaveSummary {
+        total_tasks: tasks.len(),
+        total_waves: split_waves.len(),
+        max_parallel,
+        critical_path_length,
+        dependency_edges: edges.len(),
+        conflicts_detected: all_conflicts.len(),
+    };
+
+    Ok(WaveComputationResult {
+        waves: split_waves,
+        summary,
+        conflicts: all_conflicts,
+        edges,
+    })
+}
+
 impl Neo4jClient {
     // ========================================================================
     // Plan operations
@@ -293,7 +589,7 @@ impl Neo4jClient {
             MATCH (p:Plan)
             WHERE p.status IN ['Draft', 'Approved', 'InProgress']
             RETURN p
-            ORDER BY p.priority DESC, p.created_at DESC
+            ORDER BY p.priority DESC, p.created_at DESC, p.id DESC
             "#,
         );
 
@@ -302,6 +598,11 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("p")?;
+            // Neo4j finds a plan by its status, then reads it: one that was deleted in between comes bare, and the others
+            // are still there.
+            if node.keys().is_empty() {
+                continue;
+            }
             plans.push(self.node_to_plan(&node)?);
         }
 
@@ -315,7 +616,7 @@ impl Neo4jClient {
             MATCH (project:Project {id: $project_id})-[:HAS_PLAN]->(p:Plan)
             WHERE p.status IN ['Draft', 'Approved', 'InProgress']
             RETURN p
-            ORDER BY p.priority DESC, p.created_at DESC
+            ORDER BY p.priority DESC, p.created_at DESC, p.id DESC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -385,7 +686,7 @@ impl Neo4jClient {
             MATCH (project:Project {{id: $project_id}})-[:HAS_PLAN]->(p:Plan)
             WHERE true {}
             RETURN p
-            ORDER BY p.priority DESC, p.created_at DESC
+            ORDER BY p.priority DESC, p.created_at DESC, p.id DESC
             SKIP $offset
             LIMIT $limit
             "#,
@@ -630,8 +931,8 @@ impl Neo4jClient {
             WHERE NOT EXISTS { MATCH (:Task)-[:DEPENDS_ON]->(end) }
             MATCH path = (start)<-[:DEPENDS_ON*0..]-(end)
             WHERE ALL(node IN nodes(path) WHERE (p)-[:HAS_TASK]->(node))
-            WITH path, length(path) AS pathLength
-            ORDER BY pathLength DESC
+            WITH path, length(path) AS pathLength, [n IN nodes(path) | n.id] AS path_ids
+            ORDER BY pathLength DESC, path_ids DESC
             LIMIT 1
             UNWIND nodes(path) AS task
             RETURN DISTINCT task
@@ -729,7 +1030,7 @@ impl Neo4jClient {
                    s.description AS description,
                    s.status AS status,
                    s.verification AS verification
-            ORDER BY tid, step_order
+            ORDER BY tid, step_order, s.id ASC
             "#,
         )
         .param("task_ids", task_ids.to_vec());
@@ -743,7 +1044,9 @@ impl Neo4jClient {
             let order: i64 = row.get("step_order").unwrap_or(0);
             let description: String = row.get("description").unwrap_or_default();
             let status: String = row.get("status").unwrap_or_else(|_| "Pending".to_string());
+            // A step that has none holds an empty text.
             let verification: Option<String> = row.get("verification").ok();
+            let verification = verification.filter(|said| !said.is_empty());
 
             steps_map.entry(tid).or_default().push(StepSummary {
                 id: step_id,
@@ -804,7 +1107,7 @@ impl Neo4jClient {
             RETURN tid,
                    f.path AS file_path,
                    sum(d.mention_count) AS mention_count
-            ORDER BY tid, mention_count DESC
+            ORDER BY tid, mention_count DESC, file_path DESC
             "#,
         )
         .param("task_ids", task_ids.to_vec());
@@ -855,290 +1158,7 @@ impl Neo4jClient {
     pub async fn compute_waves(&self, plan_id: Uuid) -> Result<WaveComputationResult> {
         // 1. Get the DAG: tasks + dependency edges
         let (tasks, edges) = self.get_plan_dependency_graph(plan_id).await?;
-
-        if tasks.is_empty() {
-            return Ok(WaveComputationResult {
-                waves: vec![],
-                summary: WaveSummary {
-                    total_tasks: 0,
-                    total_waves: 0,
-                    max_parallel: 0,
-                    critical_path_length: 0,
-                    dependency_edges: 0,
-                    conflicts_detected: 0,
-                },
-                conflicts: vec![],
-                edges: vec![],
-            });
-        }
-
-        // 2. Build adjacency list + in-degree map
-        // edges are (from, to) where `from` DEPENDS_ON `to`
-        // meaning `to` must complete before `from` can start
-        let task_map: HashMap<Uuid, &TaskNode> = tasks.iter().map(|t| (t.id, t)).collect();
-
-        // Dependencies: task -> set of tasks it depends on
-        let mut deps_of: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-        // Reverse: task -> set of tasks that depend on it
-        let mut dependents_of: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
-        // In-degree: number of unresolved dependencies
-        let mut in_degree: HashMap<Uuid, usize> = HashMap::new();
-
-        // Initialize all tasks with zero in-degree
-        for task in &tasks {
-            in_degree.insert(task.id, 0);
-            deps_of.insert(task.id, HashSet::new());
-            dependents_of.insert(task.id, HashSet::new());
-        }
-
-        // Build edges
-        for &(from, to) in &edges {
-            // `from` depends on `to`
-            if task_map.contains_key(&from) && task_map.contains_key(&to) {
-                deps_of.entry(from).or_default().insert(to);
-                dependents_of.entry(to).or_default().insert(from);
-                *in_degree.entry(from).or_default() += 1;
-            }
-        }
-
-        // 3. Kahn's algorithm with level grouping
-        // Start with all tasks that have zero in-degree (no dependencies)
-        let mut queue: VecDeque<Uuid> = in_degree
-            .iter()
-            .filter(|(_, &deg)| deg == 0)
-            .map(|(&id, _)| id)
-            .collect();
-
-        // Sort initial queue deterministically: by priority desc, then title asc
-        let mut initial: Vec<Uuid> = queue.drain(..).collect();
-        initial.sort_by(|a, b| {
-            let pa = task_map[a].priority.unwrap_or(0);
-            let pb = task_map[b].priority.unwrap_or(0);
-            pb.cmp(&pa).then_with(|| {
-                let ta = task_map[a].title.as_deref().unwrap_or("");
-                let tb = task_map[b].title.as_deref().unwrap_or("");
-                ta.cmp(tb)
-            })
-        });
-        queue.extend(initial);
-
-        let mut waves: Vec<Wave> = Vec::new();
-        let mut processed_count = 0;
-        let mut task_wave: HashMap<Uuid, usize> = HashMap::new(); // task_id -> wave_number
-
-        while !queue.is_empty() {
-            // All tasks in the current queue form one wave
-            let current_level: Vec<Uuid> = queue.drain(..).collect();
-            let wave_number = waves.len() + 1; // 1-indexed
-
-            let mut wave_tasks: Vec<WaveTask> = Vec::new();
-            let mut next_queue: Vec<Uuid> = Vec::new();
-
-            for &task_id in &current_level {
-                processed_count += 1;
-                task_wave.insert(task_id, wave_number);
-
-                if let Some(task) = task_map.get(&task_id) {
-                    wave_tasks.push(WaveTask {
-                        id: task.id,
-                        title: task.title.clone(),
-                        status: task.status.clone(),
-                        priority: task.priority,
-                        affected_files: task.affected_files.clone(),
-                        depends_on: deps_of
-                            .get(&task_id)
-                            .map(|s| s.iter().copied().collect())
-                            .unwrap_or_default(),
-                    });
-                }
-
-                // Decrement in-degree for all dependents
-                if let Some(dependents) = dependents_of.get(&task_id) {
-                    for &dep_id in dependents {
-                        if let Some(deg) = in_degree.get_mut(&dep_id) {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                next_queue.push(dep_id);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Sort wave tasks deterministically
-            wave_tasks.sort_by(|a, b| {
-                let pa = a.priority.unwrap_or(0);
-                let pb = b.priority.unwrap_or(0);
-                pb.cmp(&pa).then_with(|| {
-                    let ta = a.title.as_deref().unwrap_or("");
-                    let tb = b.title.as_deref().unwrap_or("");
-                    ta.cmp(tb)
-                })
-            });
-
-            let task_count = wave_tasks.len();
-            waves.push(Wave {
-                wave_number,
-                tasks: wave_tasks,
-                task_count,
-                split_from_conflicts: false,
-            });
-
-            // Sort next queue deterministically before adding
-            next_queue.sort_by(|a, b| {
-                let pa = task_map[a].priority.unwrap_or(0);
-                let pb = task_map[b].priority.unwrap_or(0);
-                pb.cmp(&pa).then_with(|| {
-                    let ta = task_map[a].title.as_deref().unwrap_or("");
-                    let tb = task_map[b].title.as_deref().unwrap_or("");
-                    ta.cmp(tb)
-                })
-            });
-            queue.extend(next_queue);
-        }
-
-        // 4. Cycle detection: if we didn't process all tasks, there's a cycle
-        if processed_count < tasks.len() {
-            let cycle_tasks: Vec<String> = tasks
-                .iter()
-                .filter(|t| !task_wave.contains_key(&t.id))
-                .map(|t| format!("{} ({})", t.title.as_deref().unwrap_or("untitled"), t.id))
-                .collect();
-            bail!(
-                "Cycle detected in dependency graph! Tasks involved: {}",
-                cycle_tasks.join(", ")
-            );
-        }
-
-        // 5. Conflict splitting — detect affected_files intersections within each wave
-        let mut all_conflicts: Vec<FileConflict> = Vec::new();
-        let mut split_waves: Vec<Wave> = Vec::new();
-        let mut wave_counter = 0usize;
-
-        for wave in &waves {
-            // Build conflict graph for tasks in this wave
-            let mut conflicts_in_wave: Vec<(usize, usize, Vec<String>)> = Vec::new();
-
-            for i in 0..wave.tasks.len() {
-                let files_a: HashSet<&str> = wave.tasks[i]
-                    .affected_files
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect();
-                if files_a.is_empty() {
-                    continue;
-                }
-                for j in (i + 1)..wave.tasks.len() {
-                    let shared: Vec<String> = wave.tasks[j]
-                        .affected_files
-                        .iter()
-                        .filter(|f| files_a.contains(f.as_str()))
-                        .cloned()
-                        .collect();
-                    if !shared.is_empty() {
-                        conflicts_in_wave.push((i, j, shared.clone()));
-                        all_conflicts.push(FileConflict {
-                            task_a: wave.tasks[i].id,
-                            task_b: wave.tasks[j].id,
-                            shared_files: shared,
-                        });
-                    }
-                }
-            }
-
-            if conflicts_in_wave.is_empty() {
-                // No conflicts — keep wave as-is
-                wave_counter += 1;
-                split_waves.push(Wave {
-                    wave_number: wave_counter,
-                    tasks: wave.tasks.clone(),
-                    task_count: wave.task_count,
-                    split_from_conflicts: false,
-                });
-            } else {
-                // Greedy graph coloring to partition into conflict-free groups
-                let n = wave.tasks.len();
-                let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-                for &(i, j, _) in &conflicts_in_wave {
-                    adj[i].insert(j);
-                    adj[j].insert(i);
-                }
-
-                let mut colors: Vec<Option<usize>> = vec![None; n];
-                // Sort by degree descending for better coloring
-                let mut order: Vec<usize> = (0..n).collect();
-                order.sort_by(|a, b| adj[*b].len().cmp(&adj[*a].len()));
-
-                for idx in order {
-                    let used: HashSet<usize> = adj[idx]
-                        .iter()
-                        .filter_map(|&neighbor| colors[neighbor])
-                        .collect();
-                    let mut color = 0;
-                    while used.contains(&color) {
-                        color += 1;
-                    }
-                    colors[idx] = Some(color);
-                }
-
-                // Group tasks by color → each color = one sub-wave
-                let max_color = colors.iter().filter_map(|c| *c).max().unwrap_or(0);
-                for color in 0..=max_color {
-                    let group_tasks: Vec<WaveTask> = wave
-                        .tasks
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| colors[*i] == Some(color))
-                        .map(|(_, t)| t.clone())
-                        .collect();
-                    if !group_tasks.is_empty() {
-                        wave_counter += 1;
-                        let task_count = group_tasks.len();
-                        split_waves.push(Wave {
-                            wave_number: wave_counter,
-                            tasks: group_tasks,
-                            task_count,
-                            split_from_conflicts: true,
-                        });
-                    }
-                }
-            }
-        }
-
-        // 6. Compute critical path length (longest chain)
-        let mut longest_path: HashMap<Uuid, usize> = HashMap::new();
-        for wave in &split_waves {
-            for task in &wave.tasks {
-                let max_dep_path = task
-                    .depends_on
-                    .iter()
-                    .filter_map(|dep_id| longest_path.get(dep_id))
-                    .max()
-                    .copied()
-                    .unwrap_or(0);
-                longest_path.insert(task.id, max_dep_path + 1);
-            }
-        }
-        let critical_path_length = longest_path.values().max().copied().unwrap_or(0);
-
-        // 7. Compute summary
-        let max_parallel = split_waves.iter().map(|w| w.task_count).max().unwrap_or(0);
-
-        let summary = WaveSummary {
-            total_tasks: tasks.len(),
-            total_waves: split_waves.len(),
-            max_parallel,
-            critical_path_length,
-            dependency_edges: edges.len(),
-            conflicts_detected: all_conflicts.len(),
-        };
-
-        Ok(WaveComputationResult {
-            waves: split_waves,
-            summary,
-            conflicts: all_conflicts,
-            edges,
-        })
+        compute_waves_from_graph(&tasks, edges)
     }
 
     /// List plans with filters and pagination
@@ -1211,7 +1231,7 @@ impl Neo4jClient {
             {}
             {}
             RETURN DISTINCT p
-            ORDER BY {} {}
+            ORDER BY {} {}, p.id
             SKIP {}
             LIMIT {}
             "#,
@@ -1229,6 +1249,93 @@ impl Neo4jClient {
     }
 
     // ========================================================================
+    // What a project holds, in numbers
+    // ========================================================================
+
+    pub async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts> {
+        let row = |cypher: String| {
+            let asked = query(&cypher).param("pid", project_id.to_string());
+            async move { self.graph.execute(asked).await?.next().await }
+        };
+        let of_the_code = "MATCH (:Project {id: $pid})-[:CONTAINS]->(f:File)
+                           OPTIONAL MATCH (f)-[:CONTAINS]->(s:Function)
+                           RETURN count(DISTINCT f) AS files, count(DISTINCT s) AS functions";
+        let of_the_work = "MATCH (p:Project {id: $pid})
+                           OPTIONAL MATCH (p)-[:HAS_PLAN]->(plan:Plan)
+                           OPTIONAL MATCH (plan)-[:HAS_TASK]->(:Task)-[:HAS_STEP]->(step:Step)
+                           WITH p, count(DISTINCT plan) AS plans, count(DISTINCT step) AS steps
+                           OPTIONAL MATCH (p)-[:HAS_MILESTONE]->(m:Milestone)
+                           WITH p, plans, steps, count(DISTINCT m) AS milestones
+                           OPTIONAL MATCH (p)-[:HAS_RELEASE]->(r:Release)
+                           RETURN plans, steps, milestones, count(DISTINCT r) AS releases";
+        let of_the_chat = "MATCH (:Project {id: $pid})-[:HAS_CHAT_SESSION]->(s:ChatSession)
+                           WITH DISTINCT s
+                           RETURN count(s) AS conversations,
+                                  sum(coalesce(s.message_count, 0)) AS messages,
+                                  sum(toFloat(coalesce(s.total_cost_usd, 0.0))) AS cost";
+        let of_what_was_said =
+            "MATCH (:Project {id: $pid})-[:HAS_CHAT_SESSION]->(:ChatSession)-[:DISCUSSED]->(e)
+             RETURN count(DISTINCT e) AS discussed";
+        let of_decisions = format!(
+            "MATCH {} WHERE proj.id = $pid RETURN count(DISTINCT d) AS decisions",
+            super::decision::DECISION_PROJECT_PATH
+        );
+        let rows = [
+            of_the_code.to_string(),
+            of_the_work.to_string(),
+            of_the_chat.to_string(),
+            of_what_was_said.to_string(),
+            of_decisions,
+        ];
+        let mut found = Vec::new();
+        for cypher in rows {
+            found.push(row(cypher).await?);
+        }
+        let number = |of: usize, column: &str| -> usize {
+            let read = found[of]
+                .as_ref()
+                .and_then(|row| row.get::<i64>(column).ok());
+            read.unwrap_or(0) as usize
+        };
+        let cost = found[2]
+            .as_ref()
+            .and_then(|row| row.get::<f64>("cost").ok());
+
+        let by_type = query(
+            "MATCH (n:Note {project_id: $pid})
+             RETURN n.note_type AS kind, count(n) AS notes,
+                    sum(CASE WHEN n.status IN ['needs_review', 'stale'] THEN 1 ELSE 0 END) AS to_review",
+        );
+        let by_type = by_type.param("pid", project_id.to_string());
+        let (mut notes, mut to_review) = (std::collections::BTreeMap::new(), 0);
+        let mut rows = self.graph.execute(by_type).await?;
+        while let Some(row) = rows.next().await? {
+            let (kind, count): (String, i64) = (row.get("kind")?, row.get("notes")?);
+            notes.insert(kind, count as usize);
+            to_review += row.get::<i64>("to_review")? as usize;
+        }
+        let mut tasks = self
+            .get_progress_batch(ProgressKind::Project, &[project_id])
+            .await?;
+        Ok(ProjectCounts {
+            files: number(0, "files"),
+            functions: number(0, "functions"),
+            notes,
+            to_review,
+            decisions: number(4, "decisions"),
+            plans: number(1, "plans"),
+            tasks: tasks.remove(&project_id).unwrap_or_default(),
+            steps: number(1, "steps"),
+            milestones: number(1, "milestones"),
+            releases: number(1, "releases"),
+            conversations: number(2, "conversations"),
+            messages: number(2, "messages") as i64,
+            cost_usd: cost.unwrap_or(0.0),
+            discussed: number(3, "discussed"),
+        })
+    }
+
+    // ========================================================================
     // Graph visualization — PM layer
     // ========================================================================
 
@@ -1239,16 +1346,13 @@ impl Neo4jClient {
         project_id: Uuid,
         limit: usize,
     ) -> Result<(Vec<PmGraphNode>, Vec<PmGraphEdge>)> {
-        let pid = project_id.to_string();
-        let lim = limit as i64;
-
-        // ── Query 1: All PM nodes via UNION ──
+        // The nodes: one branch of the union for each kind, each with its own limit.
         let nodes_query = query(
             "MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(p:Plan)
              RETURN p.id AS id, 'plan' AS type, p.title AS label,
                     p.status AS status, p.priority AS priority,
-                    null AS target_date, null AS version, null AS description, null AS step_order
-             ORDER BY p.priority DESC
+                    null AS target_date, null AS version, null AS step_order, null AS created_at
+             ORDER BY p.priority DESC, p.id DESC
              LIMIT $lim
 
              UNION ALL
@@ -1256,7 +1360,7 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)-[:HAS_TASK]->(t:Task)
              RETURN t.id AS id, 'task' AS type, t.title AS label,
                     t.status AS status, t.priority AS priority,
-                    null AS target_date, null AS version, null AS description, null AS step_order
+                    null AS target_date, null AS version, null AS step_order, null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1264,7 +1368,7 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)-[:HAS_STEP]->(s:Step)
              RETURN s.id AS id, 'step' AS type, s.description AS label,
                     s.status AS status, null AS priority,
-                    null AS target_date, null AS version, null AS description, s.order AS step_order
+                    null AS target_date, null AS version, s.order AS step_order, null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1272,7 +1376,8 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_MILESTONE]->(m:Milestone)
              RETURN m.id AS id, 'milestone' AS type, m.title AS label,
                     m.status AS status, null AS priority,
-                    m.target_date AS target_date, null AS version, m.description AS description, null AS step_order
+                    toString(m.target_date) AS target_date, null AS version, null AS step_order,
+                    null AS created_at
              LIMIT $lim
 
              UNION ALL
@@ -1280,65 +1385,48 @@ impl Neo4jClient {
              MATCH (proj:Project {id: $pid})-[:HAS_RELEASE]->(r:Release)
              RETURN r.id AS id, 'release' AS type, r.title AS label,
                     r.status AS status, null AS priority,
-                    r.target_date AS target_date, r.version AS version, null AS description, null AS step_order
+                    toString(r.target_date) AS target_date, r.version AS version, null AS step_order,
+                    null AS created_at
              LIMIT $lim
 
              UNION ALL
 
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)
-             RETURN c.sha AS id, 'commit' AS type,
-                    COALESCE(substring(c.message, 0, 60), c.sha) AS label,
-                    null AS status, null AS priority,
-                    c.timestamp AS target_date, null AS version, null AS description, null AS step_order
+             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK*0..1]->()
+                   -[:RESULTED_IN|RESOLVED_BY]->(c:Commit)
+             WITH DISTINCT c
+             ORDER BY c.timestamp DESC, c.hash DESC
              LIMIT $lim
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)
-             RETURN c.sha AS id, 'commit' AS type,
-                    COALESCE(substring(c.message, 0, 60), c.sha) AS label,
+             RETURN c.hash AS id, 'commit' AS type, c.message AS label,
                     null AS status, null AS priority,
-                    c.timestamp AS target_date, null AS version, null AS description, null AS step_order
-             LIMIT $lim",
+                    null AS target_date, null AS version, null AS step_order,
+                    toString(c.timestamp) AS created_at",
         )
-        .param("pid", pid.clone())
-        .param("lim", lim);
+        .param("pid", project_id.to_string())
+        .param("lim", limit as i64);
 
-        let mut result = self.graph.execute(nodes_query).await?;
         let mut nodes = Vec::new();
+        let mut result = self.graph.execute(nodes_query).await?;
         while let Some(row) = result.next().await? {
-            let id: String = row.get("id")?;
-            let node_type: String = row.get("type")?;
-            let label: String = row.get::<String>("label").unwrap_or_default();
-            let status: Option<String> = row.get::<Option<String>>("status").ok().flatten();
-            let priority: Option<i64> = row.get::<Option<i64>>("priority").ok().flatten();
-            let target_date: Option<String> =
-                row.get::<Option<String>>("target_date").ok().flatten();
-            let version: Option<String> = row.get::<Option<String>>("version").ok().flatten();
-            // Position of a step inside its task (Step.order): the client draws the
-            // agent's progress arc in this order instead of guessing it from the status.
-            let step_order: Option<i64> = row.get::<Option<i64>>("step_order").ok().flatten();
-
-            nodes.push(PmGraphNode {
-                id,
-                node_type,
-                label: if label.chars().count() > 80 {
-                    let truncated: String = label.chars().take(79).collect();
-                    format!("{truncated}…")
-                } else {
-                    label
-                },
-                attributes: serde_json::json!({
-                    "status": status,
-                    "priority": priority,
-                    "target_date": target_date,
-                    "version": version,
-                    "order": step_order,
-                }),
-            });
+            let text = |column: &str| row.get::<Option<String>>(column).ok().flatten();
+            let number = |column: &str| row.get::<Option<i64>>(column).ok().flatten();
+            let date = |column: &str| {
+                let said = text(column)?;
+                let read = chrono::DateTime::parse_from_rfc3339(&said).ok()?;
+                Some(read.with_timezone(&chrono::Utc).to_rfc3339())
+            };
+            let details = PmGraphDetails {
+                status: text("status"),
+                priority: number("priority"),
+                target_date: date("target_date"),
+                version: text("version"),
+                order: number("step_order"),
+                created_at: date("created_at"),
+            };
+            let label = text("label").unwrap_or_default();
+            let (id, kind): (String, String) = (row.get("id")?, row.get("type")?);
+            nodes.push(PmGraphNode::new(id, &kind, &label, details));
         }
 
-        // ── Query 2: All PM edges via UNION ──
         let edges_query = query(
             "MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)-[:HAS_TASK]->(t:Task)
              RETURN pl.id AS source, t.id AS target, 'HAS_TASK' AS rel_type
@@ -1360,37 +1448,32 @@ impl Neo4jClient {
 
              UNION ALL
 
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)
-             RETURN c.sha AS source, pl.id AS target, 'LINKED_TO_PLAN' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)
-             RETURN c.sha AS source, t.id AS target, 'LINKED_TO_TASK' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(pl:Plan)<-[:LINKED_TO_PLAN]-(c:Commit)-[r:TOUCHES]->(f:File)
-             RETURN c.sha AS source, f.path AS target, 'TOUCHES' AS rel_type
-
-             UNION ALL
-
-             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)<-[:LINKED_TO_TASK]-(c:Commit)-[r:TOUCHES]->(f:File)
-             RETURN c.sha AS source, f.path AS target, 'TOUCHES' AS rel_type",
+             MATCH (proj:Project {id: $pid})-[:HAS_PLAN]->(:Plan)-[:HAS_TASK*0..1]->(from)
+                   -[r:RESULTED_IN|RESOLVED_BY]->(c:Commit)
+             RETURN DISTINCT from.id AS source, c.hash AS target, type(r) AS rel_type",
         )
-        .param("pid", pid);
+        .param("pid", project_id.to_string());
+        // Of the commits that are shown only: a project has many, and each touches many files.
+        let commits = nodes.iter().filter(|n| n.node_type == "commit");
+        let touched_query = query(
+            "MATCH (c:Commit)-[:TOUCHES]->(f:File)
+             WHERE c.hash IN $commits
+             RETURN DISTINCT c.hash AS source, f.path AS target, 'TOUCHES' AS rel_type",
+        )
+        .param("commits", commits.map(|c| c.id.clone()).collect::<Vec<_>>());
 
-        let mut result = self.graph.execute(edges_query).await?;
         let mut edges = Vec::new();
-        while let Some(row) = result.next().await? {
-            edges.push(PmGraphEdge {
-                source: row.get("source")?,
-                target: row.get("target")?,
-                rel_type: row.get("rel_type")?,
-                attributes: None,
-            });
+        for asked in [edges_query, touched_query] {
+            let mut result = self.graph.execute(asked).await?;
+            while let Some(row) = result.next().await? {
+                edges.push(PmGraphEdge {
+                    source: row.get("source")?,
+                    target: row.get("target")?,
+                    rel_type: row.get("rel_type")?,
+                    attributes: None,
+                });
+            }
         }
-
         Ok((nodes, edges))
     }
 }

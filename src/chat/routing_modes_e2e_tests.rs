@@ -1636,7 +1636,11 @@ async fn a_message_to_a_provider_that_is_down_moves_to_another_provider() {
         .expect("a live session")
         .force_down_for_tests();
 
-    w.manager.send_message(&p, SIMPLE).await.unwrap();
+    let turn_id = uuid::Uuid::new_v4();
+    w.manager
+        .send_message_with_turn_id(&p, SIMPLE, turn_id)
+        .await
+        .unwrap();
     until_seen(&w.worker, SIMPLE).await;
     assert_eq!(
         model_of_turn(&w.worker, SIMPLE, &[]).len(),
@@ -1646,6 +1650,17 @@ async fn a_message_to_a_provider_that_is_down_moves_to_another_provider() {
     assert!(
         model_of_turn(&w.primary, SIMPLE, &[]).is_empty(),
         "the provider that is down never got the message"
+    );
+    // The line is stored under the id acknowledged to the sender, once.
+    let stored = w
+        .graph
+        .get_chat_events(uuid::Uuid::parse_str(&p).unwrap(), 0, 1000)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.iter().filter(|e| e.id == turn_id).count(),
+        1,
+        "the acknowledged turn id names the stored message"
     );
     let routing = w.manager.cognitive_routing().unwrap();
     assert!(

@@ -187,19 +187,12 @@ async fn every_symbol_write_path_persists_its_stable_key_and_reads_back_its_owne
         .create_call_relationship(&function_id(&single), "owned_fn", None, 0.9, "same_file")
         .await
         .unwrap();
-    let callers = client
-        .find_callers(&function_id(owned), None)
-        .await
-        .unwrap();
-    assert_eq!(callers.len(), 1);
-    assert_eq!(callers[0].name, "single_fn");
+    let owned_callees = client.get_callees(&function_id(&single), 1).await.unwrap();
     assert_eq!(
-        callers[0].owner,
-        Some(owner.clone()),
+        owned_callees[0].owner,
+        Some(owner),
         "le propriétaire (type + trait) revient tel qu'écrit"
     );
-    let owned_callees = client.get_callees(&function_id(&single), 1).await.unwrap();
-    assert_eq!(owned_callees[0].owner, Some(owner));
 
     client.delete_file(&path).await.unwrap();
 }

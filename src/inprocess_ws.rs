@@ -1,6 +1,6 @@
 //! In-process WebSocket: the window speaks WebSocket, the engine opens no socket.
 //!
-//! [`crate::api::ws_handlers`] and its siblings are `axum` WebSocket handlers:
+//! [`crate::modules::live`] serves `axum` WebSocket handlers:
 //! they answer an HTTP request with `101 Switching Protocols` and then take the
 //! connection over through `hyper`'s upgrade mechanism. A request/response
 //! exchange (`tower::ServiceExt::oneshot`) can therefore never serve them — it
@@ -819,11 +819,12 @@ mod tests {
             .open(router.clone(), request("/ws/events"), events)
             .await
             .expect_err("no cookie and no ticket is a refusal");
+        let why = r#"{"error":"No session cookie, and no ticket"}"#;
         assert_eq!(
             error,
             WsError::Refused {
                 status: 401,
-                detail: None
+                detail: Some(why.into())
             }
         );
         assert_eq!(bridge.open_count(), 0, "a refusal frees its slot");

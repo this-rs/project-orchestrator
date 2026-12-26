@@ -264,10 +264,10 @@ When an agent requests task context via `get_task_context`, relevant notes are a
 ```
 
 Notes are collected from:
-1. Files affected by the task
-2. The task itself
-3. The parent plan
-4. Related decisions
+1. The task itself, and its plan (`notes`)
+2. Each file that the task names (`target_files[].notes`), with the decisions in force that affect it
+
+The prompt of the task says them too, a note once.
 
 ---
 

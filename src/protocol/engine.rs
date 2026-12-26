@@ -306,16 +306,26 @@ async fn fire_transition_inner(
     let transition = match matching {
         Some(t) => t,
         None => {
+            let here = last_state_name(&run);
+            let ways = transitions
+                .iter()
+                .filter(|t| t.from_state == run.current_state);
+            let mut ways: Vec<&str> = ways.map(|t| t.trigger.as_str()).collect();
+            ways.sort_unstable();
+            ways.dedup();
+            let can = match ways.as_slice() {
+                [] => "nothing leads out of it".to_string(),
+                ways => format!("it can: {}", ways.join(", ")),
+            };
             return Ok(TransitionResult {
                 success: false,
                 current_state: run.current_state,
-                current_state_name: last_state_name(&run),
+                error: Some(format!(
+                    "No transition found from state {here} with trigger '{trigger}' ({can})"
+                )),
+                current_state_name: here,
                 run_completed: false,
                 status: run.status,
-                error: Some(format!(
-                    "No transition found from state {} with trigger '{trigger}'",
-                    run.current_state
-                )),
                 child_run_id: None,
                 child_completion: None,
             });

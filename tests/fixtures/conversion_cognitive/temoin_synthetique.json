@@ -1,0 +1,8 @@
+[
+  {"source":"po-fixture","version":"v1","type_":"synapse","id":"note-a->note-b","workspace":"ws-synth","projet":"proj-synth",
+   "attributs":{"source":"coactivation","rule":"cooccurrence-session","measure":"0.4","at":"2026-01-01T00:00:00Z","weight":"0.4"}},
+  {"source":"po-fixture","version":"v1","type_":"note_energy","id":"note-a","workspace":"ws-synth","projet":"proj-synth",
+   "attributs":{"activation_importee":"true","energy":"0.7"}},
+  {"source":"po-fixture","version":"v1","type_":"synapse","id":"42->43","workspace":"ws-synth","projet":"proj-synth",
+   "attributs":{"membre_id_numerique":"true","weight":"0.9"}}
+]

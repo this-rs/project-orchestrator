@@ -2163,6 +2163,19 @@ pub struct MessageSearchResult {
     pub best_score: f64,
 }
 
+impl MessageSearchResult {
+    /// The best first, then the one that spoke last. Always the same order: they come out of a map.
+    pub fn rank(results: &mut [Self]) {
+        let last = |r: &Self| r.hits.iter().map(|hit| hit.created_at).max();
+        results.sort_by(|a, b| {
+            b.best_score
+                .total_cmp(&a.best_score)
+                .then_with(|| last(b).cmp(&last(a)))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+    }
+}
+
 /// Truncate text to a maximum length (in characters, not bytes),
 /// preserving word boundaries and UTF-8 safety.
 pub fn truncate_snippet(text: &str, max_len: usize) -> String {
@@ -3707,6 +3720,25 @@ mod tests {
         assert_eq!(deserialized.conversation_id, "conv-xyz");
         assert_eq!(deserialized.hits.len(), 1);
         assert!((deserialized.best_score - 0.88).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn conversations_found_alike_are_ranked_by_their_last_message() {
+        let found = |id: &str, score: f64, spoke: i64| {
+            let hit = serde_json::json!({"message_id": id, "role": "user", "content_snippet": "", "turn_index": 0,
+                "created_at": spoke, "score": score});
+            let found = serde_json::json!({"session_id": id, "conversation_id": id, "hits": [hit], "best_score": score});
+            serde_json::from_value::<MessageSearchResult>(found).unwrap()
+        };
+        let found = [("d", 0.5, 1), ("b", 0.5, 3), ("a", 0.9, 1), ("c", 0.5, 1)]
+            .map(|(id, score, spoke)| found(id, score, spoke));
+        for turn in 0..found.len() {
+            let mut results = found.to_vec();
+            results.rotate_left(turn);
+            MessageSearchResult::rank(&mut results);
+            let ids: Vec<_> = results.iter().map(|r| &*r.session_id).collect();
+            assert_eq!(ids, ["a", "b", "c", "d"]);
+        }
     }
 
     #[test]

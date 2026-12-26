@@ -1,8 +1,7 @@
 //! Neo4j CRUD operations for MCP Federation nodes (McpServer, McpTool).
 //!
 //! Stores external MCP server registrations and their discovered tools
-//! in the knowledge graph, enabling relationship tracking (EXPOSES,
-//! SIMILAR_TO, CO_ACTIVATED_WITH, OFTEN_FOLLOWS).
+//! in the knowledge graph (EXPOSES).
 use super::unsigned::unsigned;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
@@ -136,22 +135,14 @@ impl Neo4jClient {
 
     /// List ALL MCP servers across all projects (used for startup bootstrap).
     pub async fn list_all_mcp_servers(&self) -> Result<Vec<McpServerNode>> {
-        const CYPHER: &str = r#"
-            MATCH (s:McpServer)
-            RETURN s ORDER BY s.server_id
-            "#;
-
-        // Read-only scan of McpServer nodes: replayed on a transient error.
-        self.read_retrying(CYPHER, || async move {
-            let mut result = self.graph.execute(query(CYPHER)).await?;
-            let mut servers = Vec::new();
-            while let Some(row) = result.next().await? {
-                let node: neo4rs::Node = row.get("s")?;
-                servers.push(self.parse_mcp_server_node(&node)?);
-            }
-            Ok(servers)
-        })
-        .await
+        let q = query("MATCH (s:McpServer) RETURN s ORDER BY s.server_id");
+        let mut result = self.graph.execute(q).await?;
+        let mut servers = Vec::new();
+        while let Some(row) = result.next().await? {
+            let node: neo4rs::Node = row.get("s")?;
+            servers.push(self.parse_mcp_server_node(&node)?);
+        }
+        Ok(servers)
     }
 
     /// Delete an MCP server by its string server_id (e.g. "discord").
@@ -250,7 +241,7 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (t:McpTool {server_id: $server_id})
-            RETURN t ORDER BY t.name
+            RETURN t ORDER BY t.name, t.id ASC
             "#,
         )
         .param("server_id", server_id.to_string());
@@ -280,77 +271,6 @@ impl Neo4jClient {
     // ========================================================================
     // MCP Relations
     // ========================================================================
-
-    /// Create a SIMILAR_TO relation between two tools (external or internal).
-    pub async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()> {
-        let q = query(
-            r#"
-            MATCH (a:McpTool {fqn: $fqn_a})
-            MATCH (b:McpTool {fqn: $fqn_b})
-            MERGE (a)-[r:SIMILAR_TO]->(b)
-            SET r.score = $score, r.updated_at = datetime()
-            "#,
-        )
-        .param("fqn_a", tool_fqn.to_string())
-        .param("fqn_b", similar_to_fqn.to_string())
-        .param("score", score);
-
-        self.graph.run(q).await?;
-        Ok(())
-    }
-
-    /// Create a CO_ACTIVATED_WITH relation (two tools used in the same session).
-    pub async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()> {
-        let q = query(
-            r#"
-            MATCH (a:McpTool {fqn: $fqn_a})
-            MATCH (b:McpTool {fqn: $fqn_b})
-            MERGE (a)-[r:CO_ACTIVATED_WITH]->(b)
-            SET r.count = $count, r.updated_at = datetime()
-            "#,
-        )
-        .param("fqn_a", tool_fqn_a.to_string())
-        .param("fqn_b", tool_fqn_b.to_string())
-        .param("count", count);
-
-        self.graph.run(q).await?;
-        Ok(())
-    }
-
-    /// Create an OFTEN_FOLLOWS relation (tool B often called after tool A).
-    pub async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()> {
-        let q = query(
-            r#"
-            MATCH (a:McpTool {fqn: $fqn_a})
-            MATCH (b:McpTool {fqn: $fqn_b})
-            MERGE (a)-[r:OFTEN_FOLLOWS]->(b)
-            SET r.count = $count, r.avg_delta_ms = $avg_delta_ms, r.updated_at = datetime()
-            "#,
-        )
-        .param("fqn_a", tool_fqn_a.to_string())
-        .param("fqn_b", tool_fqn_b.to_string())
-        .param("count", count)
-        .param("avg_delta_ms", avg_delta_ms);
-
-        self.graph.run(q).await?;
-        Ok(())
-    }
 
     // ========================================================================
     // Parsing helpers
@@ -414,90 +334,6 @@ impl Neo4jClient {
     // ========================================================================
     // Backfill relations from usage data
     // ========================================================================
-
-    /// Backfill CO_ACTIVATED_WITH relations by scanning ChatEventRecord nodes.
-    ///
-    /// Finds pairs of McpTool FQNs that appear in `tool_use` events within the
-    /// same session and creates/updates CO_ACTIVATED_WITH edges with a count.
-    ///
-    /// Returns the number of relations created/updated.
-    pub async fn backfill_co_activated_with(&self) -> Result<usize> {
-        // This query:
-        // 1. Finds all tool_use events that contain "::" (external FQN pattern)
-        // 2. Groups by session
-        // 3. For each pair of distinct FQNs in the same session, creates CO_ACTIVATED_WITH
-        let q = query(
-            r#"
-            MATCH (e:ChatEventRecord)
-            WHERE e.event_type = 'tool_use' AND e.data CONTAINS '::'
-            WITH e.session_id AS sid, e.data AS data
-            WITH sid, data
-            ORDER BY sid
-            WITH sid, collect(DISTINCT data) AS tool_datas
-            WHERE size(tool_datas) >= 2
-            UNWIND tool_datas AS d1
-            UNWIND tool_datas AS d2
-            WITH sid, d1, d2
-            WHERE d1 < d2
-            WITH d1, d2, count(DISTINCT sid) AS co_count
-            MATCH (a:McpTool) WHERE d1 CONTAINS a.fqn
-            MATCH (b:McpTool) WHERE d2 CONTAINS b.fqn
-            MERGE (a)-[r:CO_ACTIVATED_WITH]->(b)
-            SET r.count = co_count, r.updated_at = datetime()
-            RETURN count(r) AS total
-            "#,
-        );
-
-        let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            let total: i64 = row.get("total").unwrap_or(0);
-            Ok(total as usize)
-        } else {
-            Ok(0)
-        }
-    }
-
-    /// Backfill OFTEN_FOLLOWS relations by scanning sequential tool_use events.
-    ///
-    /// Finds consecutive pairs of external tool calls (tool A followed by tool B)
-    /// within the same session and creates OFTEN_FOLLOWS edges with count and
-    /// average time delta.
-    ///
-    /// Returns the number of relations created/updated.
-    pub async fn backfill_often_follows(&self) -> Result<usize> {
-        // This query:
-        // 1. Finds consecutive tool_use events with "::" in the same session
-        // 2. Orders by seq within each session
-        // 3. Pairs consecutive events (seq, seq+1)
-        // 4. Creates OFTEN_FOLLOWS with count and avg_delta_ms
-        let q = query(
-            r#"
-            MATCH (e1:ChatEventRecord), (e2:ChatEventRecord)
-            WHERE e1.session_id = e2.session_id
-              AND e1.event_type = 'tool_use' AND e1.data CONTAINS '::'
-              AND e2.event_type = 'tool_use' AND e2.data CONTAINS '::'
-              AND e2.seq = e1.seq + 1
-            WITH e1.data AS data1, e2.data AS data2,
-                 duration.inMilliseconds(
-                     duration.between(e1.created_at, e2.created_at)
-                 ).milliseconds AS delta_ms
-            MATCH (a:McpTool) WHERE data1 CONTAINS a.fqn
-            MATCH (b:McpTool) WHERE data2 CONTAINS b.fqn
-            WITH a, b, count(*) AS follow_count, avg(delta_ms) AS avg_delta
-            MERGE (a)-[r:OFTEN_FOLLOWS]->(b)
-            SET r.count = follow_count, r.avg_delta_ms = avg_delta, r.updated_at = datetime()
-            RETURN count(r) AS total
-            "#,
-        );
-
-        let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            let total: i64 = row.get("total").unwrap_or(0);
-            Ok(total as usize)
-        } else {
-            Ok(0)
-        }
-    }
 
     fn parse_mcp_tool_node(&self, node: &neo4rs::Node) -> Result<McpToolNode> {
         use chrono::{DateTime, Utc};

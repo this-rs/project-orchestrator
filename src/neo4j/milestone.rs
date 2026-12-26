@@ -3,7 +3,7 @@ use super::unsigned::unsigned;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{pascal_to_snake_case, Neo4jClient, WhereBuilder};
+use super::client::{date_param, pascal_to_snake_case, Neo4jClient, WhereBuilder};
 use super::models::*;
 use anyhow::Result;
 use neo4rs::query;
@@ -70,10 +70,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create milestone: Project {} not found in Neo4j",
-                milestone.project_id
-            );
+            anyhow::bail!(Missing::new("Project", milestone.project_id));
         }
         Ok(())
     }
@@ -135,7 +132,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project {id: $project_id})-[:HAS_MILESTONE]->(m:Milestone)
             RETURN m
-            ORDER BY m.target_date ASC, m.created_at ASC
+            ORDER BY m.target_date ASC, m.created_at ASC, m.id ASC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -156,8 +153,8 @@ impl Neo4jClient {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -166,10 +163,10 @@ impl Neo4jClient {
         if status.is_some() {
             set_clauses.push("m.status = $status");
         }
-        if target_date.is_some() {
+        if !target_date.is_left() {
             set_clauses.push("m.target_date = $target_date");
         }
-        if closed_at.is_some() {
+        if !closed_at.is_left() {
             set_clauses.push("m.closed_at = $closed_at");
         }
         if title.is_some() {
@@ -200,11 +197,11 @@ impl Neo4jClient {
                     .to_string(),
             );
         }
-        if let Some(d) = target_date {
-            q = q.param("target_date", d.to_rfc3339());
+        if !target_date.is_left() {
+            q = q.param("target_date", date_param(target_date.new_date()));
         }
-        if let Some(d) = closed_at {
-            q = q.param("closed_at", d.to_rfc3339());
+        if !closed_at.is_left() {
+            q = q.param("closed_at", date_param(closed_at.new_date()));
         }
         if let Some(ref t) = title {
             q = q.param("title", t.clone());
@@ -366,7 +363,7 @@ impl Neo4jClient {
                    COALESCE(first_plan.id, '') AS plan_id,
                    COALESCE(first_plan.title, '') AS plan_title,
                    COALESCE(first_plan.status, '') AS plan_status
-            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at
+            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC
             "#,
         )
         .param("milestone_id", milestone_id.to_string());
@@ -487,7 +484,7 @@ impl Neo4jClient {
             UNWIND tasks AS t
             WITH DISTINCT t
             RETURN t
-            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at
+            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC
             "#,
         )
         .param("id", milestone_id.to_string());
@@ -551,7 +548,7 @@ impl Neo4jClient {
             MATCH (p:Project {{id: $project_id}})-[:HAS_MILESTONE]->(m:Milestone)
             {}
             RETURN m
-            ORDER BY {} {}
+            ORDER BY {} {}, m.id
             SKIP {}
             LIMIT {}
             "#,

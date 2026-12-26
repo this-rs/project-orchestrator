@@ -23,10 +23,13 @@
 //!   generation therefore carries a [`StopSignal`] in the request extensions,
 //!   and the streaming handlers end on it; the abort is only the backstop.
 
+use std::future::{Future, IntoFuture};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -93,8 +96,7 @@ impl StopSignal {
 /// The stop signal of the listener serving this request, if there is one.
 ///
 /// An explicit extractor rather than `Option<Extension<..>>`: it can never
-/// reject, so a route stays callable from a listener that has no generation
-/// signal at all (`orchestrator serve`, the in-process client).
+/// reject, so a route stays callable without a listener (the in-process client).
 pub struct MaybeStop(pub Option<StopSignal>);
 
 impl<S> axum::extract::FromRequestParts<S> for MaybeStop
@@ -116,13 +118,49 @@ where
 ///
 /// The shape the streaming handlers use in a `select!` arm:
 /// `_ = crate::listener::stop_requested(stop.as_ref().map(|e| &e.0)) => break`.
-/// `None` — a listener started at boot (`orchestrator serve`), whose
-/// connections belong to the process itself — never resolves.
+/// `None` — a call that came through no listener — never resolves.
 pub async fn stop_requested(signal: Option<&StopSignal>) {
     match signal {
         Some(signal) => signal.wait().await,
         None => std::future::pending().await,
     }
+}
+
+/// Serves until `asked` resolves, then lets what is under way end, for [`GRACE`] at most: who is being answered is, and each
+/// socket says that this server closes.
+pub async fn serve_until<L>(
+    listener: L,
+    app: axum::Router,
+    asked: impl Future<Output = ()>,
+) -> std::io::Result<()>
+where
+    L: Listener,
+    L::Addr: std::fmt::Debug,
+    SocketAddr: for<'a> Connected<IncomingStream<'a, L>>,
+{
+    let (stop, stopped) = watch::channel(false);
+    let stopped = StopSignal(stopped);
+    let app = app.layer(axum::Extension(stopped.clone()));
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+    let serving =
+        axum::serve(listener, app).with_graceful_shutdown(async move { stopped.wait().await });
+    let mut serving = Box::pin(serving.into_future());
+    tokio::select! {
+        ended = &mut serving => return ended,
+        () = asked => {}
+    }
+    stop.send_replace(true);
+    let all = async {
+        let ended = serving.await;
+        // An open socket is a task of its own, and holds the signal until it has said goodbye.
+        stop.closed().await;
+        ended
+    };
+    let ended = tokio::time::timeout(GRACE, all).await;
+    ended.unwrap_or_else(|_| {
+        tracing::info!("Some connections did not end in {GRACE:?}: they are dropped");
+        Ok(())
+    })
 }
 
 struct Running {
@@ -313,6 +351,31 @@ impl ListenerControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn who_is_being_answered_is_when_the_server_is_asked_to_stop() {
+        let (begun, mut begins) = tokio::sync::mpsc::channel(1);
+        let slow = move || async move {
+            begun.send(()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            "answered"
+        };
+        let app = axum::Router::new().route("/slow", axum::routing::get(slow));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let (stop, asked) = tokio::sync::oneshot::channel::<()>();
+        let asked = async move { asked.await.unwrap() };
+        let serving = tokio::spawn(serve_until(listener, app, asked));
+        let answer = tokio::spawn(reqwest::get(url.clone()));
+        begins.recv().await.unwrap();
+        stop.send(()).unwrap();
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!(answer.text().await.unwrap(), "answered");
+        // Nothing holds it any more, not even the connection that this client keeps for later.
+        let ended = tokio::time::timeout(GRACE / 2, serving).await;
+        ended.expect("it stops").unwrap().unwrap();
+        assert!(reqwest::get(url).await.is_err());
+    }
 
     #[tokio::test]
     async fn stopping_aborts_a_serve_task_that_does_not_finish_after_the_signal() {

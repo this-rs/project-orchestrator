@@ -42,7 +42,7 @@ use super::client::Neo4jClient;
 use crate::documents::{ByteInterval, DocumentFormat, TextChunk};
 use crate::notes::EntityType;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use neo4rs::query;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -51,52 +51,7 @@ use uuid::Uuid;
 // Models
 // ============================================================================
 
-/// An ingested document, as stored on a `(:Document)` node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Document {
-    pub id: Uuid,
-    /// Filename as supplied by the uploader. Display only — it is not identity.
-    pub filename: String,
-    pub format: DocumentFormat,
-    /// Hex-encoded SHA-256 of the **original bytes**, before extraction.
-    ///
-    /// This is the identity of the content: re-uploading the same file finds the
-    /// existing document instead of chunking and embedding it a second time.
-    /// It is indexed, not unique — the same bytes may legitimately be attached
-    /// to two projects, or to a project and a conversation.
-    pub sha256: String,
-    pub size_bytes: u64,
-    /// Number of pages the extractor reported. `0` for unpaginated formats —
-    /// that is information, not a gap (see `documents::extract`).
-    pub page_count: usize,
-    pub chunk_count: usize,
-    /// Non-fatal extraction problems, carried over from
-    /// [`crate::documents::ExtractedText::warnings`] so a chunk that reads oddly
-    /// can be explained rather than merely doubted.
-    pub warnings: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<Uuid>,
-    /// Whether any extractor read this file. `false` for an opaque attachment
-    /// (a `.zip`, an image…): the bytes are stored and downloadable, but there
-    /// is no text, no chunks, and nothing for search or an agent to read.
-    ///
-    /// Nodes written before this field existed were all extracted, so a
-    /// missing property reads back as `true`.
-    #[serde(default = "default_extracted")]
-    pub extracted: bool,
-    /// Media type the file is served as, derived server-side from the content
-    /// (never echoed from the client). `None` on nodes that predate the field;
-    /// readers fall back to a type implied by `format`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
-}
-
-fn default_extracted() -> bool {
-    true
-}
+pub use po_contract::documents::Document;
 
 /// One chunk of a document, as stored on a `(:DocumentChunk)` node.
 ///
@@ -159,7 +114,7 @@ pub struct DocumentChunkHit {
 ///
 /// Unknown values fall back to plain text rather than failing the read: a
 /// document written by a newer build must still be listable by an older one.
-fn format_from_str(s: &str) -> DocumentFormat {
+pub(crate) fn format_from_str(s: &str) -> DocumentFormat {
     match s {
         "docx" => DocumentFormat::Docx,
         "pdf" => DocumentFormat::Pdf,
@@ -441,14 +396,14 @@ impl Neo4jClient {
             MATCH (d:Document {sha256: $sha256})
             WHERE d.project_id = $project_id
             RETURN d
-            ORDER BY d.created_at ASC
+            ORDER BY d.created_at ASC, d.id ASC
             LIMIT 1
             "#
         } else {
             r#"
             MATCH (d:Document {sha256: $sha256})
             RETURN d
-            ORDER BY d.created_at ASC
+            ORDER BY d.created_at ASC, d.id ASC
             LIMIT 1
             "#
         };
@@ -473,7 +428,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project {id: $project_id})-[:HAS_DOCUMENT]->(d:Document)
             RETURN d
-            ORDER BY d.created_at DESC
+            ORDER BY d.created_at DESC, d.id DESC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -493,7 +448,7 @@ impl Neo4jClient {
             r#"
             MATCH (:Document {id: $document_id})-[:HAS_CHUNK]->(c:DocumentChunk)
             RETURN c
-            ORDER BY c.ordinal ASC
+            ORDER BY c.ordinal ASC, c.id ASC
             "#,
         )
         .param("document_id", document_id.to_string());
@@ -547,7 +502,7 @@ impl Neo4jClient {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (label, field, suffix_match) = entity_match(entity_type, entity_id);
         let value = entity_match_value(entity_type, entity_id);
 
@@ -559,6 +514,7 @@ impl Neo4jClient {
                 WHERE e.{} ENDS WITH $entity_id
                 MERGE (d)-[r:LINKED_TO]->(e)
                 SET r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 label, field
             )
@@ -569,6 +525,7 @@ impl Neo4jClient {
                 MATCH (e:{} {{{}: $entity_id}})
                 MERGE (d)-[r:LINKED_TO]->(e)
                 SET r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 label, field
             )
@@ -578,8 +535,9 @@ impl Neo4jClient {
             .param("document_id", document_id.to_string())
             .param("entity_id", value);
 
-        self.graph.run(q).await?;
-        Ok(())
+        let mut rows = self.graph.execute(q).await?;
+        let linked = rows.next().await?.map(|row| row.get("linked"));
+        Ok(linked.transpose()?.unwrap_or(false))
     }
 
     /// Remove the `LINKED_TO` edge between a document and an entity.
@@ -636,7 +594,7 @@ impl Neo4jClient {
                 MATCH (d:Document)-[:LINKED_TO]-(e:{})
                 WHERE e.{} ENDS WITH $entity_id
                 RETURN DISTINCT d
-                ORDER BY d.created_at DESC
+                ORDER BY d.created_at DESC, d.id DESC
                 "#,
                 label, field
             )
@@ -645,7 +603,7 @@ impl Neo4jClient {
                 r#"
                 MATCH (d:Document)-[:LINKED_TO]-(e:{} {{{}: $entity_id}})
                 RETURN DISTINCT d
-                ORDER BY d.created_at DESC
+                ORDER BY d.created_at DESC, d.id DESC
                 "#,
                 label, field
             )
@@ -696,6 +654,8 @@ impl Neo4jClient {
         project_id: Option<Uuid>,
         min_similarity: Option<f64>,
     ) -> Result<Vec<DocumentChunkHit>> {
+        self.capabilities()
+            .require("Neo4j", Capability::VectorSearch)?;
         let embedding_f64: Vec<f64> = embedding.iter().map(|&v| v as f64).collect();
 
         // Over-fetch, since project filtering and the similarity floor are
@@ -713,7 +673,7 @@ impl Neo4jClient {
             MATCH (d:Document)-[:HAS_CHUNK]->(c)
             WHERE d.project_id = $project_id
             RETURN d.id AS document_id, d.filename AS filename, c, score
-            ORDER BY score DESC
+            ORDER BY score DESC, c.id DESC
             LIMIT $limit
             "#
         } else {
@@ -722,7 +682,7 @@ impl Neo4jClient {
             YIELD node AS c, score
             MATCH (d:Document)-[:HAS_CHUNK]->(c)
             RETURN d.id AS document_id, d.filename AS filename, c, score
-            ORDER BY score DESC
+            ORDER BY score DESC, c.id DESC
             LIMIT $limit
             "#
         };
@@ -944,7 +904,7 @@ mod tests {
         use std::str::FromStr;
 
         // This is the exact entry point the API takes:
-        // `note_handlers.rs` does `entity_type.parse::<EntityType>()`.
+        // `src/modules/notes.rs` does `entity_type.parse::<EntityType>()`.
         let parsed = EntityType::from_str("document").expect("\"document\" must parse");
         assert_eq!(parsed, EntityType::Document);
         assert_eq!(parsed.to_string(), "document");
@@ -1024,13 +984,20 @@ mod tests {
         assert!(!store.delete_document(doc.id).await.unwrap());
     }
 
+    async fn a_kept_note(store: &MockGraphStore) -> Uuid {
+        let of = Uuid::new_v4();
+        let note = crate::test_helpers::test_note(of, crate::notes::NoteType::Tip, "One lock");
+        store.create_note(&note).await.unwrap();
+        note.id
+    }
+
     #[tokio::test]
     async fn a_document_links_to_a_note_like_any_other_node() {
         let store = MockGraphStore::new();
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let note_id = Uuid::new_v4();
+        let note_id = a_kept_note(&store).await;
         store
             .link_document_to_entity(doc.id, &EntityType::Note, &note_id.to_string())
             .await
@@ -1060,7 +1027,9 @@ mod tests {
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let decision_id = Uuid::new_v4().to_string();
+        let decision = crate::test_helpers::test_decision("One lock", "It is enough");
+        store.create_decision_global(&decision, None).await.unwrap();
+        let decision_id = decision.id.to_string();
         store
             .link_document_to_entity(doc.id, &EntityType::Decision, &decision_id)
             .await
@@ -1094,7 +1063,7 @@ mod tests {
         let doc = a_document(None);
         store.create_document(&doc, &chunks(1)).await.unwrap();
 
-        let note_id = Uuid::new_v4();
+        let note_id = a_kept_note(&store).await;
         store.link_note_to_document(note_id, doc.id).await.unwrap();
 
         // The edge is undirected for reads, exactly as the Cypher is.

@@ -41,10 +41,10 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::api::attention::{
+use crate::chat::attention::{derive_attention, SessionAttentionInput};
+use crate::cockpit::attention::{
     LinkVia, SessionLink, SessionState, UnattachedSession, WaitingRequest,
 };
-use crate::chat::attention::{derive_attention, SessionAttentionInput};
 use crate::neo4j::models::{ChatEventRecord, ChatSessionNode, SessionLinkKind, SessionLinkRow};
 use crate::neo4j::traits::GraphStore;
 /// `spawned_by` types that denote a PLAN run (the `run_id` is a plan run's).
@@ -306,7 +306,7 @@ pub fn unattached_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::attention::RequestKind;
+    use crate::cockpit::attention::RequestKind;
     use crate::neo4j::mock::MockGraphStore;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;

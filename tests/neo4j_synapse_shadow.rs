@@ -422,10 +422,10 @@ async fn closures_are_quiet_restarted_or_left_open() {
 
     let [quiet_s, restarted_s, open_s, recent_s] = [(); 4].map(|_| Uuid::new_v4());
 
-    let t_quiet = task(&e, "completed").await;
-    let t_restarted = task(&e, "completed").await;
-    let t_open = task(&e, "in_progress").await;
-    let t_recent = task(&e, "completed").await;
+    let t_quiet = task(&e, "Completed").await;
+    let t_restarted = task(&e, "Completed").await;
+    let t_open = task(&e, "InProgress").await;
+    let t_recent = task(&e, "Completed").await;
     created.push(execution(&e, quiet_s, t_quiet, t0(), Some(closed)).await);
     created.push(execution(&e, restarted_s, t_restarted, t0(), Some(closed)).await);
     created.push(execution(&e, Uuid::new_v4(), t_restarted, closed, None).await);

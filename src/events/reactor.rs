@@ -39,9 +39,10 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::trigger::EventTrigger;
-use super::types::{CrudAction, CrudEvent, EntityType, EventEmitter};
+use super::types::{CrudAction, CrudEvent, EntityType};
 #[allow(unused_imports)]
 use crate::neo4j::GraphStore;
+use crate::protocol::hooks::Driver;
 
 /// Type alias for async reaction handler functions.
 ///
@@ -155,13 +156,10 @@ impl ReactorCounters {
     }
 }
 
-/// Trigger support context — holds the Neo4j store and event bus needed
-/// to evaluate and fire persistent EventTriggers.
+/// What the persistent EventTriggers are read from, and what drives the protocols that they start.
 struct TriggerSupport {
-    /// Neo4j graph store for loading triggers
     neo4j: Arc<dyn GraphStore>,
-    /// Event bus for emitting trigger-fired events
-    event_bus: Arc<dyn EventEmitter>,
+    driver: Driver,
 }
 
 /// Start the protocol run a fired [`EventTrigger`] points at.
@@ -353,8 +351,7 @@ impl EventReactor {
                                         crate::protocol::hooks::spawn_protocol_runner(
                                             Arc::clone(&support.neo4j),
                                             run.id,
-                                            Arc::clone(&support.event_bus),
-                                            None,
+                                            support.driver.clone(),
                                         );
                                         (Some(run.id.to_string()), None)
                                     }
@@ -382,7 +379,7 @@ impl EventReactor {
                                         "entity_id": event.entity_id,
                                     }
                                 });
-                                support.event_bus.emit_created(
+                                support.driver.events.emit_created(
                                     EntityType::Trigger,
                                     &trigger.id.to_string(),
                                     payload,
@@ -477,12 +474,8 @@ impl ReactorBuilder {
     /// When enabled, the reactor will periodically load EventTriggers from Neo4j
     /// and evaluate them against incoming events, in addition to the in-memory
     /// ReactionRules.
-    pub fn with_trigger_support(
-        mut self,
-        neo4j: Arc<dyn GraphStore>,
-        event_bus: Arc<dyn EventEmitter>,
-    ) -> Self {
-        self.trigger_support = Some(Arc::new(TriggerSupport { neo4j, event_bus }));
+    pub fn with_trigger_support(mut self, neo4j: Arc<dyn GraphStore>, driver: Driver) -> Self {
+        self.trigger_support = Some(Arc::new(TriggerSupport { neo4j, driver }));
         self
     }
 
@@ -506,6 +499,13 @@ impl ReactorBuilder {
 mod tests {
     use super::*;
     use crate::events::EventEmitter;
+    use crate::protocol::executor::test_keeper::Asked;
+
+    fn driver(events: Arc<dyn EventEmitter>) -> Driver {
+        let keeper = Asked::keeper();
+        Driver { events, keeper }
+    }
+
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
     use std::sync::atomic::AtomicUsize;
@@ -716,10 +716,7 @@ mod tests {
             bus.subscribe(),
             Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
         )
-        .with_trigger_support(
-            store.clone() as Arc<dyn GraphStore>,
-            bus.clone() as Arc<dyn EventEmitter>,
-        )
+        .with_trigger_support(store.clone(), driver(bus.clone()))
         .build();
         let handle = tokio::spawn(reactor.run());
 
@@ -779,10 +776,7 @@ mod tests {
             bus.subscribe(),
             Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
         )
-        .with_trigger_support(
-            store.clone() as Arc<dyn GraphStore>,
-            bus.clone() as Arc<dyn EventEmitter>,
-        )
+        .with_trigger_support(store.clone(), driver(bus.clone()))
         .build();
         let handle = tokio::spawn(reactor.run());
         bus.emit_created(EntityType::Task, "t1", serde_json::Value::Null, None);

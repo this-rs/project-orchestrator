@@ -19,10 +19,10 @@
 //!   requires no user action — "neurons that fire together wire together."
 //!
 //! - **EXPLICIT (user feedback):** The `POST /api/reason/feedback` REST handler
-//!   (in `reason_handlers.rs`) lets the user explicitly rate a reasoning tree.
+//!   (in `modules/reasoning.rs`) lets the user explicitly rate a reasoning tree.
 //!   It performs its own energy + synapse boost independently.
 //!
-//! **Do NOT** wire `record_path()` into `reason_handlers.rs` — that would cause
+//! **Do NOT** wire `record_path()` into `modules/reasoning.rs` — that would cause
 //! double reinforcement for explicitly-rated trees.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;

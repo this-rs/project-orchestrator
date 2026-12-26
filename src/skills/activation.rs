@@ -1404,9 +1404,9 @@ fn validate_and_normalize_path(token: &str) -> Option<String> {
 /// **Important**: `root_path` must be provided so that relative paths extracted
 /// from note content (e.g. `src/neo4j/client.rs`) are resolved to the absolute
 /// paths used by File nodes in Neo4j (e.g. `/home/user/project/src/neo4j/client.rs`).
-/// Without `root_path`, the MATCH query silently returns 0 rows (ghost anchors).
+/// Without `root_path`, they match nothing.
 ///
-/// Returns the number of new anchors created.
+/// Returns how many of the files named are in the graph: the note is linked to them.
 pub async fn auto_anchor_note(
     graph_store: &dyn GraphStore,
     note: &Note,
@@ -1430,82 +1430,67 @@ pub async fn auto_anchor_note(
             path.clone()
         };
 
-        // Try to link — link_note_to_entity uses MERGE, so it's safe if already linked
-        if let Err(e) = graph_store
+        // Linked again, a note is linked once. The content may name a file that the graph does not have: that is no anchor.
+        let linked = graph_store
             .link_note_to_entity(note.id, &EntityType::File, &resolved_path, None, None)
-            .await
-        {
-            tracing::debug!(
-                note_id = %note.id,
-                path = %resolved_path,
-                "Auto-anchor skipped (file may not exist in graph): {}",
-                e
-            );
-            continue;
-        }
-        anchored += 1;
+            .await?;
+        anchored += usize::from(linked);
     }
 
     Ok(anchored)
 }
 
-/// Auto-anchor all notes for a project to files mentioned in their content.
-///
-/// This is a batch operation meant to be called from the MCP admin action
-/// `auto_anchor_notes`. It loads the project's `root_path` and all project notes,
-/// then runs `auto_anchor_note` on each with path resolution.
-///
-/// Returns `AutoAnchorResult` with diagnostics.
+/// Links the notes of a project to its files that their text names: what the `auto_anchor_notes` action of `admin` does.
 pub async fn auto_anchor_notes_for_project(
     graph_store: &dyn GraphStore,
     project_id: Uuid,
 ) -> anyhow::Result<AutoAnchorResult> {
-    use crate::notes::models::NoteFilters;
+    anchor_notes(graph_store, Some(project_id), project_id).await
+}
 
-    // Resolve project root_path for absolute file path matching.
-    // File nodes in Neo4j use absolute paths, but extract_file_paths_from_content
-    // returns relative paths — we need root_path to bridge the gap.
-    let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` so resolved paths are ABSOLUTE. This is critical for
-        // performance: `link_note_to_entity`/`add_decision_affects` use an
-        // index-backed exact MATCH on File.path (unique constraint) for
-        // absolute paths, but fall back to a full-label-scan `ENDS WITH`
-        // for anything else. A stored root_path like `~/projects/app`
-        // produced `/~/...` paths that never matched AND scanned all File
-        // nodes on every call — one CPU-bound scan per note×path.
-        Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
-        None => {
-            tracing::warn!(%project_id, "Auto-anchor: project not found, using relative paths");
-            None
-        }
+/// Links to the files of a project the notes that name them, whoever they are of: a project, or all of them.
+async fn anchor_notes(
+    graph_store: &dyn GraphStore,
+    of: Option<Uuid>,
+    project_id: Uuid,
+) -> anyhow::Result<AutoAnchorResult> {
+    let mut did = AutoAnchorResult {
+        notes_processed: 0,
+        anchors_created: 0,
+        root_path_resolved: None,
     };
-
-    let filters = NoteFilters::default();
-    let (notes, _total) = graph_store
-        .list_notes(Some(project_id), None, &filters)
-        .await?;
-
-    let notes_count = notes.len();
-    let mut total_anchors = 0;
-
-    for note in &notes {
-        let anchored = auto_anchor_note(graph_store, note, root_path.as_deref()).await?;
-        total_anchors += anchored;
+    let Some(project) = graph_store.get_project(project_id).await? else {
+        tracing::warn!(%project_id, "the notes of a project that is gone are not linked to its files");
+        return Ok(did);
+    };
+    // With no `~`: the files are known by their whole path, and any other form of it is looked for in all of them.
+    let root = crate::expand_tilde(&project.root_path);
+    // Page by page: a list whose length is not said stops at 50.
+    const PAGE: i64 = 500;
+    for page in 0.. {
+        let filters = crate::notes::models::NoteFilters {
+            limit: Some(PAGE),
+            offset: Some(page * PAGE),
+            ..Default::default()
+        };
+        let (notes, _) = graph_store.list_notes(of, None, &filters).await?;
+        for note in &notes {
+            did.anchors_created += auto_anchor_note(graph_store, note, Some(&root)).await?;
+        }
+        did.notes_processed += notes.len();
+        if (notes.len() as i64) < PAGE {
+            break;
+        }
     }
-
     tracing::info!(
         %project_id,
-        notes = notes_count,
-        anchors = total_anchors,
-        root_path = root_path.as_deref().unwrap_or("<none>"),
-        "Auto-anchoring completed"
+        all = of.is_none(),
+        notes = did.notes_processed,
+        anchors = did.anchors_created,
+        "the notes are linked to the files that they name"
     );
-
-    Ok(AutoAnchorResult {
-        notes_processed: notes_count,
-        anchors_created: total_anchors,
-        root_path_resolved: root_path,
-    })
+    did.root_path_resolved = Some(root);
+    Ok(did)
 }
 
 /// Result of batch auto-anchoring with debug info.
@@ -1559,17 +1544,14 @@ pub async fn auto_anchor_decision(
             path.clone()
         };
 
-        if let Err(e) = graph_store
-            .add_decision_affects(decision.id, "File", &resolved_path, None)
-            .await
-        {
-            tracing::debug!(
-                decision_id = %decision.id,
-                path = %resolved_path,
-                "Auto-anchor decision skipped (file may not exist in graph): {}",
-                e
-            );
-            continue;
+        let linked = graph_store.add_decision_affects(decision.id, "File", &resolved_path, None);
+        match linked.await {
+            Ok(()) => {}
+            Err(why) if why.is::<crate::neo4j::Missing>() => {
+                tracing::debug!(decision_id = %decision.id, %why, "a decision names a file that the code does not have");
+                continue;
+            }
+            Err(why) => return Err(why),
         }
         anchored += 1;
     }
@@ -1589,7 +1571,7 @@ pub async fn auto_anchor_decisions_for_project(
 ) -> anyhow::Result<(usize, usize)> {
     // Resolve project root_path for absolute file path matching.
     let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` — see comment in auto_anchor_notes_for_project.
+        // Expand `~`: see `anchor_notes`.
         Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
         None => {
             tracing::warn!(%project_id, "Auto-anchor decisions: project not found");
@@ -1640,63 +1622,7 @@ pub async fn auto_anchor_all_notes_to_project(
     graph_store: &dyn GraphStore,
     project_id: Uuid,
 ) -> anyhow::Result<AutoAnchorResult> {
-    use crate::notes::models::NoteFilters;
-
-    let root_path = match graph_store.get_project(project_id).await? {
-        // Expand `~` — see comment in auto_anchor_notes_for_project.
-        Some(proj) => Some(crate::expand_tilde(&proj.root_path)),
-        None => {
-            tracing::warn!(%project_id, "Cross-project auto-anchor: project not found");
-            return Ok(AutoAnchorResult {
-                notes_processed: 0,
-                anchors_created: 0,
-                root_path_resolved: None,
-            });
-        }
-    };
-
-    // Load ALL notes (None for project_id = all notes across all projects),
-    // PAGINATED. Previously this used NoteFilters::default() which caps at 50,
-    // so only the first 50 notes were ever anchored and a large backlog could
-    // never drain. Page through every note instead.
-    const PAGE: i64 = 500;
-    let mut notes_count = 0usize;
-    let mut total_anchors = 0;
-    let mut offset = 0i64;
-    loop {
-        let filters = NoteFilters {
-            limit: Some(PAGE),
-            offset: Some(offset),
-            ..Default::default()
-        };
-        let (batch, _total) = graph_store.list_notes(None, None, &filters).await?;
-        if batch.is_empty() {
-            break;
-        }
-        let batch_len = batch.len();
-        for note in &batch {
-            let anchored = auto_anchor_note(graph_store, note, root_path.as_deref()).await?;
-            total_anchors += anchored;
-        }
-        notes_count += batch_len;
-        if (batch_len as i64) < PAGE {
-            break;
-        }
-        offset += PAGE;
-    }
-
-    tracing::info!(
-        %project_id,
-        notes_processed = notes_count,
-        anchors_created = total_anchors,
-        "Cross-project auto-anchor notes completed"
-    );
-
-    Ok(AutoAnchorResult {
-        notes_processed: notes_count,
-        anchors_created: total_anchors,
-        root_path_resolved: root_path,
-    })
+    anchor_notes(graph_store, None, project_id).await
 }
 
 // ============================================================================
@@ -4490,95 +4416,38 @@ mod tests {
     // Decision auto-anchoring tests
     // =========================================================================
 
+    /// Each file once, wherever the decision names it, and under the root of its project when that is known.
     #[tokio::test]
-    async fn test_auto_anchor_decision_extracts_paths() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Modify `src/neo4j/client.rs` to add the method",
-            "Use src/api/handlers.rs for the endpoint",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        // MockGraphStore.add_decision_affects returns Ok(()) so both paths should anchor
-        assert_eq!(result.unwrap(), 2);
+    async fn a_decision_is_linked_to_the_files_that_it_names() {
+        let root = Some("/tmp/project/");
+        let (client, handlers) = ("src/neo4j/client.rs", "src/api/handlers.rs");
+        let under = |file: &str| format!("/tmp/project/{file}");
+        for (description, chosen, root, files) in [
+            (client, handlers, root, vec![under(handlers), under(client)]),
+            (client, client, root, vec![under(client)]),
+            (client, "Direct edit", None, vec![client.to_string()]),
+            ("A better algorithm for sorting", "Quicksort", root, vec![]),
+        ] {
+            let store = crate::neo4j::mock::MockGraphStore::new();
+            let description = format!("Modify `{description}` for the query");
+            let decision = make_test_decision(Uuid::new_v4(), &description, chosen);
+            let kept = (decision.id, decision.clone());
+            store.decisions.write().await.extend([kept]);
+            let count = auto_anchor_decision(&store, &decision, root).await;
+            assert_eq!(count.unwrap(), files.len());
+            let linked = store.list_decision_affects(decision.id).await.unwrap();
+            let linked: Vec<String> = linked.into_iter().map(|it| it.entity_id).collect();
+            assert_eq!(linked, files);
+        }
     }
 
+    /// What the base does not have is left out: it stops nothing.
     #[tokio::test]
-    async fn test_auto_anchor_decision_no_paths() {
+    async fn a_decision_that_is_gone_is_linked_to_nothing() {
         let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Use a better algorithm for sorting",
-            "Quicksort",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_deduplicates() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "Modify src/neo4j/client.rs for the query".to_string(),
-            rationale: "src/neo4j/client.rs is the central file".to_string(),
-            alternatives: vec![],
-            chosen_option: Some("Update src/neo4j/client.rs directly".to_string()),
-            decided_by: "test".to_string(),
-            decided_at: Utc::now(),
-            status: crate::neo4j::models::DecisionStatus::Accepted,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        // Same path in description, rationale, and chosen_option → deduplicated to 1
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_without_root_path() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = make_test_decision(
-            Uuid::new_v4(),
-            "Modify `src/neo4j/client.rs`",
-            "Direct edit",
-        );
-
-        let result = auto_anchor_decision(&store, &decision, None).await;
-        assert!(result.is_ok());
-        // Should still work, using relative path as-is
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_auto_anchor_decision_empty_rationale() {
-        let store = crate::neo4j::mock::MockGraphStore::new();
-        let decision = DecisionNode {
-            id: Uuid::new_v4(),
-            description: "Modify `src/api/handlers.rs`".to_string(),
-            rationale: String::new(),
-            alternatives: vec![],
-            chosen_option: None,
-            decided_by: "test".to_string(),
-            decided_at: Utc::now(),
-            status: crate::neo4j::models::DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        };
-
-        let result = auto_anchor_decision(&store, &decision, Some("/tmp/project")).await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 1);
+        let gone = make_test_decision(Uuid::new_v4(), "Modify `src/neo4j/client.rs`", "");
+        let linked = auto_anchor_decision(&store, &gone, None).await;
+        assert_eq!(linked.unwrap(), 0);
     }
 
     // =========================================================================
@@ -4589,7 +4458,6 @@ mod tests {
     async fn test_auto_anchor_decisions_for_project_with_decisions() {
         let store = crate::neo4j::mock::MockGraphStore::new();
         let project_id = Uuid::new_v4();
-        let task_id = Uuid::new_v4();
 
         // Create project
         let project = crate::neo4j::models::ProjectNode {
@@ -4616,10 +4484,12 @@ mod tests {
             "Modify `src/neo4j/client.rs` and `src/api/handlers.rs`",
             "Direct implementation",
         );
-        let mut parent = crate::test_helpers::test_task();
-        parent.id = task_id;
-        store.create_task(Uuid::new_v4(), &parent).await.unwrap();
-        store.create_decision(task_id, &decision).await.unwrap();
+        let mut plan = crate::test_helpers::test_plan();
+        plan.project_id = Some(project_id);
+        store.create_plan(&plan).await.unwrap();
+        let task = crate::test_helpers::test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        store.create_decision(task.id, &decision).await.unwrap();
 
         let result = auto_anchor_decisions_for_project(&store, project_id).await;
         assert!(result.is_ok());
@@ -4711,7 +4581,6 @@ mod tests {
     async fn test_reconstruct_knowledge_links_full() {
         let store = crate::neo4j::mock::MockGraphStore::new();
         let project_id = Uuid::new_v4();
-        let task_id = Uuid::new_v4();
 
         let project = crate::neo4j::models::ProjectNode {
             id: project_id,
@@ -4747,10 +4616,12 @@ mod tests {
             "Refactor `src/neo4j/client.rs` for performance",
             "Batch queries",
         );
-        let mut parent = crate::test_helpers::test_task();
-        parent.id = task_id;
-        store.create_task(Uuid::new_v4(), &parent).await.unwrap();
-        store.create_decision(task_id, &decision).await.unwrap();
+        let mut plan = crate::test_helpers::test_plan();
+        plan.project_id = Some(project_id);
+        store.create_plan(&plan).await.unwrap();
+        let task = crate::test_helpers::test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        store.create_decision(task.id, &decision).await.unwrap();
 
         let result = reconstruct_knowledge_links(&store, project_id).await;
         assert!(result.is_ok());

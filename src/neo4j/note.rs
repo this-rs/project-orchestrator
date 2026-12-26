@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{Neo4jClient, WhereBuilder, WhereParam};
+use super::client::{still_there, Neo4jClient, WhereBuilder, WhereParam};
 use super::models::DecisionNode;
 use crate::neurons::forgetting::{DecayPolicy, PassReport};
 use crate::notes::{
@@ -83,15 +83,20 @@ fn note_project_param(project_id: Option<Uuid>) -> Option<String> {
     project_id.map(|id| id.to_string())
 }
 
-/// Note properties a client may sort on. Anything else falls back to
-/// `created_at` (the field name is spliced into the Cypher, so it must come
-/// from this whitelist, never straight from the request).
 /// Candidates read by `get_propagated_notes` in `CrossProject`, where the pairwise
 /// coupling weights the score after the query: the final cut to 20 happens only
 /// once weighted.
 const CROSS_PROJECT_DIRECT_CANDIDATES: i64 = 200;
 const CROSS_PROJECT_TRANSITIVE_CANDIDATES: i64 = 100;
 
+/// The order of [`NoteImportance`], where the property is a text: sorted as such, the critical notes come last, and are
+/// the first that a reader who keeps a few leaves out.
+const IMPORTANCE: &str =
+    "CASE n.importance WHEN 'critical' THEN 3 WHEN 'high' THEN 2 WHEN 'low' THEN 0 ELSE 1 END";
+
+/// Note properties a client may sort on. Anything else falls back to
+/// `created_at` (the field name is spliced into the Cypher, so it must come
+/// from this whitelist, never straight from the request).
 const NOTE_SORT_FIELDS: &[&str] = &[
     "created_at",
     "updated_at",
@@ -105,11 +110,12 @@ const NOTE_SORT_FIELDS: &[&str] = &[
     "scar_intensity",
 ];
 
-fn note_order_field(requested: Option<&str>) -> &'static str {
-    requested
-        .and_then(|r| NOTE_SORT_FIELDS.iter().find(|f| **f == r))
-        .copied()
-        .unwrap_or("created_at")
+fn note_order_by(requested: Option<&str>) -> String {
+    let known = requested.and_then(|r| NOTE_SORT_FIELDS.iter().find(|f| **f == r));
+    match known.copied().unwrap_or("created_at") {
+        "importance" => IMPORTANCE.to_string(),
+        field => format!("n.{field}"),
+    }
 }
 
 fn note_order_dir(requested: Option<&str>) -> &'static str {
@@ -211,9 +217,29 @@ pub(crate) fn note_update_set_clauses(
         set_clauses.push("n.tags = $tags".to_string());
     }
     if let Some(s) = staleness_score.filter(|v| v.is_finite()) {
-        set_clauses.push(format!("n.staleness_score = {}", s));
+        // `{:?}` keeps the point of a whole number: without it Neo4j stores an integer, read as 0.
+        set_clauses.push(format!("n.staleness_score = {s:?}"));
     }
     set_clauses
+}
+
+/// An anchor, as the link of its note says it. A link that has no date is as of now.
+pub(super) fn an_anchor(
+    entity_type: EntityType,
+    entity_id: String,
+    signature_hash: Option<String>,
+    body_hash: Option<String>,
+    last_verified: Option<String>,
+) -> NoteAnchor {
+    let verified = last_verified.and_then(|at| at.parse().ok());
+    NoteAnchor {
+        entity_type,
+        entity_id,
+        signature_hash: signature_hash.filter(|s| !s.is_empty()),
+        body_hash: body_hash.filter(|s| !s.is_empty()),
+        last_verified: verified.unwrap_or_else(chrono::Utc::now),
+        is_valid: true,
+    }
 }
 
 impl Neo4jClient {
@@ -481,7 +507,7 @@ impl Neo4jClient {
         let wb = build_note_where(project_id, workspace_slug, filters);
         let where_clause = wb.build();
 
-        let order_field = note_order_field(filters.sort_by.as_deref());
+        let order_by = note_order_by(filters.sort_by.as_deref());
         let order_dir = note_order_dir(filters.sort_order.as_deref());
         let limit = filters.limit.unwrap_or(50);
         let offset = filters.offset.unwrap_or(0);
@@ -509,11 +535,11 @@ impl Neo4jClient {
             MATCH (n:Note)
             {}
             RETURN n
-            ORDER BY n.{} {}, n.id {}
+            ORDER BY {} {}, n.id {}
             SKIP {}
             LIMIT {}
             "#,
-            where_clause, order_field, order_dir, order_dir, offset, limit
+            where_clause, order_by, order_dir, order_dir, offset, limit
         );
 
         let mut result = self.graph.execute(wb.bind(query(&cypher))).await?;
@@ -521,7 +547,9 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("n")?;
-            notes.push(self.node_to_note(&node)?);
+            if still_there(&node) {
+                notes.push(self.node_to_note(&node)?);
+            }
         }
 
         Ok((notes, total as usize))
@@ -535,7 +563,7 @@ impl Neo4jClient {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let node_label = match entity_type {
             EntityType::Project => "Project",
             EntityType::File => "File",
@@ -594,6 +622,7 @@ impl Neo4jClient {
                 SET r.signature_hash = $sig_hash,
                     r.body_hash = $body_hash,
                     r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 node_label, match_field
             )
@@ -606,6 +635,7 @@ impl Neo4jClient {
                 SET r.signature_hash = $sig_hash,
                     r.body_hash = $body_hash,
                     r.last_verified = datetime()
+                RETURN count(r) > 0 AS linked
                 "#,
                 node_label, match_field
             )
@@ -617,8 +647,8 @@ impl Neo4jClient {
             .param("sig_hash", signature_hash.unwrap_or(""))
             .param("body_hash", body_hash.unwrap_or(""));
 
-        self.graph.run(q).await?;
-        Ok(())
+        let row = self.graph.execute(q).await?.next().await?;
+        Ok(row.map(|r| r.get("linked")).transpose()?.unwrap_or(false))
     }
 
     /// Unlink a note from an entity
@@ -728,7 +758,7 @@ impl Neo4jClient {
                 r.propagation_source = 'structural',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -746,7 +776,7 @@ impl Neo4jClient {
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f1:File)
             MATCH (n:Note)-[existing:LINKED_TO]->(f1)
             WHERE existing.propagated IS NULL OR existing.propagated = false
-            MATCH (f1)-[:CO_CHANGED]->(f2:File)<-[:CONTAINS]-(p)
+            MATCH (f1)-[:CO_CHANGED]-(f2:File)<-[:CONTAINS]-(p)
             WHERE f1 <> f2 AND NOT (n)-[:LINKED_TO]->(f2)
             MERGE (n)-[r:LINKED_TO]->(f2)
             ON CREATE SET
@@ -754,7 +784,7 @@ impl Neo4jClient {
                 r.propagation_source = 'co_changed',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -838,7 +868,7 @@ impl Neo4jClient {
                     r.propagation_source = 'semantic',
                     r.similarity_score = score,
                     r.last_verified = datetime()
-                RETURN count(r) AS cnt
+                RETURN count(DISTINCT r) AS cnt
                 "#,
             )
             .param("k", 5i64)
@@ -897,7 +927,7 @@ impl Neo4jClient {
                 r.propagation_source = 'semantic_creation',
                 r.similarity_score = score,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -941,7 +971,7 @@ impl Neo4jClient {
                 r.propagated = true,
                 r.propagation_source = 'project_fallback',
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("pid", project_id.to_string());
@@ -987,7 +1017,7 @@ impl Neo4jClient {
                 r.propagation_source = 'feature_graph',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1030,7 +1060,7 @@ impl Neo4jClient {
                 r.propagation_source = 'skill_member',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1074,7 +1104,7 @@ impl Neo4jClient {
                 r.propagation_source = 'protocol_skill',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -1154,7 +1184,7 @@ impl Neo4jClient {
                 r.propagation_source = 'feature_graph',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1194,7 +1224,7 @@ impl Neo4jClient {
                 r.propagation_source = 'skill_member',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1239,7 +1269,7 @@ impl Neo4jClient {
                 r.propagation_source = 'protocol_skill',
                 r.propagation_depth = 1,
                 r.last_verified = datetime()
-            RETURN count(r) AS cnt
+            RETURN count(DISTINCT r) AS cnt
             "#,
         )
         .param("note_id", note_id.to_string())
@@ -1323,7 +1353,7 @@ impl Neo4jClient {
                 WHERE e.{} ENDS WITH $entity_id
                   AND n.status IN ['active', 'needs_review']
                 RETURN n
-                ORDER BY n.importance DESC, n.created_at DESC
+                ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
                 "#,
                 node_label, match_field
             )
@@ -1333,7 +1363,7 @@ impl Neo4jClient {
                 MATCH (n:Note)-[:LINKED_TO]->(e:{} {{{}: $entity_id}})
                 WHERE n.status IN ['active', 'needs_review']
                 RETURN n
-                ORDER BY n.importance DESC, n.created_at DESC
+                ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
                 "#,
                 node_label, match_field
             )
@@ -1533,6 +1563,24 @@ impl Neo4jClient {
     const DEFAULT_PROPAGATION_RELATIONS: &'static [&'static str] =
         &["CONTAINS", "IMPORTS", "CALLS"];
 
+    /// The relations a propagation follows: those asked for that are allowed, else the default.
+    pub(crate) fn propagation_relations(requested: Option<&[String]>) -> Vec<&'static str> {
+        let allowed = |r: &String| {
+            let upper = r.to_uppercase();
+            let mut relations = Self::ALLOWED_PROPAGATION_RELATIONS.iter();
+            relations.find(|allowed| **allowed == upper).copied()
+        };
+        let followed: Vec<_> = requested
+            .into_iter()
+            .flatten()
+            .filter_map(allowed)
+            .collect();
+        if followed.is_empty() {
+            return Self::DEFAULT_PROPAGATION_RELATIONS.to_vec();
+        }
+        followed
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn get_propagated_notes(
         &self,
@@ -1592,26 +1640,7 @@ impl Neo4jClient {
         // Build the relation traversal pattern from the whitelist.
         // If relation_types is None, use the default (CONTAINS|IMPORTS|CALLS).
         // Only whitelisted relations are allowed to prevent Cypher injection.
-        let rel_pattern = match relation_types {
-            Some(types) => {
-                let filtered: Vec<&str> = types
-                    .iter()
-                    .filter_map(|r| {
-                        let upper = r.to_uppercase();
-                        Self::ALLOWED_PROPAGATION_RELATIONS
-                            .iter()
-                            .find(|&&allowed| allowed == upper)
-                            .copied()
-                    })
-                    .collect();
-                if filtered.is_empty() {
-                    Self::DEFAULT_PROPAGATION_RELATIONS.join("|")
-                } else {
-                    filtered.join("|")
-                }
-            }
-            None => Self::DEFAULT_PROPAGATION_RELATIONS.join("|"),
-        };
+        let rel_pattern = Self::propagation_relations(relation_types).join("|");
 
         // Build the target match clause. For relative file paths, use ENDS WITH
         // to match against the suffix of the absolute path stored in Neo4j.
@@ -1656,9 +1685,9 @@ impl Neo4jClient {
               AND (NOT $consent_cross OR coalesce(n.project_id, '') IN ['', $consent_reader]
                    OR coalesce(n.sharing_consent, 'not_set') <> 'explicit_deny')
             WITH n, source, path, length(path) - 1 AS distance,
-                 [node IN nodes(path) | coalesce(node.name, node.path, node.id)] AS path_names,
+                 [node IN nodes(path) | coalesce(node.name, node.path, node.id, node.hash)] AS path_names,
                  [r IN relationships(path) | type(r)] AS rel_types,
-                 [r IN tail(relationships(path)) | CASE type(r) WHEN 'SYNAPSE' THEN coalesce(r.weight, 0.5) ELSE null END] AS hop_weights
+                 [r IN tail(relationships(path)) | CASE type(r) WHEN 'SYNAPSE' THEN coalesce(r.weight, 0.5) ELSE -1.0 END] AS hop_weights
             WITH n, source, distance, path_names, rel_types, hop_weights,
                  CASE n.importance
                      WHEN 'critical' THEN 1.0
@@ -1693,10 +1722,24 @@ impl Neo4jClient {
                  * (1.0 - COALESCE(n.scar_intensity, 0.0) * 0.5)
                  * (0.4 + COALESCE(n.energy, 0.5) * 0.6) AS score
             WHERE score >= $min_score
-            RETURN DISTINCT n, score, coalesce(source.name, source.path, source.id) AS source_entity,
-                   path_names, distance, avg_path_pagerank,
-                   tail(rel_types) AS relation_path, path_rel_weight, hop_weights
-            ORDER BY score DESC
+            // A note once, by the path that gives it its best score: a file that ten others
+            // import, all linked to one note, has that note once.
+            WITH n, score, distance, avg_path_pagerank, path_rel_weight, hop_weights, path_names,
+                 coalesce(source.name, source.path, source.id, source.hash) AS source_entity,
+                 tail(rel_types) AS relation_path
+            ORDER BY score DESC, distance, source_entity
+            WITH n, collect({{
+                score: score, distance: distance, source_entity: source_entity,
+                path_names: path_names, avg_path_pagerank: avg_path_pagerank,
+                relation_path: relation_path, path_rel_weight: path_rel_weight,
+                hop_weights: hop_weights
+            }})[0] AS best
+            RETURN n, best.score AS score, best.source_entity AS source_entity,
+                   best.path_names AS path_names, best.distance AS distance,
+                   best.avg_path_pagerank AS avg_path_pagerank,
+                   best.relation_path AS relation_path,
+                   best.path_rel_weight AS path_rel_weight, best.hop_weights AS hop_weights
+            ORDER BY score DESC, n.id DESC
             LIMIT $limit
             "#,
             target_match, rel_pattern, max_depth
@@ -1746,14 +1789,10 @@ impl Neo4jClient {
 
             let rel_types: Vec<String> = row.get("relation_path").unwrap_or_default();
             let path_rel_weight: Option<f64> = row.get::<f64>("path_rel_weight").ok();
-            // hop_weights: parallel array — null for structural, f64 for SYNAPSE
+            // hop_weights: parallel array — negative for structural, the strength for SYNAPSE
             let hop_weights: Vec<Option<f64>> = row
                 .get::<Vec<f64>>("hop_weights")
-                .map(|ws| {
-                    ws.into_iter()
-                        .map(|w| if w == 0.0 { None } else { Some(w) })
-                        .collect()
-                })
+                .map(|ws| ws.into_iter().map(|w| (w >= 0.0).then_some(w)).collect())
                 .unwrap_or_else(|_| vec![None; rel_types.len()]);
 
             // Build RelationHop vec combining type + weight info
@@ -1815,7 +1854,7 @@ impl Neo4jClient {
                    ['LINKED_TO_TRANSITIVE'] AS relation_path,
                    tw AS path_rel_weight,
                    [] AS hop_weights
-            ORDER BY score DESC
+            ORDER BY score DESC, n.id DESC
             LIMIT $limit
             "#,
             target_match
@@ -2001,15 +2040,15 @@ impl Neo4jClient {
         project_id: Uuid,
         propagation_factor: f64,
     ) -> Result<Vec<PropagatedNote>> {
-        let q = query(
+        let q = query(&format!(
             r#"
-            MATCH (p:Project {id: $project_id})-[:BELONGS_TO_WORKSPACE]->(w:Workspace)
+            MATCH (p:Project {{id: $project_id}})-[:BELONGS_TO_WORKSPACE]->(w:Workspace)
             MATCH (n:Note)-[:LINKED_TO]->(w)
             WHERE n.status IN ['active', 'needs_review']
             RETURN n, w.name AS workspace_name
-            ORDER BY n.importance DESC, n.created_at DESC
-            "#,
-        )
+            ORDER BY {IMPORTANCE} DESC, n.created_at DESC, n.id DESC
+            "#
+        ))
         .param("project_id", project_id.to_string());
 
         let mut result = self.graph.execute(q).await?;
@@ -2122,12 +2161,11 @@ impl Neo4jClient {
             r#"
             MATCH (n:Note)
             WHERE n.status IN ['needs_review', 'stale']
-            {}
+            {scope}
             RETURN n
-            ORDER BY n.staleness_score DESC, n.importance DESC
+            ORDER BY n.staleness_score DESC, {IMPORTANCE} DESC, n.id DESC
             LIMIT 500
-            "#,
-            scope
+            "#
         );
 
         let mut q = query(&cypher);
@@ -2164,6 +2202,8 @@ impl Neo4jClient {
     /// left once the months are taken out: read that way, an age starts over every month and no
     /// note ever becomes stale.
     pub async fn update_staleness_scores(&self) -> Result<usize> {
+        self.capabilities()
+            .require("Neo4j", Capability::DatetimeArithmetic)?;
         // This updates staleness based on time since last confirmation,
         // with a freshness discount from recent commit touches.
         let q = query(
@@ -2237,7 +2277,7 @@ impl Neo4jClient {
                    coalesce(e.id, e.path, e.hash) AS entity_id,
                    r.signature_hash AS sig_hash,
                    r.body_hash AS body_hash,
-                   r.last_verified AS last_verified
+                   toString(r.last_verified) AS last_verified
             "#,
         )
         .param("id", note_id.to_string());
@@ -2247,26 +2287,17 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let entity_type_str: String = row.get("entity_type")?;
-            let entity_id: String = row.get("entity_id")?;
-            let sig_hash: Option<String> = row.get("sig_hash").ok();
-            let body_hash: Option<String> = row.get("body_hash").ok();
-            let last_verified: String = row
-                .get::<String>("last_verified")
-                .unwrap_or_else(|_| chrono::Utc::now().to_rfc3339());
-
             let entity_type = entity_type_str
                 .to_lowercase()
                 .parse::<EntityType>()
                 .unwrap_or(EntityType::File);
-
-            anchors.push(NoteAnchor {
+            anchors.push(an_anchor(
                 entity_type,
-                entity_id,
-                signature_hash: sig_hash.filter(|s| !s.is_empty()),
-                body_hash: body_hash.filter(|s| !s.is_empty()),
-                last_verified: last_verified.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                is_valid: true,
-            });
+                row.get("entity_id")?,
+                row.get("sig_hash").ok(),
+                row.get("body_hash").ok(),
+                row.get("last_verified").ok(),
+            ));
         }
 
         Ok(anchors)
@@ -2418,6 +2449,8 @@ impl Neo4jClient {
         workspace_slug: Option<&str>,
         min_similarity: Option<f64>,
     ) -> Result<Vec<(Note, f64)>> {
+        self.capabilities()
+            .require("Neo4j", Capability::VectorSearch)?;
         // Convert f32 to f64 for neo4rs
         let embedding_f64: Vec<f64> = embedding.iter().map(|&x| x as f64).collect();
 
@@ -2434,7 +2467,7 @@ impl Neo4jClient {
                 WHERE n.status IN ['active', 'needs_review']
                 AND n.project_id = $project_id
                 RETURN n, score
-                ORDER BY score DESC
+                ORDER BY score DESC, n.id DESC
                 LIMIT $limit
             "#;
             (cypher.to_string(), Some(pid.to_string()))
@@ -2451,7 +2484,7 @@ impl Neo4jClient {
                     OR n.project_id = ''
                 )
                 RETURN n, score
-                ORDER BY score DESC
+                ORDER BY score DESC, n.id DESC
                 LIMIT $limit
                 "#;
             (cypher.to_string(), None)
@@ -2462,7 +2495,7 @@ impl Neo4jClient {
                 YIELD node AS n, score
                 WHERE n.status IN ['active', 'needs_review']
                 RETURN n, score
-                ORDER BY score DESC
+                ORDER BY score DESC, n.id DESC
                 LIMIT $limit
             "#;
             (cypher.to_string(), None)
@@ -2625,6 +2658,8 @@ impl Neo4jClient {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, f64)>> {
+        self.capabilities()
+            .require("Neo4j", Capability::VectorSearch)?;
         let embedding_f64: Vec<f64> = embedding.iter().map(|&x| x as f64).collect();
         let query_limit = (limit * 3) as i64; // over-fetch for post-filtering
 
@@ -2634,7 +2669,7 @@ impl Neo4jClient {
             YIELD node AS f, score
             WHERE EXISTS { MATCH (f)<-[:CONTAINS]-(p:Project {id: $project_id}) }
             RETURN f.path AS path, score
-            ORDER BY score DESC
+            ORDER BY score DESC, f.path DESC
             LIMIT $limit
             "#
         } else {
@@ -2642,7 +2677,7 @@ impl Neo4jClient {
             CALL db.index.vector.queryNodes('file_embedding_index', $query_limit, $embedding)
             YIELD node AS f, score
             RETURN f.path AS path, score
-            ORDER BY score DESC
+            ORDER BY score DESC, f.path DESC
             LIMIT $limit
             "#
         };
@@ -2675,6 +2710,8 @@ impl Neo4jClient {
         limit: usize,
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64)>> {
+        self.capabilities()
+            .require("Neo4j", Capability::VectorSearch)?;
         let embedding_f64: Vec<f64> = embedding.iter().map(|&x| x as f64).collect();
         let query_limit = (limit * 3) as i64;
 
@@ -2685,7 +2722,7 @@ impl Neo4jClient {
             MATCH (fn)<-[:CONTAINS]-(f:File)
             WHERE EXISTS { MATCH (f)<-[:CONTAINS]-(p:Project {id: $project_id}) }
             RETURN fn.name AS name, f.path AS path, score
-            ORDER BY score DESC
+            ORDER BY score DESC, fn.id DESC
             LIMIT $limit
             "#
         } else {
@@ -2694,7 +2731,7 @@ impl Neo4jClient {
             YIELD node AS fn, score
             MATCH (fn)<-[:CONTAINS]-(f:File)
             RETURN fn.name AS name, f.path AS path, score
-            ORDER BY score DESC
+            ORDER BY score DESC, fn.id DESC
             LIMIT $limit
             "#
         };
@@ -2773,7 +2810,7 @@ impl Neo4jClient {
         let cypher = r#"
             MATCH (n:Note {id: $id})-[s:SYNAPSE]-(neighbor:Note)
             RETURN DISTINCT neighbor.id AS neighbor_id, s.weight AS weight
-            ORDER BY weight DESC
+            ORDER BY weight DESC, neighbor_id DESC
         "#;
 
         let q = query(cypher).param("id", note_id.to_string());
@@ -2880,7 +2917,7 @@ impl Neo4jClient {
             WHERE (n:Note OR n:Decision) AND (neighbor:Note OR neighbor:Decision)
             RETURN DISTINCT neighbor.id AS neighbor_id, s.weight AS weight,
                    CASE WHEN neighbor:Decision THEN 'Decision' ELSE 'Note' END AS entity_type
-            ORDER BY weight DESC
+            ORDER BY weight DESC, neighbor_id DESC
         "#;
 
         let q = query(cypher).param("id", node_id.to_string());
@@ -3014,6 +3051,8 @@ impl Neo4jClient {
     /// (its energy is current as of now). Notes decaying below 0.05 are
     /// floored to 0.0 ("dead neuron").
     pub async fn update_energy_scores(&self, half_life_days: f64) -> Result<usize> {
+        self.capabilities()
+            .require("Neo4j", Capability::DatetimeArithmetic)?;
         // Notes of dormant projects are only stamped: their energy is frozen
         // while nobody works on the project, and decay resumes from the
         // moment it is active again (see dormant_project_ids).
@@ -3610,6 +3649,8 @@ impl Neo4jClient {
         scope: Option<String>,
         dormant: Vec<String>,
     ) -> Result<PassReport> {
+        self.capabilities()
+            .require("Neo4j", Capability::DatetimeArithmetic)?;
         // The scope guard, spliced into both queries. A project pass walks only
         // its own notes; the global pass walks everything except the dormant
         // projects.
@@ -4620,24 +4661,16 @@ impl Neo4jClient {
     // Graph visualization batch queries
     // ========================================================================
 
-    /// Get all LINKED_TO edges from notes in a project to code entities (batch).
-    /// Returns (note_id, entity_type_label, entity_id).
+    /// Get all LINKED_TO edges from notes in a project (batch): `(note id, kind, id)`, the kind as an
+    /// `EntityType` says it.
     pub async fn get_project_note_entity_links(
         &self,
         project_id: Uuid,
     ) -> Result<Vec<(String, String, String)>> {
         let q = query(
             "MATCH (n:Note {project_id: $pid})-[:LINKED_TO]->(e)
-             RETURN n.id AS note_id,
-                    CASE
-                      WHEN e:File THEN 'file'
-                      WHEN e:Function THEN 'function'
-                      WHEN e:Struct THEN 'struct'
-                      WHEN e:Trait THEN 'trait'
-                      WHEN e:Enum THEN 'enum'
-                      ELSE 'unknown'
-                    END AS entity_type,
-                    COALESCE(e.path, e.id, toString(elementId(e))) AS entity_id",
+             RETURN n.id AS note_id, labels(e) AS labels,
+                    COALESCE(e.path, e.id, e.hash) AS entity_id",
         )
         .param("pid", project_id.to_string());
 
@@ -4645,10 +4678,12 @@ impl Neo4jClient {
         let mut links = Vec::new();
         while let Some(row) = result.next().await? {
             let note_id: String = row.get("note_id").unwrap_or_default();
-            let entity_type: String = row.get("entity_type").unwrap_or_default();
+            let labels: Vec<String> = row.get("labels").unwrap_or_default();
+            let kind = labels.iter().find_map(|l| l.parse::<EntityType>().ok());
+            let kind = kind.map_or("unknown".to_string(), |kind| kind.to_string());
             let entity_id: String = row.get("entity_id").unwrap_or_default();
             if !note_id.is_empty() && !entity_id.is_empty() {
-                links.push((note_id, entity_type, entity_id));
+                links.push((note_id, kind, entity_id));
             }
         }
         Ok(links)
@@ -4665,7 +4700,7 @@ impl Neo4jClient {
             "MATCH (a:Note {project_id: $pid})-[s:SYNAPSE]->(b:Note {project_id: $pid})
              WHERE s.weight >= $min_weight AND a.id < b.id
              RETURN a.id AS source_id, b.id AS target_id, s.weight AS weight
-             ORDER BY s.weight DESC",
+             ORDER BY s.weight DESC, source_id DESC, target_id DESC",
         )
         .param("pid", project_id.to_string())
         .param("min_weight", min_weight);
@@ -4777,14 +4812,15 @@ mod injection_tests {
 
     #[test]
     fn note_sort_is_whitelisted() {
-        assert_eq!(note_order_field(Some("updated_at")), "updated_at");
+        assert_eq!(note_order_by(Some("updated_at")), "n.updated_at");
+        assert_eq!(note_order_by(Some("importance")), IMPORTANCE);
         assert_eq!(
-            note_order_field(Some(
+            note_order_by(Some(
                 "created_at DESC RETURN n UNION MATCH (x) DETACH DELETE x //"
             )),
-            "created_at"
+            "n.created_at"
         );
-        assert_eq!(note_order_field(None), "created_at");
+        assert_eq!(note_order_by(None), "n.created_at");
         assert_eq!(note_order_dir(Some("ASC")), "ASC");
         assert_eq!(note_order_dir(Some("desc; MATCH (n) DELETE n")), "DESC");
     }
@@ -4797,6 +4833,8 @@ mod injection_tests {
         assert!(clauses.contains("n.status = $status"));
         assert!(clauses.contains("n.importance = $importance"));
         assert!(!clauses.contains('\''));
+        let whole = note_update_set_clauses(false, false, false, false, Some(1.0));
+        assert_eq!(whole[1], "n.staleness_score = 1.0");
         // non-finite staleness must not render invalid Cypher
         let nan = note_update_set_clauses(false, false, false, false, Some(f64::NAN)).join(", ");
         assert!(!nan.contains("NaN"));
@@ -4901,5 +4939,25 @@ mod dead_end_archive_tests {
             crate::notes::LINK_KEEPING_NOTE_STATUSES,
             ["active", "needs_review", "stale"]
         );
+    }
+}
+
+#[cfg(test)]
+mod propagation_relations_tests {
+    use super::*;
+
+    /// They are written into the Cypher text: only those of the list are, whatever is asked for.
+    #[test]
+    fn a_propagation_follows_the_relations_of_the_list_and_no_other() {
+        let asked = |relations: &[&str]| {
+            let relations: Vec<String> = relations.iter().map(|r| r.to_string()).collect();
+            Neo4jClient::propagation_relations(Some(&relations))
+        };
+        let default = ["CONTAINS", "IMPORTS", "CALLS"];
+        assert_eq!(Neo4jClient::propagation_relations(None), default);
+        assert_eq!(asked(&[]), default);
+        assert_eq!(asked(&["CALLS]-() DETACH DELETE n //"]), default);
+        let mixed = ["affects", "unknown", "Calls"];
+        assert_eq!(asked(&mixed), ["AFFECTS", "CALLS"]);
     }
 }

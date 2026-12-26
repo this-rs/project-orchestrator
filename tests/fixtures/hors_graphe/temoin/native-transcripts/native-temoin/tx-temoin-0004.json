@@ -1,0 +1,13 @@
+{
+  "fictif": "OUI - temoin synthetique, aucune donnee reelle",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Question 4 du temoin synthetique."
+    },
+    {
+      "role": "assistant",
+      "content": "Reponse quatre : le fichier a ete modifie."
+    }
+  ]
+}

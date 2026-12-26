@@ -4,10 +4,10 @@ use crate::neo4j::traits::*;
 
 use crate::neo4j::traits::StoreCapabilities;
 use anyhow::{Context, Result};
-use neo4rs::{query, ConfigBuilder, Graph, Query};
+use neo4rs::{query, ConfigBuilder, Graph, Neo4jErrorKind, Query};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -113,6 +113,18 @@ pub(crate) fn pascal_to_snake_case(s: &str) -> String {
         }
     }
     result
+}
+
+/// Whether the node of a row of a list is one still. Deleted while the list is read, the server can give it without any
+/// property, and what has no project looks like that: it is gone, and the others are not.
+pub(crate) fn still_there(node: &neo4rs::Node) -> bool {
+    !node.keys().is_empty()
+}
+
+/// A date in a `SET`: none takes the property away.
+pub(crate) fn date_param(date: Option<chrono::DateTime<chrono::Utc>>) -> neo4rs::BoltType {
+    date.map(|date| date.to_rfc3339().into())
+        .unwrap_or(neo4rs::BoltType::Null(neo4rs::BoltNull))
 }
 
 /// Both on-disk spellings of a status, snake_case first (canonical) then
@@ -318,6 +330,48 @@ impl WhereBuilder {
     }
 }
 
+/// How long startup waits for Neo4j before declaring it unreachable
+/// (`NEO4J_STARTUP_TIMEOUT_SECS`, default 3). Startup only: a running
+/// process keeps neo4rs' own reconnection.
+fn startup_connect_budget() -> std::time::Duration {
+    let secs = std::env::var("NEO4J_STARTUP_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(3);
+    std::time::Duration::from_secs(secs)
+}
+
+/// The one-line startup failure: service, address, variable, time waited.
+fn startup_unreachable_error(uri: &str, waited: std::time::Duration, cause: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Neo4j is unreachable at {uri} after {:.1}s ({cause}). \
+         Fix NEO4J_URI (or neo4j.uri in config.yaml), or start Neo4j",
+        waited.as_secs_f32()
+    )
+}
+
+/// True when a driver error says the server cannot be reached (an
+/// infrastructure fault) rather than a schema statement being refused
+/// (e.g. the constraint already exists).
+fn is_infrastructure_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    [
+        "connection refused",
+        "io error",
+        "timed out",
+        "timeout",
+        "unreachable",
+        "broken pipe",
+        "connection reset",
+        "no route",
+        "dns",
+        "failed to lookup",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
 impl Neo4jClient {
     /// Manifest of the capabilities this adapter actually provides.
     ///
@@ -396,9 +450,32 @@ impl Neo4jClient {
             "Connecting to Neo4j with configured pool"
         );
 
-        let graph = Graph::connect(config)
-            .await
-            .context("Failed to connect to Neo4j")?;
+        let budget = startup_connect_budget();
+        let started = std::time::Instant::now();
+        // `Graph::connect` is lazy (the pool dials on first use) and neo4rs
+        // then retries with growing delays: probe with a bounded `RETURN 1`.
+        let probe = async {
+            let graph = Graph::connect(config).await?;
+            graph.run(query("RETURN 1")).await?;
+            Ok::<_, neo4rs::Error>(graph)
+        };
+        let graph = match tokio::time::timeout(budget, probe).await {
+            Ok(Ok(graph)) => graph,
+            Ok(Err(e)) => {
+                return Err(startup_unreachable_error(
+                    uri,
+                    started.elapsed(),
+                    &e.to_string(),
+                ))
+            }
+            Err(_) => {
+                return Err(startup_unreachable_error(
+                    uri,
+                    started.elapsed(),
+                    "no answer within the startup budget",
+                ))
+            }
+        };
 
         let client = Self {
             graph: Arc::new(graph),
@@ -448,6 +525,12 @@ impl Neo4jClient {
 
     /// Initialize the graph schema with constraints and indexes
     async fn init_schema(&self) -> Result<()> {
+        // The composite constraints below (anchor_session_target, day_plan_key,
+        // routing_arm_key, …) only hold if the engine actually enforces them. A
+        // backend without `composite_unique` would accept the schema but allow
+        // duplicate rows silently — fail loud instead.
+        self.capabilities()
+            .require("Neo4j", Capability::CompositeUnique)?;
         let constraints = vec![
             // Project constraints
             "CREATE CONSTRAINT project_id IF NOT EXISTS FOR (p:Project) REQUIRE p.id IS UNIQUE",
@@ -808,13 +891,27 @@ impl Neo4jClient {
 
         for constraint in constraints {
             if let Err(e) = self.graph.run(query(constraint)).await {
-                tracing::warn!("Constraint may already exist: {}", e);
+                let msg = e.to_string();
+                if is_infrastructure_error(&msg) {
+                    return Err(anyhow::anyhow!(
+                        "Neo4j schema initialisation failed: the server is unreachable ({msg}). \
+                         Check NEO4J_URI and that Neo4j is running"
+                    ));
+                }
+                tracing::debug!("Constraint already exists or not applicable: {msg}");
             }
         }
 
         for index in indexes {
             if let Err(e) = self.graph.run(query(index)).await {
-                tracing::warn!("Index may already exist: {}", e);
+                let msg = e.to_string();
+                if is_infrastructure_error(&msg) {
+                    return Err(anyhow::anyhow!(
+                        "Neo4j schema initialisation failed: the server is unreachable ({msg}). \
+                         Check NEO4J_URI and that Neo4j is running"
+                    ));
+                }
+                tracing::debug!("Index already exists or not applicable: {msg}");
             }
         }
 
@@ -965,212 +1062,29 @@ impl Neo4jClient {
         Ok(rows)
     }
 
-    /// Run a read built by `op`, replaying it on a transient server error.
-    /// `cypher` decides whether replay is allowed: a query that writes runs once.
-    pub(crate) async fn read_retrying<T, F, Fut>(&self, cypher: &str, op: F) -> Result<T>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        retry_transient(is_read_only_cypher(cypher), is_transient_neo4j_error, op).await
-    }
-}
-
-/// Replays a read after `Neo.TransientError.*`: three attempts in total.
-const READ_RETRY_DELAYS: [std::time::Duration; 2] = [
-    std::time::Duration::from_millis(50),
-    std::time::Duration::from_millis(150),
-];
-
-/// Clauses that write. A query containing one of them is never replayed.
-const WRITE_KEYWORDS: &[&str] = &[
-    "CREATE", "MERGE", "SET", "DELETE", "DETACH", "REMOVE", "FOREACH", "CALL", "DROP",
-];
-
-/// Heuristic guard: `false` when the Cypher text contains a write keyword.
-/// A false negative only means "no replay", which is the safe default.
-pub(crate) fn is_read_only_cypher(cypher: &str) -> bool {
-    !cypher
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| WRITE_KEYWORDS.iter().any(|k| tok.eq_ignore_ascii_case(k)))
-}
-
-/// Whether a server error code is a `Neo.TransientError.*`, the only class replayed.
-pub(crate) fn is_transient_neo4j_code(code: &str) -> bool {
-    code.starts_with("Neo.TransientError.")
-}
-
-/// Whether `err` carries a neo4rs server error with a transient code.
-/// Client errors (bad query, auth, connection) return `false`.
-///
-/// A failure that arrives while the rows are being PULLed (a node deleted by an overlapping
-/// transaction after the query started) does not come back as `Error::Neo4j`: neo4rs reports
-/// it as `UnexpectedMessage("unexpected response for PULL: Ok(Failure(..))")`, with the server
-/// code only inside the text. It is the same transient error and is safe to replay.
-pub(crate) fn is_transient_neo4j_error(err: &anyhow::Error) -> bool {
-    match err.downcast_ref::<neo4rs::Error>() {
-        Some(neo4rs::Error::Neo4j(e)) => is_transient_neo4j_code(e.code()),
-        Some(neo4rs::Error::UnexpectedMessage(text)) => {
-            text.starts_with("unexpected response for PULL") && text.contains("Neo.TransientError.")
-        }
-        _ => false,
-    }
-}
-
-/// Why replay exists: a read that scans a label (e.g. `:Trigger`) can fail with
-/// `Neo.TransientError.Transaction.Outdated` when a concurrent delete touches the
-/// same data; the server says the attempt is safe to repeat. Any other error would
-/// fail again, so it is returned at once. Writes (`read_only == false`) run once.
-pub(crate) async fn retry_transient<T, E, F, Fut>(
-    read_only: bool,
-    is_transient: impl Fn(&E) -> bool,
-    mut op: F,
-) -> Result<T, E>
-where
-    E: std::fmt::Display,
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-{
-    let mut delays = READ_RETRY_DELAYS.iter();
-    loop {
-        let err = match op().await {
-            Ok(value) => return Ok(value),
-            Err(err) => err,
-        };
-        match delays.next() {
-            Some(delay) if read_only && is_transient(&err) => {
-                tracing::warn!(
-                    delay_ms = delay.as_millis() as u64,
-                    error = %err,
-                    "transient Neo4j error on a read, replaying"
-                );
-                tokio::time::sleep(*delay).await;
+    /// All of these writes, or none of them. Those that lose a deadlock start again: the driver does it for a query alone.
+    pub(crate) async fn write_whole(&self, writes: Vec<Query>) -> Result<()> {
+        let mut waits = [10, 100, 1000].map(Duration::from_millis).into_iter();
+        loop {
+            let Err(error) = self.write_once(writes.clone()).await else {
+                return Ok(());
+            };
+            let passes = matches!(&error, neo4rs::Error::Neo4j(why) if why.kind() == Neo4jErrorKind::Transient);
+            match waits.next().filter(|_| passes) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(error.into()),
             }
-            _ => return Err(err),
-        }
-    }
-}
-
-#[cfg(test)]
-mod read_retry_tests {
-    use super::*;
-    #[allow(unused_imports)]
-    use crate::neo4j::traits::*;
-    use std::cell::Cell;
-
-    #[derive(Debug, PartialEq)]
-    struct FakeErr {
-        transient: bool,
-    }
-
-    impl std::fmt::Display for FakeErr {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "fake error (transient: {})", self.transient)
         }
     }
 
-    fn transient(e: &FakeErr) -> bool {
-        e.transient
-    }
-
-    #[tokio::test]
-    async fn transient_read_error_is_replayed_then_succeeds() {
-        let calls = Cell::new(0);
-        let out = retry_transient(true, transient, || async {
-            calls.set(calls.get() + 1);
-            if calls.get() == 1 {
-                Err(FakeErr { transient: true })
-            } else {
-                Ok(7)
-            }
-        })
-        .await;
-        assert_eq!(out, Ok(7));
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[tokio::test]
-    async fn transient_read_error_gives_up_after_three_attempts() {
-        let calls = Cell::new(0);
-        let out: Result<(), FakeErr> = retry_transient(true, transient, || async {
-            calls.set(calls.get() + 1);
-            Err(FakeErr { transient: true })
-        })
-        .await;
-        assert_eq!(out, Err(FakeErr { transient: true }));
-        assert_eq!(calls.get(), 3);
-    }
-
-    #[tokio::test]
-    async fn client_error_is_not_replayed() {
-        let calls = Cell::new(0);
-        let out: Result<(), FakeErr> = retry_transient(true, transient, || async {
-            calls.set(calls.get() + 1);
-            Err(FakeErr { transient: false })
-        })
-        .await;
-        assert_eq!(out, Err(FakeErr { transient: false }));
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn transient_write_error_is_never_replayed() {
-        let calls = Cell::new(0);
-        let out: Result<(), FakeErr> = retry_transient(false, transient, || async {
-            calls.set(calls.get() + 1);
-            Err(FakeErr { transient: true })
-        })
-        .await;
-        assert_eq!(out, Err(FakeErr { transient: true }));
-        assert_eq!(calls.get(), 1);
-    }
-
-    #[test]
-    fn read_only_guard_rejects_write_keywords() {
-        assert!(is_read_only_cypher(
-            "MATCH (t:Trigger) WHERE t.trigger_type = $trigger_type RETURN t ORDER BY t.created_at DESC"
-        ));
-        assert!(is_read_only_cypher(
-            "MATCH (t:Trigger {created_at: 1}) RETURN t"
-        ));
-        assert!(!is_read_only_cypher(
-            "MATCH (t:Trigger) SET t.enabled = false RETURN t"
-        ));
-        assert!(!is_read_only_cypher("MATCH (n) DETACH DELETE n"));
-        assert!(!is_read_only_cypher("MERGE (x:Trigger {id: $id}) RETURN x"));
-        assert!(!is_read_only_cypher("CREATE (t:Trigger) RETURN t"));
-        assert!(!is_read_only_cypher("CALL db.clearQueryCaches()"));
-    }
-
-    #[test]
-    fn a_transient_failure_reported_while_pulling_rows_is_replayed() {
-        // Seen in CI (test_trigger_type_filter_is_bound_not_spliced): the code is inside the text.
-        let pull = anyhow::Error::from(neo4rs::Error::UnexpectedMessage(
-            "unexpected response for PULL: Ok(Failure(Failure { metadata: BoltMap { value: {BoltString { value: \"code\" }: String(BoltString { value: \"Neo.TransientError.Transaction.Outdated\" })} } }))".to_string(),
-        ));
-        assert!(is_transient_neo4j_error(&pull));
-        // Another PULL failure, a non-transient code, and another message are not replayed.
-        let client = anyhow::Error::from(neo4rs::Error::UnexpectedMessage(
-            "unexpected response for PULL: Ok(Failure(.. Neo.ClientError.Statement.SyntaxError ..))".to_string(),
-        ));
-        assert!(!is_transient_neo4j_error(&client));
-        let other = anyhow::Error::from(neo4rs::Error::UnexpectedMessage(
-            "unexpected response for RUN: Neo.TransientError.Transaction.Outdated".to_string(),
-        ));
-        assert!(!is_transient_neo4j_error(&other));
-    }
-
-    #[test]
-    fn only_transient_codes_are_replayed() {
-        assert!(is_transient_neo4j_code(
-            "Neo.TransientError.Transaction.Outdated"
-        ));
-        assert!(!is_transient_neo4j_code(
-            "Neo.ClientError.Statement.SyntaxError"
-        ));
-        assert!(!is_transient_neo4j_code(
-            "Neo.DatabaseError.General.UnknownError"
-        ));
+    async fn write_once(&self, writes: Vec<Query>) -> neo4rs::Result<()> {
+        let mut txn = self.graph.start_txn().await?;
+        if let Err(error) = txn.run_queries(writes).await {
+            // The server may have undone them already: what matters is why.
+            let _ = txn.rollback().await;
+            return Err(error);
+        }
+        txn.commit().await
     }
 }
 
@@ -1398,5 +1312,45 @@ mod schema_expectation_tests {
         for anchor in ["anchor_id", "anchor_session_target", "anchor_event_id"] {
             assert!(EXPECTED_CONSTRAINTS.contains(&anchor), "{anchor}");
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_unreachable_tests {
+    use super::*;
+
+    #[test]
+    fn infrastructure_errors_are_told_from_existing_constraints() {
+        assert!(is_infrastructure_error(
+            "an IO error occurred: Connection refused (os error 61)"
+        ));
+        assert!(is_infrastructure_error("operation timed out"));
+        assert!(!is_infrastructure_error(
+            "Neo.ClientError.Schema.EquivalentSchemaRuleAlreadyExists: constraint exists"
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_against_a_closed_port_fails_fast_and_names_the_service() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let uri = format!("127.0.0.1:{port}");
+        let t = std::time::Instant::now();
+        let err = Neo4jClient::new(&uri, "neo4j", "x")
+            .await
+            .err()
+            .expect("startup must fail");
+        let msg = format!("{err:#}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            t.elapsed()
+        );
+        assert!(
+            msg.contains("Neo4j") && msg.contains(&uri) && msg.contains("NEO4J_URI"),
+            "{msg}"
+        );
     }
 }

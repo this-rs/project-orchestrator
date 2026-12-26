@@ -6,10 +6,14 @@ Real-time chat with Claude and live CRUD notifications via WebSocket connections
 
 ## Overview
 
-Project Orchestrator provides two WebSocket endpoints for real-time communication:
+What happens on the server is told as it happens, on four WebSockets:
 
-1. **Chat WebSocket** (`/ws/chat/{session_id}`) -- Bidirectional chat with Claude, replacing the previous SSE-based streaming approach with a single WebSocket connection per client per session.
-2. **CRUD Events WebSocket** (`/ws/events`) -- Real-time notifications for all create, update, delete, link, and unlink operations across the system.
+| Socket | What it tells |
+|--------|---------------|
+| [`/ws/chat/{session_id}`](#chat-websocket-wschatsession_id) | One conversation, in both directions |
+| [`/ws/events`](#crud-events-websocket-wsevents) | Every write (created, updated, deleted, linked, unlinked), what moves in the graph, and the conversations that one names |
+| [`/ws/activity`](#activity-websocket-wsactivity) | The same as a journal: numbered, each event with its project, taken up again where one left it |
+| [`/ws/run/{run_id}`](#plan-run-websocket-wsrunrun_id) | The execution of a plan, and what its agents say |
 
 The chat system is built on the [nexus-claude SDK](https://github.com/anthropics/nexus-claude) with full memory support. Conversations are session-based and persisted in Neo4j, allowing resume and replay.
 
@@ -32,42 +36,46 @@ Client <--> WebSocket <--> ChatManager <--> nexus-claude SDK <--> Claude
 
 ---
 
+## Opening a Socket
+
+The four of them open the same way.
+
+1. **Who you are** is checked before the socket is open, by the session cookie, or by `?ticket=...` for a client whose upgrades
+   carry no cookie: `POST /auth/ws-ticket` gives one, good once, for 30 seconds ([Authentication](authentication.md)). Without
+   either, the answer to the upgrade is `401`. Nothing else is said before that, not even whether what you ask for exists.
+2. **Send `ready`** (the text, or `"ready"`) once you listen. What you send before it is not read.
+3. The server answers `auth_ok`, and starts to tell. All that happened since the upgrade is told.
+
+```javascript
+const { ticket } = await fetch("http://localhost:8080/auth/ws-ticket", {
+  method: "POST",
+  headers: { Authorization: `Bearer ${token}` },
+}).then((r) => r.json());
+const ws = new WebSocket(`ws://localhost:8080/ws/events?ticket=${ticket}`);
+ws.onopen = () => ws.send("ready");
+```
+
+```json
+{"type": "auth_ok", "user": {"id": "uuid", "email": "user@example.com", "name": "Alice"}, "features": ["refs_v1"]}
+```
+
+`features` names what this server can do more than the first ones; it is absent when there is nothing. A client that never says
+`ready` is answered after 5 seconds.
+
+**While it is open**, the server sends a ping every 30 seconds, which every WebSocket client answers by itself. One that answers
+none for 60 seconds, or that stops reading, is cut.
+
+**When it closes**, the code says why: `1000`, all was said (the execution is over); `1001`, the server closes, or gave up on a
+client that does not answer. Anything else is a failure of the connection. Connect again in all cases but the first.
+
+---
+
 ## Chat WebSocket (`/ws/chat/{session_id}`)
 
 ### Connection
 
-Connect to an existing session by its UUID. The session must already exist in Neo4j (created via `POST /api/chat/sessions` or the `chat_send_message` MCP tool).
-
-```javascript
-const ws = new WebSocket('ws://localhost:8080/ws/chat/SESSION_UUID');
-```
-
-#### Authentication Handshake
-
-The first message sent over the WebSocket **must** be an authentication message. The server waits up to 10 seconds for it.
-
-```javascript
-ws.onopen = () => {
-  ws.send(JSON.stringify({
-    type: "auth",
-    token: "eyJhbGciOiJIUzI1NiIs..."
-  }));
-};
-```
-
-The server responds with either:
-
-```json
-{"type": "auth_ok", "user": {"id": "uuid", "email": "user@example.com", "name": "Alice"}}
-```
-
-or on failure:
-
-```json
-{"type": "auth_error", "message": "Invalid token: ..."}
-```
-
-After `auth_ok`, the server automatically replays persisted events and begins forwarding live events.
+Connect to an existing session by its UUID: `404` when there is none, `501` when the chat is not enabled on this server. A
+session is created by `POST /api/chat/sessions` or by the `chat` MCP tool.
 
 #### Query Parameters
 
@@ -81,17 +89,20 @@ const ws = new WebSocket('ws://localhost:8080/ws/chat/SESSION_UUID?last_event=42
 
 ### Connection Lifecycle
 
-1. **Connect** -- WebSocket upgrade accepted
-2. **Auth** -- Client sends `{"type": "auth", "token": "..."}`, server validates JWT
-3. **Replay** -- Server replays persisted events since `last_event` (with `"replaying": true` flag)
-4. **Streaming snapshot** -- If Claude is currently streaming, accumulated events and partial text are sent
-5. **`replay_complete`** -- Marker event signaling replay is finished
-6. **Live events** -- Real-time events forwarded from the broadcast channel
-7. **Ping/Pong** -- Server sends pings every 30 seconds to detect dead clients
+1. **`auth_ok`**, once you said `ready` ([Opening a Socket](#opening-a-socket))
+2. **Replay** -- the persisted events since `last_event` (with `"replaying": true`)
+3. **Streaming snapshot** -- when a turn is under way, what it has done so far, and its partial text
+4. **`pending_queue`** -- the messages that wait
+5. **`replay_complete`** -- the replay is finished
+6. **Live events** -- all that the conversation says, whichever program runs it: one that stops is `session_dormant`, and the
+   next message starts another
+7. **`streaming_status`** comes again every 30 seconds while a turn runs, so that a long silence is not taken for a dead socket
 
 ### Sending Messages (Client to Server)
 
-All client messages are JSON with a `type` field:
+All client messages are JSON with a `type` field. They are done in order, while the conversation goes on being told: a message
+that starts an engine again can take a minute. All that was sent is done, even when the client leaves. 64 can wait; one more is
+refused with an `error`.
 
 #### `user_message` -- Send a chat message
 
@@ -252,7 +263,8 @@ cannot be kept is refused with an `error` frame `{"code": "permission_scope_unsu
 client with several requests waiting marks the right one); nothing is answered and the request
 stays waiting. An answer to a request
 that no longer waits (answered by the backend under a grant, or from another tab) is ignored,
-on the WebSocket as on REST and NATS. The resulting `permission_decision` carries `scope` and
+on the WebSocket as on REST and NATS. When the program that asked has stopped, the `error` has `code: "permission_gone"`: go on
+with a message. When the answer could not be delivered it is `permission_undelivered`, and the request can be answered again. The resulting `permission_decision` carries `scope` and
 `rule` (what a session grant covers, e.g. `Bash: ls -la`). The REST twin
 `POST /api/chat/sessions/{id}/permissions/{request_id}` takes `{"allow", "scope"?}` (400
 `permission_scope_unsupported`); it is a human route (an agent session token gets 403). Only
@@ -319,12 +331,11 @@ These events are not `ChatEvent` variants but are sent by the WebSocket handler 
 
 | Event | Description |
 |-------|-------------|
-| `auth_ok` | Authentication succeeded |
-| `auth_error` | Authentication failed |
+| `auth_ok` | The socket is open, and who you are |
 | `replay_complete` | All persisted events have been replayed |
 | `partial_text` | Accumulated stream_delta text snapshot (mid-stream join) |
 | `events_lagged` | Client fell behind the broadcast; some events were skipped |
-| `session_closed` | The session was cleaned up on the server |
+| `session_dormant` | Its program has stopped (idle timeout). The next message starts another |
 
 #### Example Event
 
@@ -364,26 +375,14 @@ During the replay phase, events include `"replaying": true` so the client can di
 
 Real-time notifications for all CRUD operations across the system. Useful for building live dashboards and keeping UIs in sync.
 
-### Connection
-
-```javascript
-const ws = new WebSocket('ws://localhost:8080/ws/events');
-
-// Authenticate (required)
-ws.onopen = () => {
-  ws.send(JSON.stringify({
-    type: "auth",
-    token: "eyJhbGciOiJIUzI1NiIs..."
-  }));
-};
-```
-
 ### Query Parameters (Filtering)
 
 | Parameter | Description | Example |
 |-----------|-------------|---------|
-| `entity_types` | Comma-separated entity types to subscribe to | `task,plan,note` |
+| `entity_types` | Entity types, separated by commas. One that does not exist is a `400` | `task,plan,note` |
 | `project_id` | Filter events by project UUID | `550e8400-...` |
+| `layers` | Layers of the graph, separated by commas (`code`, `knowledge`, `fabric`, `neural`, `skills`, `behavioral`, `pm`) | `knowledge,neural` |
+| `sessions` | Conversations to follow too, 64 at most (`400` beyond) | `uuid-a,uuid-b` |
 
 ```javascript
 const ws = new WebSocket('ws://localhost:8080/ws/events?entity_types=task,plan&project_id=UUID');
@@ -442,6 +441,69 @@ Notes:
 - `related` is only present for `linked`/`unlinked` actions
 - `payload` is omitted when null (e.g., for `deleted` events)
 - `project_id` is omitted for global events (workspace-level operations)
+
+### Graph Moves
+
+What moves in the graph comes by groups, of ten or of what a tenth of a second brought. `kind` tells the frames of this socket
+apart: a write has none.
+
+```json
+{"kind": "graph_batch", "count": 2, "events": [{"kind": "graph", "type": "node_created", "layer": "knowledge", "node_id": "..."}]}
+```
+
+### Conversations
+
+Each event of the conversations named in `sessions` comes at once, as `/ws/chat` gives it. A conversation is followed before it
+starts and after it stops.
+
+```json
+{"kind": "chat", "session_id": "uuid-a", "event": {"type": "tool_use", "id": "tu_1", "tool": "Read", "input": {}}}
+```
+
+### Missed Writes
+
+A client that is slower than what happens (1,024 writes behind) is not told all of it. It is told that: what it shows is to be
+read again. The writes that come next are told as usual.
+
+```json
+{"kind": "missed", "count": 212}
+```
+
+---
+
+## Activity WebSocket (`/ws/activity`)
+
+What happens, as a journal. Read what runs now first (`GET /api/activity/snapshot`), and connect with its `last_event_seq`.
+
+| Parameter | Description |
+|-----------|-------------|
+| `project_id`, or `workspace_slug` | Of one project, or of those of a workspace (`404` when there is none). An event whose project is not known is not told |
+| `entity_types` | `plan_run`, `protocol_run`, `chat_session`, `entity`, `system`, separated by commas |
+| `statuses` | States, separated by commas. An event that says none is always told |
+| `last_seq` | The last number that you saw: what you missed comes again, out of the last 1000 events |
+
+```json
+{"kind": "ready", "seq": 4182, "replayed": 3}
+{"kind": "activity", "event": {"seq": 4180, "ts": "...", "category": "plan_run", "entity_id": "...", "project_id": "...", "status": "running"}}
+{"kind": "lag_dropped", "skipped": 12}
+```
+
+`lag_dropped` says that there is a hole: read what runs now again. `skipped` is `0` when nobody knows how many are missing: the
+server was started again since your `last_seq`, and the journal is told from its beginning.
+
+---
+
+## Plan Run WebSocket (`/ws/run/{run_id}`)
+
+An execution, until its end. `404` when it does not exist.
+
+| Frame | When |
+|-------|------|
+| `{"type": "run_status", "running", "tasks_completed", "tasks_total", "active_sessions": [{"task_id", "task_title", "session_id"}]}` | First, and at the end |
+| `{"type": "runner_event", "event"}` | The execution tells: a wave, a task, a cost, its end |
+| `{"type": "chat_event", "task_id", "session_id", "event"}` | An agent says something, in the conversation of its task |
+
+The socket closes with the execution (`1000`). One that was over already says so, and closes.
 
 ---
 
@@ -583,9 +645,9 @@ Without NATS, the orchestrator operates in single-instance mode with local broad
 
 ### WebSocket won't connect
 
-- **Auth timeout**: The server waits 10 seconds for the auth message. Ensure you send `{"type": "auth", "token": "..."}` immediately after `onopen`.
-- **Invalid token**: Check that the JWT is valid and not expired. The server sends `auth_error` with details.
-- **Email domain restriction**: If `allowed_email_domain` is configured, the JWT email must match.
+- **`401`**: neither a cookie nor a ticket opens it. A ticket is good once, for 30 seconds: ask for another at each connection.
+- **`403`**: the address of the account is not let in (`allowed_email_domain`).
+- **Nothing comes**: send `ready` once the socket is open.
 
 ### Session not found (404)
 
@@ -597,7 +659,7 @@ When a session's CLI subprocess times out, it is freed but the session data rema
 
 ### No events on `/ws/events`
 
-- Verify the WebSocket is authenticated (`auth_ok` received).
+- Verify that you said `ready`, and received `auth_ok`.
 - Check your `entity_types` filter -- if specified, only matching events are forwarded.
 - Ensure mutations are happening through the API/MCP layer (direct Neo4j changes are not detected).
 
@@ -605,9 +667,9 @@ When a session's CLI subprocess times out, it is freed but the session data rema
 
 If the client is too slow to consume events, the broadcast channel drops older events. The server sends `{"type": "events_lagged", "skipped": N}`. The client may want to do a full state refresh from the REST API.
 
-### Chat manager not initialized
+### The chat is not enabled on this server
 
-If REST endpoints return "Chat manager not initialized", the server was started without the required chat configuration (missing `MCP_SERVER_PATH` or nexus-claude SDK not available).
+If a route answers `501` with "the chat is not enabled on this server", the server was started without the required chat configuration (missing `MCP_SERVER_PATH` or nexus-claude SDK not available). What it keeps of the sessions can still be read.
 
 ---
 
@@ -620,13 +682,17 @@ class ChatClient {
     this.token = token;
   }
 
-  connect(sessionId, onEvent) {
-    const ws = new WebSocket(`${this.baseUrl}/ws/chat/${sessionId}`);
+  async connect(sessionId, onEvent) {
+    // Good once: another one at each connection.
+    const { ticket } = await fetch(`${this.baseUrl}/auth/ws-ticket`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.token}` },
+    }).then((r) => r.json());
+    const at = this.baseUrl.replace(/^http/, "ws");
+    const ws = new WebSocket(`${at}/ws/chat/${sessionId}?ticket=${ticket}`);
 
-    ws.onopen = () => {
-      // Step 1: Authenticate
-      ws.send(JSON.stringify({ type: "auth", token: this.token }));
-    };
+    // The server tells nothing before.
+    ws.onopen = () => ws.send("ready");
 
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);

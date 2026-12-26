@@ -10,7 +10,6 @@ pub mod channel_caps;
 pub mod formatter;
 pub mod handlers;
 pub mod http_client;
-pub mod http_transport;
 pub mod pipeline_handler;
 pub mod protocol;
 pub mod response_budget;

@@ -64,6 +64,26 @@ pub struct OpenFailure {
     pub candidates: Option<Vec<String>>,
 }
 
+impl OpenFailure {
+    /// A refusal that says its `code` and why, and nothing else: trying again changes nothing.
+    pub fn refusal(status: u16, code: &'static str, message: String) -> Self {
+        Self {
+            status,
+            code,
+            message,
+            provider_id: None,
+            program: None,
+            action: None,
+            retryable: false,
+            retry_after_ms: None,
+            resets_at_ms: None,
+            fallbacks: None,
+            consent_scope: None,
+            candidates: None,
+        }
+    }
+}
+
 /// An error raised while opening (or resuming) a session ON a known provider instance:
 /// the HTTP layer reports THAT instance, never the one it would assume (B6: a locked vault
 /// or a missing executable of a third-party instance was shown as Claude Code's). Displays
@@ -1563,17 +1583,18 @@ mod tests {
         // start of an error text (`"security_gate_closed: ..."`), plus the envelope codes.
         let sources = [
             (
-                "provider_handlers.rs",
-                include_str!("../../api/provider_handlers.rs"),
+                "instances.rs",
+                include_str!("../../modules/providers/instances.rs"),
             ),
             (
-                "vault_handlers.rs",
-                include_str!("../../api/vault_handlers.rs"),
+                "consents.rs",
+                include_str!("../../modules/providers/consents.rs"),
             ),
-            (
-                "chat_handlers.rs",
-                include_str!("../../api/chat_handlers.rs"),
-            ),
+            ("who.rs", include_str!("../../modules/who.rs")),
+            ("vault.rs", include_str!("../../modules/vault.rs")),
+            ("chats.rs", include_str!("../../modules/chats.rs")),
+            ("talk.rs", include_str!("../../modules/chats/talk.rs")),
+            ("setup.rs", include_str!("../../modules/chats/setup.rs")),
             ("middleware.rs", include_str!("../../auth/middleware.rs")),
         ];
         let literal = regex::Regex::new(r#""([a-z]+(?:_[a-z]+)+): "#).unwrap();
@@ -1623,7 +1644,7 @@ mod tests {
     fn the_retired_probe_code_is_not_emitted_anywhere() {
         // `probe_unavailable` was a placeholder before the real probe existed.
         for text in [
-            include_str!("../../api/provider_handlers.rs"),
+            include_str!("../../modules/providers/instances.rs"),
             include_str!("../../chat/manager.rs"),
             include_str!("native_factory.rs"),
         ] {

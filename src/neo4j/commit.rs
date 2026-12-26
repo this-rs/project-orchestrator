@@ -126,7 +126,7 @@ impl Neo4jClient {
             r#"
             MATCH (t:Task {id: $task_id})-[:RESOLVED_BY]->(c:Commit)
             RETURN c
-            ORDER BY c.timestamp DESC
+            ORDER BY c.timestamp DESC, c.hash DESC
             "#,
         )
         .param("task_id", task_id.to_string());
@@ -148,7 +148,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Plan {id: $plan_id})-[:RESULTED_IN]->(c:Commit)
             RETURN c
-            ORDER BY c.timestamp DESC
+            ORDER BY c.timestamp DESC, c.hash DESC
             "#,
         )
         .param("plan_id", plan_id.to_string());
@@ -268,7 +268,7 @@ impl Neo4jClient {
                    c.timestamp AS timestamp,
                    r.additions AS additions,
                    r.deletions AS deletions
-            ORDER BY c.timestamp DESC
+            ORDER BY c.timestamp DESC, c.hash DESC
             LIMIT $limit
             "#,
         )
@@ -324,13 +324,13 @@ impl Neo4jClient {
             r#"
             MATCH (c:Commit)-[:TOUCHES]->(f:File {project_id: $project_id})
             WHERE c.timestamp > datetime($since)
+            // In path order: a pair is counted whatever the order its files are met in.
+            WITH c, f ORDER BY f.path
             WITH c, collect(f) AS files
             WHERE size(files) > 1 AND size(files) <= 50
             UNWIND range(0, size(files)-2) AS i
             UNWIND range(i+1, size(files)-1) AS j
-            WITH files[i] AS f1, files[j] AS f2
-            WHERE f1.path < f2.path
-            WITH f1, f2, count(*) AS co_count
+            WITH files[i] AS f1, files[j] AS f2, count(*) AS co_count
             WHERE co_count >= $min_count
             MERGE (f1)-[r:CO_CHANGED]-(f2)
             SET r.count = coalesce(r.count, 0) + co_count,
@@ -355,7 +355,7 @@ impl Neo4jClient {
             r#"
             MATCH (f1:File)-[r:CO_CHANGED]-(f2:File)
             WHERE r.project_id = $project_id AND f1.path < f2.path
-            WITH r ORDER BY r.count DESC
+            WITH r ORDER BY r.count DESC, f1.path, f2.path
             SKIP $max_relations
             DELETE r
             "#,
@@ -446,7 +446,7 @@ impl Neo4jClient {
         // Only creates relations where no direct CO_CHANGED exists.
         let bfs_q = query(
             r#"
-            MATCH (f1:File {project_id: $project_id})-[path:CO_CHANGED*2..2]-(f2:File)
+            MATCH path = (f1:File {project_id: $project_id})-[:CO_CHANGED*2..2]-(f2:File)
             WHERE f1 <> f2
               AND f1.path < f2.path
               AND NOT EXISTS { MATCH (f1)-[:CO_CHANGED]-(f2) }
@@ -454,7 +454,9 @@ impl Neo4jClient {
                  reduce(score = 1.0, r IN relationships(path) | score * (toFloat(r.count) / $max_count)) AS transit_score,
                  [n IN nodes(path)[1..-1] | n.path] AS via_nodes
             WHERE transit_score >= $min_score
-            WITH f1, f2, max(transit_score) AS best_score,
+            // The best path of each pair; of several, the one whose files come first.
+            WITH f1, f2, transit_score, via_nodes ORDER BY transit_score DESC, via_nodes
+            WITH f1, f2, head(collect(transit_score)) AS best_score,
                  head(collect(via_nodes)) AS best_via
             MERGE (f1)-[r:CO_CHANGED_TRANSITIVE]-(f2)
             SET r.score = best_score,
@@ -480,7 +482,7 @@ impl Neo4jClient {
         if max_depth >= 3 {
             let bfs3_q = query(
                 r#"
-                MATCH (f1:File {project_id: $project_id})-[path:CO_CHANGED*3..3]-(f2:File)
+                MATCH path = (f1:File {project_id: $project_id})-[:CO_CHANGED*3..3]-(f2:File)
                 WHERE f1 <> f2
                   AND f1.path < f2.path
                   AND NOT EXISTS { MATCH (f1)-[:CO_CHANGED]-(f2) }
@@ -489,7 +491,8 @@ impl Neo4jClient {
                      reduce(score = 1.0, r IN relationships(path) | score * (toFloat(r.count) / $max_count)) AS transit_score,
                      [n IN nodes(path)[1..-1] | n.path] AS via_nodes
                 WHERE transit_score >= $min_score
-                WITH f1, f2, max(transit_score) AS best_score,
+                WITH f1, f2, transit_score, via_nodes ORDER BY transit_score DESC, via_nodes
+                WITH f1, f2, head(collect(transit_score)) AS best_score,
                      head(collect(via_nodes)) AS best_via
                 MERGE (f1)-[r:CO_CHANGED_TRANSITIVE]-(f2)
                 SET r.score = best_score,
@@ -540,7 +543,7 @@ impl Neo4jClient {
                    r.score AS score,
                    r.depth AS depth,
                    r.via AS via
-            ORDER BY r.score DESC
+            ORDER BY r.score DESC, f2.path
             LIMIT $limit
             "#,
         )
@@ -584,7 +587,7 @@ impl Neo4jClient {
                    f2.path AS file_b,
                    r.count AS count,
                    toString(r.last_at) AS last_at
-            ORDER BY r.count DESC
+            ORDER BY r.count DESC, f1.path, f2.path
             LIMIT $limit
             "#,
         )
@@ -648,7 +651,7 @@ impl Neo4jClient {
             RETURN f2.path AS path,
                    r.count AS count,
                    toString(r.last_at) AS last_at
-            ORDER BY r.count DESC
+            ORDER BY r.count DESC, f2.path
             LIMIT $limit
             "#,
         )

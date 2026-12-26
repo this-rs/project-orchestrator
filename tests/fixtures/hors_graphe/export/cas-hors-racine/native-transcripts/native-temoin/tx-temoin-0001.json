@@ -1,0 +1,13 @@
+{
+  "fictif": "OUI - temoin synthetique export",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Question 3 du temoin export."
+    },
+    {
+      "role": "assistant",
+      "content": "Reponse trois : chemin hors racine."
+    }
+  ]
+}

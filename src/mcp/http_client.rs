@@ -249,8 +249,9 @@ impl McpHttpClient {
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
-    /// Inject Authorization: Bearer header and X-Session-Id header if available.
+    /// Inject Authorization: Bearer header and X-Session-Id header if available, and say that the tools are asking.
     fn inject_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.header(crate::chat::envelope::THROUGH_TOOLS_HEADER, "true");
         let req = {
             let guard = self.auth_token.read().unwrap_or_else(|e| e.into_inner());
             match guard.as_deref() {

@@ -539,7 +539,7 @@ fn bfs_trace_single(
         callees.sort_by(|a, b| {
             let pr_a = metrics.get(a.1).map(|m| m.pagerank).unwrap_or(0.0);
             let pr_b = metrics.get(b.1).map(|m| m.pagerank).unwrap_or(0.0);
-            pr_b.partial_cmp(&pr_a).unwrap_or(std::cmp::Ordering::Equal)
+            pr_b.total_cmp(&pr_a).then_with(|| a.1.cmp(b.1))
         });
         callees.truncate(config.max_branching);
 
@@ -588,13 +588,9 @@ pub fn bfs_trace_all(
     config: &ProcessConfig,
     metrics: &HashMap<String, NodeMetrics>,
 ) -> Vec<ProcessTrace> {
-    // Sort entry points by score descending
+    // Sort entry points by score descending, then by id: only the first ones are followed
     let mut sorted: Vec<(&String, &EntryPointScore)> = entry_points.iter().collect();
-    sorted.sort_by(|a, b| {
-        b.1.score
-            .partial_cmp(&a.1.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sorted.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(b.0)));
 
     let mut all_traces = Vec::new();
 

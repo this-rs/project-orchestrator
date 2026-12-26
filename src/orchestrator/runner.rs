@@ -17,7 +17,6 @@ use crate::neo4j::models::*;
 use crate::neurons::{AutoReinforcementConfig, SpreadingActivationEngine};
 use crate::notes::{EntityType, NoteLifecycleManager, NoteManager};
 use crate::parser::{CodeParser, ParsedFile};
-use crate::plan::models::*;
 use crate::plan::PlanManager;
 use crate::AppState;
 use anyhow::{Context, Result};
@@ -138,6 +137,49 @@ impl FeatureGraphProposal {
     fn default_depth() -> u32 {
         2
     }
+
+    /// What surrounds a function, under its name.
+    pub(super) fn of_function(function: String) -> Self {
+        Self {
+            name: function.clone(),
+            description: None,
+            entry_function: function,
+            depth: Self::default_depth(),
+            include_relations: None,
+        }
+    }
+}
+
+/// Is `e` a refusal BY NAME of the storage backend (obrain's [`NonPorte`], anywhere in
+/// its chain)? Such a refusal is permanent for this build — retrying, or counting it
+/// as a per-file error and going on, would only hide it. Always `false` without the
+/// `obrain-backend` feature, so the Neo4j semantics are unchanged.
+///
+/// [`NonPorte`]: crate::obrain::NonPorte
+fn est_un_refus_du_backend(e: &anyhow::Error) -> bool {
+    #[cfg(feature = "obrain-backend")]
+    {
+        e.chain().any(|c| c.is::<crate::obrain::NonPorte>())
+    }
+    #[cfg(not(feature = "obrain-backend"))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+/// The stale cleanup failed. A refusal by name (on obrain: a project that contains a
+/// quarantined path, which blocks the cleanup of the WHOLE project until the base is
+/// repaired) is an ERROR, not a passing warning; anything else stays a warning, as it
+/// always was.
+fn journaliser_echec_du_nettoyage(e: &anyhow::Error) {
+    if est_un_refus_du_backend(e) {
+        tracing::error!(
+            "stale-file cleanup refused by the storage backend, nothing deleted: {e:#}"
+        );
+    } else {
+        tracing::warn!("Failed to clean up stale files: {}", e);
+    }
 }
 
 /// Main orchestrator for coordinating AI agents
@@ -157,17 +199,20 @@ pub struct Orchestrator {
     reasoning_engine: Option<Arc<crate::reasoning::ReasoningTreeEngine>>,
     auto_reinforcement: AutoReinforcementConfig,
     event_bus: Option<Arc<HybridEmitter>>,
-    event_emitter: Option<Arc<dyn EventEmitter>>,
+    pub(super) event_emitter: Option<Arc<dyn EventEmitter>>,
     /// Embedding provider for code embeddings (File/Function nodes).
     /// Shared with NoteManager and SpreadingActivationEngine.
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     /// LRU cache for parsed AST results, avoiding re-parsing unchanged files
     /// across consecutive syncs.
     ast_cache: tokio::sync::Mutex<crate::parser::ast_cache::AstCache>,
+    // A file sync and a directory sync can touch the same stored File. Keep
+    // their staging and publication ordered within this orchestrator.
+    pub(super) code_sync: tokio::sync::Mutex<()>,
     /// The stored form of each project's paths, one graph round trip per
     /// project and TTL (see `file_uid::PathPolicyCache`), invalidated when a
     /// project is updated.
-    path_policies: crate::neo4j::file_uid::PathPolicyCache,
+    pub(super) path_policies: crate::neo4j::file_uid::PathPolicyCache,
 }
 
 /// Create an embedding provider from resolved [`Config`] fields.
@@ -380,6 +425,7 @@ impl Orchestrator {
             event_emitter: None,
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -483,6 +529,7 @@ impl Orchestrator {
             event_emitter: Some(emitter),
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -588,6 +635,7 @@ impl Orchestrator {
             event_emitter: Some(emitter),
             embedding_provider: embedding_provider.clone(),
             ast_cache: tokio::sync::Mutex::new(crate::parser::ast_cache::AstCache::new()),
+            code_sync: tokio::sync::Mutex::new(()),
             path_policies: crate::neo4j::file_uid::PathPolicyCache::new(),
         })
     }
@@ -598,7 +646,7 @@ impl Orchestrator {
     }
 
     /// Emit a CRUD event (no-op if no event emitter is configured)
-    fn emit(&self, event: CrudEvent) {
+    pub(super) fn emit(&self, event: CrudEvent) {
         if let Some(emitter) = &self.event_emitter {
             emitter.emit(event);
         }
@@ -667,66 +715,6 @@ impl Orchestrator {
         crate::runner::RunnerConfig::default()
     }
 
-    /// Spawn analytics computation in background (non-blocking).
-    ///
-    /// Same as `analyze_project_safe` but runs in a `tokio::spawn` so the caller
-    /// returns immediately. Used by sync_project to avoid blocking the MCP/REST
-    /// response while analytics are computed.
-    pub fn spawn_analyze_project(&self, project_id: Uuid) {
-        let analytics = self.analytics.clone();
-        let neo4j = self.neo4j_arc();
-        let emitter: Option<Arc<dyn EventEmitter>> = self.event_emitter.clone();
-        tokio::spawn(async move {
-            let start = std::time::Instant::now();
-            match analytics.analyze_project(project_id).await {
-                Ok(result) => {
-                    let elapsed = start.elapsed();
-                    tracing::info!(
-                        "Analytics computed for project {} in {:?} (files: {} nodes/{} edges, functions: {} nodes/{} edges)",
-                        project_id,
-                        elapsed,
-                        result.file_analytics.node_count,
-                        result.file_analytics.edge_count,
-                        result.function_analytics.node_count,
-                        result.function_analytics.edge_count,
-                    );
-                    if let Some(emitter) = &emitter {
-                        emitter.emit(
-                            CrudEvent::new(
-                                EventEntityType::Project,
-                                CrudAction::Updated,
-                                project_id.to_string(),
-                            )
-                            .with_payload(serde_json::json!({
-                                "type": "analytics_computed",
-                                "file_nodes": result.file_analytics.node_count,
-                                "file_edges": result.file_analytics.edge_count,
-                                "file_communities": result.file_analytics.communities.len(),
-                                "function_nodes": result.function_analytics.node_count,
-                                "function_edges": result.function_analytics.edge_count,
-                                "computation_ms": elapsed.as_millis() as u64,
-                            })),
-                        );
-                    }
-                    if let Err(e) = neo4j.update_project_analytics_timestamp(project_id).await {
-                        tracing::warn!(
-                            "Failed to update analytics_computed_at for project {}: {}",
-                            project_id,
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Background analytics computation failed for project {}: {}",
-                        project_id,
-                        e
-                    );
-                }
-            }
-        });
-    }
-
     /// Compute graph analytics for a project (synchronous, best-effort).
     ///
     /// Runs the full analytics pipeline (PageRank, Betweenness, Louvain, etc.)
@@ -746,7 +734,19 @@ impl Orchestrator {
                     result.function_analytics.node_count,
                     result.function_analytics.edge_count,
                 );
-                // Emit event so frontend/other instances know analytics were refreshed
+                // Update the project's analytics_computed_at timestamp
+                if let Err(e) = self
+                    .neo4j()
+                    .update_project_analytics_timestamp(project_id)
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to update analytics_computed_at for project {}: {}",
+                        project_id,
+                        e
+                    );
+                }
+                // Once it is dated: whoever hears of it reads the date.
                 self.emit(
                     CrudEvent::new(
                         EventEntityType::Project,
@@ -761,20 +761,9 @@ impl Orchestrator {
                         "function_nodes": result.function_analytics.node_count,
                         "function_edges": result.function_analytics.edge_count,
                         "computation_ms": elapsed.as_millis() as u64,
-                    })),
+                    }))
+                    .in_project(Some(project_id)),
                 );
-                // Update the project's analytics_computed_at timestamp
-                if let Err(e) = self
-                    .neo4j()
-                    .update_project_analytics_timestamp(project_id)
-                    .await
-                {
-                    tracing::warn!(
-                        "Failed to update analytics_computed_at for project {}: {}",
-                        project_id,
-                        e
-                    );
-                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -865,179 +854,6 @@ impl Orchestrator {
             }
         }
         Ok(stale)
-    }
-
-    /// Spawn a background task that refreshes all auto-built feature graphs
-    /// for a project, or auto-generates them if none exist.
-    /// Best-effort: logs info on success, warn on failure.
-    /// Does not block the caller.
-    pub fn spawn_refresh_feature_graphs(&self, project_id: uuid::Uuid) {
-        let neo4j = self.neo4j_arc();
-        tokio::spawn(async move {
-            let graphs = match neo4j.list_feature_graphs(Some(project_id)).await {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::warn!(
-                        "Failed to list feature graphs for refresh (project {}): {}",
-                        project_id,
-                        e
-                    );
-                    return;
-                }
-            };
-
-            let auto_built: Vec<_> = graphs
-                .iter()
-                .filter(|g| g.entry_function.is_some())
-                .collect();
-
-            // --- Auto-generate if no feature graphs exist at all ---
-            if graphs.is_empty() {
-                tracing::info!(
-                    "No feature graphs found for project {} — attempting LLM-based proposal",
-                    project_id
-                );
-
-                // Try LLM-based proposal first
-                let proposals =
-                    Orchestrator::propose_feature_graphs_with_llm(neo4j.as_ref(), project_id).await;
-
-                if !proposals.is_empty() {
-                    tracing::info!(
-                        "LLM proposed {} feature graph(s) for project {} — creating them",
-                        proposals.len(),
-                        project_id
-                    );
-
-                    for proposal in &proposals {
-                        let include_rels = proposal.include_relations.as_deref();
-                        match neo4j
-                            .auto_build_feature_graph(
-                                &proposal.name,
-                                proposal.description.as_deref(),
-                                project_id,
-                                &proposal.entry_function,
-                                proposal.depth,
-                                include_rels,
-                                None,
-                            )
-                            .await
-                        {
-                            Ok(detail) => {
-                                tracing::info!(
-                                    "Created LLM-proposed feature graph '{}' ({}) with {} entities",
-                                    detail.graph.name,
-                                    detail.graph.id,
-                                    detail.entities.len()
-                                );
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to create LLM-proposed feature graph '{}' (entry: '{}'): {}",
-                                    proposal.name,
-                                    proposal.entry_function,
-                                    e
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                // Fallback: LLM returned empty — use naive top-functions approach
-                tracing::info!(
-                    "LLM proposal returned empty for project {} — falling back to top entry functions",
-                    project_id
-                );
-
-                let top_functions = match neo4j.get_top_entry_functions(project_id, 10).await {
-                    Ok(fns) => fns,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to get top entry functions for project {}: {}",
-                            project_id,
-                            e
-                        );
-                        return;
-                    }
-                };
-
-                if top_functions.is_empty() {
-                    tracing::info!(
-                        "No connected functions found for project {} — skipping auto-generation",
-                        project_id
-                    );
-                    return;
-                }
-
-                tracing::info!(
-                    "Fallback: auto-generating {} feature graph(s) for project {}",
-                    top_functions.len(),
-                    project_id
-                );
-
-                for func_name in &top_functions {
-                    match neo4j
-                        .auto_build_feature_graph(
-                            func_name, None, project_id, func_name, 2, None, None,
-                        )
-                        .await
-                    {
-                        Ok(detail) => {
-                            tracing::info!(
-                                "Auto-generated feature graph '{}' ({}) with {} entities",
-                                detail.graph.name,
-                                detail.graph.id,
-                                detail.entities.len()
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to auto-generate feature graph for '{}': {}",
-                                func_name,
-                                e
-                            );
-                        }
-                    }
-                }
-                return;
-            }
-
-            // --- Refresh existing auto-built feature graphs ---
-            if auto_built.is_empty() {
-                return;
-            }
-
-            tracing::info!(
-                "Refreshing {} auto-built feature graph(s) for project {}",
-                auto_built.len(),
-                project_id
-            );
-
-            for fg in &auto_built {
-                match neo4j.refresh_feature_graph(fg.id).await {
-                    Ok(Some(_)) => {
-                        tracing::info!("Refreshed feature graph '{}' ({})", fg.name, fg.id);
-                    }
-                    Ok(None) => {
-                        // Should not happen since we filtered, but handle gracefully
-                        tracing::debug!(
-                            "Feature graph '{}' ({}) skipped (no entry_function)",
-                            fg.name,
-                            fg.id
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to refresh feature graph '{}' ({}): {}",
-                            fg.name,
-                            fg.id,
-                            e
-                        );
-                    }
-                }
-            }
-        });
     }
 
     /// Gather codebase context for LLM-based feature graph proposal.
@@ -1162,7 +978,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     /// factory for one turn in trust — never a client built by hand on the Claude CLI.
     ///
     /// Returns an empty Vec on any failure (best-effort).
-    async fn propose_feature_graphs_with_llm(
+    pub(super) async fn propose_feature_graphs_with_llm(
         neo4j: &dyn crate::neo4j::GraphStore,
         project_id: Uuid,
     ) -> Vec<FeatureGraphProposal> {
@@ -1743,6 +1559,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         project_slug: Option<&str>,
         force: bool,
     ) -> Result<SyncResult> {
+        let _sync = self.code_sync.lock().await;
         let project_slug = project_slug.map(|s| s.to_string());
         let mut result = SyncResult::default();
 
@@ -1855,18 +1672,10 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 ..Default::default()
             },
         );
-        match self
-            .store_parsed_files_batch(&parsed_files, project_id, &mut import_ctx)
+        let file_nodes = self
+            .stage_parsed_files_batch(&parsed_files, project_id, &mut import_ctx)
             .await
-        {
-            Ok(stored) => {
-                result.files_synced = stored;
-            }
-            Err(e) => {
-                tracing::error!("Batch store failed: {}", e);
-                result.errors = parse_count;
-            }
-        }
+            .context("synchronisation arrêtée avant l'indexation : écriture du graphe de code")?;
 
         // ── Index in MeiliSearch ───────────────────────────────────
         if let (Some(pid), Some(slug)) = (project_id, project_slug.as_deref()) {
@@ -1880,9 +1689,11 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             );
             for (indexed, parsed) in parsed_files.iter().enumerate() {
                 let doc = CodeParser::to_code_document(parsed, &pid.to_string(), slug);
-                if let Err(e) = self.state.meili.index_code(&doc).await {
-                    tracing::warn!("Failed to index {} in Meilisearch: {}", parsed.path, e);
-                }
+                self.state
+                    .meili
+                    .index_code(&doc)
+                    .await
+                    .with_context(|| format!("indexation du fichier {}", parsed.path))?;
                 // Throttled by the reporter: this is the only place where a
                 // real per-file path is available, so it is what feeds a
                 // client's "current file" display.
@@ -1896,6 +1707,14 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                     Some(parsed.path.as_str()),
                 );
             }
+        }
+
+        if !file_nodes.is_empty() {
+            self.state.neo4j.batch_upsert_files(&file_nodes).await?;
+        }
+        result.files_synced = file_nodes.len();
+        for parsed in &parsed_files {
+            self.spawn_file_embeddings(parsed);
         }
 
         // ── Verify notes (best-effort) ─────────────────────────────
@@ -1936,8 +1755,12 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 dir_path.display()
             );
         } else if let Some(pid) = project_id {
-            let valid_paths: Vec<String> = synced_paths.into_iter().collect();
-            match self.neo4j().delete_stale_files(pid, &valid_paths).await {
+            let found = synced_paths.into_iter().collect();
+            let purged = match self.still_there(pid, &policy, dir_path, found).await {
+                Ok(valid_paths) => self.neo4j().delete_stale_files(pid, &valid_paths).await,
+                Err(e) => Err(e),
+            };
+            match purged {
                 Ok((files_deleted, symbols_deleted, stale_paths)) => {
                     result.files_deleted = files_deleted;
                     result.symbols_deleted = symbols_deleted;
@@ -1960,9 +1783,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to clean up stale files: {}", e);
-                }
+                Err(e) => journaliser_echec_du_nettoyage(&e),
             }
         }
 
@@ -2002,11 +1823,6 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         Ok(result)
     }
 
-    /// Sync a single file to the knowledge base (legacy, no project)
-    pub async fn sync_file(&self, path: &Path) -> Result<bool> {
-        self.sync_file_for_project(path, None, None).await
-    }
-
     /// Sync a single file to the knowledge base for a specific project
     pub async fn sync_file_for_project(
         &self,
@@ -2018,6 +1834,20 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await
     }
 
+    /// Serialize graph and search deletion with both code ingestion paths.
+    pub(super) async fn delete_indexed_file(&self, path: &str, orphan: bool) -> Result<()> {
+        let _sync = self.code_sync.lock().await;
+        let graph = self.state.neo4j.delete_file(path).await;
+        // Orphan cleanup also attempts the search deletion if the graph fails.
+        if graph.is_err() && !orphan {
+            return graph;
+        }
+        if let Err(error) = self.state.meili.delete_code(path).await {
+            tracing::warn!(%path, %error, "Failed to remove deleted file from the search index");
+        }
+        graph
+    }
+
     /// Sync a single file with force option (skip hash check when force=true)
     pub async fn sync_file_for_project_with_options(
         &self,
@@ -2026,6 +1856,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         project_slug: Option<&str>,
         force: bool,
     ) -> Result<bool> {
+        let _sync = self.code_sync.lock().await;
         let content = tokio::fs::read_to_string(path)
             .await
             .context("Failed to read file")?;
@@ -2065,9 +1896,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             parser.parse_file(norm_path, &content)?
         };
 
-        // Store in Neo4j with project association
-        self.store_parsed_file_for_project(&parsed, project_id)
-            .await?;
+        let file_node = self.stage_parsed_file(&parsed, project_id).await?;
 
         // Index in Meilisearch only if project context is available
         if let (Some(pid), Some(slug)) = (project_id, project_slug) {
@@ -2078,6 +1907,9 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         // Verify notes attached to this file
         self.verify_notes_for_file(&path_str, &parsed, &content)
             .await?;
+
+        self.state.neo4j.upsert_file(&file_node).await?;
+        self.spawn_file_embeddings(&parsed);
 
         // One ingestion event per changed file: a commit-triggered resync or a
         // watcher save is the orchestrator working too, at the finest grain a
@@ -2383,31 +2215,28 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         Ok(())
     }
 
-    /// Store a parsed file in Neo4j with project association
+    #[cfg(test)]
     async fn store_parsed_file_for_project(
         &self,
         parsed: &ParsedFile,
         project_id: Option<Uuid>,
     ) -> Result<()> {
-        self.store_parsed_file_for_project_with_ctx(parsed, project_id, None)
-            .await
+        let file_node = self.stage_parsed_file(parsed, project_id).await?;
+        self.state.neo4j.upsert_file(&file_node).await
     }
 
-    /// Store a parsed file in Neo4j with optional ImportResolutionContext.
-    ///
-    /// When ctx is provided, uses SuffixIndex for O(1) import resolution
-    /// instead of filesystem lookups.
-    async fn store_parsed_file_for_project_with_ctx(
+    /// Keep the File and its project membership available to graph writes.
+    /// An empty hash marks unfinished work, including a forced sync of the
+    /// same content. The caller publishes the real hash after indexing.
+    async fn stage_parsed_file(
         &self,
         parsed: &ParsedFile,
         project_id: Option<Uuid>,
-        mut ctx: Option<&mut crate::resolver::ImportResolutionContext>,
-    ) -> Result<()> {
-        // Store file node (path already normalized in sync_file_for_project)
-        let file_node = FileNode {
+    ) -> Result<FileNode> {
+        let mut file_node = FileNode {
             path: normalize_path(&parsed.path),
             language: parsed.language.clone(),
-            hash: parsed.hash.clone(),
+            hash: String::new(),
             last_parsed: chrono::Utc::now(),
             project_id,
         };
@@ -2467,20 +2296,12 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         let mut legacy_kit = None;
         for import in &parsed.imports {
             // Resolve imports to file paths (language-aware)
-            let resolved_files = match ctx {
-                Some(ref mut c) => self.resolve_imports_for_language_with_ctx(
-                    import,
-                    &parsed.path,
-                    &parsed.language,
-                    Some(&mut *c),
-                ),
-                None => self.resolve_imports_for_language(
-                    import,
-                    &parsed.path,
-                    &parsed.language,
-                    &mut legacy_kit,
-                ),
-            };
+            let resolved_files = self.resolve_imports_for_language(
+                import,
+                &parsed.path,
+                &parsed.language,
+                &mut legacy_kit,
+            );
             for target_file in &resolved_files {
                 import_rels.push((
                     parsed.path.clone(),
@@ -2506,12 +2327,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             .await?;
 
         // Score confidence for each function call before persisting
-        let scored_calls = Self::score_function_calls(
-            &parsed.function_calls,
-            parsed,
-            &import_rels,
-            ctx.as_deref(),
-        );
+        let scored_calls =
+            Self::score_function_calls(&parsed.function_calls, parsed, &import_rels, None);
 
         // Batch create CALLS relationships (scoped to project to prevent cross-project pollution)
         self.state
@@ -2558,27 +2375,29 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 .await?;
         }
 
-        // Embed file and functions (best-effort, non-blocking)
-        if self.embedding_provider.is_some() {
-            let provider = self.embedding_provider.clone().unwrap();
+        file_node.hash.clone_from(&parsed.hash);
+        Ok(file_node)
+    }
+
+    fn spawn_file_embeddings(&self, parsed: &ParsedFile) {
+        if let Some(provider) = self.embedding_provider.clone() {
             let neo4j = self.state.neo4j.clone();
-            let parsed_clone = parsed.clone();
+            let parsed = parsed.clone();
             let file_path = normalize_path(&parsed.path);
             tokio::spawn(async move {
                 if let Err(e) =
-                    Self::embed_parsed_file(&provider, &neo4j, &parsed_clone, &file_path).await
+                    Self::embed_parsed_file(&provider, &neo4j, &parsed, &file_path).await
                 {
                     tracing::warn!(file = %file_path, error = %e, "Failed to embed file (best-effort)");
                 }
             });
         }
-
-        Ok(())
     }
 
-    /// Store multiple parsed files in Neo4j using batch operations.
+    /// Stage multiple parsed files in the graph. Return their File nodes with
+    /// complete hashes for the caller to publish after indexing.
     ///
-    /// Instead of calling `store_parsed_file_for_project_with_ctx` per file
+    /// Instead of calling `stage_parsed_file` per file
     /// (which issues ~10 Neo4j queries each), this method accumulates all
     /// entities across files and issues ~10 batch queries total:
     ///
@@ -2594,25 +2413,25 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     /// 10. batch_create_call_relationships (per-file scoring, batched write)
     ///
     /// This reduces Neo4j round-trips from O(files × 10) to O(10).
-    async fn store_parsed_files_batch(
+    async fn stage_parsed_files_batch(
         &self,
         parsed_files: &[ParsedFile],
         project_id: Option<Uuid>,
         ctx: &mut crate::resolver::ImportResolutionContext,
-    ) -> Result<usize> {
+    ) -> Result<Vec<FileNode>> {
         if parsed_files.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
         let store_start = std::time::Instant::now();
 
         // ── 1. Accumulate file nodes ──────────────────────────────────
-        let file_nodes: Vec<FileNode> = parsed_files
+        let mut file_nodes: Vec<FileNode> = parsed_files
             .iter()
             .map(|p| FileNode {
                 path: normalize_path(&p.path),
                 language: p.language.clone(),
-                hash: p.hash.clone(),
+                hash: String::new(),
                 last_parsed: chrono::Utc::now(),
                 project_id,
             })
@@ -2749,25 +2568,8 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
                 .await?;
         }
 
-        // ── 5. Embeddings (best-effort, non-blocking) ─────────────────
-        if self.embedding_provider.is_some() {
-            for parsed in parsed_files {
-                let provider = self.embedding_provider.clone().unwrap();
-                let neo4j = self.state.neo4j.clone();
-                let parsed_clone = parsed.clone();
-                let file_path = normalize_path(&parsed.path);
-                tokio::spawn(async move {
-                    if let Err(e) =
-                        Self::embed_parsed_file(&provider, &neo4j, &parsed_clone, &file_path).await
-                    {
-                        tracing::warn!(
-                            file = %file_path,
-                            error = %e,
-                            "Failed to embed file (best-effort)"
-                        );
-                    }
-                });
-            }
+        for (file_node, parsed) in file_nodes.iter_mut().zip(parsed_files) {
+            file_node.hash.clone_from(&parsed.hash);
         }
 
         let elapsed = store_start.elapsed();
@@ -2781,7 +2583,7 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
             elapsed,
         );
 
-        Ok(parsed_files.len())
+        Ok(file_nodes)
     }
 
     /// Build a summary text for embedding a file.
@@ -4526,990 +4328,17 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     }
 
     // ========================================================================
-    // Agent dispatch
+    // What an agent reports
     // ========================================================================
 
-    /// Dispatch a task to an agent
-    pub async fn dispatch_task(
-        &self,
-        task_id: Uuid,
-        plan_id: Uuid,
-        agent_id: &str,
-    ) -> Result<String> {
-        // Mark task as in progress
-        self.plan_manager
-            .update_task(
-                task_id,
-                UpdateTaskRequest {
-                    status: Some(TaskStatus::InProgress),
-                    assigned_to: Some(agent_id.to_string()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        // Build context
-        let context = self.context_builder.build_context(task_id, plan_id).await?;
-
-        // Generate prompt
-        let prompt = self.context_builder.generate_prompt(&context);
-
-        Ok(prompt)
-    }
-
-    /// Handle task completion from an agent
-    pub async fn handle_task_completion(
-        &self,
-        task_id: Uuid,
-        success: bool,
-        summary: &str,
-        files_modified: &[String],
-    ) -> Result<()> {
-        let status = if success {
-            TaskStatus::Completed
-        } else {
-            TaskStatus::Failed
-        };
-
-        // Update task status
-        self.plan_manager
-            .update_task(
-                task_id,
-                UpdateTaskRequest {
-                    status: Some(status),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        // Link modified files
-        if !files_modified.is_empty() {
-            self.plan_manager
-                .link_task_to_files(task_id, files_modified)
-                .await?;
+    /// Remove the graph and search data for code ingestion in one writer scope.
+    pub async fn cleanup_sync_data(&self) -> Result<i64> {
+        let _sync = self.code_sync.lock().await;
+        let deleted = self.neo4j().cleanup_sync_data().await?;
+        if let Err(error) = self.meili().delete_all_code().await {
+            tracing::warn!(%error, "Failed to clean Meilisearch code index");
         }
-
-        // Re-sync modified files
-        for file_path in files_modified {
-            let path = Path::new(file_path);
-            if path.exists() {
-                if let Err(e) = self.sync_file(path).await {
-                    tracing::warn!("Failed to re-sync {}: {}", file_path, e);
-                }
-            }
-        }
-
-        tracing::info!("Task {} completed: {}", task_id, summary);
-        Ok(())
-    }
-
-    // ========================================================================
-    // Orchestration loop
-    // ========================================================================
-
-    /// Run the main orchestration loop
-    pub async fn run_loop(&self, plan_id: Uuid) -> Result<()> {
-        loop {
-            // Check for next available task
-            let next_task = self.plan_manager.get_next_available_task(plan_id).await?;
-
-            match next_task {
-                Some(task) => {
-                    tracing::info!("Found available task: {}", task.description);
-                    // In a real implementation, this would dispatch to an actual agent
-                    // For now, we just log it
-                }
-                None => {
-                    // Check if plan is complete
-                    let details = self.plan_manager.get_plan_details(plan_id).await?;
-                    if let Some(d) = details {
-                        let all_complete = d
-                            .tasks
-                            .iter()
-                            .all(|t| t.task.status == TaskStatus::Completed);
-
-                        if all_complete {
-                            tracing::info!("Plan {} completed!", plan_id);
-                            self.plan_manager
-                                .update_plan_status(plan_id, PlanStatus::Completed)
-                                .await?;
-                            break;
-                        }
-                    }
-
-                    // Wait before checking again
-                    tokio::time::sleep(tokio::time::Duration::from_secs(30)).await;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    // ========================================================================
-    // CRUD wrappers — mutation + event emission
-    // ========================================================================
-
-    // --- Projects ---
-
-    /// Create a project and emit event
-    pub async fn create_project(&self, project: &ProjectNode) -> Result<()> {
-        self.neo4j().create_project(project).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Project,
-                CrudAction::Created,
-                project.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"name": &project.name, "slug": &project.slug, "root_path": &project.root_path, "profile": project.profile.as_str()})),
-        );
-        Ok(())
-    }
-
-    /// Update a project and emit event
-    pub async fn update_project(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        description: Option<Option<String>>,
-        root_path: Option<String>,
-        profile: Option<ProjectProfile>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_project(id, name.clone(), description, root_path.clone(), profile)
-            .await?;
-        // The roots may have changed: the cached stored form must not outlive them.
-        self.path_policies.invalidate(id).await;
-        let mut payload = serde_json::Map::new();
-        if let Some(ref n) = name {
-            payload.insert("name".into(), serde_json::json!(n));
-        }
-        if let Some(ref rp) = root_path {
-            payload.insert("root_path".into(), serde_json::json!(rp));
-        }
-        if let Some(pr) = profile {
-            payload.insert("profile".into(), serde_json::json!(pr.as_str()));
-        }
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Project,
-                CrudAction::Updated,
-                id.to_string(),
-            )
-            .with_payload(serde_json::Value::Object(payload)),
-        );
-        Ok(())
-    }
-
-    /// Delete a project and emit event.
-    ///
-    /// Cleanup order:
-    /// 1. Lookup project (get name + slug before deletion)
-    /// 2. MeiliSearch: delete code documents (best-effort)
-    /// 3. Neo4j: archive notes/decisions, cascade delete structural entities
-    /// 4. Emit CrudEvent with slug in payload
-    pub async fn delete_project(&self, id: Uuid) -> Result<()> {
-        // Lookup project before deleting — we need the name and slug
-        let project = self
-            .neo4j()
-            .get_project(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Project {} not found", id))?;
-
-        // MeiliSearch cleanup — best-effort, don't block deletion on failure
-        if let Err(e) = self.meili().delete_code_for_project(&project.slug).await {
-            tracing::warn!(
-                "Failed to delete MeiliSearch code documents for project '{}': {}",
-                project.slug,
-                e
-            );
-        }
-
-        // Neo4j cascade delete (archives notes/decisions, deletes everything else)
-        self.neo4j().delete_project(id, &project.name).await?;
-
-        // Emit event with slug in payload for subscribers (watcher bridge, etc.)
-        let mut payload = serde_json::Map::new();
-        payload.insert("slug".to_string(), serde_json::Value::String(project.slug));
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Project,
-                CrudAction::Deleted,
-                id.to_string(),
-            )
-            .with_payload(serde_json::Value::Object(payload)),
-        );
-        Ok(())
-    }
-
-    // --- Plans (link/unlink only — CRUD is in PlanManager) ---
-
-    /// Link a plan to a project and emit event
-    pub async fn link_plan_to_project(&self, plan_id: Uuid, project_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .link_plan_to_project(plan_id, project_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Plan,
-                CrudAction::Linked,
-                plan_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"project_id": project_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Unlink a plan from its project and emit event
-    pub async fn unlink_plan_from_project(&self, plan_id: Uuid) -> Result<()> {
-        self.neo4j().unlink_plan_from_project(plan_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Plan,
-            CrudAction::Unlinked,
-            plan_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    // --- Task dependencies ---
-
-    /// Add a task dependency and emit event
-    pub async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .add_task_dependency(task_id, depends_on_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Task,
-                CrudAction::Linked,
-                task_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Remove a task dependency and emit event
-    pub async fn remove_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .remove_task_dependency(task_id, depends_on_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Task,
-                CrudAction::Unlinked,
-                task_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Steps/Decisions/Constraints (delete + update only — create is in PlanManager) ---
-
-    /// Delete a step and emit event
-    pub async fn delete_step(&self, step_id: Uuid) -> Result<()> {
-        self.neo4j().delete_step(step_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Step,
-            CrudAction::Deleted,
-            step_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Update a decision and emit event
-    pub async fn update_decision(
-        &self,
-        decision_id: Uuid,
-        description: Option<String>,
-        rationale: Option<String>,
-        chosen_option: Option<String>,
-        status: Option<DecisionStatus>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_decision(decision_id, description, rationale, chosen_option, status)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Decision,
-            CrudAction::Updated,
-            decision_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a decision and emit event
-    pub async fn delete_decision(&self, decision_id: Uuid) -> Result<()> {
-        self.neo4j().delete_decision(decision_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Decision,
-            CrudAction::Deleted,
-            decision_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Update a constraint and emit event
-    pub async fn update_constraint(
-        &self,
-        constraint_id: Uuid,
-        description: Option<String>,
-        constraint_type: Option<ConstraintType>,
-        enforced_by: Option<String>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_constraint(constraint_id, description, constraint_type, enforced_by)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Constraint,
-            CrudAction::Updated,
-            constraint_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a constraint and emit event
-    pub async fn delete_constraint(&self, constraint_id: Uuid) -> Result<()> {
-        self.neo4j().delete_constraint(constraint_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Constraint,
-            CrudAction::Deleted,
-            constraint_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    // --- Commits ---
-
-    /// Create a commit and emit event
-    pub async fn create_commit(&self, commit: &CommitNode) -> Result<()> {
-        self.neo4j().create_commit(commit).await?;
-        self.emit(
-            CrudEvent::new(EventEntityType::Commit, CrudAction::Created, &commit.hash)
-                .with_payload(serde_json::json!({"message": &commit.message})),
-        );
-        Ok(())
-    }
-
-    /// Link a commit to a task and emit event
-    pub async fn link_commit_to_task(&self, commit_hash: &str, task_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .link_commit_to_task(commit_hash, task_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(EventEntityType::Commit, CrudAction::Linked, commit_hash)
-                .with_payload(serde_json::json!({"task_id": task_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Link a commit to a plan and emit event
-    pub async fn link_commit_to_plan(&self, commit_hash: &str, plan_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .link_commit_to_plan(commit_hash, plan_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(EventEntityType::Commit, CrudAction::Linked, commit_hash)
-                .with_payload(serde_json::json!({"plan_id": plan_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Releases ---
-
-    /// Create a release and emit event
-    pub async fn create_release(&self, release: &ReleaseNode) -> Result<()> {
-        self.neo4j().create_release(release).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Release,
-                CrudAction::Created,
-                release.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"version": &release.version}))
-            .with_project_id(release.project_id.to_string()),
-        );
-        Ok(())
-    }
-
-    /// Update a release and emit event
-    pub async fn update_release(
-        &self,
-        id: Uuid,
-        status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
-        title: Option<String>,
-        description: Option<String>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_release(id, status, target_date, released_at, title, description)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Release,
-            CrudAction::Updated,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a release and emit event
-    pub async fn delete_release(&self, release_id: Uuid) -> Result<()> {
-        self.neo4j().delete_release(release_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Release,
-            CrudAction::Deleted,
-            release_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Add a task to a release and emit event
-    pub async fn add_task_to_release(&self, release_id: Uuid, task_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .add_task_to_release(release_id, task_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Release,
-                CrudAction::Linked,
-                release_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"task_id": task_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Add a commit to a release and emit event
-    pub async fn add_commit_to_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
-        self.neo4j()
-            .add_commit_to_release(release_id, commit_hash)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Release,
-                CrudAction::Linked,
-                release_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"commit_hash": commit_hash})),
-        );
-        Ok(())
-    }
-
-    /// Remove a commit from a release and emit event
-    pub async fn remove_commit_from_release(
-        &self,
-        release_id: Uuid,
-        commit_hash: &str,
-    ) -> Result<()> {
-        self.neo4j()
-            .remove_commit_from_release(release_id, commit_hash)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Release,
-                CrudAction::Unlinked,
-                release_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"commit_hash": commit_hash})),
-        );
-        Ok(())
-    }
-
-    // --- Milestones ---
-
-    /// Create a milestone and emit event
-    pub async fn create_milestone(&self, milestone: &MilestoneNode) -> Result<()> {
-        self.neo4j().create_milestone(milestone).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Milestone,
-                CrudAction::Created,
-                milestone.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"title": &milestone.title}))
-            .with_project_id(milestone.project_id.to_string()),
-        );
-        Ok(())
-    }
-
-    /// Update a milestone and emit event
-    pub async fn update_milestone(
-        &self,
-        id: Uuid,
-        status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
-        title: Option<String>,
-        description: Option<String>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_milestone(id, status, target_date, closed_at, title, description)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Milestone,
-            CrudAction::Updated,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a milestone and emit event
-    pub async fn delete_milestone(&self, milestone_id: Uuid) -> Result<()> {
-        self.neo4j().delete_milestone(milestone_id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Milestone,
-            CrudAction::Deleted,
-            milestone_id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Add a task to a milestone and emit event
-    pub async fn add_task_to_milestone(&self, milestone_id: Uuid, task_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .add_task_to_milestone(milestone_id, task_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Milestone,
-                CrudAction::Linked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"task_id": task_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Link a plan to a project milestone and emit event
-    pub async fn link_plan_to_milestone(&self, plan_id: Uuid, milestone_id: Uuid) -> Result<()> {
-        self.neo4j()
-            .link_plan_to_milestone(plan_id, milestone_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Milestone,
-                CrudAction::Linked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"plan_id": plan_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Unlink a plan from a project milestone and emit event
-    pub async fn unlink_plan_from_milestone(
-        &self,
-        plan_id: Uuid,
-        milestone_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .unlink_plan_from_milestone(plan_id, milestone_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Milestone,
-                CrudAction::Unlinked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"plan_id": plan_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Workspaces ---
-
-    /// Create a workspace and emit event
-    pub async fn create_workspace(&self, workspace: &WorkspaceNode) -> Result<()> {
-        self.neo4j().create_workspace(workspace).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Workspace,
-                CrudAction::Created,
-                workspace.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"name": &workspace.name, "slug": &workspace.slug})),
-        );
-        Ok(())
-    }
-
-    /// Update a workspace and emit event
-    pub async fn update_workspace(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        description: Option<String>,
-        metadata: Option<serde_json::Value>,
-        slug: Option<String>,
-    ) -> Result<()> {
-        self.neo4j()
-            .update_workspace(id, name, description, metadata, slug)
-            .await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Workspace,
-            CrudAction::Updated,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Delete a workspace and emit event
-    pub async fn delete_workspace(&self, id: Uuid) -> Result<()> {
-        self.neo4j().delete_workspace(id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Workspace,
-            CrudAction::Deleted,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Add a project to a workspace and emit event
-    pub async fn add_project_to_workspace(
-        &self,
-        workspace_id: Uuid,
-        project_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .add_project_to_workspace(workspace_id, project_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Workspace,
-                CrudAction::Linked,
-                workspace_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"project_id": project_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Remove a project from a workspace and emit event
-    pub async fn remove_project_from_workspace(
-        &self,
-        workspace_id: Uuid,
-        project_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .remove_project_from_workspace(workspace_id, project_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Workspace,
-                CrudAction::Unlinked,
-                workspace_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"project_id": project_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Workspace Milestones ---
-
-    /// Create a workspace milestone and emit event
-    pub async fn create_workspace_milestone(
-        &self,
-        milestone: &WorkspaceMilestoneNode,
-    ) -> Result<()> {
-        self.neo4j().create_workspace_milestone(milestone).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::WorkspaceMilestone,
-                CrudAction::Created,
-                milestone.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"title": &milestone.title})),
-        );
-        Ok(())
-    }
-
-    /// Update a workspace milestone and emit event
-    pub async fn update_workspace_milestone(
-        &self,
-        id: Uuid,
-        title: Option<String>,
-        description: Option<String>,
-        status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<bool> {
-        let found = self
-            .neo4j()
-            .update_workspace_milestone(id, title, description, status, target_date)
-            .await?;
-        // No phantom "Updated" event for an id that matched nothing.
-        if found {
-            self.emit(CrudEvent::new(
-                EventEntityType::WorkspaceMilestone,
-                CrudAction::Updated,
-                id.to_string(),
-            ));
-        }
-        Ok(found)
-    }
-
-    /// Delete a workspace milestone and emit event
-    pub async fn delete_workspace_milestone(&self, id: Uuid) -> Result<()> {
-        self.neo4j().delete_workspace_milestone(id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::WorkspaceMilestone,
-            CrudAction::Deleted,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Add a task to a workspace milestone and emit event
-    pub async fn add_task_to_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .add_task_to_workspace_milestone(milestone_id, task_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::WorkspaceMilestone,
-                CrudAction::Linked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"task_id": task_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Link a plan to a workspace milestone and emit event
-    pub async fn link_plan_to_workspace_milestone(
-        &self,
-        plan_id: Uuid,
-        milestone_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .link_plan_to_workspace_milestone(plan_id, milestone_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::WorkspaceMilestone,
-                CrudAction::Linked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"plan_id": plan_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Unlink a plan from a workspace milestone and emit event
-    pub async fn unlink_plan_from_workspace_milestone(
-        &self,
-        plan_id: Uuid,
-        milestone_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .unlink_plan_from_workspace_milestone(plan_id, milestone_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::WorkspaceMilestone,
-                CrudAction::Unlinked,
-                milestone_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"plan_id": plan_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    // --- Resources ---
-
-    /// Create a resource and emit event
-    pub async fn create_resource(&self, resource: &ResourceNode) -> Result<()> {
-        self.neo4j().create_resource(resource).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Resource,
-                CrudAction::Created,
-                resource.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"name": &resource.name})),
-        );
-        Ok(())
-    }
-
-    /// Update a resource and emit event
-    pub async fn update_resource(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        file_path: Option<String>,
-        url: Option<String>,
-        version: Option<String>,
-        description: Option<String>,
-    ) -> Result<bool> {
-        let found = self
-            .neo4j()
-            .update_resource(id, name, file_path, url, version, description)
-            .await?;
-        // No phantom "Updated" event for an id that matched nothing.
-        if found {
-            self.emit(CrudEvent::new(
-                EventEntityType::Resource,
-                CrudAction::Updated,
-                id.to_string(),
-            ));
-        }
-        Ok(found)
-    }
-
-    /// Delete a resource and emit event
-    pub async fn delete_resource(&self, id: Uuid) -> Result<()> {
-        self.neo4j().delete_resource(id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Resource,
-            CrudAction::Deleted,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Link a project to a resource (implements) and emit event
-    pub async fn link_project_implements_resource(
-        &self,
-        project_id: Uuid,
-        resource_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .link_project_implements_resource(project_id, resource_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(EventEntityType::Resource, CrudAction::Linked, resource_id.to_string())
-                .with_payload(serde_json::json!({"project_id": project_id.to_string(), "link_type": "implements"})),
-        );
-        Ok(())
-    }
-
-    /// Link a project to a resource (uses) and emit event
-    pub async fn link_project_uses_resource(
-        &self,
-        project_id: Uuid,
-        resource_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .link_project_uses_resource(project_id, resource_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Resource,
-                CrudAction::Linked,
-                resource_id.to_string(),
-            )
-            .with_payload(
-                serde_json::json!({"project_id": project_id.to_string(), "link_type": "uses"}),
-            ),
-        );
-        Ok(())
-    }
-
-    // --- Components ---
-
-    /// Create a component and emit event
-    pub async fn create_component(&self, component: &ComponentNode) -> Result<()> {
-        self.neo4j().create_component(component).await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Component,
-                CrudAction::Created,
-                component.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"name": &component.name})),
-        );
-        Ok(())
-    }
-
-    /// Update a component and emit event
-    /// Returns `false` when no component has this id.
-    pub async fn update_component(&self, id: Uuid, patch: ComponentUpdate) -> Result<bool> {
-        let found = self.neo4j().update_component(id, patch).await?;
-        // No phantom "Updated" event for an id that matched nothing.
-        if found {
-            self.emit(CrudEvent::new(
-                EventEntityType::Component,
-                CrudAction::Updated,
-                id.to_string(),
-            ));
-        }
-        Ok(found)
-    }
-
-    /// Delete a component and emit event
-    pub async fn delete_component(&self, id: Uuid) -> Result<()> {
-        self.neo4j().delete_component(id).await?;
-        self.emit(CrudEvent::new(
-            EventEntityType::Component,
-            CrudAction::Deleted,
-            id.to_string(),
-        ));
-        Ok(())
-    }
-
-    /// Add a component dependency and emit event
-    pub async fn add_component_dependency(
-        &self,
-        component_id: Uuid,
-        depends_on_id: Uuid,
-        protocol: Option<String>,
-        required: bool,
-    ) -> Result<()> {
-        self.neo4j()
-            .add_component_dependency(component_id, depends_on_id, protocol, required)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Component,
-                CrudAction::Linked,
-                component_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Remove a component dependency and emit event
-    pub async fn remove_component_dependency(
-        &self,
-        component_id: Uuid,
-        depends_on_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .remove_component_dependency(component_id, depends_on_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Component,
-                CrudAction::Unlinked,
-                component_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"depends_on": depends_on_id.to_string()})),
-        );
-        Ok(())
-    }
-
-    /// Map a component to a project and emit event
-    pub async fn map_component_to_project(
-        &self,
-        component_id: Uuid,
-        project_id: Uuid,
-    ) -> Result<()> {
-        self.neo4j()
-            .map_component_to_project(component_id, project_id)
-            .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Component,
-                CrudAction::Linked,
-                component_id.to_string(),
-            )
-            .with_payload(serde_json::json!({"project_id": project_id.to_string()})),
-        );
-        Ok(())
+        Ok(deleted)
     }
 }
 
@@ -5961,6 +4790,58 @@ pub struct SyncResult {
 
 #[cfg(test)]
 mod tests {
+
+    /// A stale cleanup refused BY NAME by the backend (obrain: a quarantined path the
+    /// project contains blocks the cleanup of the whole project) is logged as an ERROR;
+    /// any other failure stays the warning it always was.
+    #[cfg(feature = "obrain-backend")]
+    #[test]
+    fn a_cleanup_refused_by_obrain_is_logged_as_an_error() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let refus = anyhow::Error::new(crate::obrain::NonPorte(
+                "CodeStore::delete_stale_files (quarantaine)",
+            ))
+            .context("un chemin en quarantaine");
+            journaliser_echec_du_nettoyage(&refus);
+            journaliser_echec_du_nettoyage(&anyhow::anyhow!("panne passagère"));
+        });
+        let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let ligne = |motif: &str| {
+            logs.lines()
+                .find(|l| l.contains(motif))
+                .unwrap_or_else(|| panic!("no log line with {motif}: {logs}"))
+                .to_string()
+        };
+        assert!(
+            ligne("delete_stale_files (quarantaine)").contains("ERROR"),
+            "{logs}"
+        );
+        assert!(ligne("panne passagère").contains("WARN"), "{logs}");
+    }
     use super::*;
     use crate::events::{CrudAction, EntityType as EventEntityType, EventBus, HybridEmitter};
     #[allow(unused_imports)]
@@ -6002,851 +4883,6 @@ mod tests {
         let _ = orch.note_lifecycle();
     }
 
-    // ── Projects ─────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.create_project(&project).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Project);
-        assert_eq!(ev.action, CrudAction::Created);
-        assert_eq!(ev.entity_id, project.id.to_string());
-    }
-
-    #[tokio::test]
-    async fn test_update_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-        orch.update_project(project.id, Some("new-name".into()), None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-        orch.delete_project(project.id).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_emits_slug_in_payload() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-        orch.delete_project(project.id).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-        // Verify slug is included in event payload
-        let slug = ev
-            .payload
-            .get("slug")
-            .and_then(|v| v.as_str())
-            .expect("event payload should contain slug");
-        assert_eq!(slug, project.slug);
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_cleans_meilisearch() {
-        use crate::meilisearch::indexes::CodeDocument;
-
-        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
-
-        // Seed a project + code documents
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-
-        // Add some code documents to MeiliSearch for this project
-        orch.meili()
-            .index_code(&CodeDocument {
-                id: "file1".to_string(),
-                path: "/tmp/test/main.rs".to_string(),
-                language: "rust".to_string(),
-                symbols: vec!["main".to_string()],
-                docstrings: String::new(),
-                signatures: vec!["fn main()".to_string()],
-                imports: vec![],
-                project_id: project.id.to_string(),
-                project_slug: project.slug.clone(),
-            })
-            .await
-            .unwrap();
-
-        let stats = orch.meili().get_code_stats().await.unwrap();
-        assert_eq!(stats.total_documents, 1);
-
-        // Delete project
-        orch.delete_project(project.id).await.unwrap();
-
-        // Verify MeiliSearch was cleaned up
-        let stats = orch.meili().get_code_stats().await.unwrap();
-        assert_eq!(
-            stats.total_documents, 0,
-            "MeiliSearch code documents should be deleted on project removal"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_removes_project_from_neo4j() {
-        let (orch, _rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-
-        // Verify project exists
-        let found = orch.neo4j().get_project(project.id).await.unwrap();
-        assert!(found.is_some());
-
-        orch.delete_project(project.id).await.unwrap();
-
-        // Verify project is gone
-        let found = orch.neo4j().get_project(project.id).await.unwrap();
-        assert!(found.is_none(), "Project should be deleted from Neo4j");
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_fails_if_not_found() {
-        let (orch, _rx) = orch_with_bus().await;
-        let result = orch.delete_project(Uuid::new_v4()).await;
-        assert!(
-            result.is_err(),
-            "delete_project should fail if project doesn't exist"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_cascades_plans_tasks_steps() {
-        let (orch, _rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-
-        // Create plan → task → step
-        let plan = test_plan_for_project(project.id);
-        orch.neo4j().create_plan(&plan).await.unwrap();
-        orch.neo4j()
-            .link_plan_to_project(plan.id, project.id)
-            .await
-            .unwrap();
-
-        let task = test_task();
-        orch.neo4j().create_task(plan.id, &task).await.unwrap();
-
-        let step = test_step(0, "Do something");
-        orch.neo4j().create_step(task.id, &step).await.unwrap();
-
-        // Verify they exist
-        let steps = orch.neo4j().get_task_steps(task.id).await.unwrap();
-        assert_eq!(steps.len(), 1);
-
-        // Delete project
-        orch.delete_project(project.id).await.unwrap();
-
-        // Verify cascade — steps should be gone
-        let steps = orch.neo4j().get_task_steps(task.id).await.unwrap();
-        assert_eq!(steps.len(), 0, "Steps should be cascade-deleted");
-    }
-
-    #[tokio::test]
-    async fn test_delete_project_cascades_milestones_releases() {
-        let (orch, _rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-
-        let milestone = test_milestone(project.id, "v1.0 Milestone");
-        orch.neo4j().create_milestone(&milestone).await.unwrap();
-
-        let release = test_release(project.id, "1.0.0");
-        orch.neo4j().create_release(&release).await.unwrap();
-
-        // Verify they exist
-        let milestones = orch
-            .neo4j()
-            .list_project_milestones(project.id)
-            .await
-            .unwrap();
-        assert_eq!(milestones.len(), 1);
-        let releases = orch
-            .neo4j()
-            .list_project_releases(project.id)
-            .await
-            .unwrap();
-        assert_eq!(releases.len(), 1);
-
-        // Delete project
-        orch.delete_project(project.id).await.unwrap();
-
-        // Verify cascade
-        let milestones = orch
-            .neo4j()
-            .list_project_milestones(project.id)
-            .await
-            .unwrap();
-        assert_eq!(milestones.len(), 0, "Milestones should be cascade-deleted");
-        let releases = orch
-            .neo4j()
-            .list_project_releases(project.id)
-            .await
-            .unwrap();
-        assert_eq!(releases.len(), 0, "Releases should be cascade-deleted");
-    }
-
-    // ── Plan link/unlink ─────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_link_plan_to_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let plan_id = Uuid::new_v4();
-        let project_id = Uuid::new_v4();
-        orch.link_plan_to_project(plan_id, project_id)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Plan);
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_unlink_plan_from_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.unlink_plan_from_project(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
-    // ── Task dependencies ────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_add_task_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let t1 = Uuid::new_v4();
-        let t2 = Uuid::new_v4();
-        orch.add_task_dependency(t1, t2).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Task);
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_remove_task_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.remove_task_dependency(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
-    // ── Steps / Decisions / Constraints ──────────────────────────────
-
-    #[tokio::test]
-    async fn test_delete_step_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let id = Uuid::new_v4();
-        orch.delete_step(id).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Step);
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_update_decision_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let id = Uuid::new_v4();
-        orch.update_decision(id, Some("desc".into()), None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Decision);
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_decision_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_decision(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_update_constraint_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.update_constraint(Uuid::new_v4(), Some("desc".into()), None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Constraint);
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_constraint_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_constraint(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    // ── Commits ──────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_commit_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let commit = test_commit("abc123", "feat: test");
-        orch.create_commit(&commit).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Commit);
-        assert_eq!(ev.action, CrudAction::Created);
-        assert_eq!(ev.entity_id, "abc123");
-    }
-
-    #[tokio::test]
-    async fn test_link_commit_to_task_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_commit_to_task("abc", Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_link_commit_to_plan_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_commit_to_plan("abc", Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    // ── Releases ─────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_release_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = crate::test_helpers::test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-        let release = test_release(project.id, "1.0.0");
-        orch.create_release(&release).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Release);
-        assert_eq!(ev.action, CrudAction::Created);
-        assert!(ev.project_id.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_update_release_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.update_release(Uuid::new_v4(), None, None, None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_release_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_release(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_add_task_to_release_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_task_to_release(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_add_commit_to_release_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_commit_to_release(Uuid::new_v4(), "abc123")
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    // ── Milestones ───────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let project = test_project();
-        orch.neo4j().create_project(&project).await.unwrap();
-        let ms = test_milestone(project.id, "v1 launch");
-        orch.create_milestone(&ms).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Milestone);
-        assert_eq!(ev.action, CrudAction::Created);
-    }
-
-    #[tokio::test]
-    async fn test_update_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.update_milestone(Uuid::new_v4(), None, None, None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_milestone(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_add_task_to_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_task_to_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_link_plan_to_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_plan_to_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-        assert_eq!(ev.entity_type, EventEntityType::Milestone);
-    }
-
-    #[tokio::test]
-    async fn test_unlink_plan_from_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.unlink_plan_from_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-        assert_eq!(ev.entity_type, EventEntityType::Milestone);
-    }
-
-    // ── Workspaces ───────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_workspace_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let ws = test_workspace();
-        orch.create_workspace(&ws).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Workspace);
-        assert_eq!(ev.action, CrudAction::Created);
-    }
-
-    #[tokio::test]
-    async fn test_update_workspace_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let ws = test_workspace();
-        orch.neo4j().create_workspace(&ws).await.unwrap();
-        orch.update_workspace(ws.id, Some("new".into()), None, None, None)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_delete_workspace_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_workspace(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_add_project_to_workspace_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_project_to_workspace(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_remove_project_from_workspace_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.remove_project_from_workspace(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
-    // ── Workspace Milestones ─────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let ms = WorkspaceMilestoneNode {
-            id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            title: "Cross-project milestone".into(),
-            description: None,
-            status: MilestoneStatus::Open,
-            target_date: None,
-            closed_at: None,
-            created_at: chrono::Utc::now(),
-            tags: vec![],
-        };
-        orch.create_workspace_milestone(&ms).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::WorkspaceMilestone);
-        assert_eq!(ev.action, CrudAction::Created);
-    }
-
-    #[tokio::test]
-    async fn test_update_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let ms = WorkspaceMilestoneNode {
-            id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            title: "m".into(),
-            description: None,
-            status: MilestoneStatus::Open,
-            target_date: None,
-            closed_at: None,
-            created_at: chrono::Utc::now(),
-            tags: vec![],
-        };
-        orch.create_workspace_milestone(&ms).await.unwrap();
-        let _created = rx.try_recv().unwrap();
-        let found = orch
-            .update_workspace_milestone(ms.id, Some("t".into()), None, None, None)
-            .await
-            .unwrap();
-        assert!(found);
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_update_workspace_milestone_unknown_id_no_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let found = orch
-            .update_workspace_milestone(Uuid::new_v4(), Some("t".into()), None, None, None)
-            .await
-            .unwrap();
-        assert!(!found, "unknown id must be reported, not silently accepted");
-        assert!(rx.try_recv().is_err(), "no phantom Updated event");
-    }
-
-    #[tokio::test]
-    async fn test_delete_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_workspace_milestone(Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_add_task_to_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_task_to_workspace_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_link_plan_to_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_plan_to_workspace_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-        assert_eq!(ev.entity_type, EventEntityType::WorkspaceMilestone);
-    }
-
-    #[tokio::test]
-    async fn test_unlink_plan_from_workspace_milestone_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.unlink_plan_from_workspace_milestone(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-        assert_eq!(ev.entity_type, EventEntityType::WorkspaceMilestone);
-    }
-
-    // ── Resources ────────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_resource_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let res = ResourceNode {
-            id: Uuid::new_v4(),
-            workspace_id: Some(Uuid::new_v4()),
-            project_id: None,
-            name: "API spec".into(),
-            resource_type: ResourceType::ApiContract,
-            file_path: "api.yaml".into(),
-            url: None,
-            format: Some("openapi".into()),
-            version: Some("1.0".into()),
-            description: None,
-            created_at: chrono::Utc::now(),
-            updated_at: None,
-            metadata: serde_json::json!({}),
-        };
-        orch.create_resource(&res).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Resource);
-        assert_eq!(ev.action, CrudAction::Created);
-    }
-
-    #[tokio::test]
-    async fn test_update_resource_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let res = ResourceNode {
-            id: Uuid::new_v4(),
-            workspace_id: Some(Uuid::new_v4()),
-            project_id: None,
-            name: "API spec".into(),
-            resource_type: ResourceType::ApiContract,
-            file_path: "api.yaml".into(),
-            url: None,
-            format: None,
-            version: None,
-            description: None,
-            created_at: chrono::Utc::now(),
-            updated_at: None,
-            metadata: serde_json::json!({}),
-        };
-        orch.create_resource(&res).await.unwrap();
-        let _created = rx.try_recv().unwrap();
-        let found = orch
-            .update_resource(res.id, Some("n".into()), None, None, None, None)
-            .await
-            .unwrap();
-        assert!(found);
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    #[tokio::test]
-    async fn test_update_resource_unknown_id_no_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let found = orch
-            .update_resource(Uuid::new_v4(), Some("n".into()), None, None, None, None)
-            .await
-            .unwrap();
-        assert!(!found, "unknown id must be reported, not silently accepted");
-        assert!(rx.try_recv().is_err(), "no phantom Updated event");
-    }
-
-    #[tokio::test]
-    async fn test_delete_resource_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_resource(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_link_project_implements_resource_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_project_implements_resource(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-        assert!(!ev.payload.is_null());
-    }
-
-    #[tokio::test]
-    async fn test_link_project_uses_resource_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.link_project_uses_resource(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    // ── Components ───────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn test_create_component_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let comp = ComponentNode {
-            id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            name: "api-gateway".into(),
-            component_type: ComponentType::Gateway,
-            description: None,
-            runtime: None,
-            config: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-            tags: vec![],
-        };
-        orch.create_component(&comp).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.entity_type, EventEntityType::Component);
-        assert_eq!(ev.action, CrudAction::Created);
-    }
-
-    #[tokio::test]
-    async fn test_update_component_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        // The component must exist: an unknown id emits nothing (see below).
-        let comp = ComponentNode {
-            id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            name: "c".into(),
-            component_type: ComponentType::Service,
-            description: None,
-            runtime: None,
-            config: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-            tags: vec![],
-        };
-        orch.create_component(&comp).await.unwrap();
-        while rx.try_recv().is_ok() {} // drain the Created event
-        orch.update_component(
-            comp.id,
-            ComponentUpdate {
-                name: Some("n".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Updated);
-    }
-
-    /// `component_type` used to be absent from the update path: the request struct
-    /// had no such field, so the API answered 204 No Content while changing nothing
-    /// and a mistyped component stayed mistyped forever. The event-emission test
-    /// above passes either way, so it cannot guard this — assert the write lands.
-    #[tokio::test]
-    async fn test_update_component_persists_component_type() {
-        let (orch, _rx) = orch_with_bus().await;
-        let comp = ComponentNode {
-            id: Uuid::new_v4(),
-            workspace_id: Uuid::new_v4(),
-            name: "PO Frontend".into(),
-            component_type: ComponentType::Service,
-            description: None,
-            runtime: None,
-            config: serde_json::json!({}),
-            created_at: chrono::Utc::now(),
-            tags: vec![],
-        };
-        orch.create_component(&comp).await.unwrap();
-
-        orch.update_component(
-            comp.id,
-            ComponentUpdate {
-                component_type: Some(ComponentType::Frontend),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let stored = orch.neo4j().get_component(comp.id).await.unwrap().unwrap();
-        assert_eq!(
-            stored.component_type,
-            ComponentType::Frontend,
-            "component_type must be writable — a frontend stuck as Service never reaches tier 0 in the architecture view"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_update_component_unknown_id_no_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        let found = orch
-            .update_component(
-                Uuid::new_v4(),
-                ComponentUpdate {
-                    name: Some("n".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert!(!found, "unknown id must be reported, not silently accepted");
-        assert!(rx.try_recv().is_err(), "no phantom Updated event");
-    }
-
-    #[tokio::test]
-    async fn test_delete_component_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.delete_component(Uuid::new_v4()).await.unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Deleted);
-    }
-
-    #[tokio::test]
-    async fn test_add_component_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.add_component_dependency(Uuid::new_v4(), Uuid::new_v4(), Some("grpc".into()), true)
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    #[tokio::test]
-    async fn test_remove_component_dependency_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.remove_component_dependency(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Unlinked);
-    }
-
-    #[tokio::test]
-    async fn test_map_component_to_project_emits_event() {
-        let (orch, mut rx) = orch_with_bus().await;
-        orch.map_component_to_project(Uuid::new_v4(), Uuid::new_v4())
-            .await
-            .unwrap();
-        let ev = rx.try_recv().unwrap();
-        assert_eq!(ev.action, CrudAction::Linked);
-    }
-
-    // ── emit without bus (no-op, no panic) ───────────────────────────
-
-    #[tokio::test]
-    async fn test_wrapper_without_bus_does_not_panic() {
-        let orch = Orchestrator::new(mock_app_state()).await.unwrap();
-        let project = test_project();
-        // Should succeed silently even without event bus
-        orch.create_project(&project).await.unwrap();
-        orch.delete_project(project.id).await.unwrap();
-    }
-
     // ── with_event_emitter ──────────────────────────────────────────
 
     #[tokio::test]
@@ -6879,8 +4915,8 @@ mod tests {
             .await
             .unwrap();
 
-        let project = test_project();
-        orch.create_project(&project).await.unwrap();
+        let event = CrudEvent::new(EventEntityType::Project, CrudAction::Created, "p");
+        orch.emit(event);
 
         let events = emitter.0.lock().unwrap();
         assert_eq!(events.len(), 1);
@@ -6905,8 +4941,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Create plan via PlanManager — should also use the emitter
-        let plan = orch
+        // The events of a plan go through the emitter of the PlanManager: it is the same
+        let (plan, events) = orch
             .plan_manager()
             .create_plan(
                 crate::plan::models::CreatePlanRequest {
@@ -6920,9 +4956,9 @@ mod tests {
             )
             .await
             .unwrap();
+        orch.plan_manager().tell(events);
 
         let events = emitter.0.lock().unwrap();
-        // PlanManager should have emitted a Created event
         assert!(
             events.iter().any(|e| e.entity_type == EventEntityType::Plan
                 && e.action == CrudAction::Created
@@ -7143,6 +5179,7 @@ mod tests {
                 None,
             )
             .await
+            .unwrap()
             .unwrap();
 
         let context = Orchestrator::gather_codebase_context(neo4j, project.id)
@@ -7280,8 +5317,7 @@ mod tests {
         let orch = Orchestrator::with_event_bus(state, hybrid).await.unwrap();
 
         let project = test_project();
-        orch.create_project(&project).await.unwrap();
-        let _create_ev = rx.recv().await.unwrap(); // drain create event
+        orch.neo4j().create_project(&project).await.unwrap();
 
         // Seed files via the shared MockGraphStore
         let files = ["src/main.rs", "src/lib.rs", "src/api.rs"];
@@ -7347,7 +5383,7 @@ mod tests {
     async fn test_analyze_project_safe_empty_project_no_error() {
         let orch = Orchestrator::new(mock_app_state()).await.unwrap();
         let project = test_project();
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         // Should not panic or error on empty project
         orch.analyze_project_safe(project.id).await;
@@ -7359,7 +5395,7 @@ mod tests {
     async fn test_staleness_never_computed_is_stale() {
         let orch = Orchestrator::new(mock_app_state()).await.unwrap();
         let project = test_project();
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         let report = orch.check_analytics_staleness(project.id).await.unwrap();
         assert!(report.is_stale, "Project with no analytics should be stale");
@@ -7379,7 +5415,7 @@ mod tests {
         let orch = Orchestrator::new(state).await.unwrap();
         let mut project = test_project();
         project.last_synced = Some(chrono::Utc::now() - chrono::Duration::seconds(10));
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         // Simulate analytics computed AFTER the sync
         orch.neo4j()
@@ -7403,7 +5439,7 @@ mod tests {
         project.analytics_computed_at = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
         // Set last_synced AFTER analytics
         project.last_synced = Some(chrono::Utc::now());
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         let report = orch.check_analytics_staleness(project.id).await.unwrap();
         assert!(
@@ -7421,7 +5457,7 @@ mod tests {
         let mut project = test_project();
         project.last_synced = Some(chrono::Utc::now() - chrono::Duration::seconds(60));
         project.analytics_computed_at = Some(chrono::Utc::now()); // set AFTER sync → timestamps say fresh
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         // MockGraphStore.has_context_cards() always returns false → should detect as stale
         let report = orch.check_analytics_staleness(project.id).await.unwrap();
@@ -7437,7 +5473,7 @@ mod tests {
         let orch = Orchestrator::new(mock_app_state()).await.unwrap();
         let mut project = test_project();
         project.last_synced = Some(chrono::Utc::now());
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         let report = orch.check_analytics_staleness(project.id).await.unwrap();
         assert!(
@@ -7467,13 +5503,13 @@ mod tests {
 
         // Project 1: never computed → stale
         let p1 = test_project_named("stale-project");
-        orch.create_project(&p1).await.unwrap();
+        orch.neo4j().create_project(&p1).await.unwrap();
 
         // Project 2: computed after sync → fresh
         let mut p2 = test_project_named("fresh-project");
         p2.last_synced = Some(chrono::Utc::now() - chrono::Duration::seconds(10));
         p2.analytics_computed_at = Some(chrono::Utc::now());
-        orch.create_project(&p2).await.unwrap();
+        orch.neo4j().create_project(&p2).await.unwrap();
 
         let stale = orch.get_stale_projects().await.unwrap();
         assert_eq!(stale.len(), 1);
@@ -7919,7 +5955,7 @@ mod tests {
     async fn test_backfill_commit_touches_on_mock() {
         let (orch, _rx) = orch_with_bus().await;
         let project = test_project();
-        orch.create_project(&project).await.unwrap();
+        orch.neo4j().create_project(&project).await.unwrap();
 
         // Use the actual repo root so git log works
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -9772,7 +7808,9 @@ mod tests {
             .await
             .unwrap();
         // Without a project: the canonical form, whatever path was handed over.
-        orch.sync_file(&link.join("src/b.rs")).await.unwrap();
+        orch.sync_file_for_project(&link.join("src/b.rs"), None, None)
+            .await
+            .unwrap();
 
         let paths: Vec<String> = neo4j.files.read().await.keys().cloned().collect();
         assert!(
@@ -9784,6 +7822,141 @@ mod tests {
             "project-less file in the canonical form: {paths:?}"
         );
         assert_eq!(paths.len(), 2, "one node per file: {paths:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_file_retries_after_its_first_symbol_write_failed() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("reprise.rs");
+        std::fs::write(&file, "pub fn temoin_reprise() {}\n").unwrap();
+        let path = file.to_str().unwrap();
+
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-symboles");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+        graph
+            .fail_next_function_upsert
+            .store(true, Ordering::SeqCst);
+
+        let error = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("première écriture de Function interrompue"));
+        assert!(graph.functions.read().await.is_empty());
+        assert!(
+            search.code_documents.read().await.is_empty(),
+            "la génération incomplète ne doit pas être publiée dans la recherche"
+        );
+
+        // Diagnostic du rouge actuel, sans imposer de garder le File après le refus.
+        let hash = graph.files.read().await.get(path).map(|f| f.hash.clone());
+        let retried = orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert!(
+            retried,
+            "le fichier inchangé doit être reparsé après la panne du symbole (hash resté : {hash:?})"
+        );
+        let functions = graph.functions.read().await;
+        assert_eq!(functions.len(), 1);
+        assert!(functions.values().any(|f| f.name == "temoin_reprise"));
+        let documents = search.code_documents.read().await;
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].path, path);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn directory_retries_without_indexing_after_call_graph_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("app.rs"),
+            "pub fn cible() {}\npub fn appelant() { cible(); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("util.rs"), "pub fn autre() {}\n").unwrap();
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-appels");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+        graph
+            .fail_next_call_batch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("écriture de CALLS interrompue"));
+        assert_eq!(graph.functions.read().await.len(), 3);
+        assert!(graph.files.read().await.values().all(|f| f.hash.is_empty()));
+        assert!(search.code_documents.read().await.is_empty());
+
+        let result = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert_eq!(result.files_synced, 2);
+        assert_eq!(result.files_skipped, 0);
+        assert_eq!(search.code_documents.read().await.len(), 2);
+        assert!(graph
+            .files
+            .read()
+            .await
+            .values()
+            .all(|f| f.hash.len() == 64));
+
+        let result = orch
+            .sync_directory_for_project(&root, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap();
+        assert_eq!(result.files_synced, 0);
+        assert_eq!(result.files_skipped, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_content_forced_sync_can_retry_failed_search_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("recherche.rs");
+        std::fs::write(&file, "pub fn temoin_index() {}\n").unwrap();
+        let (state, graph, search) = mock_app_state_with_stores();
+        let mut project = test_project_named("reprise-indexation");
+        project.root_path = root.to_str().unwrap().to_string();
+        graph.create_project(&project).await.unwrap();
+        let orch = Orchestrator::new(state).await.unwrap();
+
+        assert!(orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
+        search
+            .fail_next_code_index
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = orch
+            .sync_file_for_project_with_options(&file, Some(project.id), Some(&project.slug), true)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("indexation du code interrompue"));
+        assert!(graph.files.read().await.values().all(|f| f.hash.is_empty()));
+
+        assert!(orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
+        assert_eq!(search.code_documents.read().await.len(), 1);
+        assert!(!orch
+            .sync_file_for_project(&file, Some(project.id), Some(&project.slug))
+            .await
+            .unwrap());
     }
 
     /// A relative path is anchored on the working directory, then cleaned.
@@ -10297,10 +8470,10 @@ mod tests {
         ctx.populate_symbols(&parsed_files);
 
         let stored = orch
-            .store_parsed_files_batch(&parsed_files, None, &mut ctx)
+            .stage_parsed_files_batch(&parsed_files, None, &mut ctx)
             .await
             .unwrap();
-        assert_eq!(stored, 2);
+        assert_eq!(stored.len(), 2);
 
         // Both files should exist
         let file_a: Option<FileNode> = mock.get_file("/tmp/batch_a.rs").await.unwrap();
@@ -10330,10 +8503,10 @@ mod tests {
         let mut ctx = crate::resolver::ImportResolutionContext::new(&all_paths);
 
         let stored = orch
-            .store_parsed_files_batch(&[], None, &mut ctx)
+            .stage_parsed_files_batch(&[], None, &mut ctx)
             .await
             .unwrap();
-        assert_eq!(stored, 0);
+        assert!(stored.is_empty());
     }
 
     #[tokio::test]

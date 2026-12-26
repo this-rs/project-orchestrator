@@ -16,13 +16,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+use futures::stream::{BoxStream, StreamExt};
 use serde_json::Value;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::chat::manager::ChatManager;
 use crate::chat::types::ChatEvent;
-use crate::events::{NatsEmitter, Subscriber};
+use crate::events::chat_transport::{ChatTransport, JournalTransport, ReplayError};
+use crate::events::{Message, Subscriber};
 use crate::neo4j::models::ChatEventRecord;
 
 type RuntimeReceiver = broadcast::Receiver<ChatEvent>;
@@ -134,8 +137,8 @@ pub(crate) fn replayed_frame(record: &ChatEventRecord) -> Option<Value> {
 
 /// A live event (local broadcast or relayed over NATS) as a frame: its payload
 /// plus `seq: 0` and `created_at`, the time this server forwards it.
-pub(crate) fn live_frame(event: &ChatEvent, now: DateTime<Utc>) -> serde_json::Result<Value> {
-    let mut val = serde_json::to_value(event)?;
+pub(crate) fn live_frame(event: &ChatEvent, now: DateTime<Utc>) -> Value {
+    let mut val = serde_json::json!(event);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("seq".to_string(), serde_json::json!(0));
         obj.insert(
@@ -143,7 +146,7 @@ pub(crate) fn live_frame(event: &ChatEvent, now: DateTime<Utc>) -> serde_json::R
             serde_json::json!(wire_seconds(now)),
         );
     }
-    Ok(val)
+    val
 }
 
 /// A sink a transport implements to deliver chat frames: the WebSocket sends
@@ -156,18 +159,130 @@ pub(crate) trait FrameSink {
     async fn send_frame(&mut self, frame: Value) -> bool;
 }
 
-/// The live-subscription state a transport continues with after catch-up.
-pub(crate) struct CatchUp {
-    /// Local broadcast subscription, `None` when the session is not active
-    /// locally (a remote instance owns it, or it is dormant).
-    pub event_rx: Option<broadcast::Receiver<ChatEvent>>,
-    /// Cross-instance subscription, kept open across local runtime changes.
-    pub nats_chat_sub: Option<Subscriber>,
-    /// Receivers for any local runtime opened after this connection registered.
-    pub runtime_watch: RuntimeWatch,
-    /// Fingerprints of the streaming snapshot, so live events from the
-    /// subscribe→snapshot micro-window are not delivered twice.
-    pub snapshot_fingerprints: HashSet<String>,
+/// What a conversation says next.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // One at a time, read as soon as it is made.
+pub(crate) enum Said {
+    Event(ChatEvent),
+    /// So many were not heard: who listens is too slow.
+    Missed(u64),
+    /// Its program has stopped. The conversation goes on with the next message, and is still followed.
+    Stopped,
+}
+
+/// A conversation that is followed, whichever program runs it: the one of now, the next ones, or that of another server.
+pub(crate) struct Followed {
+    /// `None` when nothing runs it here.
+    pub here: Option<RuntimeReceiver>,
+    pub elsewhere: Option<Subscriber>,
+    /// Those that are started from now on.
+    pub programs: RuntimeWatch,
+    /// What the picture of the turn under way gave already, and comes once more.
+    pub given: HashSet<String>,
+}
+
+impl Followed {
+    /// Nothing is lost when one stops waiting for it.
+    pub(crate) async fn next(&mut self) -> Said {
+        loop {
+            let event = tokio::select! {
+                // What a program has left is heard before the next one is listened to.
+                biased;
+                heard = hear(&mut self.here) => match heard {
+                    Ok(event) => event,
+                    Err(RecvError::Lagged(missed)) => return Said::Missed(missed),
+                    Err(RecvError::Closed) => {
+                        self.here = None;
+                        self.given.clear();
+                        return Said::Stopped;
+                    }
+                },
+                Some(program) = self.programs.next() => {
+                    // The one that is listened to already is announced too.
+                    let same = |here: &RuntimeReceiver| here.same_channel(&program);
+                    if !self.here.as_ref().is_some_and(same) {
+                        self.here = Some(program);
+                    }
+                    continue;
+                }
+                sent = receive(&mut self.elsewhere) => match sent {
+                    Some(sent) => match serde_json::from_slice(&sent.payload) {
+                        Ok(event) => event,
+                        Err(why) => {
+                            tracing::warn!(%why, "an event of another server is not one");
+                            continue;
+                        }
+                    },
+                    None => {
+                        self.elsewhere = None;
+                        continue;
+                    }
+                },
+            };
+            if !self.was_given(&event) {
+                return Said::Event(event);
+            }
+        }
+    }
+
+    /// Whether the picture of the turn gave it already. The picture is of no use once the turn is over.
+    fn was_given(&mut self, event: &ChatEvent) -> bool {
+        if self.given.is_empty() {
+            return false;
+        }
+        let given = event.fingerprint().is_some_and(|it| self.given.remove(&it));
+        if !given && matches!(event, ChatEvent::Result { .. }) {
+            self.given.clear();
+        }
+        given
+    }
+
+    pub(crate) fn all(self) -> BoxStream<'static, Said> {
+        let next = |mut it: Self| async move {
+            let said = it.next().await;
+            Some((said, it))
+        };
+        futures::stream::unfold(self, next).boxed()
+    }
+}
+
+async fn hear(here: &mut Option<RuntimeReceiver>) -> Result<ChatEvent, RecvError> {
+    match here {
+        Some(here) => here.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn receive(elsewhere: &mut Option<Subscriber>) -> Option<Message> {
+    match elsewhere {
+        Some(elsewhere) => elsewhere.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What another server says of it. The conversation is still followed here when this cannot be heard.
+async fn elsewhere(transport: Option<&dyn ChatTransport>, session_id: &str) -> Option<Subscriber> {
+    let heard = transport?.subscribe_remote_chat_events(session_id).await;
+    let unheard = |why: anyhow::Error| {
+        tracing::warn!(%session_id, %why, "the other servers are not heard");
+    };
+    heard.map_err(unheard).ok()
+}
+
+/// Follows a conversation from now on, without what was said before. Nothing may be running it yet.
+pub(crate) async fn follow(
+    chat_manager: &ChatManager,
+    transport: Option<&dyn ChatTransport>,
+    session_id: &str,
+) -> Followed {
+    let mut programs = chat_manager.watch_chat_runtime(session_id);
+    let now = chat_manager.subscribe(session_id).await.ok();
+    Followed {
+        here: programs.take_ready().or(now),
+        elsewhere: elsewhere(transport, session_id).await,
+        programs,
+        given: HashSet::new(),
+    }
 }
 
 /// Catch-up failed because the client disconnected mid-replay.
@@ -179,18 +294,17 @@ pub(crate) struct Disconnected;
 /// pending-queue snapshot + `replay_complete`.
 ///
 /// `sink` delivers every frame; the first `false` aborts catch-up with
-/// [`Disconnected`]. The returned [`CatchUp`] is the live state the caller's
-/// event loop continues with.
+/// [`Disconnected`]. The conversation is [`Followed`] from there.
 pub(crate) async fn catch_up<S: FrameSink>(
     chat_manager: &ChatManager,
-    nats: Option<&NatsEmitter>,
+    transport: Option<&dyn ChatTransport>,
     session_id: &str,
     last_event: i64,
     sink: &mut S,
-) -> Result<CatchUp, Disconnected> {
+) -> Result<Followed, Disconnected> {
     // Register before reading the active runtime so an external send can open
     // it at any time, including during catch-up.
-    let mut runtime_watch = chat_manager.watch_chat_runtime(session_id);
+    let mut programs = chat_manager.watch_chat_runtime(session_id);
 
     // ====================================================================
     // Phase 1: Replay persisted events since last_event.
@@ -200,40 +314,46 @@ pub(crate) async fn catch_up<S: FrameSink>(
     const SKIP_REPLAY_THRESHOLD: i64 = 1_000_000_000_000;
 
     if last_event < SKIP_REPLAY_THRESHOLD {
-        let events = chat_manager
-            .get_events_since(session_id, last_event)
-            .await
-            .unwrap_or_default();
-
-        if !events.is_empty() {
-            for event in events {
-                if let Some(msg) = replayed_frame(&event) {
-                    if !sink.send_frame(msg).await {
-                        return Err(Disconnected);
-                    }
-                }
-            }
-        } else if last_event == 0 {
-            // Fallback: load from Nexus SDK for pre-migration sessions.
-            match chat_manager
-                .get_session_messages(session_id, None, None)
+        // The journal has its own durable cursor space. A reconnect on that
+        // transport never falls back to the graph's unrelated event sequence.
+        if let Some(journal) = transport.and_then(|transport| transport.as_journal()) {
+            replay_journal(sink, journal, session_id, last_event).await?;
+        } else {
+            let events = chat_manager
+                .get_events_since(session_id, last_event)
                 .await
-            {
-                Ok(loaded) => {
-                    for event in &loaded.events {
-                        if let Some(msg) = replayed_frame(event) {
-                            if !sink.send_frame(msg).await {
-                                return Err(Disconnected);
-                            }
+                .unwrap_or_default();
+
+            if !events.is_empty() {
+                for event in events {
+                    if let Some(msg) = replayed_frame(&event) {
+                        if !sink.send_frame(msg).await {
+                            return Err(Disconnected);
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %e,
-                        "Failed to load message history for replay"
-                    );
+            } else if last_event == 0 {
+                // Fallback: load from Nexus SDK for pre-migration sessions.
+                match chat_manager
+                    .get_session_messages(session_id, None, None)
+                    .await
+                {
+                    Ok(loaded) => {
+                        for event in &loaded.events {
+                            if let Some(msg) = replayed_frame(event) {
+                                if !sink.send_frame(msg).await {
+                                    return Err(Disconnected);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Failed to load message history for replay"
+                        );
+                    }
                 }
             }
         }
@@ -243,26 +363,16 @@ pub(crate) async fn catch_up<S: FrameSink>(
     // Phase 1.5a: subscribe BEFORE the snapshot so nothing is lost.
     // ====================================================================
     let active_rx = chat_manager.subscribe(session_id).await.ok();
-    let event_rx = if last_event >= SKIP_REPLAY_THRESHOLD {
+    let here = if last_event >= SKIP_REPLAY_THRESHOLD {
         // The UI loaded history over REST. If a runtime opened while this
         // connection was attaching, use its receiver from before the first
         // event. A fresh subscribe could miss the prompt of that turn.
-        runtime_watch.take_ready().or(active_rx)
+        programs.take_ready().or(active_rx)
     } else {
         active_rx
     };
 
-    let nats_chat_sub: Option<Subscriber> = if let Some(nats) = nats {
-        match nats.subscribe_remote_chat_events(session_id).await {
-            Ok(sub) => Some(sub),
-            Err(e) => {
-                tracing::warn!(session_id = %session_id, error = %e, "Failed to subscribe to NATS chat events");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let elsewhere = elsewhere(transport, session_id).await;
 
     // ====================================================================
     // Phase 1.5b: streaming snapshot, taken AFTER subscribe.
@@ -271,8 +381,8 @@ pub(crate) async fn catch_up<S: FrameSink>(
         chat_manager.get_streaming_snapshot(session_id).await;
 
     if !is_currently_streaming {
-        if let Some(nats) = nats {
-            if let Some(snapshot) = nats.request_streaming_snapshot(session_id).await {
+        if let Some(transport) = transport {
+            if let Some(snapshot) = transport.request_streaming_snapshot(session_id).await {
                 is_currently_streaming = snapshot.is_streaming;
                 partial_text = snapshot.partial_text;
                 streaming_events = snapshot.events;
@@ -341,7 +451,7 @@ pub(crate) async fn catch_up<S: FrameSink>(
     }
 
     // Fingerprint dedup for the subscribe→snapshot micro-window.
-    let snapshot_fingerprints: HashSet<String> = if is_currently_streaming {
+    let given: HashSet<String> = if is_currently_streaming {
         streaming_events
             .iter()
             .filter_map(|e| e.fingerprint())
@@ -355,12 +465,57 @@ pub(crate) async fn catch_up<S: FrameSink>(
         return Err(Disconnected);
     }
 
-    Ok(CatchUp {
-        event_rx,
-        nats_chat_sub,
-        runtime_watch,
-        snapshot_fingerprints,
+    Ok(Followed {
+        here,
+        elsewhere,
+        programs,
+        given,
     })
+}
+
+/// Replay only this session from the journal's shared cursor space. Report
+/// an expired cursor explicitly before continuing into live catch-up.
+async fn replay_journal<S: FrameSink>(
+    sink: &mut S,
+    journal: &JournalTransport,
+    session_id: &str,
+    since: i64,
+) -> Result<(), Disconnected> {
+    match journal.replay(since.max(0) as u64) {
+        Ok(events) => {
+            for entry in events
+                .into_iter()
+                .filter(|entry| entry.session_id == session_id)
+            {
+                let Ok(mut frame) = serde_json::to_value(&entry.event) else {
+                    continue;
+                };
+                if let Some(fields) = frame.as_object_mut() {
+                    fields.insert("seq".to_string(), serde_json::json!(entry.cursor));
+                    fields.insert("replaying".to_string(), serde_json::json!(true));
+                }
+                if !sink.send_frame(frame).await {
+                    return Err(Disconnected);
+                }
+            }
+        }
+        Err(ReplayError::CursorTooOld { oldest, requested }) => {
+            let frame = serde_json::json!({
+                "type": "error",
+                "code": "cursor_too_old",
+                "message": format!(
+                    "replay cursor {requested} is older than the journal's retained window \
+                     (oldest retained cursor {oldest}); a replay would be silently truncated"
+                ),
+                "oldest": oldest,
+                "requested": requested,
+            });
+            if !sink.send_frame(frame).await {
+                return Err(Disconnected);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -401,6 +556,83 @@ mod tests {
         }
     }
 
+    async fn heard(it: &mut Followed) -> Said {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), it.next());
+        next.await.expect("something is said")
+    }
+
+    fn says(content: &str) -> ChatEvent {
+        ChatEvent::UserMessage {
+            content: content.to_string(),
+        }
+    }
+
+    /// A conversation that nothing runs, and what starts its programs.
+    fn followed(given: HashSet<String>) -> (Followed, RuntimeEvents) {
+        let programs = RuntimeEvents::default();
+        let it = Followed {
+            here: None,
+            elsewhere: None,
+            programs: programs.watch("it"),
+            given,
+        };
+        (it, programs)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_followed_from_one_program_to_the_next() {
+        let (mut it, programs) = followed(HashSet::new());
+        let (first, second) = (broadcast::channel(8).0, broadcast::channel(8).0);
+        programs.attach("it", &first);
+        first.send(says("one")).unwrap();
+        // What the first has left is heard before the second, which is there already.
+        programs.attach("it", &second);
+        second.send(says("two")).unwrap();
+        for said in ["one", "two"] {
+            let Said::Event(ChatEvent::UserMessage { content }) = heard(&mut it).await else {
+                panic!("{said} was not heard");
+            };
+            assert_eq!(content, said);
+        }
+        // It stops, and starts again when somebody speaks to it.
+        drop(second);
+        assert!(matches!(heard(&mut it).await, Said::Stopped));
+        let third = broadcast::channel(1).0;
+        programs.attach("it", &third);
+        for said in ["too", "fast", "three"] {
+            third.send(says(said)).unwrap();
+        }
+        assert!(matches!(heard(&mut it).await, Said::Missed(2)));
+        let last = heard(&mut it).await;
+        assert!(
+            matches!(last, Said::Event(ChatEvent::UserMessage { content }) if content == "three")
+        );
+    }
+
+    #[tokio::test]
+    async fn what_the_picture_of_the_turn_gave_is_not_said_twice() {
+        let given = ChatEvent::ToolUse {
+            id: "tu_1".into(),
+            tool: "Read".into(),
+            input: serde_json::json!({}),
+            parent_tool_use_id: None,
+            category: None,
+            canonical: None,
+        };
+        let known = given.fingerprint().expect("a call has one");
+        let (mut it, programs) = followed(HashSet::from([known]));
+        let program = broadcast::channel(8).0;
+        programs.attach("it", &program);
+        program.send(given.clone()).unwrap();
+        program.send(says("then")).unwrap();
+        program.send(given).unwrap();
+        // The first is the one of the picture. The same one, later, is another one.
+        let then = heard(&mut it).await;
+        assert!(matches!(then, Said::Event(ChatEvent::UserMessage { .. })));
+        let again = heard(&mut it).await;
+        assert!(matches!(again, Said::Event(ChatEvent::ToolUse { .. })));
+    }
+
     #[test]
     fn replayed_frame_wraps_a_malformed_payload_instead_of_dropping_it() {
         let record = ChatEventRecord {
@@ -430,7 +662,7 @@ mod tests {
             .await
             .expect("catch_up succeeds");
         assert!(
-            caught.event_rx.is_some(),
+            caught.here.is_some(),
             "a local session subscribes to the broadcast"
         );
         assert!(
@@ -439,6 +671,54 @@ mod tests {
                 .any(|f| f.get("type").and_then(|t| t.as_str()) == Some("replay_complete")),
             "replay_complete is always sent"
         );
+    }
+
+    #[tokio::test]
+    async fn catch_up_uses_the_journal_cursor_and_keeps_sessions_separate() {
+        let state = mock_app_state();
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, test_support::chat_config());
+        let sid = Uuid::new_v4().to_string();
+        let other_sid = Uuid::new_v4().to_string();
+        test_support::insert_live_session_without_cli(&manager, &sid).await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = JournalTransport::open(dir.path().join("chat.log"), 2).unwrap();
+        for (session_id, content) in [
+            (&sid, "expired"),
+            (&other_sid, "other session"),
+            (&sid, "retained"),
+        ] {
+            journal.publish_chat_event(
+                session_id,
+                ChatEvent::UserMessage {
+                    content: content.to_string(),
+                },
+            );
+        }
+
+        let mut sink = VecSink(Vec::new());
+        catch_up(&manager, Some(&journal), &sid, 1, &mut sink)
+            .await
+            .unwrap();
+        let replay: Vec<_> = sink
+            .0
+            .iter()
+            .filter(|f| f["type"] == "user_message")
+            .collect();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0]["content"], "retained");
+        assert_eq!(replay[0]["seq"], 3);
+        assert_eq!(replay[0]["replaying"], true);
+
+        let mut expired = VecSink(Vec::new());
+        catch_up(&manager, Some(&journal), &sid, 0, &mut expired)
+            .await
+            .unwrap();
+        assert_eq!(expired.0[0]["code"], "cursor_too_old");
+        assert_eq!(expired.0[0]["oldest"], 2);
+        assert_eq!(expired.0[0]["requested"], 0);
+        assert!(expired.0.iter().all(|f| f["type"] != "user_message"));
+        assert!(expired.0.iter().any(|f| f["type"] == "replay_complete"));
     }
 
     #[tokio::test]
@@ -582,11 +862,11 @@ mod tests {
             .await
             .expect("catch_up succeeds");
         assert!(
-            caught.event_rx.is_none(),
+            caught.here.is_none(),
             "a dormant session has no local broadcast"
         );
         assert!(
-            caught.nats_chat_sub.is_none(),
+            caught.elsewhere.is_none(),
             "no NATS fallback without an emitter"
         );
         assert!(
@@ -617,8 +897,8 @@ mod tests {
         let caught = catch_up(&manager, Some(&nats), &sid, 0, &mut sink)
             .await
             .expect("catch_up succeeds");
-        assert!(caught.event_rx.is_none(), "dormant: no local broadcast");
-        let mut chat_events = caught.nats_chat_sub.expect("NATS chat subscription");
+        assert!(caught.here.is_none(), "dormant: no local broadcast");
+        let mut chat_events = caught.elsewhere.expect("NATS chat subscription");
         let mut both_origins = nats.subscribe_chat_events(&sid).await.unwrap();
         nats.client().flush().await.unwrap();
 

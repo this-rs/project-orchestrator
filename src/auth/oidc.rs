@@ -1,1137 +1,468 @@
-//! Generic OIDC (OpenID Connect) client.
+//! Signing in with an account that the person has elsewhere: Google, Microsoft, Okta, Keycloak and the like (OpenID
+//! Connect, by an authorization code).
 //!
-//! Supports any OIDC-compliant provider: Google, Microsoft, Okta, Keycloak, etc.
-//! Can be configured with explicit endpoints or via discovery URL.
-//!
-//! For backward compatibility, legacy `google_*` config fields are mapped to
-//! an OidcClient with hardcoded Google endpoints.
-#[allow(unused_imports)]
-use crate::neo4j::traits::*;
+//! Where the provider is asked comes from the settings, or from its discovery document, read when somebody first signs in
+//! and then kept. The server starts without waiting for it, and one that was away is asked again.
 
-use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::OnceCell;
+use url::Url;
 
 use super::native_login::{
     native_redirect_of, Begun, NativeLoginError, NativeLoginStore, NATIVE_PROFILE_ID,
 };
 use crate::{AuthConfig, OidcConfig};
 
-/// Authorization-request parameters owned by the sign-in transaction. A configured
-/// `extra_auth_params` entry with one of these names is ignored (case-insensitive).
-const RESERVED_AUTH_PARAMS: [&str; 3] = ["state", "code_challenge", "code_challenge_method"];
+/// What belongs to one sign-in, and that the settings cannot say for all of them.
+const RESERVED: [&str; 3] = ["state", "code_challenge", "code_challenge_method"];
 
-// Google OIDC endpoints (used for legacy config compatibility)
-const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
+/// What Google is asked, unless the settings say otherwise.
+const OF_GOOGLE: [(&str, &str); 2] = [("access_type", "offline"), ("prompt", "consent")];
 
-/// Slugify a provider name into a stable key (e.g. "Google" → "google", "My Okta" → "my-okta").
-fn slugify_provider(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+/// For each request: coming back asks two of them, while a person waits.
+const TO_ANSWER: Duration = Duration::from_secs(8);
+
+/// Why a provider lets nobody in. What it says itself is for the logs ([`Refused::why`]), not for whoever signs in.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Refused {
+    /// The same sign-in may work later.
+    #[error("{provider} does not answer")]
+    Away { provider: String, why: String },
+    /// Used already, too old, or not for this server.
+    #[error("OIDC code exchange failed")]
+    Code { why: String },
+    /// An address gives access here, and can be the one that decides for everybody: whoever only typed it is not let in.
+    #[error("{provider} says that this address is not verified")]
+    Unverified { provider: String },
 }
 
-/// Raw OIDC userinfo response — tolerant of provider-specific claim differences.
-///
-/// Different providers return different claim names:
-/// - Google: `sub`, `email`, `name`, `picture`
-/// - Cognito: `sub`, `email`, `username`, `cognito:username` (no `name` or `picture`)
-/// - Microsoft: `sub`, `email`, `name` (or `preferred_username`)
-/// - Okta: `sub`, `email`, `name`, `given_name`, `family_name`
-#[derive(Debug, Clone, Deserialize)]
-struct RawOidcUserInfo {
-    sub: String,
-    email: Option<String>,
-    name: Option<String>,
-    picture: Option<String>,
-    /// Cognito uses `username`
-    username: Option<String>,
-    /// Some providers use `preferred_username`
-    preferred_username: Option<String>,
-    /// Fallback: build name from given + family
-    given_name: Option<String>,
-    family_name: Option<String>,
+impl Refused {
+    pub fn why(&self) -> String {
+        match self {
+            Self::Away { why, .. } | Self::Code { why } => format!("{self}: {why}"),
+            Self::Unverified { .. } => self.to_string(),
+        }
+    }
 }
 
-/// User information retrieved from an OIDC provider after successful auth.
-#[derive(Debug, Clone)]
+/// Who signed in, as the provider knows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcUserInfo {
-    /// Provider's unique user identifier (the "sub" claim)
+    /// Theirs at the provider, whatever becomes of their address.
     pub external_id: String,
-    /// User's email address
     pub email: String,
-    /// User's display name
     pub name: String,
-    /// URL to the user's profile picture
     pub picture: Option<String>,
 }
 
-impl RawOidcUserInfo {
-    /// Convert raw provider-specific claims into a normalized OidcUserInfo.
-    fn normalize(self) -> Result<OidcUserInfo> {
-        let email = self
-            .email
-            .ok_or_else(|| anyhow::anyhow!("OIDC userinfo response missing 'email' claim"))?;
+/// What a provider says of somebody. Each has its own words for their name: Cognito says `username`, others
+/// `preferred_username`.
+#[derive(Debug, Deserialize)]
+struct Said {
+    sub: String,
+    email: Option<String>,
+    /// Some say nothing of it; Cognito says it as a text.
+    email_verified: Option<Value>,
+    name: Option<String>,
+    preferred_username: Option<String>,
+    username: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
+    picture: Option<String>,
+}
 
-        // Resolve display name from multiple possible claims
+impl Said {
+    fn of(self, provider: &str) -> Result<OidcUserInfo, Refused> {
+        let no_address = || Refused::Code {
+            why: format!("{provider} gives no address"),
+        };
+        let email = self.email.ok_or_else(no_address)?;
+        let not_theirs = self
+            .email_verified
+            .is_some_and(|said| said == false || said == "false");
+        if not_theirs {
+            return Err(Refused::Unverified {
+                provider: provider.to_string(),
+            });
+        }
+        let both = [self.given_name, self.family_name];
+        let both = both.into_iter().flatten().collect::<Vec<_>>().join(" ");
         let name = self
             .name
             .or(self.preferred_username)
             .or(self.username)
-            .or_else(|| match (&self.given_name, &self.family_name) {
-                (Some(g), Some(f)) => Some(format!("{} {}", g, f)),
-                (Some(g), None) => Some(g.clone()),
-                (None, Some(f)) => Some(f.clone()),
-                _ => None,
-            })
+            .or((!both.is_empty()).then_some(both))
             .unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
-
         Ok(OidcUserInfo {
             external_id: self.sub,
-            email,
             name,
+            email,
             picture: self.picture,
         })
     }
 }
 
-/// OIDC discovery document (subset of fields we need).
-#[derive(Debug, Deserialize)]
-struct DiscoveryDocument {
-    authorization_endpoint: String,
-    token_endpoint: String,
-    userinfo_endpoint: Option<String>,
+/// Where a provider is asked, by the names of its discovery document.
+#[derive(Debug, Clone, Deserialize)]
+struct Endpoints {
+    #[serde(rename = "authorization_endpoint")]
+    authorize: String,
+    #[serde(rename = "token_endpoint")]
+    token: String,
+    #[serde(rename = "userinfo_endpoint")]
+    userinfo: Option<String>,
 }
 
-/// Token endpoint response.
 #[derive(Deserialize)]
-struct TokenResponse {
+struct Given {
     access_token: String,
-    #[allow(dead_code)]
-    token_type: String,
-    #[allow(dead_code)]
-    expires_in: Option<u64>,
 }
 
-/// Generic OIDC client for authorization code flow.
+/// The provider that this server signs people in with.
 pub struct OidcClient {
-    /// Stable identifier for the provider (e.g. "google", "cognito", "okta").
-    /// Used for provider-specific logic instead of fragile URL matching.
+    /// `google`, `okta`: from the settings, or drawn from its name.
     pub provider_key: String,
     pub provider_name: String,
-    auth_endpoint: String,
-    token_endpoint: String,
-    userinfo_endpoint: Option<String>,
     client_id: String,
     client_secret: String,
+    /// Where it sends people back, unless they come from another address of this server.
     redirect_uri: String,
-    /// Single-use sign-in transactions for the native (no-listener) flow. Enabled only
-    /// when `redirect_uri` is a registered custom-scheme URI; otherwise it has no profile.
-    native_logins: NativeLoginStore,
     scopes: String,
-    /// Extra query parameters appended to the authorization URL.
-    /// Allows provider-specific params (e.g. `access_type=offline` for Google)
-    /// without hardcoding per provider_key.
-    extra_auth_params: Vec<(String, String)>,
-    http_client: reqwest::Client,
+    /// What is asked besides, for this provider.
+    extra: Vec<(String, String)>,
+    discovery: Option<String>,
+    endpoints: OnceCell<Endpoints>,
+    /// From the settings, for a provider whose document says nothing of it.
+    userinfo: Option<String>,
+    /// The sign-ins that come back to the desktop application, through no port of this machine.
+    native_logins: NativeLoginStore,
+    http: reqwest::Client,
 }
 
 impl OidcClient {
-    /// Derive `provider_key` from OidcConfig: use explicit key, or slugify provider_name.
-    fn derive_provider_key(config: &OidcConfig) -> String {
-        config
-            .provider_key
-            .clone()
-            .unwrap_or_else(|| slugify_provider(&config.provider_name))
+    /// The provider of the settings. The server starts without one that they describe wrongly.
+    pub fn of(auth: Option<&AuthConfig>) -> Option<Arc<Self>> {
+        let config = auth?.effective_oidc()?;
+        let client = Self::new(&config).inspect_err(|e| {
+            let provider = &config.provider_name;
+            tracing::error!("nobody can sign in with {provider}, as the settings say it: {e:#}");
+        });
+        client.ok().map(Arc::new)
     }
 
-    /// Build the extra auth params: merge config's explicit map with Google defaults
-    /// when the provider_key is "google" and the config doesn't override them.
-    fn build_extra_auth_params(
-        provider_key: &str,
-        config_params: &std::collections::HashMap<String, String>,
-    ) -> Vec<(String, String)> {
-        // `state`, `code_challenge` and `code_challenge_method` belong to the sign-in
-        // transaction: a configured extra of the same name would give the URL two values
-        // and let the provider pick the wrong one. They are dropped, whatever their case.
-        let mut params: Vec<(String, String)> = config_params
-            .iter()
-            .filter(|(k, _)| {
-                let reserved = RESERVED_AUTH_PARAMS
-                    .iter()
-                    .any(|r| k.trim().eq_ignore_ascii_case(r));
-                if reserved {
-                    tracing::warn!(
-                        param = %k,
-                        "ignoring extra_auth_params entry reserved for the sign-in transaction"
-                    );
-                }
-                !reserved
-            })
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        // Google-specific defaults — only applied if not overridden in config
-        if provider_key == "google" {
-            if !config_params.contains_key("access_type") {
-                params.push(("access_type".to_string(), "offline".to_string()));
-            }
-            if !config_params.contains_key("prompt") {
-                params.push(("prompt".to_string(), "consent".to_string()));
-            }
-        }
-
-        params
-    }
-
-    /// Create from an explicit `OidcConfig`.
+    /// # Errors
     ///
-    /// Uses auth_endpoint/token_endpoint from config (must be present).
-    pub fn from_config(config: &OidcConfig) -> Result<Self> {
-        let auth_endpoint = config.auth_endpoint.clone().ok_or_else(|| {
-            anyhow::anyhow!("OIDC auth_endpoint is required when discovery_url is not set")
-        })?;
-        let token_endpoint = config.token_endpoint.clone().ok_or_else(|| {
-            anyhow::anyhow!("OIDC token_endpoint is required when discovery_url is not set")
-        })?;
-        let provider_key = Self::derive_provider_key(config);
-        let extra_auth_params =
-            Self::build_extra_auth_params(&provider_key, &config.extra_auth_params);
-
+    /// When the settings say neither where to ask, nor where to learn it.
+    pub fn new(config: &OidcConfig) -> anyhow::Result<Self> {
+        let given = config.auth_endpoint.clone();
+        let given = given.zip(config.token_endpoint.clone());
+        let endpoints = match given {
+            _ if config.discovery_url.is_some() => OnceCell::new(),
+            Some((authorize, token)) => OnceCell::new_with(Some(Endpoints {
+                authorize,
+                token,
+                userinfo: None,
+            })),
+            None => {
+                anyhow::bail!("it takes `discovery_url`, or `auth_endpoint` and `token_endpoint`")
+            }
+        };
+        let named = || key_of(&config.provider_name);
+        let provider_key = config.provider_key.clone().unwrap_or_else(named);
         Ok(Self {
+            extra: extra(&provider_key, &config.extra_auth_params),
             provider_key,
             provider_name: config.provider_name.clone(),
-            auth_endpoint,
-            token_endpoint,
-            userinfo_endpoint: config.userinfo_endpoint.clone(),
             client_id: config.client_id.clone(),
             client_secret: config.client_secret.clone(),
             redirect_uri: config.redirect_uri.clone(),
-            native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
             scopes: config.scopes.clone(),
-            extra_auth_params,
-            http_client: reqwest::Client::new(),
-        })
-    }
-
-    /// Create from a discovery URL (fetches .well-known/openid-configuration).
-    pub async fn from_discovery(config: &OidcConfig) -> Result<Self> {
-        let discovery_url = config
-            .discovery_url
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("discovery_url is required for from_discovery()"))?;
-
-        let client = reqwest::Client::new();
-        let doc: DiscoveryDocument = client
-            .get(discovery_url)
-            .send()
-            .await
-            .context("Failed to fetch OIDC discovery document")?
-            .json()
-            .await
-            .context("Failed to parse OIDC discovery document")?;
-
-        let provider_key = Self::derive_provider_key(config);
-        let extra_auth_params =
-            Self::build_extra_auth_params(&provider_key, &config.extra_auth_params);
-
-        Ok(Self {
-            provider_key,
-            provider_name: config.provider_name.clone(),
-            auth_endpoint: doc.authorization_endpoint,
-            token_endpoint: doc.token_endpoint,
-            userinfo_endpoint: doc
-                .userinfo_endpoint
-                .or_else(|| config.userinfo_endpoint.clone()),
-            client_id: config.client_id.clone(),
-            client_secret: config.client_secret.clone(),
-            redirect_uri: config.redirect_uri.clone(),
+            discovery: config.discovery_url.clone(),
+            endpoints,
+            userinfo: config.userinfo_endpoint.clone(),
             native_logins: NativeLoginStore::for_redirect(native_redirect_of(config)),
-            scopes: config.scopes.clone(),
-            extra_auth_params,
-            http_client: client,
+            http: reqwest::Client::builder()
+                .timeout(TO_ANSWER)
+                .build()
+                .context("the HTTP client of the sign-in")?,
         })
     }
 
-    /// Create from legacy `google_*` fields in AuthConfig.
-    ///
-    /// Maps the old Google-specific config to a generic OIDC client
-    /// with hardcoded Google endpoints.
-    pub fn from_legacy_google(auth_config: &AuthConfig) -> Result<Self> {
-        let client_id = auth_config
-            .google_client_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("google_client_id is required"))?;
-        let client_secret = auth_config
-            .google_client_secret
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("google_client_secret is required"))?;
-        let redirect_uri = auth_config
-            .google_redirect_uri
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("google_redirect_uri is required"))?;
-
-        Ok(Self {
-            provider_key: "google".to_string(),
-            provider_name: "Google".to_string(),
-            auth_endpoint: GOOGLE_AUTH_URL.to_string(),
-            token_endpoint: GOOGLE_TOKEN_URL.to_string(),
-            userinfo_endpoint: Some(GOOGLE_USERINFO_URL.to_string()),
-            client_id: client_id.clone(),
-            client_secret: client_secret.clone(),
-            redirect_uri: redirect_uri.clone(),
-            native_logins: NativeLoginStore::for_redirect(redirect_uri),
-            scopes: "openid email profile".to_string(),
-            extra_auth_params: vec![
-                ("access_type".to_string(), "offline".to_string()),
-                ("prompt".to_string(), "consent".to_string()),
-            ],
-            http_client: reqwest::Client::new(),
-        })
-    }
-
-    /// Create from AuthConfig using the best available method.
-    ///
-    /// Priority:
-    /// 1. Explicit `oidc` section with discovery_url → fetch discovery
-    /// 2. Explicit `oidc` section with endpoints → use directly
-    /// 3. Legacy `google_*` fields → map to Google OIDC
-    pub async fn from_auth_config(auth_config: &AuthConfig) -> Result<Self> {
-        if let Some(ref oidc) = auth_config.oidc {
-            if oidc.discovery_url.is_some() {
-                return Self::from_discovery(oidc).await;
-            }
-            return Self::from_config(oidc);
-        }
-
-        // Fall back to legacy Google fields
-        Self::from_legacy_google(auth_config)
-    }
-
-    /// Create from AuthConfig synchronously (no discovery fetch).
-    ///
-    /// Uses explicit endpoints or legacy Google fields. Fails if only
-    /// discovery_url is provided without explicit endpoints.
-    pub fn from_auth_config_sync(auth_config: &AuthConfig) -> Result<Self> {
-        if let Some(ref oidc) = auth_config.oidc {
-            if oidc.auth_endpoint.is_some() && oidc.token_endpoint.is_some() {
-                return Self::from_config(oidc);
-            }
-            if oidc.discovery_url.is_some() {
-                bail!("Cannot create OidcClient synchronously with discovery_url — use from_auth_config() instead");
-            }
-            bail!("OIDC config requires either discovery_url or both auth_endpoint and token_endpoint");
-        }
-
-        Self::from_legacy_google(auth_config)
-    }
-
-    /// Generate the OIDC authorization URL using the configured redirect_uri.
-    pub fn auth_url(&self) -> String {
-        self.auth_url_with_redirect(&self.redirect_uri)
-    }
-
-    /// Generate the OIDC authorization URL with a custom redirect_uri.
-    ///
-    /// Used for dynamic origin-based redirect URIs (e.g. desktop vs web access).
-    /// Extra auth params (provider-specific or from config) are appended automatically.
-    pub fn auth_url_with_redirect(&self, redirect_uri: &str) -> String {
-        let mut url = format!(
-            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}",
-            self.auth_endpoint,
-            urlencoding::encode(&self.client_id),
-            urlencoding::encode(redirect_uri),
-            urlencoding::encode(&self.scopes),
-        );
-
-        // Append extra auth params (e.g. access_type=offline for Google)
-        for (key, value) in &self.extra_auth_params {
-            url.push_str(&format!(
-                "&{}={}",
-                urlencoding::encode(key),
-                urlencoding::encode(value)
-            ));
-        }
-
-        url
-    }
-
-    /// The redirect URI registered for this client.
+    /// Where it sends people back, when they do not say where they come from.
     pub fn redirect_uri(&self) -> &str {
         &self.redirect_uri
     }
 
-    /// True when this client's registered redirect is a native custom-scheme URI, so it
-    /// can sign in through the system browser without any HTTP listener. A client whose
-    /// redirect is `http(s)` (web, or a Desktop loopback client) stays on the HTTP path.
+    /// Where somebody signs in, to come back to `redirect` with a code that is good for whoever has the verifier of this
+    /// `challenge` (PKCE, RFC 7636), and for nobody else.
+    pub async fn sign_in_url(&self, redirect: &str, challenge: &str) -> Result<String, Refused> {
+        self.url(redirect, &proven_by(challenge)).await
+    }
+
+    async fn url(&self, redirect: &str, own: &[(&str, &str)]) -> Result<String, Refused> {
+        let place = &self.endpoints().await?.authorize;
+        let url = Url::parse(place);
+        let mut url = url.map_err(|e| self.away(format!("its address, {place}: {e}")))?;
+        url.query_pairs_mut()
+            .append_pair("client_id", &self.client_id)
+            .append_pair("redirect_uri", redirect)
+            .append_pair("response_type", "code")
+            .append_pair("scope", &self.scopes)
+            .extend_pairs(&self.extra)
+            .extend_pairs(own);
+        Ok(url.into())
+    }
+
+    /// Who comes back with this code. `redirect` is where they were sent back, as it was asked.
+    pub async fn who(
+        &self,
+        code: &str,
+        redirect: &str,
+        verifier: &str,
+    ) -> Result<OidcUserInfo, Refused> {
+        let endpoints = self.endpoints().await?;
+        let form = [
+            ("code", code),
+            ("code_verifier", verifier),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("redirect_uri", redirect),
+            ("grant_type", "authorization_code"),
+        ];
+        let asked = self.http.post(&endpoints.token).form(&form);
+        let given: Given = self.told("token", asked).await?;
+
+        let place = endpoints.userinfo.as_ref().or(self.userinfo.as_ref());
+        let place = place.ok_or_else(|| Refused::Code {
+            why: "the settings do not say where to ask who it is (`userinfo_endpoint`)".into(),
+        })?;
+        let asked = self.http.get(place).bearer_auth(&given.access_token);
+        let said: Said = self.told("userinfo", asked).await?;
+        said.of(&self.provider_name)
+    }
+
+    /// Whether the desktop application can sign in through the browser of the machine.
     pub fn native_enabled(&self) -> bool {
         self.native_logins.is_enabled()
     }
 
-    /// Open a native sign-in: the browser URL and the transaction handle for the shell.
-    pub fn native_begin(&self) -> Result<(Begun, String), NativeLoginError> {
+    /// Where to sign in from the desktop application, and what this sign-in is known by.
+    pub async fn native_begin(&self) -> Result<(Begun, String), NativeLoginError> {
+        if self.native_enabled() {
+            // One that is away takes none of the places of those that wait.
+            self.endpoints().await?;
+        }
         let begun = self.native_logins.begin(NATIVE_PROFILE_ID)?;
-        let url = self.auth_url_with_pkce(&begun.redirect_uri, &begun.state, &begun.code_challenge);
+        let [challenge, method] = proven_by(&begun.code_challenge);
+        let own = [("state", begun.state.as_str()), challenge, method];
+        let url = self.url(&begun.redirect_uri, &own).await?;
         Ok((begun, url))
     }
 
-    /// Finish a native sign-in from the callback URL the shell received.
-    pub async fn native_complete(
-        &self,
-        callback_url: &str,
-    ) -> Result<OidcUserInfo, NativeLoginError> {
-        self.native_logins.complete(callback_url, self).await
+    /// Who comes back to the desktop application, by the address that the system handed to it.
+    pub async fn native_complete(&self, returned: &str) -> Result<OidcUserInfo, NativeLoginError> {
+        self.native_logins.complete(returned, self).await
     }
 
-    /// Authorization URL for the PKCE native flow (RFC 7636, method S256).
-    ///
-    /// `state` is the single-use transaction handle, `code_challenge` is
-    /// `BASE64URL(SHA256(code_verifier))`. Both are percent-encoded here.
-    pub fn auth_url_with_pkce(
-        &self,
-        redirect_uri: &str,
-        state: &str,
-        code_challenge: &str,
-    ) -> String {
-        format!(
-            "{}&state={}&code_challenge={}&code_challenge_method=S256",
-            self.auth_url_with_redirect(redirect_uri),
-            urlencoding::encode(state),
-            urlencoding::encode(code_challenge),
-        )
-    }
-
-    /// Returns true if this client is configured for Google (legacy or explicit).
-    #[cfg(test)]
-    fn is_google_provider(&self) -> bool {
-        self.provider_key == "google"
-    }
-
-    /// Exchange an authorization code for user information using the configured redirect_uri.
-    pub async fn exchange_code(&self, code: &str) -> Result<OidcUserInfo> {
-        self.exchange_code_with_redirect(code, &self.redirect_uri)
-            .await
-    }
-
-    /// Exchange an authorization code for user information with a custom redirect_uri.
-    ///
-    /// The redirect_uri MUST match the one used in the authorization URL (OAuth providers
-    /// enforce strict matching between the auth step and the token exchange step).
-    ///
-    /// 1. POST to token endpoint to exchange code for access token
-    /// 2. GET userinfo endpoint with access token to retrieve user details
-    pub async fn exchange_code_with_redirect(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-    ) -> Result<OidcUserInfo> {
-        self.exchange_code_inner(code, redirect_uri, None).await
-    }
-
-    /// PKCE variant of [`Self::exchange_code_with_redirect`]: sends the `code_verifier`
-    /// whose S256 challenge was sent in the authorization URL (RFC 7636 §4.5).
-    pub async fn exchange_code_with_pkce(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-        code_verifier: &str,
-    ) -> Result<OidcUserInfo> {
-        self.exchange_code_inner(code, redirect_uri, Some(code_verifier))
-            .await
-    }
-
-    async fn exchange_code_inner(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-        code_verifier: Option<&str>,
-    ) -> Result<OidcUserInfo> {
-        let mut form: Vec<(&str, &str)> = vec![
-            ("code", code),
-            ("client_id", &self.client_id),
-            ("client_secret", &self.client_secret),
-            ("redirect_uri", redirect_uri),
-            ("grant_type", "authorization_code"),
-        ];
-        if let Some(verifier) = code_verifier {
-            form.push(("code_verifier", verifier));
-        }
-
-        // Step 1: Exchange code for access token
-        let token_response = self
-            .http_client
-            .post(&self.token_endpoint)
-            .form(&form)
-            .send()
-            .await
-            .context("Failed to request OIDC token")?;
-
-        if !token_response.status().is_success() {
-            let status = token_response.status();
-            let body = token_response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no body".to_string());
-            bail!("OIDC token exchange failed ({}): {}", status, body);
-        }
-
-        let token: TokenResponse = token_response
-            .json()
-            .await
-            .context("Failed to parse OIDC token response")?;
-
-        // Step 2: Fetch user info
-        let userinfo_url = self
-            .userinfo_endpoint
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("No userinfo endpoint configured"))?;
-
-        let userinfo_response = self
-            .http_client
-            .get(userinfo_url)
-            .bearer_auth(&token.access_token)
-            .send()
-            .await
-            .context("Failed to request OIDC userinfo")?;
-
-        if !userinfo_response.status().is_success() {
-            let status = userinfo_response.status();
-            let body = userinfo_response
-                .text()
-                .await
-                .unwrap_or_else(|_| "no body".to_string());
-            bail!("OIDC userinfo fetch failed ({}): {}", status, body);
-        }
-
-        // Parse into tolerant RawOidcUserInfo first, then normalize.
-        // On parse failure, log safe metadata only (no PII in error messages).
-        let content_type = userinfo_response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown")
-            .to_string();
-
-        let body = userinfo_response
-            .text()
-            .await
-            .context("Failed to read OIDC userinfo response body")?;
-
-        let raw: RawOidcUserInfo = match serde_json::from_str(&body) {
-            Ok(info) => info,
-            Err(e) => {
-                // Full body at DEBUG level only (never in prod logs)
-                tracing::debug!(
-                    provider = %self.provider_name,
-                    body_len = body.len(),
-                    content_type = %content_type,
-                    "OIDC userinfo raw body for debugging: {}",
-                    body
-                );
-                bail!(
-                    "Failed to parse OIDC userinfo response (provider: {}, body_len: {}, content_type: {}): {}",
-                    self.provider_name, body.len(), content_type, e
-                );
-            }
+    async fn endpoints(&self) -> Result<&Endpoints, Refused> {
+        let learn = || async {
+            let place = self.discovery.as_deref();
+            let place = place.ok_or_else(|| self.away("nothing says where it is".into()))?;
+            self.told("discovery", self.http.get(place)).await
         };
+        // What it answers there says nothing of the person who signs in.
+        let learnt = self.endpoints.get_or_try_init(learn).await;
+        learnt.map_err(|refused| self.away(refused.why()))
+    }
 
-        raw.normalize()
+    /// What it answers to one request. A body that cannot be read is told by its size: it can hold who the person is.
+    async fn told<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        asked: reqwest::RequestBuilder,
+    ) -> Result<T, Refused> {
+        let away = |e: reqwest::Error| self.away(format!("{what}: {e}"));
+        let answered = asked.send().await.map_err(away)?;
+        let status = answered.status();
+        let kind = answered.headers().get(reqwest::header::CONTENT_TYPE);
+        let kind = kind.and_then(|it| it.to_str().ok()).unwrap_or("unknown");
+        let kind = kind.to_string();
+        let body = answered.text().await.map_err(away)?;
+        if status.is_server_error() {
+            return Err(self.away(format!("{what}: {status}")));
+        }
+        if !status.is_success() {
+            let why = format!("{what}: {status}: {body}");
+            return Err(Refused::Code { why });
+        }
+        serde_json::from_str(&body).map_err(|e| {
+            tracing::debug!(provider = %self.provider_name, "{what}: {body}");
+            let (size, place) = (body.len(), format!("{}:{}", e.line(), e.column()));
+            let why = format!("{what}: {size} bytes of {kind} cannot be read at {place}");
+            Refused::Code { why }
+        })
+    }
+
+    fn away(&self, why: String) -> Refused {
+        Refused::Away {
+            provider: self.provider_name.clone(),
+            why,
+        }
     }
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
+fn proven_by(challenge: &str) -> [(&str, &str); 2] {
+    [
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ]
+}
+
+/// `My Okta` is `my-okta`.
+fn key_of(name: &str) -> String {
+    let words = name.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join("-").to_lowercase()
+}
+
+fn extra(provider: &str, asked: &HashMap<String, String>) -> Vec<(String, String)> {
+    let reserved = |name: &str| {
+        let is = |own: &&str| name.trim().eq_ignore_ascii_case(own);
+        RESERVED.iter().any(is)
+    };
+    for name in asked.keys().filter(|name| reserved(name)) {
+        tracing::warn!("`{name}` belongs to each sign-in: what the settings say of it is not read");
+    }
+    let asked_here = asked.iter().filter(|(name, _)| !reserved(name));
+    let mut extra: Vec<_> = asked_here
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if provider == "google" {
+        let unsaid = OF_GOOGLE
+            .iter()
+            .filter(|(name, _)| !asked.contains_key(*name));
+        extra.extend(unsaid.map(|(name, value)| (name.to_string(), value.to_string())));
+    }
+    extra
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(unused_imports)]
-    use crate::neo4j::traits::*;
-    use crate::test_helpers::test_auth_config;
+    use serde_json::json;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
-    fn test_slugify_provider() {
-        assert_eq!(slugify_provider("Google"), "google");
-        assert_eq!(slugify_provider("My Okta"), "my-okta");
-        assert_eq!(slugify_provider("AWS Cognito"), "aws-cognito");
-        assert_eq!(slugify_provider("  spaces  "), "spaces");
-        assert_eq!(slugify_provider("Auth0"), "auth0");
+    fn a_provider_without_a_key_has_that_of_its_name() {
+        for (name, key) in [
+            ("Google", "google"),
+            ("  AWS Cognito ", "aws-cognito"),
+            ("Auth0", "auth0"),
+        ] {
+            assert_eq!(key_of(name), key);
+        }
     }
 
     #[test]
-    fn test_oidc_from_legacy_google() {
-        let config = test_auth_config();
-        let client = OidcClient::from_legacy_google(&config).unwrap();
-
-        assert_eq!(client.provider_key, "google");
-        assert_eq!(client.provider_name, "Google");
-        assert_eq!(client.auth_endpoint, GOOGLE_AUTH_URL);
-        assert_eq!(client.token_endpoint, GOOGLE_TOKEN_URL);
-        assert_eq!(
-            client.userinfo_endpoint.as_deref(),
-            Some(GOOGLE_USERINFO_URL)
-        );
-    }
-
-    #[test]
-    fn test_oidc_auth_url_google_compat() {
-        let config = test_auth_config();
-        let client = OidcClient::from_legacy_google(&config).unwrap();
-        let url = client.auth_url();
-
-        assert!(url.starts_with(GOOGLE_AUTH_URL));
-        assert!(url.contains("client_id="));
-        assert!(url.contains("redirect_uri="));
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains("scope=openid"));
-    }
-
-    #[test]
-    fn test_oidc_from_explicit_config() {
-        let config = OidcConfig {
-            provider_key: None,
-            provider_name: "Okta".to_string(),
-            client_id: "okta-id".to_string(),
-            client_secret: "okta-secret".to_string(),
-            redirect_uri: "http://localhost/callback".to_string(),
-            auth_endpoint: Some("https://okta.example.com/authorize".to_string()),
-            token_endpoint: Some("https://okta.example.com/token".to_string()),
-            userinfo_endpoint: Some("https://okta.example.com/userinfo".to_string()),
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: Default::default(),
-            native_redirect_uri: None,
+    fn each_provider_has_its_own_words_for_the_name_of_somebody() {
+        let known = |says: Value| {
+            let mut who = json!({"sub": "42", "email": "ada@example.com"});
+            let says = says.as_object().unwrap().clone();
+            who.as_object_mut().unwrap().extend(says);
+            let who: Said = serde_json::from_value(who).unwrap();
+            who.of("Okta")
         };
-
-        let client = OidcClient::from_config(&config).unwrap();
-        assert_eq!(client.provider_key, "okta");
-        assert_eq!(client.provider_name, "Okta");
-        assert_eq!(client.auth_endpoint, "https://okta.example.com/authorize");
-
-        let url = client.auth_url();
-        assert!(url.starts_with("https://okta.example.com/authorize"));
-        assert!(url.contains("client_id=okta-id"));
-        // Non-Google provider should NOT have access_type or prompt
-        assert!(!url.contains("access_type=offline"));
-        assert!(!url.contains("prompt=consent"));
-    }
-
-    #[test]
-    fn test_oidc_from_auth_config_sync_legacy() {
-        let config = test_auth_config();
-        let client = OidcClient::from_auth_config_sync(&config).unwrap();
-        assert_eq!(client.provider_key, "google");
-        assert_eq!(client.provider_name, "Google");
-    }
-
-    #[test]
-    fn test_oidc_from_auth_config_sync_explicit() {
-        let config = AuthConfig {
-            jwt_secret: "test-secret-key-minimum-32-chars!!".to_string(),
-            access_token_expiry_secs: 900,
-            refresh_token_expiry_secs: 604800,
-            allowed_email_domain: None,
-            allowed_emails: None,
-            frontend_url: None,
-            additional_origins: vec![],
-            allow_registration: false,
-            root_account: None,
-            oidc: Some(OidcConfig {
-                provider_key: None,
-                provider_name: "Microsoft".to_string(),
-                client_id: "ms-id".to_string(),
-                client_secret: "ms-secret".to_string(),
-                redirect_uri: "http://localhost/callback".to_string(),
-                auth_endpoint: Some("https://login.microsoftonline.com/authorize".to_string()),
-                token_endpoint: Some("https://login.microsoftonline.com/token".to_string()),
-                userinfo_endpoint: None,
-                scopes: "openid email profile".to_string(),
-                discovery_url: None,
-                extra_auth_params: Default::default(),
-                native_redirect_uri: None,
-            }),
-            google_client_id: None,
-            google_client_secret: None,
-            google_redirect_uri: None,
-            root_email: None,
-        };
-
-        let client = OidcClient::from_auth_config_sync(&config).unwrap();
-        assert_eq!(client.provider_key, "microsoft");
-        assert_eq!(client.provider_name, "Microsoft");
-        assert!(client.auth_url().contains("login.microsoftonline.com"));
-    }
-
-    #[test]
-    fn test_oidc_userinfo_google_format() {
-        let json = r#"{
-            "sub": "1234567890",
-            "email": "alice@company.com",
-            "name": "Alice Dupont",
-            "picture": "https://example.com/photo.jpg"
-        }"#;
-
-        let raw: RawOidcUserInfo = serde_json::from_str(json).expect("should deserialize");
-        let user = raw.normalize().expect("should normalize");
-        assert_eq!(user.external_id, "1234567890");
-        assert_eq!(user.email, "alice@company.com");
-        assert_eq!(user.name, "Alice Dupont");
-        assert_eq!(
-            user.picture.as_deref(),
-            Some("https://example.com/photo.jpg")
-        );
-    }
-
-    #[test]
-    fn test_oidc_userinfo_without_picture() {
-        let json = r#"{
-            "sub": "1234567890",
-            "email": "bob@company.com",
-            "name": "Bob"
-        }"#;
-
-        let raw: RawOidcUserInfo = serde_json::from_str(json).expect("should deserialize");
-        let user = raw.normalize().expect("should normalize");
-        assert_eq!(user.external_id, "1234567890");
-        assert_eq!(user.name, "Bob");
-        assert!(user.picture.is_none());
-    }
-
-    #[test]
-    fn test_oidc_userinfo_cognito_format() {
-        // Cognito returns username instead of name, no picture
-        let json = r#"{
-            "sub": "abc-def-123",
-            "email": "user@example.com",
-            "email_verified": "true",
-            "username": "user@example.com"
-        }"#;
-
-        let raw: RawOidcUserInfo = serde_json::from_str(json).expect("should deserialize");
-        let user = raw.normalize().expect("should normalize");
-        assert_eq!(user.external_id, "abc-def-123");
-        assert_eq!(user.email, "user@example.com");
-        assert_eq!(user.name, "user@example.com"); // Falls back to username
-        assert!(user.picture.is_none());
-    }
-
-    #[test]
-    fn test_oidc_userinfo_given_family_name() {
-        let json = r#"{
-            "sub": "xyz",
-            "email": "jane@corp.com",
-            "given_name": "Jane",
-            "family_name": "Doe"
-        }"#;
-
-        let raw: RawOidcUserInfo = serde_json::from_str(json).expect("should deserialize");
-        let user = raw.normalize().expect("should normalize");
-        assert_eq!(user.name, "Jane Doe");
-    }
-
-    #[test]
-    fn test_oidc_userinfo_email_fallback_for_name() {
-        // No name-related claims at all — falls back to email local part
-        let json = r#"{
-            "sub": "999",
-            "email": "anon@example.com"
-        }"#;
-
-        let raw: RawOidcUserInfo = serde_json::from_str(json).expect("should deserialize");
-        let user = raw.normalize().expect("should normalize");
-        assert_eq!(user.name, "anon");
-    }
-
-    #[test]
-    fn test_oidc_auth_url_with_redirect() {
-        let config = test_auth_config();
-        let client = OidcClient::from_legacy_google(&config).unwrap();
-
-        let custom_redirect = "https://ffs.dev/auth/callback";
-        let url = client.auth_url_with_redirect(custom_redirect);
-
-        assert!(url.starts_with(GOOGLE_AUTH_URL));
-        assert!(url.contains(&format!(
-            "redirect_uri={}",
-            urlencoding::encode(custom_redirect)
-        )));
-        // Original auth_url() still uses the config redirect_uri
-        let default_url = client.auth_url();
-        assert!(
-            default_url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fauth%2Fcallback")
-        );
-    }
-
-    #[test]
-    fn test_oidc_auth_url_google_has_offline_access() {
-        let config = test_auth_config();
-        let client = OidcClient::from_legacy_google(&config).unwrap();
-        let url = client.auth_url();
-
-        // Google-specific params should be present
-        assert!(url.contains("access_type=offline"));
-        assert!(url.contains("prompt=consent"));
-    }
-
-    #[test]
-    fn test_oidc_auth_url_non_google_omits_google_params() {
-        let config = OidcConfig {
-            provider_key: Some("cognito".to_string()),
-            provider_name: "Cognito".to_string(),
-            client_id: "cognito-id".to_string(),
-            client_secret: "cognito-secret".to_string(),
-            redirect_uri: "http://localhost:3000/auth/callback".to_string(),
-            auth_endpoint: Some(
-                "https://mypool.auth.eu-west-1.amazoncognito.com/oauth2/authorize".to_string(),
+        for (says, name) in [
+            (json!({"name": "Ada", "username": "al"}), "Ada"),
+            (
+                json!({"username": "al", "cognito:username": "x", "email_verified": "true"}),
+                "al",
             ),
-            token_endpoint: Some(
-                "https://mypool.auth.eu-west-1.amazoncognito.com/oauth2/token".to_string(),
+            (json!({"preferred_username": "al@corp"}), "al@corp"),
+            (
+                json!({"given_name": "Ada", "family_name": "Lovelace"}),
+                "Ada Lovelace",
             ),
-            userinfo_endpoint: Some(
-                "https://mypool.auth.eu-west-1.amazoncognito.com/oauth2/userInfo".to_string(),
-            ),
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: Default::default(),
-            native_redirect_uri: None,
-        };
-
-        let client = OidcClient::from_config(&config).unwrap();
-        let url = client.auth_url();
-
-        // Google-specific params should NOT be present for Cognito
-        assert!(
-            !url.contains("access_type=offline"),
-            "Cognito URL should not contain access_type=offline"
-        );
-        assert!(
-            !url.contains("prompt=consent"),
-            "Cognito URL should not contain prompt=consent"
-        );
-        // Standard OIDC params should be present
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains("client_id=cognito-id"));
-        assert!(url.contains("scope=openid"));
+            (json!({"family_name": "Lovelace"}), "Lovelace"),
+            (json!({}), "ada"),
+        ] {
+            assert_eq!(known(says).unwrap().name, name);
+        }
+        let picture = known(json!({"picture": "https://example.com/ada.png"}));
+        assert!(picture.unwrap().picture.is_some());
+        let unverified = known(json!({"email_verified": false}));
+        assert!(matches!(unverified, Err(Refused::Unverified { .. })));
     }
 
     #[test]
-    fn test_oidc_provider_key_from_explicit_config_google() {
-        // When provider_key is explicitly "google" in OidcConfig,
-        // Google-specific params should be auto-injected
-        let config = OidcConfig {
-            provider_key: Some("google".to_string()),
-            provider_name: "Google (custom proxy)".to_string(),
-            client_id: "proxy-id".to_string(),
-            client_secret: "proxy-secret".to_string(),
-            redirect_uri: "http://localhost/callback".to_string(),
-            auth_endpoint: Some("https://auth-proxy.internal/google/authorize".to_string()),
-            token_endpoint: Some("https://auth-proxy.internal/google/token".to_string()),
-            userinfo_endpoint: Some("https://auth-proxy.internal/google/userinfo".to_string()),
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: Default::default(),
-            native_redirect_uri: None,
-        };
-
-        let client = OidcClient::from_config(&config).unwrap();
-        assert_eq!(client.provider_key, "google");
-        assert!(client.is_google_provider());
-
-        let url = client.auth_url();
-        // Even though the URL is a proxy, provider_key="google" triggers Google params
-        assert!(url.contains("access_type=offline"));
-        assert!(url.contains("prompt=consent"));
-    }
-
-    #[test]
-    fn test_oidc_provider_key_fallback_slugify() {
-        // When provider_key is None, it should be derived from provider_name
-        let config = OidcConfig {
-            provider_key: None,
-            provider_name: "Google".to_string(),
-            client_id: "id".to_string(),
-            client_secret: "secret".to_string(),
-            redirect_uri: "http://localhost/callback".to_string(),
-            auth_endpoint: Some("https://custom-google.example.com/auth".to_string()),
-            token_endpoint: Some("https://custom-google.example.com/token".to_string()),
-            userinfo_endpoint: None,
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: Default::default(),
-            native_redirect_uri: None,
-        };
-
-        let client = OidcClient::from_config(&config).unwrap();
-        // Slugified "Google" → "google"
-        assert_eq!(client.provider_key, "google");
-        assert!(client.is_google_provider());
-    }
-
-    #[test]
-    fn test_oidc_extra_auth_params_from_config() {
-        // Custom extra_auth_params should be appended to the URL
-        let mut params = std::collections::HashMap::new();
-        params.insert("hd".to_string(), "example.com".to_string());
-        params.insert("login_hint".to_string(), "user@example.com".to_string());
-
-        let config = OidcConfig {
-            provider_key: Some("google".to_string()),
-            provider_name: "Google".to_string(),
-            client_id: "id".to_string(),
-            client_secret: "secret".to_string(),
-            redirect_uri: "http://localhost/callback".to_string(),
-            auth_endpoint: Some(GOOGLE_AUTH_URL.to_string()),
-            token_endpoint: Some(GOOGLE_TOKEN_URL.to_string()),
-            userinfo_endpoint: None,
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: params,
-            native_redirect_uri: None,
-        };
-
-        let client = OidcClient::from_config(&config).unwrap();
-        let url = client.auth_url();
-
-        // Custom params present
-        assert!(url.contains("hd=example.com"));
-        assert!(url.contains("login_hint=user%40example.com"));
-        // Google defaults also present (not overridden)
-        assert!(url.contains("access_type=offline"));
-        assert!(url.contains("prompt=consent"));
-    }
-
-    const WEB_REDIRECT: &str = "https://ffs.dev/auth/callback";
-    const NATIVE_REDIRECT: &str = "holdings.ffs.project-orchestrator:/oidc/callback";
-
-    fn pkce_test_config(extras: &[(&str, &str)], native_redirect_uri: Option<&str>) -> OidcConfig {
-        OidcConfig {
-            provider_key: None,
-            provider_name: "Okta".to_string(),
-            client_id: "id".to_string(),
-            client_secret: "secret".to_string(),
-            redirect_uri: WEB_REDIRECT.to_string(),
-            auth_endpoint: Some("https://okta.example.com/authorize".to_string()),
-            token_endpoint: Some("https://okta.example.com/token".to_string()),
-            userinfo_endpoint: Some("https://okta.example.com/userinfo".to_string()),
-            scopes: "openid email profile".to_string(),
-            discovery_url: None,
-            extra_auth_params: extras
+    fn what_google_is_asked_unless_the_settings_say_otherwise() {
+        let asked = |provider: &str, settings: &[(&str, &str)]| {
+            let settings = settings
                 .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            native_redirect_uri: native_redirect_uri.map(str::to_string),
-        }
-    }
-
-    /// How many times `name` appears as a query parameter name of `url`.
-    fn param_count(url: &str, name: &str) -> usize {
-        url::Url::parse(url)
-            .unwrap()
-            .query_pairs()
-            .filter(|(k, _)| k == name)
-            .count()
-    }
-
-    #[test]
-    fn extra_auth_params_cannot_override_the_transaction_parameters() {
-        let client = OidcClient::from_config(&pkce_test_config(
-            &[
-                ("state", "attacker"),
-                ("STATE", "attacker-upper"),
-                ("Code_Challenge", "attacker"),
-                (" code_challenge_method ", "plain"),
-                ("login_hint", "user@example.com"),
-            ],
-            Some(NATIVE_REDIRECT),
-        ))
-        .unwrap();
-
-        let (begun, url) = client.native_begin().unwrap();
-        for name in ["state", "code_challenge", "code_challenge_method"] {
-            assert_eq!(
-                param_count(&url, name),
-                1,
-                "{name} must appear exactly once: {url}"
-            );
-        }
-        let parsed = url::Url::parse(&url).unwrap();
-        let get = |n: &str| {
-            parsed
-                .query_pairs()
-                .find(|(k, _)| k == n)
-                .map(|(_, v)| v.into_owned())
+                .map(|(name, value)| (name.to_string(), value.to_string()));
+            let mut asked = extra(provider, &settings.collect());
+            asked.sort();
+            let asked = asked.iter().map(|(name, value)| format!("{name}={value}"));
+            asked.collect::<Vec<_>>()
         };
-        assert_eq!(get("state").as_deref(), Some(begun.state.as_str()));
-        assert_eq!(get("code_challenge_method").as_deref(), Some("S256"));
         assert_eq!(
-            get("code_challenge").as_deref(),
-            Some(begun.code_challenge.as_str())
+            asked("google", &[]),
+            ["access_type=offline", "prompt=consent"]
         );
-        // Unrelated extras still pass through.
-        assert_eq!(get("login_hint").as_deref(), Some("user@example.com"));
+        let ours = [("prompt", "select_account"), (" State", "fixed")];
+        assert_eq!(
+            asked("google", &ours),
+            ["access_type=offline", "prompt=select_account"]
+        );
+        assert_eq!(asked("okta", &ours), ["prompt=select_account"]);
     }
 
-    #[test]
-    fn a_dedicated_native_redirect_keeps_the_web_callback_of_the_same_deployment() {
-        let client =
-            OidcClient::from_config(&pkce_test_config(&[], Some(NATIVE_REDIRECT))).unwrap();
-        assert!(client.native_enabled());
-
-        // The web flow is untouched: same redirect, no PKCE or state added.
-        let web = url::Url::parse(&client.auth_url()).unwrap();
-        let redirect = web
-            .query_pairs()
-            .find(|(k, _)| k == "redirect_uri")
-            .map(|(_, v)| v.into_owned());
-        assert_eq!(redirect.as_deref(), Some(WEB_REDIRECT));
-        assert_eq!(param_count(client.auth_url().as_str(), "code_challenge"), 0);
-
-        // The native flow returns on the dedicated scheme.
-        let (begun, native_url) = client.native_begin().unwrap();
-        assert_eq!(begun.redirect_uri, NATIVE_REDIRECT);
-        assert_eq!(
-            crate::auth::native_login::authorization_url(&client, &begun),
-            native_url
-        );
-        let native_redirect = url::Url::parse(&native_url)
-            .unwrap()
-            .query_pairs()
-            .find(|(k, _)| k == "redirect_uri")
-            .map(|(_, v)| v.into_owned());
-        assert_eq!(native_redirect.as_deref(), Some(NATIVE_REDIRECT));
-    }
-
-    #[test]
-    fn a_web_only_deployment_has_no_native_profile() {
-        let client = OidcClient::from_config(&pkce_test_config(&[], None)).unwrap();
-        assert!(!client.native_enabled());
-        assert_eq!(
-            client.native_begin().unwrap_err(),
-            NativeLoginError::UnknownProfile
-        );
-        // A native redirect that is not an acceptable custom scheme is not used either.
-        let loopback = OidcClient::from_config(&pkce_test_config(
-            &[],
-            Some("http://127.0.0.1:8080/auth/callback"),
-        ))
-        .unwrap();
-        assert!(!loopback.native_enabled());
-    }
-
-    #[test]
-    fn test_oidc_extra_auth_params_override_google_defaults() {
-        // User can override Google defaults via extra_auth_params
-        let mut params = std::collections::HashMap::new();
-        params.insert("prompt".to_string(), "select_account".to_string());
+    /// What somebody is called has no place in the logs.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_is_told_by_its_size() {
+        let provider = MockServer::start().await;
+        let given = ResponseTemplate::new(200).set_body_json(json!({"access_token": "theirs"}));
+        let token = Mock::given(path("/token")).respond_with(given);
+        token.mount(&provider).await;
+        let body = r#"{"email": "private@example.com", "name": 271828}"#;
+        let who = ResponseTemplate::new(200).set_body_raw(body, "application/json");
+        let who = Mock::given(path("/userinfo")).respond_with(who);
+        who.mount(&provider).await;
 
         let config = OidcConfig {
-            provider_key: Some("google".to_string()),
-            provider_name: "Google".to_string(),
-            client_id: "id".to_string(),
-            client_secret: "secret".to_string(),
-            redirect_uri: "http://localhost/callback".to_string(),
-            auth_endpoint: Some(GOOGLE_AUTH_URL.to_string()),
-            token_endpoint: Some(GOOGLE_TOKEN_URL.to_string()),
-            userinfo_endpoint: None,
-            scopes: "openid email profile".to_string(),
+            provider_key: None,
+            provider_name: "Okta".into(),
             discovery_url: None,
-            extra_auth_params: params,
+            auth_endpoint: Some(format!("{}/authorize", provider.uri())),
+            token_endpoint: Some(format!("{}/token", provider.uri())),
+            userinfo_endpoint: Some(format!("{}/userinfo", provider.uri())),
+            client_id: "po".into(),
+            client_secret: "secret".into(),
+            redirect_uri: "https://po.example.com/auth/callback".into(),
             native_redirect_uri: None,
+            scopes: "openid".into(),
+            extra_auth_params: HashMap::new(),
         };
+        let client = OidcClient::new(&config).unwrap();
+        let refused = client.who("good", client.redirect_uri(), "proof").await;
+        let why = refused.unwrap_err().why();
+        let size = format!("{} bytes of application/json", body.len());
+        assert!(why.contains("userinfo") && why.contains(&size), "{why}");
+        assert!(!why.contains("private") && !why.contains("271828"), "{why}");
 
-        let client = OidcClient::from_config(&config).unwrap();
-        let url = client.auth_url();
-
-        // Custom override should be used
-        assert!(url.contains("prompt=select_account"));
-        // access_type still gets the Google default (not overridden)
-        assert!(url.contains("access_type=offline"));
-        // "prompt=consent" should NOT be present (overridden)
-        assert!(!url.contains("prompt=consent"));
-    }
-
-    #[tokio::test]
-    async fn invalid_userinfo_from_provider_reports_metadata_without_private_claims() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let provider = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "fixture-access",
-                "token_type": "Bearer",
-            })))
-            .expect(2)
-            .mount(&provider)
-            .await;
-
-        let mut config = pkce_test_config(&[], None);
-        config.token_endpoint = Some(format!("{}/token", provider.uri()));
-        config.userinfo_endpoint = Some(format!("{}/userinfo", provider.uri()));
-        let client = OidcClient::from_config(&config).unwrap();
-
-        let private_claim = "fixture-private@example.test";
-        let cases = [
-            (
-                format!(r#"{{"email":"{private_claim}","name":"Fixture Account"}}"#),
-                "application/json",
-            ),
-            (
-                format!("<html><body>{private_claim}</body></html>"),
-                "text/html",
-            ),
-        ];
-        for (body, media_type) in cases {
-            let body_len = body.len();
-            let _userinfo = Mock::given(method("GET"))
-                .and(path("/userinfo"))
-                .and(header("authorization", "Bearer fixture-access"))
-                .respond_with(ResponseTemplate::new(200).set_body_raw(body, media_type))
-                .expect(1)
-                .mount_as_scoped(&provider)
-                .await;
-
-            let error = client
-                .exchange_code("fixture-code")
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("Failed to parse OIDC userinfo response"));
-            assert!(error.contains("provider: Okta"));
-            assert!(error.contains(&format!("body_len: {body_len}")));
-            assert!(error.contains(&format!("content_type: {media_type}")));
-            assert!(!error.contains(private_claim));
-            assert!(!error.contains("Fixture Account"));
-        }
-    }
-
-    #[test]
-    fn test_oidc_discovery_document_parsing() {
-        let json = r#"{
-            "issuer": "https://accounts.google.com",
-            "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
-            "token_endpoint": "https://oauth2.googleapis.com/token",
-            "userinfo_endpoint": "https://openidconnect.googleapis.com/v1/userinfo",
-            "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs"
-        }"#;
-
-        let doc: DiscoveryDocument = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(
-            doc.authorization_endpoint,
-            "https://accounts.google.com/o/oauth2/v2/auth"
-        );
-        assert_eq!(doc.token_endpoint, "https://oauth2.googleapis.com/token");
-        assert_eq!(
-            doc.userinfo_endpoint.as_deref(),
-            Some("https://openidconnect.googleapis.com/v1/userinfo")
-        );
+        let nowhere = OidcConfig {
+            auth_endpoint: None,
+            ..config
+        };
+        assert!(OidcClient::new(&nowhere).is_err());
     }
 }

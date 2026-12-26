@@ -818,6 +818,12 @@ impl ProtocolRun {
         self.status == RunStatus::Running
     }
 
+    /// Whether its protocol runs once at a time. A child goes with its parent, and each RFC goes through its life beside
+    /// the others.
+    pub fn is_exclusive(&self) -> bool {
+        self.parent_run_id.is_none() && !super::rfc::is_its_run(self)
+    }
+
     /// Returns true if the run has finished (completed, failed, or cancelled).
     pub fn is_finished(&self) -> bool {
         !self.is_active()

@@ -3,148 +3,25 @@
 use crate::neo4j::traits::*;
 
 use crate::neo4j::models::{
-    ConstraintNode, ConstraintType, DecisionNode, DecisionStatus, PlanNode, PlanStatus, StepNode,
-    StepStatus, TaskNode, TaskStatus,
+    ConstraintNode, ConstraintType, DecisionNode, PlanNode, PlanStatus, StepNode, StepStatus,
+    TaskNode, TaskStatus,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Request to create a new plan
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreatePlanRequest {
-    pub title: String,
-    pub description: String,
-    pub priority: Option<i32>,
-    pub constraints: Option<Vec<CreateConstraintRequest>>,
-    /// Optional project ID to associate the plan with
-    pub project_id: Option<Uuid>,
-}
-
-/// Request to create a new task
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateTaskRequest {
-    /// Short title for the task
-    pub title: Option<String>,
-    /// Detailed description of what needs to be done
-    pub description: String,
-    /// Priority (higher = more important)
-    pub priority: Option<i32>,
-    /// Labels/tags for categorization (e.g., "backend", "refactor", "bug")
-    pub tags: Option<Vec<String>>,
-    /// Acceptance criteria - conditions that must be met for completion
-    pub acceptance_criteria: Option<Vec<String>>,
-    /// Files expected to be modified
-    pub affected_files: Option<Vec<String>>,
-    /// Task IDs this task depends on
-    pub depends_on: Option<Vec<Uuid>>,
-    /// Steps/subtasks to complete this task
-    pub steps: Option<Vec<CreateStepRequest>>,
-    /// Estimated complexity (1-10)
-    pub estimated_complexity: Option<u32>,
-    /// Due date (a YYYY-MM-DD calendar day).
-    pub due_date: Option<NaiveDate>,
-    /// Estimated duration in minutes.
-    pub estimated_minutes: Option<u32>,
-}
-
-/// Request to create a new step
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateStepRequest {
-    pub description: String,
-    pub verification: Option<String>,
-}
-
-/// Request to create a new constraint
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateConstraintRequest {
-    pub constraint_type: ConstraintType,
-    pub description: String,
-    pub enforced_by: Option<String>,
-}
-
-/// Request to update a plan (title, description, priority)
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UpdatePlanRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub priority: Option<i32>,
-}
-
-/// Request to update a task
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UpdateTaskRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub status: Option<TaskStatus>,
-    #[serde(default)]
-    pub assigned_to: Option<String>,
-    #[serde(default)]
-    pub priority: Option<i32>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub acceptance_criteria: Option<Vec<String>>,
-    #[serde(default)]
-    pub affected_files: Option<Vec<String>>,
-    #[serde(default)]
-    pub actual_complexity: Option<u32>,
-    #[serde(default)]
-    pub estimated_complexity: Option<u32>,
-    #[serde(default)]
-    pub due_date: Option<NaiveDate>,
-    #[serde(default)]
-    pub estimated_minutes: Option<u32>,
-    /// Optional session_id for auto-linking: when status changes to in_progress,
-    /// creates ASSOCIATED_WITH between this session and the task + its parent plan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// Model alias of the task (A16 level "task"); empty clears it. Kept in the
-    /// provider settings store, not on the task node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_alias: Option<String>,
-}
-
-/// Request to add a step to a task
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddStepRequest {
-    pub description: String,
-    pub verification: Option<String>,
-}
-
-/// Request to update a step
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateStepRequest {
-    pub description: Option<String>,
-    pub status: Option<StepStatus>,
-    pub verification: Option<String>,
-}
-
-/// Request to add a constraint to a plan
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddConstraintRequest {
-    pub constraint_type: ConstraintType,
-    pub description: String,
-    pub enforced_by: Option<String>,
-}
-
-/// Request to record a decision
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateDecisionRequest {
-    pub description: String,
-    pub rationale: String,
-    pub alternatives: Option<Vec<String>>,
-    pub chosen_option: Option<String>,
-    /// Optional protocol run ID for PRODUCED_DURING relation
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<Uuid>,
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::plans::{
+    AddConstraintRequest, CreatePlanRequest, CreateTaskRequest, UpdatePlanRequest,
+};
+pub use po_contract::tasks::{
+    AddStepRequest, CreateDecisionRequest, UpdateStepRequest, UpdateTaskRequest,
+};
+/// A step that is written with its task, and a constraint with its plan: as when they are added.
+pub use po_contract::{
+    plans::AddConstraintRequest as CreateConstraintRequest,
+    tasks::AddStepRequest as CreateStepRequest,
+};
 
 /// Request to record a decision that belongs to no task.
 ///
@@ -217,6 +94,25 @@ pub struct AgentContext {
     /// Biomimicry: Frustration-Catharsis feedback loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frustration_signals: Option<FrustrationSignals>,
+
+    /// Where the code of the plan's projects is: what is told to an agent is told from there.
+    #[serde(skip)]
+    pub directories: Vec<String>,
+}
+
+impl AgentContext {
+    /// A path as an agent is told it: see [`from_its_directory`].
+    pub fn from_its_directory<'a>(&self, path: &'a str) -> &'a str {
+        from_its_directory(path, &self.directories)
+    }
+}
+
+/// A path from the one of these directories that it is in, or as it is when it is in none. An agent may work in a copy of
+/// the directory of its project: the whole path would take it out of there.
+pub fn from_its_directory<'a>(path: &'a str, directories: &[String]) -> &'a str {
+    let under = |directory: &String| path.strip_prefix(directory.as_str())?.strip_prefix('/');
+    let left = directories.iter().filter_map(under);
+    left.min_by_key(|left| left.len()).unwrap_or(path)
 }
 
 /// Frustration-Catharsis signals injected into context when a task is struggling.
@@ -309,9 +205,12 @@ pub struct FileContext {
     pub dependent_files: Vec<String>,
     /// Files this file imports
     pub dependencies: Vec<String>,
-    /// Notes directly attached to this file or its entities
+    /// Notes attached to this file, and those around it
     #[serde(default)]
     pub notes: Vec<ContextNote>,
+    /// Decisions in force that affect it
+    #[serde(default)]
+    pub decisions: Vec<DecisionNode>,
 }
 
 /// A note surfaced in context for an agent
@@ -482,31 +381,6 @@ impl StepNode {
     }
 }
 
-impl DecisionNode {
-    /// Create a new decision node
-    pub fn new(
-        description: String,
-        rationale: String,
-        alternatives: Vec<String>,
-        decided_by: String,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            description,
-            rationale,
-            alternatives,
-            chosen_option: None,
-            decided_by,
-            decided_at: Utc::now(),
-            status: DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
-        }
-    }
-}
-
 impl ConstraintNode {
     /// Create a new constraint node
     pub fn new(
@@ -521,10 +395,18 @@ impl ConstraintNode {
             enforced_by,
         }
     }
+
+    /// Where it stands among those of its plan: by type, then by description.
+    pub fn rank(&self) -> (String, String, Uuid) {
+        let (of_type, says) = (self.constraint_type.to_string(), self.description.clone());
+        (of_type, says, self.id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
@@ -812,7 +694,7 @@ mod tests {
         ];
 
         for constraint_type in types {
-            let constraint = ConstraintNode::new(constraint_type.clone(), "test".to_string(), None);
+            let constraint = ConstraintNode::new(constraint_type, "test".to_string(), None);
             assert_eq!(constraint.constraint_type, constraint_type);
         }
     }
@@ -906,6 +788,7 @@ mod tests {
             related_decisions: vec![],
             notes: vec![],
             frustration_signals: None,
+            directories: vec![],
         };
 
         let json = serde_json::to_string(&context).unwrap();
@@ -924,6 +807,7 @@ mod tests {
             dependent_files: vec!["src/other.rs".to_string()],
             dependencies: vec!["src/lib.rs".to_string()],
             notes: vec![],
+            decisions: vec![],
         };
 
         let json = serde_json::to_string(&context).unwrap();

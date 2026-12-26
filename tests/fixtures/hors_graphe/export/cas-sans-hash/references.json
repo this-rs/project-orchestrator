@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "source": "po@4a2e1b0f",
+  "format_version": "export-refs/v1",
+  "racine_id": "cas-sans-hash",
+  "instances_attestees": [
+    "native-temoin"
+  ],
+  "sessions": [],
+  "documents": [
+    {
+      "document": "5f0a3c1e-0000-4000-8000-00000000d002"
+    }
+  ],
+  "pieces_jointes": []
+}

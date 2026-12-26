@@ -334,6 +334,29 @@ fn unstringify_args_for_tool(tool: &str, args: &mut Value) {
     unstringify_json_values(args, declared_properties_for_tool(tool));
 }
 
+/// A feature as an agent reads it: what each of its entities is, and where. What the code says of it is there, and there
+/// can be hundreds of them.
+fn without_docs(mut feature: Value) -> Value {
+    let entities = feature["entities"].as_array_mut();
+    for entity in entities
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        entity.remove("docstring");
+    }
+    feature
+}
+
+/// Adds to a query what the agent says of `keys`, as it says it.
+fn said(args: &Value, keys: &[&str], query: &mut Vec<(String, String)>) {
+    for key in keys {
+        if let Some(text) = args.get(key).and_then(Value::as_str) {
+            query.push((key.to_string(), text.to_string()));
+        }
+    }
+}
+
 /// Single source of truth for mega-tool dispatch: `(mega_tool, action, internal_name)`.
 ///
 /// `mega_tool_to_legacy` resolves through this table, and the tests in this module
@@ -1151,19 +1174,17 @@ impl ToolHandler {
             std::time::Duration::from_millis(timeout_ms)
         };
 
-        // 3. Execute the call with timeout (read lock — call_tool is &self)
-        let call_result = {
+        // 3. Execute the call with timeout. The registry is not held: a slow tool would keep every
+        //    conversation that opens waiting, since each of them reads it.
+        let client = {
             let reg = registry.read().await;
             let conn = reg
                 .get(server_id)
                 .ok_or_else(|| anyhow!("MCP server '{}' disconnected during call", server_id))?;
-
-            tokio::time::timeout(
-                timeout_duration,
-                conn.client.call_tool(tool_name, Some(args.clone())),
-            )
-            .await
+            conn.client.clone()
         };
+        let call = client.call_tool(tool_name, Some(args.clone()));
+        let call_result = tokio::time::timeout(timeout_duration, call).await;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -3283,6 +3304,8 @@ impl ToolHandler {
                 let note_id = extract_id(args, "note_id")?;
                 let entity_type = extract_string(args, "entity_type")?;
                 let entity_id = extract_string(args, "entity_id")?;
+                // One segment of the path: that of a file has slashes.
+                let entity_id = urlencoding::encode(&entity_id);
                 let result = http
                     .delete(&format!(
                         "/api/notes/{}/links/{}/{}",
@@ -3403,6 +3426,7 @@ impl ToolHandler {
             "get_entity_notes" => {
                 let entity_type = extract_string(args, "entity_type")?;
                 let entity_id = extract_string(args, "entity_id")?;
+                let entity_id = urlencoding::encode(&entity_id);
                 let result = http
                     .get(&format!(
                         "/api/entities/{}/{}/notes",
@@ -3433,53 +3457,44 @@ impl ToolHandler {
 
             // --- RFC convenience (3) ---
             "list_rfcs" => {
-                // Proxy to list_notes with note_type=rfc
+                // Those of the notes that are RFCs. Where one stands is in its tags: the status of its note says something
+                // else, and an agent that asked for the `draft` ones was told that there are none.
                 let mut query = vec![("note_type".to_string(), "rfc".to_string())];
-                if let Some(v) = args.get("project_id").and_then(|v| v.as_str()) {
-                    query.push(("project_id".to_string(), v.to_string()));
+                if let Some(said) = args.get("status").and_then(|v| v.as_str()) {
+                    let is_of_the_note =
+                        |s: &str| s.trim().parse::<crate::notes::NoteStatus>().is_ok();
+                    if said.split(',').all(is_of_the_note) {
+                        query.push(("status".to_string(), said.to_string()));
+                    } else if said.contains(',') {
+                        // Each stands in one place, and a note is found by all the tags that are asked.
+                        return Err(anyhow!(
+                            "list_rfcs takes one lifecycle status at a time, not {said:?}"
+                        ));
+                    } else {
+                        let stands =
+                            format!("{}{}", crate::notes::manager::RFC_STATUS, said.trim());
+                        query.push(("tags".to_string(), stands));
+                    }
                 }
-                if let Some(v) = args.get("status").and_then(|v| v.as_str()) {
-                    query.push(("status".to_string(), v.to_string()));
+                for name in ["project_id", "search", "workspace_slug"] {
+                    if let Some(v) = args.get(name).and_then(|v| v.as_str()) {
+                        query.push((name.to_string(), v.to_string()));
+                    }
                 }
-                if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
-                    query.push(("limit".to_string(), v.to_string()));
-                }
-                if let Some(v) = args.get("offset").and_then(|v| v.as_i64()) {
-                    query.push(("offset".to_string(), v.to_string()));
+                for name in ["limit", "offset"] {
+                    if let Some(v) = args.get(name).and_then(|v| v.as_i64()) {
+                        query.push((name.to_string(), v.to_string()));
+                    }
                 }
                 let result = http.get_with_query("/api/notes", &query).await?;
                 Ok(Some(result))
             }
 
             "advance_rfc" => {
-                // Get note → extract rfc-run:UUID tag → fire transition
-                let note_id = extract_id(args, "note_id")?;
-                let trigger = extract_string(args, "trigger")?;
-
-                // 1. Get the note to find the run ID from tags
-                let note = http.get(&format!("/api/notes/{}", note_id)).await?;
-                let tags = note
-                    .get("tags")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let run_id = tags
-                    .iter()
-                    .filter_map(|t| t.as_str())
-                    .find(|t| t.starts_with("rfc-run:"))
-                    .map(|t| t.trim_start_matches("rfc-run:").to_string())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Note {} has no rfc-run:UUID tag — not an RFC with a lifecycle run",
-                            note_id
-                        )
-                    })?;
-
-                // 2. Fire transition on the run
-                let body = json!({"trigger": trigger});
-                let result = http
-                    .post(&format!("/api/protocols/runs/{}/transition", run_id), &body)
-                    .await?;
+                let rfc = extract_id(args, "note_id")?;
+                let action = extract_string(args, "trigger")?;
+                let uri = format!("/api/rfcs/{rfc}/transition");
+                let result = http.post(&uri, &json!({"action": action})).await?;
                 Ok(Some(result))
             }
 
@@ -3507,7 +3522,10 @@ impl ToolHandler {
                         "note_id": note_id.to_string(),
                         "note_type": note.get("note_type"),
                         "content_preview": note.get("content").and_then(|c| c.as_str()).map(|c| {
-                            if c.len() > 200 { format!("{}...", &c[..200]) } else { c.to_string() }
+                            match c.char_indices().nth(200) {
+                                Some((end, _)) => format!("{}...", &c[..end]),
+                                None => c.to_string(),
+                            }
                         }),
                         "rfc_run": run,
                         "tags": note.get("tags"),
@@ -3881,11 +3899,8 @@ impl ToolHandler {
                 })))
             }
 
-            "get_learning_stats" => {
-                let tracker = crate::feedback::OutcomeTracker::global();
-                let stats = tracker.get_learning_stats().await;
-                Ok(Some(serde_json::to_value(stats).unwrap_or(json!({}))))
-            }
+            // The server that serves the people keeps what they said, and not this process.
+            "get_learning_stats" => Ok(Some(http.get("/api/feedback/stats").await?)),
 
             // ── P8: Workspaces (34 tools) ──────────────────────────────────
 
@@ -4424,12 +4439,7 @@ impl ToolHandler {
                 if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
                     query.push(("limit".to_string(), v.to_string()));
                 }
-                if let Some(v) = args.get("language").and_then(|v| v.as_str()) {
-                    query.push(("language".to_string(), v.to_string()));
-                }
-                if let Some(v) = args.get("path_prefix").and_then(|v| v.as_str()) {
-                    query.push(("path_prefix".to_string(), v.to_string()));
-                }
+                said(args, &["language", "path_prefix"], &mut query);
                 let result = http
                     .get_with_query(
                         &format!("/api/projects/{}/code/search", project_slug),
@@ -4463,8 +4473,11 @@ impl ToolHandler {
             // --- Graph Traversal (4) ---
             "get_file_symbols" => {
                 let file_path = extract_string(args, "file_path")?;
+                let mut query = Vec::new();
+                said(args, &["project_slug"], &mut query);
+                let file = urlencoding::encode(&file_path);
                 let result = http
-                    .get(&format!("/api/code/symbols/{}", file_path))
+                    .get_with_query(&format!("/api/code/symbols/{file}"), &query)
                     .await?;
                 Ok(Some(result))
             }
@@ -4484,8 +4497,11 @@ impl ToolHandler {
 
             "get_file_dependencies" => {
                 let file_path = extract_string(args, "file_path")?;
+                let mut query = Vec::new();
+                said(args, &["project_slug"], &mut query);
+                let file = urlencoding::encode(&file_path);
                 let result = http
-                    .get(&format!("/api/code/dependencies/{}", file_path))
+                    .get_with_query(&format!("/api/code/dependencies/{file}"), &query)
                     .await?;
                 Ok(Some(result))
             }
@@ -4493,12 +4509,10 @@ impl ToolHandler {
             "get_call_graph" => {
                 let function = extract_string(args, "function")?;
                 let mut query = vec![("function".to_string(), function)];
-                if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
+                if let Some(v) = args.get("depth").and_then(|v| v.as_i64()) {
                     query.push(("depth".to_string(), v.to_string()));
                 }
-                if let Some(v) = args.get("project_slug").and_then(|v| v.as_str()) {
-                    query.push(("project_slug".to_string(), v.to_string()));
-                }
+                said(args, &["direction", "project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/callgraph", &query).await?;
                 Ok(Some(result))
             }
@@ -4539,20 +4553,14 @@ impl ToolHandler {
 
             "get_architecture" => {
                 let mut query = Vec::new();
-                if let Some(v) = args.get("project_slug").and_then(|v| v.as_str()) {
-                    query.push(("project_slug".to_string(), v.to_string()));
-                }
-                let result = if query.is_empty() {
-                    http.get("/api/code/architecture").await?
-                } else {
-                    http.get_with_query("/api/code/architecture", &query)
-                        .await?
-                };
+                said(args, &["project_slug", "workspace_slug"], &mut query);
+                let result = http
+                    .get_with_query("/api/code/architecture", &query)
+                    .await?;
                 Ok(Some(result))
             }
 
             "find_similar_code" => {
-                // POST because of body (code_snippet)
                 let result = http.post("/api/code/similar", args).await?;
                 Ok(Some(result))
             }
@@ -4560,21 +4568,24 @@ impl ToolHandler {
             // --- Types (3) ---
             "find_trait_implementations" => {
                 let trait_name = extract_string(args, "trait_name")?;
-                let query = vec![("trait_name".to_string(), trait_name)];
+                let mut query = vec![("trait_name".to_string(), trait_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/trait-impls", &query).await?;
                 Ok(Some(result))
             }
 
             "find_type_traits" => {
                 let type_name = extract_string(args, "type_name")?;
-                let query = vec![("type_name".to_string(), type_name)];
+                let mut query = vec![("type_name".to_string(), type_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/type-traits", &query).await?;
                 Ok(Some(result))
             }
 
             "get_impl_blocks" => {
                 let type_name = extract_string(args, "type_name")?;
-                let query = vec![("type_name".to_string(), type_name)];
+                let mut query = vec![("type_name".to_string(), type_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/impl-blocks", &query).await?;
                 Ok(Some(result))
             }
@@ -4977,7 +4988,7 @@ impl ToolHandler {
             "get_feature_graph" => {
                 let id = extract_id(args, "id")?;
                 let result = http.get(&format!("/api/feature-graphs/{}", id)).await?;
-                Ok(Some(result))
+                Ok(Some(without_docs(result)))
             }
 
             "delete_feature_graph" => {
@@ -5035,7 +5046,7 @@ impl ToolHandler {
                 let result = http
                     .post("/api/feature-graphs/auto-build", &Value::Object(body))
                     .await?;
-                Ok(Some(result))
+                Ok(Some(without_docs(result)))
             }
 
             "get_feature_graph_statistics" => {
@@ -5151,6 +5162,7 @@ impl ToolHandler {
                 if let Some(v) = args.get("max_depth").and_then(|v| v.as_i64()) {
                     query.push(("max_depth".to_string(), v.to_string()));
                 }
+                said(args, &["project_slug"], &mut query);
                 let result = http
                     .get_with_query("/api/code/class-hierarchy", &query)
                     .await?;
@@ -5159,14 +5171,16 @@ impl ToolHandler {
 
             "find_subclasses" => {
                 let class_name = extract_string(args, "class_name")?;
-                let query = vec![("class_name".to_string(), class_name)];
+                let mut query = vec![("class_name".to_string(), class_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http.get_with_query("/api/code/subclasses", &query).await?;
                 Ok(Some(result))
             }
 
             "find_interface_implementors" => {
                 let interface_name = extract_string(args, "interface_name")?;
-                let query = vec![("interface_name".to_string(), interface_name)];
+                let mut query = vec![("interface_name".to_string(), interface_name)];
+                said(args, &["project_slug"], &mut query);
                 let result = http
                     .get_with_query("/api/code/interface-implementors", &query)
                     .await?;
@@ -5635,7 +5649,7 @@ impl ToolHandler {
             // ── P10: Skills (9 tools) ──────────────────────────────────
             "list_skills" => {
                 // `project_id` is OPTIONAL: `GET /api/skills` declares it as
-                // `Option<Uuid>` (`SkillsListQuery`, src/api/skill_handlers.rs) and
+                // `Option<Uuid>` (`SkillsListQuery`, src/modules/skills.rs) and
                 // documents that omitting it lists the transverse library, visible
                 // from every project. So push the parameter only when the caller
                 // gave it — never a sentinel, never an empty string. A value that
@@ -6665,39 +6679,25 @@ impl ToolHandler {
                 let consent = extract_string(args, "consent")?;
                 let body = json!({"consent": consent});
                 let result = http
-                    .put(&format!("/api/notes/{}/consent", note_id), &body)
+                    .put(&format!("/api/notes/{}/sharing/consent", note_id), &body)
                     .await?;
                 Ok(Some(result))
             }
-            "get_sharing_history" => {
+            "get_sharing_history" | "preview_sharing" | "suggest_sharing" => {
                 let slug = extract_string(args, "project_slug")?;
-                let mut query = Vec::new();
-                if let Some(l) = args.get("limit").and_then(|v| v.as_u64()) {
-                    query.push(("limit".to_string(), l.to_string()));
+                let mut page = Vec::new();
+                for key in ["limit", "offset"] {
+                    if let Some(number) = args.get(key).and_then(Value::as_u64) {
+                        page.push((key.to_string(), number.to_string()));
+                    }
                 }
-                if let Some(o) = args.get("offset").and_then(|v| v.as_u64()) {
-                    query.push(("offset".to_string(), o.to_string()));
-                }
-                let result = if query.is_empty() {
-                    http.get(&format!("/api/projects/{}/sharing/history", slug))
-                        .await?
-                } else {
-                    http.get_with_query(&format!("/api/projects/{}/sharing/history", slug), &query)
-                        .await?
+                let what = match name {
+                    "get_sharing_history" => "history",
+                    "preview_sharing" => "preview",
+                    _ => "suggest",
                 };
-                Ok(Some(result))
-            }
-            "preview_sharing" => {
-                let slug = extract_string(args, "project_slug")?;
                 let result = http
-                    .get(&format!("/api/projects/{}/sharing/preview", slug))
-                    .await?;
-                Ok(Some(result))
-            }
-            "suggest_sharing" => {
-                let slug = extract_string(args, "project_slug")?;
-                let result = http
-                    .get(&format!("/api/projects/{}/sharing/suggest", slug))
+                    .get_with_query(&format!("/api/projects/{}/sharing/{}", slug, what), &page)
                     .await?;
                 Ok(Some(result))
             }
@@ -7103,6 +7103,53 @@ mod tests {
             .unwrap();
         assert_eq!(response["total"], 0);
         assert_eq!(response["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_rfcs_are_listed_by_where_they_stand() {
+        use crate::test_helpers::{router_with_auth, test_bearer_token, test_project};
+        let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let project = test_project();
+        graph.create_project(&project).await.unwrap();
+        let token = test_bearer_token().replace("Bearer ", "");
+        let router = router_with_auth(graph).await;
+        let transport = crate::mcp::router_client::RouterClient::new(router, Some(token));
+        let handler = ToolHandler::new(transport);
+        let mut ids = Vec::new();
+        for content in ["# Locks", "# Cache"] {
+            let rfc = json!({"action": "create", "project_id": project.id, "note_type": "rfc", "content": content});
+            let rfc = handler.handle("note", Some(rfc)).await.unwrap();
+            ids.push(rfc["id"].as_str().unwrap().to_string());
+        }
+        let goes = json!({"action": "advance_rfc", "note_id": ids[1], "trigger": "propose"});
+        handler.handle("note", Some(goes)).await.unwrap();
+        for (status, found) in [
+            ("draft", vec![&ids[0]]),
+            ("proposed", vec![&ids[1]]),
+            ("accepted", vec![]),
+            // Those of the note.
+            ("active", vec![&ids[0], &ids[1]]),
+            ("active,stale", vec![&ids[0], &ids[1]]),
+        ] {
+            let asked = json!({"action": "list_rfcs", "project_id": project.id, "status": status});
+            let page = handler.handle("note", Some(asked)).await.unwrap();
+            let mut listed: Vec<&str> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|it| it["id"].as_str().unwrap())
+                .collect();
+            let mut found: Vec<&str> = found.iter().map(|it| it.as_str()).collect();
+            listed.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(listed, found, "{status}");
+        }
+        let several = json!({"action": "list_rfcs", "status": "draft,proposed"});
+        let refused = handler.handle("note", Some(several)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("one lifecycle status"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]
@@ -8580,7 +8627,9 @@ mod tests {
     async fn real_router_with_plan_task() -> (ToolHandler, String, uuid::Uuid, uuid::Uuid) {
         use crate::neo4j::traits::*;
         let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
-        let plan_id = uuid::Uuid::new_v4();
+        let plan = crate::test_helpers::test_plan();
+        let plan_id = plan.id;
+        graph.create_plan(&plan).await.unwrap();
         let task = crate::test_helpers::test_task();
         graph.create_task(plan_id, &task).await.unwrap();
         let base_url = spawn_real_router(graph).await;
@@ -10108,7 +10157,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["method"], "DELETE");
-        assert!(result["path"].as_str().unwrap().contains("/links"));
+        let link = format!("/api/notes/{UUID1}/links/file/src%2Fmain.rs");
+        assert_eq!(result["path"], link.as_str(), "one segment for the file");
     }
 
     #[tokio::test]
@@ -10156,12 +10206,12 @@ mod tests {
         let result = handler
             .handle(
                 "get_entity_notes",
-                Some(json!({"entity_type": "function", "entity_id": "main"})),
+                Some(json!({"entity_type": "file", "entity_id": "src/main.rs"})),
             )
             .await
             .unwrap();
         assert_eq!(result["method"], "GET");
-        assert!(result["path"].as_str().unwrap().contains("/entities/"));
+        assert_eq!(result["path"], "/api/entities/file/src%2Fmain.rs/notes");
     }
 
     #[tokio::test]
@@ -14034,6 +14084,20 @@ mod tests {
         assert_eq!(result["path"], format!("/api/analysis-profiles/{}", pid));
     }
 
+    // -- Feedback --------------------------------------------------------------
+
+    /// This process hears nobody: what people think of the results is asked of the server that they told it to.
+    #[tokio::test]
+    async fn test_http_get_learning_stats() {
+        let (handler, _) = make_http_handler().await;
+        let result = handler
+            .handle("get_learning_stats", Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(result["method"], "GET");
+        assert_eq!(result["path"], "/api/feedback/stats");
+    }
+
     // -- Neural Routing --------------------------------------------------------
 
     #[tokio::test]
@@ -14247,7 +14311,7 @@ mod tests {
                     headers: Default::default(),
                 },
                 status: ConnectionStatus::Connected,
-                client,
+                client: client.into(),
                 // What the server declared at discovery: one read-only tool
                 // and one mutating tool. Anything else is undeclared.
                 discovered_tools: vec![
@@ -14659,7 +14723,7 @@ mod schema_drift_tests {
 
     /// Parse this very file and return, for each arm of `try_handle_http`,
     /// the argument keys it reads (`extract_*(args, "k")`, `args.get("k")`,
-    /// `args["k"]`, and `for key in ["a", "b"] { args.get(key) }`).
+    /// `args["k"]`, `said(args, &["a", "b"], …)`, and `for key in ["a", "b"] { args.get(key) }`).
     fn keys_read_per_arm() -> BTreeMap<String, BTreeSet<String>> {
         let src = include_str!("handlers.rs");
         let start = src
@@ -14684,7 +14748,7 @@ mod schema_drift_tests {
             regex::Regex::new(r#"args\.get\("([a-z_0-9]+)"\)"#).unwrap(),
             regex::Regex::new(r#"args\["([a-z_0-9]+)"\]"#).unwrap(),
         ];
-        let for_list = regex::Regex::new(r"for \w+ in &?\[([^\]]*)\]").unwrap();
+        let list = regex::Regex::new(r"(?:for \w+ in &?|said\(args, &)\[([^\]]*)\]").unwrap();
         // An arm may read its keys through a shared list (`update_body(args, X)`,
         // `written_update_body(args, X)`) instead of spelling every
         // `args.get("k")`. Follow the list to its
@@ -14740,7 +14804,7 @@ mod schema_drift_tests {
                     keys.insert(c[1].to_string());
                 }
             }
-            for c in for_list.captures_iter(&body) {
+            for c in list.captures_iter(&body) {
                 for n in name_re.captures_iter(&c[1]) {
                     keys.insert(n[1].to_string());
                 }

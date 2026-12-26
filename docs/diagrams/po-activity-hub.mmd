@@ -1,5 +1,5 @@
 %% name: po-activity-hub
-%% covers: backend:src/events/activity.rs backend:src/api/activity_handlers.rs backend:src/api/ws_activity_handler.rs
+%% covers: backend:src/events/activity.rs backend:src/cockpit/activity.rs
 %% verified: f991112f
 %% ---
 %% PROUVE : ce qu'est le flux d'activite — UNE entree normalisee et sequencee par mutation,
@@ -12,10 +12,10 @@
 %%   POURQUOI UN ENDPOINT DE PLUS. /ws/events filtre deja par ?project_id=, mais les evenements
 %%   qui comptent le plus arrivent SANS projet : le runner emet ses RunnerEvent avec
 %%   project_id: None, et le chat manager fait de meme sur streaming_status. Un filtre projet
-%%   la perdrait tous. /ws/activity REPARE l'attribution (run -> projet, session -> slug) avant
-%%   de filtrer, au lieu de jeter les evenements.
+%%   les perdrait tous. /ws/activity lit a qui est l'execution ou la conversation que l'evenement
+%%   nomme (et la garde dix secondes) avant de filtrer, au lieu de jeter les evenements.
 %%   UN PORTEE = UN ENSEMBLE DE PROJETS. Un workspace n'est pas un champ sur un run : il est
-%%   resolu une fois a la connexion en (ids, slugs) et les evenements sont filtres sur
+%%   resolu une fois a la connexion en projets, et les evenements sont filtres sur
 %%   l'appartenance. Un evenement non attribuable est JETE, jamais laisse passer.
 %%   REJEU SANS TROU NI DOUBLON. L'abonnement est ouvert AVANT la lecture du rejeu, et les
 %%   doublons sont retires par le plus grand seq deja envoye : un evenement publie pendant la
@@ -24,6 +24,9 @@
 %%   L'INSTANTANE EST LA VERITE. Les cartes affichent des valeurs derivees cote serveur
 %%   (taches faites/total, vague, cout, etat FSM) : le front les relit au lieu de les
 %%   reconstruire depuis le flux.
+%%   LE CURSEUR D'ABORD. last_event_seq est lu AVANT le reste : ce qui arrive pendant la lecture
+%%   est rejoue, jamais saute. Et la limite s'applique apres la portee : une page de projet ne se
+%%   vide pas parce que d'autres projets travaillent.
 %% ---
 %% SOURCES LUES (backend@f991112f) :
 %%   src/events/activity.rs        — ActivityCategory::of/parse, ActivityEvent::from_crud, wire_name,
@@ -31,24 +34,20 @@
 %%                                   latest_seq,buffered}
 %%   src/events/bus.rs             — EventBus { sender, activity } ; emit = publish(activity) PUIS send(crud)
 %%   src/events/hybrid.rs          — HybridEmitter::activity (bus local, alimente aussi par le pont NATS)
-%%   src/api/activity_handlers.rs  — get_activity_snapshot : list_active_plan_runs, get_plan,
-%%                                   list_all_protocol_runs(Running), StateVisit.state_name,
-%%                                   ChatManager::session_activity_map, get_chat_session,
-%%                                   get_workspace_by_slug + list_workspace_projects
-%%   src/api/ws_activity_handler.rs — ws_activity (filtres + resolution du workspace AVANT upgrade),
-%%                                   handle_activity_ws (ready -> rejeu -> live), AttributionIndex
-%%                                   (10 s, ou 2 s sur un id inconnu), Filters::accepts
+%%   src/cockpit/activity.rs       — snapshot(portee, ce que font les conversations, curseur) :
+%%                                   list_active_plan_runs, get_plan, protocol::rfc::at_work,
+%%                                   StateVisit.state_name, get_chat_session
+%%   src/modules/cockpit.rs        — activity : curseur, portee (projet ou workspace, sinon 404),
+%%                                   ChatManager::session_activity_map, puis snapshot
+%%   src/modules/live/activity.rs  — open (filtres, projet ou workspace, sinon 404), Journal::next
+%%                                   (ready -> rejeu -> live), Owners::project_of
 %%   src/runner/runner.rs          — le bridge RunnerEvent -> CrudEvent avec project_id: None
 %%   src/chat/manager.rs           — publish() : ChatSession/Updated { is_streaming }, project_id: None
-%%   Tests : src/events/activity.rs (7), src/events/bus.rs (1), src/api/activity_handlers.rs (2),
-%%           src/api/ws_activity_handler.rs (8)
+%%   Tests : src/events/activity.rs (7), src/events/bus.rs (1), src/cockpit/activity.rs (6),
+%%           src/modules/live/tests/activity.rs (la socket, de bout en bout), tests/api_contract.rs
 %% ---
 %% NON ETABLI :
-%%   la boucle WebSocket elle-meme n'a pas de test de bout en bout : les tests portent sur la
-%%   logique pure (filtres, attribution, index, DTO). Le cablage `route -> handler -> socket` est
-%%   relu, pas exerce.
-%%   get_activity_snapshot n'est pas exerce contre un graphe : seuls ses DTO et son plafond de
-%%   limite sont testes. Les requetes qu'il enchaine (N+1 sur les titres de plans et les noms de
+%%   Les requetes que l'instantane enchaine (N+1 sur les titres de plans et les noms de
 %%   protocoles, caches par protocole) ne sont pas mesurees.
 %%   Aucune mesure de charge : la contrainte du plan (« >50 runs, latence <200 ms ») n'est pas
 %%   verifiee par un banc.
@@ -75,22 +74,21 @@ flowchart TD
     HUB --> FROM
     BUS -->|"send (inchange)"| WSEV["⚪ /ws/events — CRUD brut, filtre ?project_id=<br/>PERD les evenements runner/chat non attribues"]
 
-    subgraph WSA["/ws/activity (api/ws_activity_handler.rs)"]
+    subgraph WSA["/ws/activity (modules/live/activity.rs)"]
         direction TB
-        UP["🟠 Upgrade : auth cookie/ticket PUIS resolution du workspace<br/>workspace inconnu = 404 (jamais une connexion qui filtre tout)"]
-        IDX["✅ AttributionIndex<br/>run/protocole -> projet · session -> slug<br/>rafraichi 10 s, ou 2 s sur un id inconnu (au plus)<br/>tests attribution_fills_the_missing_project, index_knows_only_what_it_indexed"]
-        ATT["✅ attribute() : remplit project_id absent"]
-        FIL["✅ Filters::accepts — categories, statuts, portee<br/>tests project_filter_drops_unattributed_events,<br/>workspace_filter_keeps_only_its_own_projects,<br/>conversation_is_matched_on_its_project_slug,<br/>status_filter_keeps_events_without_a_status"]
-        READY["⚪ ready -> auth_ok -> {kind:ready,seq,replayed}"]
-        REPLAY["🟠 rejeu : abonnement AVANT lecture, doublons retires par max(seq)"]
-        LIVE["🟠 live : RecvError::Lagged -> {kind:lag_dropped,skipped}<br/>unknown id -> refresh d'index borne"]
-        UP --> READY --> REPLAY --> IDX --> ATT --> FIL --> LIVE
+        UP["✅ Ouverture : qui appelle PUIS projet ou workspace<br/>inconnu = 404 (jamais une connexion qui filtre tout)<br/>test an_unknown_workspace_or_project_is_a_404_not_a_silent_empty_feed"]
+        READY["✅ {kind:ready,seq,replayed}<br/>test ready_frame_announces_the_sequence_the_live_stream_starts_from"]
+        REPLAY["✅ rejeu : abonnement AVANT lecture, doublons retires par max(seq)<br/>un last_seq que ce journal n'a pas atteint = serveur redemarre : tout le journal, apres un trou (skipped 0)<br/>test a_client_of_before_a_restart_hears_the_journal_from_its_beginning"]
+        IDX["✅ Owners : execution, protocole ou conversation -> projet, lu quand un evenement le nomme<br/>tests an_unscoped_plan_run_event_is_attributed_to_its_project_and_filtered_on_it,<br/>a_run_that_starts_once_the_socket_is_open_is_of_its_project"]
+        FIL["✅ Journal::wanted — categories, statuts, portee, project_id rempli<br/>tests a_workspace_feed_keeps_the_projects_of_that_workspace_only,<br/>a_status_filter_drops_events_of_another_status_on_the_live_stream"]
+        LIVE["✅ live : client en retard -> {kind:lag_dropped,skipped}<br/>test a_client_that_cannot_keep_up_is_told_how_many_events_it_missed"]
+        UP --> READY --> REPLAY --> IDX --> FIL --> LIVE
     end
 
     FROM --> REPLAY
     HUB -->|"broadcast"| LIVE
 
-    SNAP["🟠 GET /api/activity/snapshot<br/>DTO ✅ (snapshot_dtos_serialize_with_stable_names, limit_is_clamped_to_the_hard_ceiling)<br/>plan_runs (agents, vague, cout) · protocol_runs (etat courant nomme) · chat_sessions (streaming, permissions en attente, taches de fond)<br/>+ last_event_seq = curseur"]
+    SNAP["✅ GET /api/activity/snapshot<br/>tests what_runs_is_told_at_once, snapshot_dtos_serialize_with_stable_names,<br/>plan_runs_are_scoped_by_project_and_by_workspace_membership<br/>plan_runs (agents, vague, cout) · protocol_runs (etat courant nomme) · chat_sessions (streaming, permissions en attente, taches de fond)<br/>+ last_event_seq = curseur"]
     GDB["⚪ Neo4j (runs actifs, titres, protocoles, sessions)<br/>+ ChatManager::session_activity_map"]
 
     SNAP --> GDB
@@ -101,5 +99,5 @@ flowchart TD
     FIL -->|"deltas filtres"| FE
     FE -->|"apres lag_dropped"| SNAP
 
-    PAS["🔴 NON fait ici (documente)<br/>project_id n'est PAS estampille a la source par le runner ni le chat manager :<br/>l'index repare. Condition de revisite : si /ws/activity devient le seul consommateur."]
+    PAS["🔴 NON fait ici (documente)<br/>project_id n'est PAS estampille a la source par le runner ni le chat manager :<br/>la socket le lit. Condition de revisite : si /ws/activity devient le seul consommateur."]
     HUB -.->|"ne fait pas"| PAS

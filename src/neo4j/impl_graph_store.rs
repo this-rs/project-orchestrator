@@ -222,7 +222,7 @@ impl WorkspaceStore for Neo4jClient {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> anyhow::Result<bool> {
         self.update_workspace_milestone(id, title, description, status, target_date)
             .await
@@ -775,7 +775,7 @@ impl CodeStore for Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<(String, String)>> {
         self.get_function_callers_by_name(function_name, depth, project_id)
             .await
     }
@@ -785,7 +785,7 @@ impl CodeStore for Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<String>> {
+    ) -> anyhow::Result<Vec<(String, String)>> {
         self.get_function_callees_by_name(function_name, depth, project_id)
             .await
     }
@@ -806,6 +806,18 @@ impl CodeStore for Neo4jClient {
     ) -> anyhow::Result<Vec<(String, String, f64, String)>> {
         self.get_callees_with_confidence(function_name, project_id)
             .await
+    }
+
+    async fn describe_files(&self, project_id: Option<Uuid>) -> anyhow::Result<Vec<FileShapeNode>> {
+        self.describe_files(project_id).await
+    }
+
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> anyhow::Result<Vec<FunctionPlaceNode>> {
+        self.find_functions(name, project_id).await
     }
 
     async fn get_language_stats(&self) -> anyhow::Result<Vec<LanguageStatsNode>> {
@@ -927,8 +939,9 @@ impl CodeStore for Neo4jClient {
     async fn get_project_percentiles(
         &self,
         project_id: Uuid,
+        node_type: &str,
     ) -> anyhow::Result<ProjectPercentiles> {
-        self.get_project_percentiles(project_id).await
+        self.get_project_percentiles(project_id, node_type).await
     }
 
     async fn get_top_bridges_by_betweenness(
@@ -1050,6 +1063,17 @@ impl PlanStore for Neo4jClient {
     async fn get_plan_tasks(&self, plan_id: Uuid) -> anyhow::Result<Vec<TaskNode>> {
         self.get_plan_tasks(plan_id).await
     }
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> anyhow::Result<Option<(Vec<TaskNode>, usize)>> {
+        Neo4jClient::list_plan_tasks_scoped(self, projet_atteste, plan_id, tri, limite, decalage)
+            .await
+    }
 
     async fn get_task_with_full_details(
         &self,
@@ -1075,10 +1099,6 @@ impl PlanStore for Neo4jClient {
 
     async fn interrupt_task(&self, task_id: Uuid, reason: &str) -> anyhow::Result<bool> {
         self.interrupt_task(task_id, reason).await
-    }
-
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> anyhow::Result<()> {
-        self.assign_task(task_id, agent_id).await
     }
 
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> anyhow::Result<()> {
@@ -1347,8 +1367,8 @@ impl DecisionStore for Neo4jClient {
         self.get_decision_embedding(decision_id).await
     }
 
-    async fn get_all_decisions_with_task_id(&self) -> anyhow::Result<Vec<(DecisionNode, Uuid)>> {
-        self.get_all_decisions_with_task_id().await
+    async fn list_every_decision(&self) -> anyhow::Result<Vec<DecisionNode>> {
+        self.list_every_decision().await
     }
 
     async fn get_decisions_without_embedding(&self) -> anyhow::Result<Vec<(Uuid, String, String)>> {
@@ -1457,14 +1477,6 @@ impl CommitStore for Neo4jClient {
         project_id: Option<Uuid>,
     ) -> anyhow::Result<Vec<String>> {
         self.find_impacted_files(file_path, depth, project_id).await
-    }
-
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> anyhow::Result<Vec<FunctionNode>> {
-        self.find_callers(function_id, project_id).await
     }
 
     // ========================================================================
@@ -1625,8 +1637,8 @@ impl ReleaseStore for Neo4jClient {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> anyhow::Result<()> {
@@ -1760,8 +1772,8 @@ impl ReleaseStore for Neo4jClient {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> anyhow::Result<()> {
@@ -2123,7 +2135,7 @@ impl NoteStore for Neo4jClient {
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.link_document_to_entity(document_id, entity_type, entity_id)
             .await
     }
@@ -2199,7 +2211,7 @@ impl NoteStore for Neo4jClient {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.link_note_to_entity(note_id, entity_type, entity_id, signature_hash, body_hash)
             .await
     }
@@ -2654,6 +2666,10 @@ impl AnalyticsStore for Neo4jClient {
     // Graph visualization queries (PM + Chat layers)
     // ========================================================================
 
+    async fn count_project(&self, project_id: Uuid) -> anyhow::Result<ProjectCounts> {
+        self.count_project(project_id).await
+    }
+
     async fn get_pm_graph_data(
         &self,
         project_id: Uuid,
@@ -3024,7 +3040,7 @@ impl AnalyticsStore for Neo4jClient {
         self.list_topology_rules(project_id).await
     }
 
-    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<()> {
+    async fn delete_topology_rule(&self, rule_id: &str) -> anyhow::Result<Option<String>> {
         self.delete_topology_rule(rule_id).await
     }
 
@@ -3186,6 +3202,10 @@ impl AnalyticsStore for Neo4jClient {
         project_id: Uuid,
     ) -> anyhow::Result<crate::neo4j::models::AuditGapsReport> {
         self.audit_knowledge_gaps(project_id).await
+    }
+
+    async fn count_relationships(&self) -> anyhow::Result<Vec<RelTypeCount>> {
+        self.count_relationships().await
     }
 
     // ========================================================================
@@ -3898,6 +3918,22 @@ impl ChatStore for Neo4jClient {
         self.store_chat_events(session_id, events).await
     }
 
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> anyhow::Result<()> {
+        self.store_attributed_chat_event(session_id, event).await
+    }
+
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> anyhow::Result<Option<crate::chat::provenance::StoredProvenance>> {
+        self.get_chat_event_provenance(session_id, event_id).await
+    }
+
     async fn get_chat_events(
         &self,
         session_id: Uuid,
@@ -3912,6 +3948,10 @@ impl ChatStore for Neo4jClient {
         session_ids: &[Uuid],
     ) -> anyhow::Result<Vec<ChatEventRecord>> {
         self.get_attention_events(session_ids).await
+    }
+
+    async fn get_turn_results(&self, session_id: Uuid) -> anyhow::Result<Vec<ChatEventRecord>> {
+        self.get_turn_results(session_id).await
     }
 
     async fn get_chat_events_paginated(
@@ -4004,9 +4044,6 @@ impl ChatStore for Neo4jClient {
         self.get_session_links_batch(session_ids).await
     }
 
-    async fn get_task_plan_id(&self, task_id: Uuid) -> anyhow::Result<Option<Uuid>> {
-        self.get_task_plan_id(task_id).await
-    }
     async fn put_segments(
         &self,
         conversation: &str,
@@ -4625,45 +4662,6 @@ impl FederationStore for Neo4jClient {
     async fn delete_mcp_tools_for_server(&self, server_id: &str) -> anyhow::Result<()> {
         self.delete_mcp_tools_for_server(server_id).await
     }
-
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_similar_to(tool_fqn, similar_to_fqn, score)
-            .await
-    }
-
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_co_activated(tool_fqn_a, tool_fqn_b, count)
-            .await
-    }
-
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> anyhow::Result<()> {
-        self.create_mcp_often_follows(tool_fqn_a, tool_fqn_b, count, avg_delta_ms)
-            .await
-    }
-
-    async fn backfill_co_activated_with(&self) -> anyhow::Result<usize> {
-        self.backfill_co_activated_with().await
-    }
-
-    async fn backfill_often_follows(&self) -> anyhow::Result<usize> {
-        self.backfill_often_follows().await
-    }
 }
 
 #[async_trait]
@@ -5077,7 +5075,7 @@ impl FeatureGraphStore for Neo4jClient {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.add_entity_to_feature_graph(feature_graph_id, entity_type, entity_id, role, project_id)
             .await
     }
@@ -5099,7 +5097,7 @@ impl FeatureGraphStore for Neo4jClient {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> anyhow::Result<FeatureGraphDetail> {
+    ) -> anyhow::Result<Option<FeatureGraphDetail>> {
         self.auto_build_feature_graph(
             name,
             description,
@@ -5145,7 +5143,7 @@ impl FeatureGraphStore for Neo4jClient {
 
 #[async_trait]
 impl TriggerStore for Neo4jClient {
-    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<()> {
+    async fn create_alert(&self, alert: &AlertNode) -> anyhow::Result<AlertNode> {
         self.create_alert_node(alert).await
     }
     async fn list_pending_alerts(

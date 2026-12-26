@@ -19,6 +19,9 @@ Each mega-tool uses an **`action` parameter** to select the operation. This cons
 }
 ```
 
+What comes through the tools is a model's, whoever's token it carries: a note that it writes is confirmed by nobody
+(`author_kind: agent`), and a task that it ends says nothing of what the delivery is worth.
+
 ---
 
 ## Quick Reference
@@ -41,8 +44,8 @@ Each mega-tool uses an **`action` parameter** to select the operation. This cons
 | [`resource`](#resource) | 6 | Shared API contracts, schemas |
 | [`component`](#component) | 8 | Service topology and dependencies |
 | [`chat`](#chat) | 7 | Chat sessions, messages, delegation |
-| [`feature_graph`](#feature_graph) | 6 | Feature graphs, auto-build |
-| [`code`](#code) | 36 | Code search, analysis, health, processes, bridge, topology firewall |
+| [`feature_graph`](#feature_graph) | 9 | Feature graphs, auto-build, statistics |
+| [`code`](#code) | 54 | Code search, analysis, health, processes, bridge, topology firewall |
 | [`admin`](#admin) | 25 | Sync, watch, Knowledge Fabric, maintenance, skills |
 | [`skill`](#skill) | 12 | Neural skills detection, activation |
 | [`analysis_profile`](#analysis_profile) | 4 | Edge/fusion weight presets for analysis |
@@ -103,8 +106,10 @@ Manage tasks within plans.
 | `remove_dependency` | Remove a dependency | `task_id`, `dependency_id` |
 | `get_blockers` | Tasks blocking this one | `task_id` |
 | `get_blocked_by` | Tasks blocked by this one | `task_id` |
-| `get_context` | Full context for agent work | `plan_id`, `task_id` |
-| `get_prompt` | Generated agent prompt | `plan_id`, `task_id` |
+| `get_context` | All that is known of a task: its steps, its constraints, its decisions, its notes, and of each file that it names its symbols, what depends on it, its notes and its decisions | `plan_id`, `task_id` |
+| `get_prompt` | The same in words, for an agent that works by itself | `plan_id`, `task_id` |
+| `build_prompt` | The same section by section, with sections of yours | `plan_id`, `task_id`, `custom_sections` |
+| `enrich` | Keeps the prompt that a run would send now on the task, to be looked at before the run | `task_id`, `plan_id` |
 
 ---
 
@@ -366,16 +371,19 @@ of the set since then refuses the call with 409 and the current set.
 
 ## feature_graph
 
-Manage feature graphs for code analysis.
+A feature graph is the part of the code that makes a feature. One that was auto-built is built again, as it was asked, each time the code of its project is read; one made by hand is left alone.
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
 | `create` | Create feature graph | `project_id`, `name`, `description` |
-| `get` | Get feature graph | `id` |
+| `get` | Get feature graph: each entity with its signature, its file and its line | `id` |
 | `list` | List feature graphs | `project_id` |
-| `add_entity` | Add entity to graph | `feature_graph_id`, `entity_id`, `entity_type`, `role` |
+| `add_entity` | Add entity to graph: a file (its path, from the root or from the directory of the project), or a function, a struct, a trait, an enum by its name | `feature_graph_id`, `entity_id`, `entity_type`, `role` |
 | `auto_build` | Auto-build from code analysis | `project_id`, `name`, `description`, `entry_function`, `depth`, `include_relations`, `filter_community` |
 | `delete` | Delete feature graph | `id` |
+| `get_statistics` | What it holds, how it holds together, what goes in and out | `id` |
+| `compare` | What two graphs share | `id_a`, `id_b` |
+| `find_overlapping` | The graphs of the same project that share something with this one | `id`, `min_overlap` |
 
 ---
 
@@ -387,51 +395,82 @@ Code exploration, search, and analytics (36 actions).
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `search` | Semantic code search | `query`, `path_prefix`, `limit` |
-| `search_project` | Search within a project | `slug`, `query`, `limit` |
-| `search_workspace` | Search across workspace | `workspace_slug`, `query`, `limit` |
-| `get_file_symbols` | Functions, structs, traits in file | `file_path` |
-| `find_references` | All usages of a symbol | `symbol` |
-| `get_file_dependencies` | File imports and dependents | `file_path` |
-| `get_call_graph` | Function call graph | `function`, `limit` |
-| `analyze_impact` | Change impact analysis | `target` |
-| `get_architecture` | Codebase overview | `project_slug` |
-| `find_similar` | Find similar code snippets | `code_snippet` |
+| `search` | Semantic code search | `query`, `project_slug`, `path_prefix`, `language`, `limit` |
+| `search_project` | Search within a project | `project_slug`, `query`, `path_prefix`, `language`, `limit` |
+| `search_workspace` | Search across workspace | `workspace_slug`, `query`, `path_prefix`, `language`, `limit` |
+| `get_file_symbols` | Functions, structs, traits, enums in file | `file_path`, `project_slug` |
+| `find_references` | All usages of a symbol | `symbol`, `project_slug`, `limit` |
+| `get_file_dependencies` | File imports and dependents | `file_path`, `project_slug` |
+| `get_call_graph` | Function call graph, up to `depth` calls away (5 at most) | `function`, `depth`, `direction`, `project_slug` |
+| `analyze_impact` | What a change to a file or to a function may touch; `multi` weighs five signals | `target`, `target_type`, `project_slug`, `profile`, `multi` |
+| `get_architecture` | Codebase overview | `project_slug`, `workspace_slug` |
+| `find_similar` | Find similar code snippets | `snippet`, `project_slug`, `limit` |
+
+A relative `file_path` is from the directory of `project_slug`. Without a project, it names the one file whose path ends
+with it.
 
 ### Type System & Heritage
 
+With `project_slug`, what is of this project only.
+
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `find_trait_implementations` | Types implementing a trait | `trait_name` |
-| `find_type_traits` | Traits implemented by a type | `type_name` |
-| `get_impl_blocks` | All impl blocks for a type | `type_name` |
-| `get_class_hierarchy` | Full class hierarchy (parents + children) | `type_name`, `max_depth` |
-| `find_subclasses` | All transitive subclasses | `class_name` |
-| `find_interface_implementors` | All interface implementors | `interface_name` |
+| `find_trait_implementations` | Types implementing a trait | `trait_name`, `project_slug` |
+| `find_type_traits` | Traits implemented by a type | `type_name`, `project_slug` |
+| `get_impl_blocks` | All impl blocks for a type | `type_name`, `project_slug` |
+| `get_class_hierarchy` | Full class hierarchy (parents + children) | `type_name`, `max_depth`, `project_slug` |
+| `find_subclasses` | All transitive subclasses | `class_name`, `project_slug` |
+| `find_interface_implementors` | All interface implementors | `interface_name`, `project_slug` |
 
 ### Process Detection
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `get_entry_points` | Entry points (main, handlers, CLI) | `project_slug` |
+| `get_entry_points` | Functions that nothing calls and that call others | `project_slug`, `limit` |
 | `list_processes` | All detected business processes | `project_slug` |
 | `get_process` | Steps of a process | `process_id` |
-| `detect_processes` | Run process detection | `project_slug` |
+| `detect_processes` | Find the processes of a project again | `project_slug` |
 
 ### Analytics & Health (GDS)
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
 | `get_communities` | Louvain community clusters | `project_slug`, `min_size` |
-| `enrich_communities` | Enrich community labels via LLM | `project_slug` |
-| `get_health` | Full health report (hotspots, gaps, risk, neural) | `project_slug` |
-| `get_node_importance` | PageRank, betweenness, bridge detection | `project_slug`, `node_path`, `node_type` |
+| `enrich_communities` | Compute the communities again, with their members and their cohesion | `project_slug` |
+| `get_health` | Full health report (hotspots, gaps, risk, neural); a section that could not be computed is `null` | `project_slug`, `god_function_threshold` |
+| `get_node_importance` | PageRank and betweenness of a file (by its path) or of a function (by its name), among those of its kind | `project_slug`, `node_path`, `node_type` (file/function) |
 | `plan_implementation` | AI-assisted implementation planning | `project_slug`, `description`, `entry_points`, `scope` |
 | `get_co_change_graph` | Files that change together | `project_slug` |
 | `get_file_co_changers` | Co-changers for a specific file | `file_path` |
-| `get_hotspots` | High-churn files | `project_slug` |
-| `get_knowledge_gaps` | Under-documented files | `project_slug` |
-| `get_risk_assessment` | Composite risk scores | `project_slug` |
+| `get_hotspots` | High-churn files | `project_slug`, `limit` |
+| `get_knowledge_gaps` | Under-documented files | `project_slug`, `limit` |
+| `get_risk_assessment` | Composite risk scores | `project_slug`, `limit` |
+| `get_homeostasis` | How far what is known of a project is from its balance | `project_slug` |
+| `get_structural_drift` | Files that no longer look like their community | `project_slug`, `warning_threshold`, `critical_threshold` |
+| `get_learning_health` | How the feedback loop of a project does | `project_slug` |
+
+### Shape of the Code
+
+A file is named from the directory of `project_slug`, or by its whole path. What follows comes from the analysis of the
+project (`admin(action: "sync_directory")`, then a few seconds).
+
+| Action | Description | Key Parameters |
+|--------|-------------|----------------|
+| `get_context_card` | What the analysis measured of a file, together | `project_slug`, `file_path` |
+| `refresh_context_cards` | Ask for the analysis that makes the cards | `project_slug` |
+| `get_fingerprint` | Place of a file in the code, in 17 numbers that compare from a project to another | `project_slug`, `file_path` |
+| `get_structural_profile` | How far a file is from the most central ones of its project | `project_slug`, `file_path` |
+| `find_structural_twins` | Files that look the most like one: surroundings, name, size | `project_slug`, `file_path`, `top_n` |
+| `find_cross_project_twins` | The same, in the other projects of a workspace | `workspace_slug`, `source_project_slug`, `file_path`, `top_n` |
+| `cluster_dna` | Files by the place that they have in the project | `project_slug`, `n_clusters` |
+| `find_isomorphic` | Files that have the same surroundings | `project_slug`, `min_group_size` |
+| `suggest_structural_templates` | Shapes that a project repeats | `project_slug`, `min_occurrences` |
+| `predict_missing_links` | Links that a project lacks the most plausibly | `project_slug`, `top_n`, `min_plausibility` |
+| `check_link_plausibility` | How plausible a link between two files is | `project_slug`, `source`, `target` |
+| `find_bridges` | Imports that alone hold two parts of the code together | `project_slug` |
+| `stress_test_node` | What losing a file leaves alone | `project_slug`, `target_id` |
+| `stress_test_edge` | Whether two parts hold together by one import | `project_slug`, `from_id`, `to_id` |
+| `stress_test_cascade` | What a file takes with it: the files that nothing else imports, and so on | `project_slug`, `target_id`, `max_iterations` |
 
 ### Bridge Subgraph & Topology Firewall
 
@@ -440,7 +479,7 @@ Code exploration, search, and analytics (36 actions).
 | `get_bridge` | Bridge subgraph between two nodes (bottlenecks, bridge score) | `project_slug`, `source`, `target`, `max_hops`, `top_bottlenecks` |
 | `check_topology` | Check all topology rule violations | `project_slug` |
 | `list_topology_rules` | List topology rules | `project_slug` |
-| `create_topology_rule` | Create topology rule | `project_slug`, `rule_type` (must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `target_pattern`, `threshold`, `severity` (error/warning) |
+| `create_topology_rule` | Create topology rule | `project_slug`, `rule_type` (must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `description`, `target_pattern`, `threshold`, `severity` (error/warning) |
 | `delete_topology_rule` | Delete topology rule | `rule_id` |
 | `check_file_topology` | Check if new imports would violate rules | `project_slug`, `file_path`, `new_imports` (array) |
 
@@ -454,8 +493,8 @@ Administrative operations: sync, watch, Knowledge Fabric, maintenance.
 
 | Action | Description | Key Parameters |
 |--------|-------------|----------------|
-| `sync_directory` | Manual directory sync | `path`, `project_id` |
-| `start_watch` | Start file watcher | `path`, `project_id` |
+| `sync_directory` | Manual directory sync | `path`, `project_id` (`path` is then its directory, or one inside it) |
+| `start_watch` | Start file watcher | `project_id`, or `path` for code of no project |
 | `stop_watch` | Stop file watcher | — |
 | `watch_status` | Get watcher status | — |
 

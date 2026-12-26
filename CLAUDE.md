@@ -131,7 +131,7 @@ The MCP server exposes **22 mega-tools**, each with an `action` parameter to sel
 | `component` | 8 | Service topology and dependencies |
 | `chat` | 7 | Chat sessions, messages, delegation |
 | `feature_graph` | 6 | Feature graphs, auto-build from code |
-| `code` | 36 | Code search, call graphs, impact analysis, communities, health, processes, bridge, topology firewall |
+| `code` | 54 | Code search, call graphs, impact analysis, communities, health, processes, shape of the files, bridge, topology firewall |
 | `admin` | 25 | Sync, watch, Knowledge Fabric, neural maintenance, skills |
 | `skill` | 12 | Neural skills detection, activation, export/import |
 | `analysis_profile` | 4 | Edge/fusion weight presets for analysis |
@@ -188,17 +188,11 @@ src/
 │   └── ...              # EventBus broadcast, EventEmitter trait, NATS emitter, HybridEmitter, WebSocket notifications
 ├── api/
 │   ├── mod.rs           # API module exports
-│   ├── routes.rs        # Route definitions (axum)
-│   ├── handlers.rs      # Plan/Task/Decision handlers
-│   ├── auth_handlers.rs # Google OAuth + JWT endpoints
-│   ├── chat_handlers.rs # Chat WebSocket endpoints
-│   ├── ws_auth.rs       # WebSocket authentication helpers
-│   ├── ws_chat_handler.rs # Chat WebSocket handler (local/NATS/resume routing)
-│   ├── project_handlers.rs # Project-specific endpoints
-│   ├── embedded_frontend.rs # Static SPA serving (rust-embed)
-│   ├── code_handlers.rs # Code exploration endpoints
-│   ├── note_handlers.rs # Knowledge Notes endpoints
-│   └── workspace_handlers.rs # Workspace endpoints
+│   ├── routes.rs        # The domains put together, under their layers: CORS, authentication, deadlines, read-only
+│   ├── handlers.rs      # The state of the server, and the errors of the API
+│   └── embedded_frontend.rs # Static SPA serving (rust-embed)
+├── modules/
+│   └── ...              # The domains served by this-rs: a file each, with its routes and its operations
 ├── chat/
 │   ├── mod.rs           # Chat module exports
 │   ├── config.rs        # ChatConfig (MCP server path, model, timeouts)
@@ -238,6 +232,8 @@ src/
 ├── orchestrator/
 │   ├── runner.rs        # Main orchestrator logic
 │   ├── context.rs       # Agent context builder (includes notes)
+│   ├── features.rs      # The feature graphs of a project, which follow its code
+│   ├── upkeep.rs        # What keeps a project and the base up, for a person or for a protocol
 │   └── watcher.rs       # File watcher for auto-sync
 ├── bin/
 │   └── mcp_server.rs    # MCP server binary
@@ -247,7 +243,12 @@ src/
 ├── update.rs            # Self-update via GitHub Releases (update command)
 └── main.rs              # CLI entry point
 
+crates/po-contract/      # What the server answers, as types shared with the screens in Leptos
+front/                   # The screens in Leptos (WebAssembly, no npm), served under /next/ next to the
+                         # React ones they replace one by one. Its own workspace: see front/README.md
+
 tests/
+├── api_contract.rs      # What the API answers for the domains of src/modules/ (no server, mock stores)
 ├── api_tests.rs         # HTTP API tests (29)
 ├── integration_tests.rs # Database tests (8)
 └── parser_tests.rs      # Parser tests (48)
@@ -269,6 +270,12 @@ tests/
 - `GET /api/tasks/{id}` - Get task details
 - `PATCH /api/tasks/{id}` - Update task
 - `POST /api/tasks/{id}/decisions` - Record decision
+
+### Delegation
+- `POST /api/plans/{plan_id}/tasks/{task_id}/delegate` - Give a task to an agent: a session of its own (`cwd`, and optionally `provider`, `model`, `custom_sections`, `execution_place`)
+- `GET /api/execution-places?status=pending` - The places that wait for the person who asks
+- `POST /api/execution-places/{id}/confirm`, `/reject` - What they answer; `GET /api/execution-places/{id}` reads one
+- `GET /api/tasks/{task_id}/execution-places` - What became of the places of a task
 
 ### Task Dependencies
 - `POST /api/tasks/{id}/dependencies` - Add dependencies after task creation
@@ -319,13 +326,13 @@ tests/
 
 ### Code Exploration
 - `GET /api/code/search?q=...` - Semantic search (with ranking scores)
-- `GET /api/code/symbols/{path}` - File symbols (functions, structs, imports with details)
+- `GET /api/code/symbols/{path}` - What a file holds (functions, structs, traits, enums, imports); a relative path is from the directory of `project_slug`
 - `GET /api/code/references?symbol=...` - Find all references to a symbol
 - `GET /api/code/dependencies/{path}` - File imports and dependents
-- `GET /api/code/callgraph?function=...` - Function call graph
-- `GET /api/code/impact?target=...` - Change impact analysis (uses IMPORTS relationships)
+- `GET /api/code/callgraph?function=...` - Function call graph, 404 when no function has this name
+- `GET /api/code/impact?target=...` - What a change to a file, or to a function (`target_type=function`), may touch
 - `GET /api/code/architecture` - Codebase overview (most connected files)
-- `GET /api/code/similar` - Find similar code (POST with snippet)
+- `POST /api/code/similar` - Find similar code (`{snippet}`)
 - `GET /api/code/trait-impls?trait_name=...` - Find trait implementations
 - `GET /api/code/type-traits?type_name=...` - Find traits for a type
 - `GET /api/code/impl-blocks?type_name=...` - Get impl blocks for a type
@@ -500,22 +507,68 @@ event: error             → {"message": "..."}
 - `chat_send_message` — Send message and wait for complete response (non-streaming)
 
 ### Authentication
-- `GET /auth/providers` — List available auth providers (password, google, oidc)
-- `POST /auth/login` — Password login (root account or Neo4j users)
-- `POST /auth/register` — Register a new user account
-- `GET /auth/google` — Get Google OAuth authorization URL
-- `POST /auth/google/callback` — Exchange auth code for JWT token
-- `GET /auth/oidc` — Start generic OIDC login flow
-- `GET /auth/oidc/callback` — OIDC code exchange callback
-- `GET /auth/me` — Get authenticated user profile (protected)
-- `POST /auth/refresh` — Refresh JWT token (protected)
+- `GET /auth/providers` — How one signs in here (password, oidc)
+- `POST /auth/login`, `/auth/register` — With a password: the root account, or one that somebody registered
+- `GET /auth/oidc`, `POST /auth/oidc/callback` — With an account elsewhere (`/auth/google*` are their first names)
+- `POST /auth/oidc/native/begin`, `/complete` — The same, from the desktop application
+- `POST /auth/refresh`, `/auth/logout` — For the cookie: another token, or the end of the session
+- `POST /auth/ws-ticket` — What opens a WebSocket for a client whose upgrades carry no cookie
+- `GET /auth/me`, `/auth/mcp-tokens` — The account, and the tokens it gives to tools (protected; `scope`: `mcp:read`, `mcp:write`)
+- `POST|DELETE /mcp`, `/oauth/*`, `/.well-known/oauth-*` — The tools for a program that is elsewhere (`remote_mcp.enabled`)
+
+### Cockpit
+- `GET /api/attention` — Everything that waits for somebody (workspace_slug filter)
+- `GET /api/agents/live` — Every agent whose process is running
+- `GET /api/activity/snapshot` — What runs now, by project or workspace, with the cursor of `/ws/activity`
+- `GET /api/alerts` — What the server asks to look at, the most pressing first (project_id, workspace_slug)
+- `POST /api/alerts/{id}/acknowledge` — Somebody has seen it (acknowledged_by, optional)
+
+### Reports
+- `POST /api/wake` — An agent says that its task is over, and which files it changed (`/hooks/wake` is the same)
+- `POST /api/feedback` — What somebody thinks of a result, from -1 to 1 (a delivery is for a person to judge)
+- `GET /api/feedback`, `GET /api/feedback/stats` — What was said since the server started
+- `GET /api/retrieval-ledger` — What was looked for in what is known, and whether it was used
+- `GET /api/reactor/status` — How the server follows what happens
+
+### What is learnt
+- `GET /api/epistemic/{id}/standing`, `/journal` — Whether a claim can be relied on, and every change to it
+- `POST /api/epistemic/{id}/retract`, `/restore` — Withdraw a claim, or bring it back (cause required)
+- `POST /api/epistemic/contradictions`, `/contradictions/resolve` — Two claims that cannot both hold
+- `POST /api/epistemic/deductions` — Conclude from named premises
+- `GET /api/episodes` — What the runs and the conversations of a project left (source: run, session, all)
+- `POST /api/episodes/collect`, `/anonymize`, `/export-artifact` — One episode, without names, or all that a project can give
+- `POST /api/reason`, `POST /api/reason/{id}/feedback` — A tree of what is known about a question, and what it was worth
+- `GET /api/trajectories`, `/stats`, `/{id}`, `POST /api/trajectories/similar` — What the conversations did, step by step
+- `GET|PUT /api/neural-routing/config`, `GET /status`, `PUT /mode`, `POST /enable`, `/disable` — The router that learns from it
+
+### Sharing
+- `GET /api/projects/{slug}/sharing`, `POST …/sharing/enable`, `/disable`, `GET|PUT …/sharing/policy` — What a project lets go
+- `PUT /api/notes/{id}/sharing/consent` — What is said of one note: denied, it leaves in no exported skill
+- `GET /api/projects/{slug}/sharing/preview`, `/suggest`, `/last-report` — What would leave, what is worth it, what keeps the rest
+- `POST /api/projects/{slug}/sharing/retract`, `GET …/tombstones`, `/history` — What was taken back
+
+### Documents
+- `POST /api/documents` — Attach a file (multipart: `file`, and `project_id`, `session_id` or `entity_type` + `entity_id`)
+- `GET /api/documents` — Those of a project, a conversation or an entity
+- `GET /api/documents/{id}`, `/chunks`, `/raw`, `DELETE /api/documents/{id}` — One: what is known of it, its text, its bytes
+- `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
 
 ### Events WebSocket
-- `GET /ws/events` — CRUD event notifications (entity_types filter, project_id filter)
-- `GET /ws/chat/{session_id}` — Chat WebSocket (auth via first message)
+- Opened by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`); the client says `ready`, and is told `auth_ok`
+- `GET /ws/events` — Every write, what moves in the graph, and the conversations of `?sessions=` (`entity_types`, `project_id`, `layers`)
+- `GET /ws/activity` — The same as a journal, with the project of each event, from `?last_seq=`
+- `GET /ws/chat/{session_id}` — A conversation, in both directions
+- `GET /ws/run/{run_id}` — The execution of a plan, and what its agents say
 
-### Version Info
-- `GET /api/version` — Get server version, build info, and enabled features (public)
+### The Server Itself
+- `GET /health`, `/api/version`, `/api/setup-status` — Whether it is well, which build it is, whether it was set up (public)
+- `GET /api/diagnostics/resources` — The files and connections it holds open
+- `POST /api/update/check`, `/install`, `/restart` — The next release (a person only)
+
+### Hooks of an Agent
+- `GET /api/hooks/resolve-project?path=…` — The project of a file
+- `GET /api/hooks/session-context?project_id=…` — What a session is told when it starts
+- `POST /api/hooks/activate` — What the skills know of a call about to be made
 
 ### Sync & Watch
 - `POST /api/sync` - Manual sync
@@ -664,8 +717,8 @@ Note: Full file content is NOT stored in Meilisearch. Use Neo4j for structural q
 
 ### Adding a new API endpoint
 
-1. Add handler in `src/api/handlers.rs` or `src/api/code_handlers.rs`
-2. Add route in `src/api/routes.rs`
+1. The domain is in `src/modules/` (served by this-rs): add its route and its operation to its module, and what it must answer to `tests/api_contract.rs`. The steps below are for a domain that is not there yet.
+2. Add handler in `src/api/handlers.rs`, and its route in `src/api/routes.rs`
 3. Add tests in `src/api/<feature>_tests.rs` (in-process router from `test_helpers::router_with_auth`, mock stores) — the living pattern since 2026-10 (`list_routes_tests.rs`, `chat_times_tests.rs`, `refs_ws_tests.rs`, `retrieval_ledger_tests.rs`…); `tests/api_tests.rs` is the historical suite and receives no new route
 
 ### Adding a new language to parser

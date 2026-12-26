@@ -45,6 +45,40 @@ impl RowStream {
     }
 }
 
+impl RowStream {
+    /// Asks for the first rows, and waits for all of them.
+    pub(crate) async fn first_rows(&mut self, connection: &mut ManagedConnection) -> Result<()> {
+        connection
+            .send(BoltRequest::pull(self.fetch_size, self.qid))
+            .await?;
+        self.state = State::Streaming;
+        while self.state == State::Streaming {
+            self.receive(connection).await?;
+        }
+        Ok(())
+    }
+
+    /// The next message of an answer: a row, or its end.
+    async fn receive(&mut self, connection: &mut ManagedConnection) -> Result<()> {
+        match connection.recv().await {
+            Ok(BoltResponse::Success(s)) => {
+                if s.get("has_more").unwrap_or(false) {
+                    self.state = State::Buffered;
+                } else {
+                    self.state = State::Complete;
+                }
+            }
+            Ok(BoltResponse::Record(record)) => {
+                let row = Row::new(self.fields.clone(), record.data);
+                self.buffer.push_back(row);
+            }
+            Ok(BoltResponse::Failure(failure)) => return Err(Error::Neo4j(failure.into_error())),
+            msg => return Err(unexpected(msg, "PULL")),
+        }
+        Ok(())
+    }
+}
+
 impl DetachedRowStream {
     pub(crate) fn new(stream: RowStream, connection: ManagedConnection) -> Self {
         DetachedRowStream { stream, connection }
@@ -64,23 +98,7 @@ impl RowStream {
                     connection.send(pull).await?;
                     self.state = State::Streaming;
                 }
-                State::Streaming => {
-                    let connection = handle.connection();
-                    match connection.recv().await {
-                        Ok(BoltResponse::Success(s)) => {
-                            if s.get("has_more").unwrap_or(false) {
-                                self.state = State::Buffered;
-                            } else {
-                                self.state = State::Complete;
-                            }
-                        }
-                        Ok(BoltResponse::Record(record)) => {
-                            let row = Row::new(self.fields.clone(), record.data);
-                            self.buffer.push_back(row);
-                        }
-                        msg => return Err(unexpected(msg, "PULL")),
-                    }
-                }
+                State::Streaming => self.receive(handle.connection()).await?,
                 State::Buffered => {
                     if !self.buffer.is_empty() {
                         return Ok(self.buffer.pop_front());

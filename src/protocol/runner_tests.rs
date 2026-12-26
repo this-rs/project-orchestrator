@@ -18,6 +18,8 @@ mod tests {
     use crate::neo4j::traits::*;
     #[allow(unused_imports)]
     use crate::protocol::engine;
+    use crate::protocol::executor::test_keeper::Asked;
+    use crate::protocol::hooks::Driver;
     use crate::protocol::runner::run_protocol;
     use crate::protocol::{
         Protocol, ProtocolCategory, ProtocolState, ProtocolTransition, RunStatus, TriggerConfig,
@@ -34,7 +36,11 @@ mod tests {
         cancel: CancellationToken,
         emitter: Arc<dyn EventEmitter>,
     ) -> anyhow::Result<crate::protocol::ProtocolRun> {
-        run_protocol(store, run_id, cancel, emitter, None).await
+        let driver = Driver {
+            events: emitter,
+            keeper: Asked::keeper(),
+        };
+        run_protocol(store, run_id, cancel, driver, None).await
     }
 
     // ========================================================================

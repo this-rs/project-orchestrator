@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use serde_json::json;
 use tracing::{debug, warn};
 
+use crate::cockpit::alerts::raise;
 use crate::heartbeat::{HeartbeatCheck, HeartbeatContext};
 use crate::notes::models::{NoteFilters, NoteStatus, NoteType};
 
@@ -91,23 +93,11 @@ impl HeartbeatCheck for ConventionGuardCheck {
                     "guidelines-missing",
                 );
 
-                if let Err(e) = ctx.graph.create_alert(&alert).await {
+                let says = json!({"project": project.name, "drifted_files": drifted_count});
+                if let Err(e) = raise(&*ctx.graph, ctx.emitter.as_deref(), &alert, says).await {
                     warn!(
                         "ConventionGuardCheck: failed to create alert for '{}': {}",
                         project.name, e
-                    );
-                }
-
-                if let Some(ref emitter) = ctx.emitter {
-                    emitter.emit_created(
-                        crate::events::EntityType::Alert,
-                        &alert.id.to_string(),
-                        serde_json::json!({
-                            "alert_type": "convention_gap",
-                            "project": project.name,
-                            "drifted_files": drifted_count,
-                        }),
-                        Some(project.id.to_string()),
                     );
                 }
             }

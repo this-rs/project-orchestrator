@@ -109,10 +109,10 @@ Business processes: `code(action: "list_processes")`, `code(action: "get_process
 - **Required before any code exploration**: if `last_synced` is absent, run `project(action: "sync")` first; otherwise, commit sync maintains freshness automatically
 - Exploration tools available after sync:
   - `code(action: "search", query)` / `code(action: "search_project", project_slug, query)` — semantic search
-  - `code(action: "get_file_symbols", file_path)` — functions, structs, traits in a file
+  - `code(action: "get_file_symbols", file_path, project_slug)` — functions, structs, traits, enums in a file
   - `code(action: "find_references", symbol)` — all usages of a symbol
-  - `code(action: "get_file_dependencies", file_path)` — imports and dependents
-  - `code(action: "get_call_graph", function)` — call graph
+  - `code(action: "get_file_dependencies", file_path, project_slug)` — imports and dependents
+  - `code(action: "get_call_graph", function, depth?, direction?)` — call graph
   - `code(action: "analyze_impact", target)` — impact of a modification
   - `code(action: "get_architecture")` — overview (most connected files)
   - `code(action: "find_trait_implementations", trait_name)` — trait implementations
@@ -388,12 +388,12 @@ note(action: "create", project_id, note_type: "rfc", content: "...", importance:
 - **Alternatives**: Other options considered and why they were rejected
 - **Impact**: Affected files, components, breaking changes, migration path
 
-**RFC lifecycle**: `draft` → `proposed` → `accepted` → `implemented` (or `rejected`)
+**RFC lifecycle**: `draft` → `proposed` → `under_review` → `accepted` → `planning` → `in_progress` → `implemented` (or `rejected`, `superseded`)
 
 **RFC MCP actions:**
 - `note(action: "list_rfcs", project_id)` — list all RFCs with their current lifecycle state
 - `note(action: "get_rfc_status", note_id)` — get detailed RFC status (current state, protocol run)
-- `note(action: "advance_rfc", note_id, trigger)` — fire a lifecycle transition (e.g., trigger: "propose", "accept", "implement", "reject")
+- `note(action: "advance_rfc", note_id, trigger)` — one state further: `propose`, `submit_review`, `accept`, `start_planning`, `start_work`, `complete`; else `revise`, `replan`, `reject`, `supersede`. The answer tells the `available_transitions`
 
 **Rules:**
 - Check `list_rfcs` during warm-up — never start work that conflicts with an in-flight RFC
@@ -572,20 +572,20 @@ Episodes are cognitive snapshots collected from protocol runs or chat sessions: 
 Beyond basic GDS metrics, the system offers deeper structural tools:
 
 **Context Cards** — pre-computed contextual profiles per file:
-- `code(action: "get_context_card", project_slug, file_path)` — get card (dependencies, co-changers, notes, decisions, hotspot score)
+- `code(action: "get_context_card", project_slug, file_path)` — get card (centrality, community, imports and calls both ways, co-changers)
 - `code(action: "refresh_context_cards", project_slug)` — refresh all cards after significant changes
 
 **Structural DNA & Twins** — file fingerprinting based on graph topology:
 - `code(action: "get_structural_profile", project_slug, file_path)` — get DNA profile
-- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find similar files by DNA cosine
+- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find the files that look the most like one (surroundings, name, size)
 - `code(action: "cluster_dna", project_slug, n_clusters)` — K-means clustering on DNA vectors
 - `code(action: "find_cross_project_twins", workspace_slug, file_path, source_project_slug)` — twins across projects
 
-**Stress Testing** — simulate failures to find fragile points:
-- `code(action: "stress_test_node", project_slug, target_id)` — simulate node removal
-- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — simulate edge removal
-- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — cascade failure simulation
-- `code(action: "find_bridges", project_slug)` — find single points of failure
+**Stress Testing** — simulate losses to find fragile points (`target_id`, `from_id`, `to_id`: file paths):
+- `code(action: "stress_test_node", project_slug, target_id)` — what losing a file leaves alone
+- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — whether two parts of the code hold together by one import
+- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — what a file takes with it: the files that nothing else imports, and so on
+- `code(action: "find_bridges", project_slug)` — the imports that alone hold two parts of the code together
 
 **Homeostasis & Drift** — graph stability over time:
 - `code(action: "get_homeostasis", project_slug)` — stability/instability metrics
@@ -683,7 +683,7 @@ Manage projects.
 | sync | `slug` (req) | Sync project from filesystem |
 | get_roadmap | `slug` (req) | Get project roadmap |
 | list_plans | `slug` (req) | List plans for project |
-| get_graph | `slug` (req), `layers` (code/knowledge/fabric/neural/skills/behavioral), `community`, `limit` | Export multi-layer graph (filterable by layer and community) |
+| get_graph | `slug` (req), `layers` (code/fabric/knowledge/neural/skills/behavioral/pm/chat), `community`, `limit` | Export multi-layer graph (filterable by layer and community) |
 | get_intelligence_summary | `slug` (req) | Get project intelligence summary (key metrics, health, active plans) |
 | get_embeddings_projection | `slug` (req) | Get 2D UMAP projection of code embeddings |
 | get_scaffolding_level | `slug` (req) | Get current scaffolding level (0-4, auto-computed from maturity) |
@@ -720,7 +720,7 @@ Manage plans.
 | get_run | `run_id` (req) | Get a specific plan run by UUID |
 | compare_runs | `plan_id` (req), `run_ids` (array) | Compare multiple plan runs (diff metrics) |
 | predict_run | `plan_id` (req) | Predict next run outcome based on history |
-| enrich | `plan_id` (req) | Enrich plan with auto-generated context (affected files, dependencies) |
+| enrich | `plan_id` (req) | The same for each task of the plan that is to do |
 | delegate_task | `plan_id` (req), `task_id` (req) | Delegate a task to a sub-agent for autonomous execution |
 | get_sessions | `plan_id` (req) | Sessions linked to this plan |
 
@@ -732,19 +732,19 @@ Manage tasks.
 | list | `plan_id`, `search`, `limit`, `offset` | List tasks |
 | create | `plan_id` (req), `title` (req), `description`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Create task |
 | get | `task_id` (req) | Get task by UUID |
-| update | `task_id` (req), `status` (pending/in_progress/blocked/completed/failed/interrupted), `title`, `description`, `assigned_to`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Update task. A published parameter this update does not write is refused (`unsupported_fields`). A key the tool does not publish is ignored. An update that writes nothing is refused (`empty_update`). A malformed list (`acceptance_criteria`, `affected_files`) is not written and is named in `rejected_fields` of the answer |
+| update | `task_id` (req), `status` (pending/in_progress/blocked/completed/failed/interrupted), `title`, `description`, `assigned_to`, `priority`, `tags`, `acceptance_criteria`, `affected_files` | Update task. Refused: a parameter that it does not write (`unsupported_fields`), an update that writes nothing (`empty_update`). A malformed list is not written, and is named in `rejected_fields` |
 | delete | `task_id` (req) | Delete a task WITH its steps. Its decisions survive: detached, they keep their AFFECTS and belong to no task; the answer lists them in `detached_decision_ids` (`deleted_decision_ids` stays empty) |
 | get_next | `plan_id` (req) | Get next actionable task |
 | add_dependencies | `task_id` (req), `dependency_ids` (req, array) | Add task dependencies |
 | remove_dependency | `task_id` (req), `dependency_id` (req) | Remove one dependency |
 | get_blockers | `task_id` (req) | Get tasks blocking this task |
 | get_blocked_by | `task_id` (req) | Get tasks blocked by this task |
-| get_context | `plan_id` (req), `task_id` (req) | Get full task context |
-| get_prompt | `plan_id` (req), `task_id` (req) | Generate implementation prompt |
-| build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | Build implementation prompt with custom sections appended |
-| enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Enrich task with auto-generated context (affected files, code references) |
+| get_context | `plan_id` (req), `task_id` (req) | Get all that is known of a task: steps, constraints, decisions, notes, and of each of its `affected_files` the symbols, what depends on it, notes, decisions |
+| get_prompt | `plan_id` (req), `task_id` (req) | The same in words, for an agent that works by itself |
+| build_prompt | `plan_id` (req), `task_id` (req), `custom_sections` (array of strings) | The same section by section, with your own sections |
+| enrich | `task_id` (req), `plan_id` (optional: the task's plan by default; another plan is refused with `plan_mismatch`) | Keep the prompt that a run would send now on the task (`prompt_cache`), to look at it before the run |
 | get_sessions | `task_id` (req) | Sessions linked to this task |
-| list_execution_places | `task_id` (req) | READ-ONLY audit of a task's execution places (T5), oldest first: each event carries its `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), the exact resolved `path`, and, for a `confirmed`, the `actor` and `detail` (whether a person answered or the harness auto-confirmed `auto:bypassPermissions`). Proxies GET /api/tasks/{id}/execution-places; mutates nothing |
+| list_execution_places | `task_id` (req) | The execution places of a task, the oldest first, read-only: `kind` (requested/confirmed/rejected/launched/launch_failed/removed/kept), `path`, and who confirmed it |
 
 ## day_plan
 Manage the user's day plan.
@@ -765,7 +765,7 @@ Manage steps within tasks.
 |--------|---------------|-------------|
 | list | `task_id` (req) | List steps for task |
 | create | `task_id` (req), `description` (req), `verification` | Create a step |
-| update | `step_id` (req), `status` (pending/in_progress/completed/skipped), `description`, `verification` | Update a step. An unknown `step_id` is an error (404). A published parameter it does not write (`task_id`) is refused (`unsupported_fields`). An update that writes nothing is refused (`empty_update`); a key the tool does not publish is ignored |
+| update | `step_id` (req), `status` (pending/in_progress/completed/skipped), `description`, `verification` | Update a step; 404 for an unknown one, refused as a task is |
 | get | `step_id` (req) | Get step by UUID |
 | delete | `step_id` (req) | Delete a step |
 | get_progress | `task_id` (req) | Get step completion progress |
@@ -843,7 +843,7 @@ Manage the provider instances: the harness/engine a chat session runs on.
 | models | `id` (req) | The models the instance declares, or the ones its endpoint lists |
 | scan_host_key | `host` (req), `ssh_port` | The public key a machine presents, and its fingerprint, for a human to compare |
 
-`allow_trust` (a machine that runs without asking) and a pinned `host_key` need a person's agreement: on a session that does not run in trust they answer `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` — ask the user, in Settings → Providers.
+`allow_trust` (a machine that runs without asking), a pinned `host_key`, `auto_consent` and a credential that would go to another place (`base_url` or `credential_ref` changed) need a person's agreement: on a session that does not run in trust they answer `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` / `provider_consent_needs_a_human` / `provider_credential_needs_a_human` — ask the user, in Settings → Providers.
 
 ## validate
 Run a command, keep the full output in a content-addressed artifact, return a bounded digest.
@@ -916,7 +916,7 @@ Manage knowledge notes.
 | get_context_knowledge | `entity_type` (req), `entity_id` (req) | Get contextual knowledge |
 | get_propagated_knowledge | `entity_type` (req), `entity_id` (req) | Get propagated knowledge |
 | list_rfcs | `project_id` | List all RFCs with lifecycle state |
-| advance_rfc | `note_id` (req), `trigger` (req) | Fire lifecycle transition on RFC (propose/accept/implement/reject) |
+| advance_rfc | `note_id` (req), `trigger` (req) | Fire lifecycle transition on RFC (propose/submit_review/accept/start_planning/start_work/complete, else revise/replan/reject/supersede) |
 | get_rfc_status | `note_id` (req) | Get RFC lifecycle status and protocol run details |
 | epistemic_standing | `claim_id` (req) | Read the derived standing of an observation or deduction; never treat it as a stored certainty. |
 | epistemic_journal | `claim_id` (req) | Read the causal revision journal for a claim. |
@@ -1004,9 +1004,9 @@ Manage chat sessions.
 | get_session_entities | `session_id` (req), `project_id` | Get entities from session |
 | get_session_tree | `session_id` (req) | Get full session conversation tree (parent + all children recursively) |
 | get_run_sessions | `run_id` (req) | Get chat sessions associated with a ProtocolRun |
-| team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your team: your parent or your children. The sender is your session. `dispatch_request` asks your parent to open work you cannot (another project); the parent decides. Information, never an authorization |
+| team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your parent or your children. `dispatch_request` asks your parent to open work you cannot (another project); it decides. Information, never an authorization |
 | team_status | — | Your parent and children, and who is working right now |
-| run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, routed by the conversation's Auto routing (possibly another provider). Returns `child_session_id`, `provider`, `model` at once; the report arrives later as a `<task-notification>` |
+| run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, on the model that Auto picks. Returns `child_session_id`, `provider`, `model` at once; its report comes later as a `<task-notification>` |
 | associate_with | `entity_type` (req: `Plan`/`Task`), `entity_id` (req), `source` | Link the session to a plan or a task |
 | list_anchors | | The typed context anchors of this session, with the version of the set |
 | add_anchor | `target_type` (req), `target_id` (req), `roles` (default: mention), `snapshot_name`, `snapshot_path`, `snapshot_type`, `rev` | Anchor this conversation on an entity. An agent may only add a mention |
@@ -1034,57 +1034,57 @@ Explore and analyze code.
 
 | Action | Key Parameters | Description |
 |--------|---------------|-------------|
-| search | `query` (req), `path_prefix`, `limit` | Search code globally |
-| search_project | `query` (req), `project_slug` (req), `limit` | Search within project |
-| search_workspace | `query` (req), `workspace_slug` (req), `limit` | Search within workspace |
-| get_file_symbols | `file_path` (req) | Get symbols in file |
-| find_references | `symbol` (req) | Find references to symbol |
-| get_file_dependencies | `file_path` (req) | Get file imports/dependents |
-| get_call_graph | `function` (req), `limit` (depth) | Get call graph for function |
+| search | `query` (req), `project_slug`, `path_prefix`, `limit` | Search code globally |
+| search_project | `query` (req), `project_slug` (req), `path_prefix`, `limit` | Search within project |
+| search_workspace | `query` (req), `workspace_slug` (req), `path_prefix`, `limit` | Search within workspace |
+| get_file_symbols | `file_path` (req), `project_slug` | Get symbols in file (a relative path is from the project) |
+| find_references | `symbol` (req), `project_slug` | Find references to symbol |
+| get_file_dependencies | `file_path` (req), `project_slug` | Get file imports/dependents |
+| get_call_graph | `function` (req), `depth`, `direction`, `project_slug` | Get call graph for function |
 | analyze_impact | `target` (req) | Analyze impact of changes |
-| get_architecture | `project_slug` | Get project architecture overview |
-| find_similar | `snippet` (req), `limit` | Find similar code |
-| find_trait_implementations | `trait_name` (req) | Find trait implementations |
-| find_type_traits | `type_name` (req) | Find traits for type |
-| get_impl_blocks | `type_name` (req) | Get impl blocks for type |
+| get_architecture | `project_slug`, `workspace_slug` | Get project architecture overview |
+| find_similar | `snippet` (req), `project_slug`, `limit` | Find similar code |
+| find_trait_implementations | `trait_name` (req), `project_slug` | Find trait implementations |
+| find_type_traits | `type_name` (req), `project_slug` | Find traits for type |
+| get_impl_blocks | `type_name` (req), `project_slug` | Get impl blocks for type |
 | get_communities | `project_slug` (req), `min_size` | Get code communities (Louvain) |
-| get_health | `project_slug` (req) | Get codebase health metrics |
-| get_node_importance | `project_slug` (req), `node_path` (req), `node_type` (req) | Get node importance score |
+| get_health | `project_slug` (req), `god_function_threshold` | Get codebase health metrics (`null`: not computed) |
+| get_node_importance | `project_slug` (req), `node_path` (req: path of a file, or name of a function), `node_type` (file/function) | Get node importance score, among the nodes of its kind |
 | plan_implementation | `project_slug` (req), `description` (req), `entry_points`, `scope`, `auto_create_plan` | Plan implementation from code graph |
 | get_co_change_graph | `project_slug` (req) | Get co-change graph |
 | get_file_co_changers | `file_path` (req) | Get files that co-change with file |
 | detect_processes | `project_slug` (req) | Detect business processes |
-| get_class_hierarchy | `type_name` (req), `max_depth` | Get class hierarchy |
-| find_subclasses | `class_name` (req) | Find all subclasses |
-| find_interface_implementors | `interface_name` (req) | Find interface implementors |
+| get_class_hierarchy | `type_name` (req), `max_depth`, `project_slug` | Get class hierarchy |
+| find_subclasses | `class_name` (req), `project_slug` | Find all subclasses |
+| find_interface_implementors | `interface_name` (req), `project_slug` | Find interface implementors |
 | list_processes | `project_slug` (req) | List detected processes |
 | get_process | `process_id` (req) | Get process details |
-| get_entry_points | `project_slug` (req) | Get entry points |
-| enrich_communities | `project_slug` (req) | Enrich community labels via LLM |
-| get_hotspots | `project_slug` (req) | Get code hotspots |
-| get_knowledge_gaps | `project_slug` (req) | Get knowledge gaps |
-| get_risk_assessment | `project_slug` (req) | Get risk assessment |
+| get_entry_points | `project_slug` (req), `limit` | Get the functions that nothing calls and that call others |
+| enrich_communities | `project_slug` (req) | Compute the communities again, with their members and their cohesion |
+| get_hotspots | `project_slug` (req), `limit` | Get the files that change the most |
+| get_knowledge_gaps | `project_slug` (req), `limit` | Get the files that the least is known of |
+| get_risk_assessment | `project_slug` (req), `limit` | Get the riskiest files to change |
 | get_homeostasis | `project_slug` (req) | Get graph homeostasis metrics (stability/instability) |
-| get_structural_drift | `project_slug` (req) | Get structural drift over time |
+| get_structural_drift | `project_slug` (req), `warning_threshold`, `critical_threshold` | Get the files that no longer look like their community |
 | get_structural_profile | `project_slug` (req), `file_path` (req) | Get structural DNA profile of a file |
-| find_structural_twins | `project_slug` (req), `file_path` (req), `top_n` | Find structurally similar files (DNA cosine) |
+| find_structural_twins | `project_slug` (req), `file_path` (req), `top_n` | Find the files that look the most like one (surroundings, name, size) |
 | cluster_dna | `project_slug` (req), `n_clusters` | K-means clustering on structural DNA |
 | find_cross_project_twins | `workspace_slug` (req), `file_path` (req), `source_project_slug` (req), `top_n` | Find twins across projects |
-| predict_missing_links | `project_slug` (req), `min_plausibility` (0-1) | Predict missing relations in graph |
-| check_link_plausibility | `project_slug` (req), `source` (req), `target` (req) | Check plausibility of a specific link |
-| stress_test_node | `project_slug` (req), `target_id` (req) | Simulate node removal impact |
-| stress_test_edge | `project_slug` (req), `from_id` (req), `to_id` (req) | Simulate edge removal impact |
-| stress_test_cascade | `project_slug` (req), `target_id` (req), `max_iterations` | Simulate cascade failure from node |
-| find_bridges | `project_slug` (req) | Find critical bridge nodes (single points of failure) |
+| predict_missing_links | `project_slug` (req), `min_plausibility` (0-1), `top_n` | Predict missing relations in graph |
+| check_link_plausibility | `project_slug` (req), `source` (req: file path), `target` (req: file path) | Check plausibility of a specific link |
+| stress_test_node | `project_slug` (req), `target_id` (req: file path) | Simulate the loss of a file |
+| stress_test_edge | `project_slug` (req), `from_id` (req: file path), `to_id` (req: file path) | Simulate the loss of an import |
+| stress_test_cascade | `project_slug` (req), `target_id` (req: file path), `max_iterations` | What a file takes with it: the files that nothing else imports, and so on |
+| find_bridges | `project_slug` (req) | Find the imports that alone hold two parts of the code together |
 | get_context_card | `project_slug` (req), `file_path` (req) | Get pre-computed context card for file |
 | refresh_context_cards | `project_slug` (req) | Refresh all context cards |
 | get_fingerprint | `project_slug` (req), `file_path` (req) | Get structural fingerprint of file |
-| find_isomorphic | `project_slug` (req), `file_path` (req) | Find isomorphic subgraphs |
-| suggest_structural_templates | `project_slug` (req) | Suggest structural templates from patterns |
+| find_isomorphic | `project_slug` (req), `min_group_size` | Find the files that have the same surroundings |
+| suggest_structural_templates | `project_slug` (req), `min_occurrences` | Suggest templates from the shapes that the project repeats |
 | get_bridge | `project_slug` (req), `source` (req), `target` (req), `max_hops`, `top_bottlenecks` | Get bridge subgraph between two nodes (bottlenecks, bridge score) |
 | check_topology | `project_slug` (req) | Check all topology rule violations |
 | list_topology_rules | `project_slug` (req) | List topology rules |
-| create_topology_rule | `project_slug` (req), `rule_type` (req: must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern`, `target_pattern`, `threshold`, `severity` (error/warning) | Create topology rule |
+| create_topology_rule | `project_slug` (req), `rule_type` (req: must_not_import/must_not_call/max_distance/max_fan_out/no_circular), `source_pattern` (req), `description` (req), `target_pattern`, `threshold`, `severity` (error/warning) | Create topology rule |
 | delete_topology_rule | `rule_id` (req) | Delete topology rule |
 | check_file_topology | `project_slug` (req), `file_path` (req), `new_imports` (req, array) | Check if new imports would violate rules |
 | get_learning_health | `project_slug` (req) | Learning health of the project's routing/feedback loop (personas learning-health) |
@@ -1125,8 +1125,8 @@ Admin operations.
 | reconstruct_knowledge | | Reconstruct missing knowledge links from existing graph signals |
 | heal_scars | `node_id` | Heal neural scars on a note/decision (reset scar_intensity) |
 | consolidate_memory | | Promote ephemeral notes to consolidated (based on age + activation) |
-| purge_auto_observed | `project_id`, `dry_run` (default **true**) | Report what the heuristic authors (detector, RFC detector) wrote, by status × type × importance; `dry_run=false` archives — never deletes — the ones no person confirmed |
-| archive_inactive_synapses | `project_id` (req when `dry_run=false`), `dry_run` (default **true**) | Count the synapses with an end that is an obsolete or archived note (`to_archive`, of which `protected`); `dry_run=false` archives them as FORGOTTEN — never deletes — and needs a `project_id` |
+| purge_auto_observed | `project_id`, `dry_run` (default **true**) | What the heuristic authors wrote, by status × type × importance; `dry_run=false` archives what no person confirmed |
+| archive_inactive_synapses | `project_id` (req when `dry_run=false`), `dry_run` (default **true**) | The synapses that end on an obsolete or archived note; `dry_run=false` archives them, and never deletes |
 | detect_stagnation | | Detect stagnant graph regions (low energy, no recent activity) |
 | deep_maintenance | | Run full maintenance pipeline (decay + energy + staleness + skills + anchoring + consolidation) |
 | audit_gaps | `project_id` (req) | Audit knowledge graph gaps (orphan notes, decisions without AFFECTS, skills without members) |
@@ -1136,7 +1136,7 @@ Admin operations.
 | backfill_note_embeddings_status | | Progress of the note-embedding backfill |
 | seed_prompt_fragments | `project_id` (req) | Seed the prompt fragments from the graph |
 | learning_metrics | `project_id` (req) | Learning metrics of one project |
-| get_learning_stats | | Global learning stats of the outcome tracker |
+| get_learning_stats | | What was thought of the results since the server started: how many said so, their mean, for each |
 | analyze_runner_feedback | `project_id` | Analyse the runner's feedback (all projects when omitted) |
 
 ## skill
@@ -1206,105 +1206,33 @@ Manage Protocol FSMs (Pattern Federation).
 | report_progress | `run_id` (req), `state_name` (req), `sub_action` (req), `processed`, `total`, `elapsed_ms` | Report progress during a long-running state (emits WS event for FSM Viewer) |
 | delete_run | `run_id` (req) | Delete a protocol run |
 | route | `project_id` (req), `plan_id`, `phase`, `domain`, `resource` | Route protocols by context affinity — returns ranked list with scores per dimension and explanation |
-| compose | `project_id` (req), `name` (req), `description`, `category` (system/business), `states` (req, array of {name, state_type, description, action}), `transitions` (req, array of {from_state, to_state, trigger, guard}), `notes` (array of {note_id, state_name}), `relevance_vector`, `triggers` (array of {pattern_type, pattern_value, confidence_threshold}) | One-shot creation: creates Skill + Protocol + States + Transitions + Note→Skill links in a single call. States/transitions use **name-based** references (not UUIDs). Returns protocol_id, skill_id, counts. |
-| simulate | `protocol_id` (req), `context` ({phase, structure, domain, resource, lifecycle}), `plan_id` | Dry-run activation: computes affinity score against the protocol's relevance_vector. Returns score (0-1), would_activate (threshold 0.6), per-dimension breakdown, explanation. If `plan_id` is provided, context is auto-built from plan metrics. |
+| compose | `project_id` (req), `name` (req), `description`, `category` (system/business), `states` (req, array of {name, state_type, description, action}), `transitions` (req, array of {from_state, to_state, trigger, guard}), `notes` (array of {note_id, state_name}), `relevance_vector`, `triggers` (array of {pattern_type, pattern_value, confidence_threshold}) | A skill, its protocol, states and transitions, and its notes, in one call. States are named, not by id. Returns protocol_id, skill_id, counts |
+| simulate | `protocol_id` (req), `context` ({phase, structure, domain, resource, lifecycle}), `plan_id` | How well the protocol fits a context (that of `plan_id` if given), without running it: score (0-1), would_activate (from 0.6), each dimension, and why |
 | get_run_tree | `run_id` (req) | Get a protocol run with its full child hierarchy (parent + all nested child runs recursively) |
 | get_run_children | `run_id` (req) | Get direct child runs of a given run |
+| validate_all | `project_id` | Validate every protocol of the project |
 
-### Context Relevance Routing
+### Which protocol fits
 
-Each protocol can have a `relevance_vector` with 5 dimensions (all in [0,1]):
-- **phase**: Preferred workflow phase (0=warmup, 0.25=planning, 0.5=execution, 0.75=review, 1.0=closure)
-- **structure**: Preferred structural complexity (0=simple, 1=complex)
-- **domain**: Domain specificity (0.5=domain-agnostic)
-- **resource**: Preferred resource availability
-- **lifecycle**: Preferred lifecycle position (0=start, 1=end)
+The `relevance_vector` of a protocol says where it serves, each part from 0 to 1: **phase** (0 warm-up, 0.25 planning, 0.5 execution, 0.75 review, 1 closure), **structure** (0 simple, 1 complex), **domain** (0.5: any), **resource** (how much it takes), **lifecycle** (0 start, 1 end). `route` ranks the protocols of a project by how well they fit a context, which `plan_id` gives (phase, tasks, dependencies, progress); `simulate` says it of one, with the reasons.
 
-Use `protocol(action: "route")` to rank protocols by context affinity. When `plan_id` is provided, the context is auto-built from plan metrics (phase, task count, dependencies, completion %). The response includes per-dimension breakdown and human-readable explanation.
-
-Example workflow — routing:
+`compose` makes the whole of one in a call:
 ```
-// During execution of a complex plan:
-protocol(action: "route", project_id: "...", plan_id: "...")
-// → wave-execution scores 95% (phase match + high structure)
-// → code-review scores 60% (phase mismatch)
-```
-
-### One-Shot Composition (compose + simulate)
-
-`compose` creates a complete protocol in a single call — no need to call create, add_state, add_transition, link_to_skill separately.
-It uses **name-based** state references: transitions reference states by `from_state`/`to_state` name (not UUID).
-
-Example workflow — compose then simulate:
-```
-// 1. Compose a protocol with states, transitions and note bindings:
-protocol(action: "compose", project_id: "...", name: "code-review",
-  category: "business",
+protocol(action: "compose", project_id: "...", name: "code-review", category: "business",
   states: [
     { name: "analyze", state_type: "start", description: "Analyze code changes" },
-    { name: "review", state_type: "intermediate", description: "Review findings" },
     { name: "done", state_type: "terminal", description: "Review complete" }
   ],
-  transitions: [
-    { from_state: "analyze", to_state: "review", trigger: "analysis_complete" },
-    { from_state: "review", to_state: "done", trigger: "approved" }
-  ],
-  notes: [
-    { note_id: "...", state_name: "analyze" }
-  ],
+  transitions: [{ from_state: "analyze", to_state: "done", trigger: "approved" }],
+  notes: [{ note_id: "...", state_name: "analyze" }],
   relevance_vector: { phase: 0.75, structure: 0.6, domain: 0.5, resource: 0.5, lifecycle: 0.5 }
 )
-// → { protocol_id: "...", skill_id: "...", states_created: 3, transitions_created: 2, notes_linked: 1 }
-
-// 2. Simulate activation to test the relevance vector:
-protocol(action: "simulate", protocol_id: "...",
-  context: { phase: 0.75, structure: 0.7, domain: 0.5, resource: 0.4, lifecycle: 0.5 }
-)
-// → { score: 0.92, would_activate: true, dimensions: [...], explanation: "Strong match on phase (review)" }
-
-// 3. Or simulate with auto-built context from a plan:
-protocol(action: "simulate", protocol_id: "...", plan_id: "...")
-// → context auto-built from plan metrics (completion %, task count, complexity)
+// → { protocol_id, skill_id, states_created: 2, transitions_created: 1, notes_linked: 1 }
 ```
 
-### Skill Registry & Cross-Instance Federation
+### Skills of other projects and servers
 
-Skills can be **published** to a registry and **imported** across projects or PO instances.
-
-**SkillPackage v2 format** — portable, self-contained bundle:
-- `skill`: name, description, triggers, context_template, tags, cohesion
-- `notes[]`: type, importance, content, tags
-- `decisions[]`: description, rationale, alternatives, chosen_option
-- `protocols[]`: name, description, trigger_event, steps, tags
-- `execution_history`: activation_count, hit_rate, success_rate, last_activated
-- `source`: original project name, instance URL
-
-**Trust scoring** — computed at publish time:
-- Energy (20%) + Cohesion (20%) + Activation count (20%) + Success rate (30%) + Source diversity (10%)
-- Levels: High (≥0.8), Medium (≥0.5), Low (≥0.3), Untrusted (<0.3)
-- Higher trust → higher visibility in registry search results
-
-**Complete federation workflow:**
-```
-// 1. Compose a protocol-backed skill:
-protocol(action: "compose", project_id: "...", name: "wave-execution", ...)
-
-// 2. Export as portable SkillPackage v2:
-skill(action: "export", skill_id: "...", source_project_name: "my-project")
-
-// 3. Publish to the registry (computes trust score):
-POST /api/registry/publish { skill_id, project_id }
-
-// 4. Browse & search the registry (local + remote):
-GET /api/registry/search?query=wave&min_trust=0.5
-
-// 5. Import into another project:
-POST /api/registry/{id}/import { project_id, conflict_strategy: "merge" }
-// → creates skill + notes + decisions + synapses in target project
-```
-
-**Cross-instance discovery**: when `registry_remote_url` is configured (env `REGISTRY_REMOTE_URL` or config `registry.remote_url`), search queries both local and remote registries. Results are merged (local takes precedence on name conflicts), sorted by trust score. Remote failures are non-fatal (graceful degradation).
-| validate_all | `project_id` | Validate every protocol of the project |
+`skill(action: "export", skill_id, source_project_name)` gives a package of its own: the skill, its notes, its decisions, its protocols, and how often it served. Published in a registry, it is found by its name and by its trust score (High from 0.8, Medium from 0.5, Low from 0.3: energy, cohesion, activations, successes, diversity of its sources), and imported in another project. With `registry_remote_url` set, a search asks the remote registry too: the local one wins on a name.
 
 ## persona
 Manage living personas (adaptive knowledge agents scoped to code regions).
@@ -1357,18 +1285,18 @@ Manage sharing policies and consent for P2P knowledge federation.
 
 | Action | Key Parameters | Description |
 |--------|---------------|-------------|
-| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy, stats) |
+| status | `project_slug` (req) | Get sharing status (enabled/disabled, policy) |
 | enable | `project_slug` (req) | Enable sharing for project |
 | disable | `project_slug` (req) | Disable sharing for project |
-| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` | Configure sharing policy |
+| set_policy | `project_slug` (req), `mode` (manual/suggest/auto), `min_shareability_score` (0-1), `type_overrides` (note type → auto/never/review, replaces the others) | Configure sharing policy |
 | get_policy | `project_slug` (req) | Get current sharing policy |
-| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note |
+| set_consent | `note_id` (req), `consent` (explicit_allow/explicit_deny/not_set) | Set sharing consent on a note: denied, it leaves in no exported skill |
 | history | `project_slug` (req), `limit`, `offset` | Get sharing audit trail |
-| preview | `project_slug` (req) | Preview what this project would share |
-| suggest | `project_slug` (req) | Suggest the notes worth sharing |
-| retract | `project_slug` (req) | Retract what this project shared |
-| list_tombstones | `project_slug` (req) | Tombstones of the retracted shares |
-| last_report | `project_slug` (req) | The last privacy report |
+| preview | `project_slug` (req), `limit`, `offset` | What the policy says of each note: allow, deny (with its reason) or review |
+| suggest | `project_slug` (req), `limit`, `offset` | The active notes worth sharing that nobody spoke about, the best first |
+| retract | `project_slug` (req), `note_id` or `content_hash` (req), `reason` | Take back what this project shared: signed tombstone, and the note is denied |
+| list_tombstones | `project_slug` (req) | Tombstones of what this project took back |
+| last_report | `project_slug` (req) | How many notes would leave, how many wait, and what keeps the others |
 
 ## neural_routing
 Runtime control for neural route learning (NN-based tool routing).
@@ -3423,6 +3351,7 @@ mod tests {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             })
             .collect()
     }
@@ -3501,6 +3430,7 @@ mod tests {
                 entry_function: None,
                 build_depth: None,
                 include_relations: None,
+                filter_community: None,
             })
             .collect();
         let ctx = ProjectContext {

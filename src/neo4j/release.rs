@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{pascal_to_snake_case, Neo4jClient, WhereBuilder};
+use super::client::{date_param, pascal_to_snake_case, Neo4jClient, WhereBuilder};
 use super::models::*;
 use anyhow::Result;
 use neo4rs::query;
@@ -68,10 +68,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create release: Project {} not found in Neo4j",
-                release.project_id
-            );
+            anyhow::bail!(Missing::new("Project", release.project_id));
         }
         Ok(())
     }
@@ -134,7 +131,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project {id: $project_id})-[:HAS_RELEASE]->(r:Release)
             RETURN r
-            ORDER BY r.created_at DESC
+            ORDER BY r.created_at DESC, r.id DESC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -155,8 +152,8 @@ impl Neo4jClient {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -165,10 +162,10 @@ impl Neo4jClient {
         if status.is_some() {
             set_clauses.push("r.status = $status");
         }
-        if target_date.is_some() {
+        if !target_date.is_left() {
             set_clauses.push("r.target_date = $target_date");
         }
-        if released_at.is_some() {
+        if !released_at.is_left() {
             set_clauses.push("r.released_at = $released_at");
         }
         if title.is_some() {
@@ -192,11 +189,11 @@ impl Neo4jClient {
         if let Some(ref s) = status {
             q = q.param("status", release_status_str(s));
         }
-        if let Some(d) = target_date {
-            q = q.param("target_date", d.to_rfc3339());
+        if !target_date.is_left() {
+            q = q.param("target_date", date_param(target_date.new_date()));
         }
-        if let Some(d) = released_at {
-            q = q.param("released_at", d.to_rfc3339());
+        if !released_at.is_left() {
+            q = q.param("released_at", date_param(released_at.new_date()));
         }
         if let Some(ref t) = title {
             q = q.param("title", t.clone());
@@ -321,7 +318,7 @@ impl Neo4jClient {
             r#"
             MATCH (r:Release {id: $id})-[:INCLUDES_TASK]->(t:Task)
             RETURN t
-            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at
+            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC
             "#,
         )
         .param("id", release_id.to_string());
@@ -387,7 +384,7 @@ impl Neo4jClient {
             MATCH (p:Project {{id: $project_id}})-[:HAS_RELEASE]->(r:Release)
             {}
             RETURN r
-            ORDER BY {} {}
+            ORDER BY {} {}, r.id
             SKIP {}
             LIMIT {}
             "#,
@@ -442,10 +439,7 @@ mod parent_existence_tests {
         let ghost_project = Uuid::new_v4();
         let r = dummy_release(ghost_project);
         let err = db.create_release(&r).await.unwrap_err();
-        assert!(
-            err.to_string().contains("not found in Neo4j"),
-            "unexpected error: {err}"
-        );
+        assert!(err.is::<Missing>(), "unexpected error: {err}");
     }
 
     /// create_release must succeed when the project exists.

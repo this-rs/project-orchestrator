@@ -1,0 +1,5 @@
+# Not that of the server (../rust-toolchain.toml, 1.95.0): `this-ui` draws formulas with `math-core`, which needs 1.96.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

@@ -1,0 +1,44 @@
+//! The blocks that every screen is made of: a page, its rows, its menus, its sheets.
+//!
+//! Buttons, fields, sheets and notices are those of `this-ui` (`.vw-…`), with the colours of PO (`styles/po.css`). What is
+//! here is what a list of PO needs besides (`.po-…`).
+
+mod board;
+mod copy;
+mod dates;
+mod filters;
+mod gauge;
+mod icon;
+mod listing;
+mod menu;
+mod more;
+mod notices;
+mod page;
+mod prose;
+mod row;
+mod selection;
+mod sheet;
+mod size;
+mod status;
+pub mod things;
+pub mod words;
+
+pub use board::{ListOrBoard, OnBoard, board, on_the_board};
+pub use copy::copied;
+pub use dates::{RelativeTime, provide_time};
+pub use filters::{Choice, FilterBar, Search, Select};
+pub use gauge::{Gauge, Gauges, percent};
+pub use icon::icon;
+pub use listing::Listing;
+pub use menu::{Action, Confirm, Menu, MenuItem, RowMenu};
+pub use more::More;
+pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
+pub use page::{
+    Empty, Explained, Fact, Facts, ListGroup, Page, RowsToCome, Section, TryAgain, named,
+};
+pub use prose::Prose;
+pub use row::{Each, Row, Rows};
+pub use selection::{RemoveAll, Selection, Tick, TickedBar};
+pub use sheet::{Field, Form, Sheet, TextArea};
+pub use size::size;
+pub use status::{Priority, Status, StatusChoice, Tone, shown};

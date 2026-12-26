@@ -20,6 +20,8 @@ pub struct MockSearchStore {
     /// When set, `search_notes_with_scores` fails (a Meilisearch error surfaces
     /// as a failed retrieval, not an empty one).
     pub fail_note_search: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_next_code_index: std::sync::atomic::AtomicBool,
 }
 
 impl MockSearchStore {
@@ -30,7 +32,15 @@ impl MockSearchStore {
             decision_documents: RwLock::new(Vec::new()),
             note_documents: RwLock::new(Vec::new()),
             fail_note_search: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_code_index: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+}
+
+impl Default for MockSearchStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -85,6 +95,13 @@ impl SearchStore for MockSearchStore {
     // ======================================================================
 
     async fn index_code(&self, doc: &CodeDocument) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_next_code_index
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("indexation du code interrompue");
+        }
         let mut docs = self.code_documents.write().await;
         if let Some(existing) = docs.iter_mut().find(|d| d.path == doc.path) {
             *existing = doc.clone();
@@ -321,12 +338,6 @@ impl SearchStore for MockSearchStore {
         Ok(())
     }
 
-    async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()> {
-        let mut docs = self.decision_documents.write().await;
-        docs.retain(|d| d.task_id.as_deref() != Some(task_id));
-        Ok(())
-    }
-
     // ======================================================================
     // Note
     // ======================================================================
@@ -517,12 +528,11 @@ mod tests {
         }
     }
 
-    fn sample_decision_doc(id: &str, task_id: &str) -> DecisionDocument {
+    fn sample_decision_doc(id: &str) -> DecisionDocument {
         DecisionDocument {
             id: id.to_string(),
             description: "Use async/await for all IO operations".to_string(),
             rationale: "Better performance under load".to_string(),
-            task_id: Some(task_id.to_string()),
             agent: "claude".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             tags: vec!["architecture".to_string()],
@@ -703,7 +713,7 @@ mod tests {
     async fn test_index_and_search_decisions() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
 
@@ -715,7 +725,7 @@ mod tests {
     async fn test_search_decisions_in_project() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
 
@@ -736,7 +746,7 @@ mod tests {
     async fn test_delete_decision() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
         store.delete_decision("d1").await.unwrap();
@@ -749,26 +759,13 @@ mod tests {
     async fn test_delete_decisions_for_project() {
         let store = MockSearchStore::new();
         store
-            .index_decision(&sample_decision_doc("d1", "t1"))
+            .index_decision(&sample_decision_doc("d1"))
             .await
             .unwrap();
         store
             .delete_decisions_for_project("my-project")
             .await
             .unwrap();
-
-        let results = store.search_decisions("async", 10).await.unwrap();
-        assert!(results.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_delete_decisions_for_task() {
-        let store = MockSearchStore::new();
-        store
-            .index_decision(&sample_decision_doc("d1", "task-99"))
-            .await
-            .unwrap();
-        store.delete_decisions_for_task("task-99").await.unwrap();
 
         let results = store.search_decisions("async", 10).await.unwrap();
         assert!(results.is_empty());

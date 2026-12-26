@@ -30,6 +30,33 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// What a call names is not there, and nothing was written. The API answers 404 with these words, where any other failure of
+/// a store is a 500 that says nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Missing(String);
+
+impl Missing {
+    pub fn new(what: &str, named: impl std::fmt::Display) -> Self {
+        Self(format!("{what} {named} not found"))
+    }
+}
+
+/// Nothing can be written, or nothing can be asked at all. Whoever looks after PO can act on it, so the API says which one,
+/// with these words (507, 503).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unavailable {
+    /// Nothing was written, and what is read is still read. In MB.
+    #[error(
+        "The disk of the base is full: {left} MB are left, and PO keeps {kept} MB free. Nothing was written. Make room: PO \
+         writes again by itself"
+    )]
+    NoRoom { left: u64, kept: u64 },
+    /// What the disk holds is not known until the base is opened again.
+    #[error("The base could not keep a write, and answers nothing until PO is started again")]
+    Stopped,
+}
+
 /// Manifest of the storage capabilities an adapter actually provides.
 ///
 /// Each flag describes one concrete feature of the underlying engine. Adapters
@@ -89,6 +116,76 @@ impl Default for StoreCapabilities {
     }
 }
 
+/// A single capability a caller can require of a store, drawn from the three
+/// whose absence would otherwise yield silently-wrong results rather than a
+/// loud failure. Deliberately narrower than the full [`StoreCapabilities`]
+/// manifest: these are the only capabilities a method must assert before
+/// building a query that depends on them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capability {
+    /// The engine can search by embedding similarity (a vector index or an
+    /// in-memory cosine scan both qualify).
+    VectorSearch,
+    /// The engine enforces composite (multi-property) uniqueness constraints.
+    CompositeUnique,
+    /// The engine performs datetime arithmetic inside queries
+    /// (`datetime() - duration(...)`).
+    DatetimeArithmetic,
+}
+
+impl Capability {
+    /// The manifest key this capability corresponds to, for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Capability::VectorSearch => "vector_search",
+            Capability::CompositeUnique => "composite_unique",
+            Capability::DatetimeArithmetic => "datetime_arithmetic",
+        }
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A required capability the backend does not provide. Names the backend *and*
+/// the capability, so the failure is loud and attributable instead of a silent
+/// wrong answer.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("backend `{backend}` does not support the `{capability}` capability")]
+pub struct MissingCapability {
+    /// The name of the backend that refused (e.g. `"Neo4j"`, `"mock"`).
+    pub backend: String,
+    /// The capability that was required but is not supported.
+    pub capability: Capability,
+}
+
+impl StoreCapabilities {
+    /// Whether this manifest declares the given capability.
+    pub fn supports(&self, cap: Capability) -> bool {
+        match cap {
+            Capability::VectorSearch => self.vector_search,
+            Capability::CompositeUnique => self.composite_unique,
+            Capability::DatetimeArithmetic => self.datetime_arithmetic,
+        }
+    }
+
+    /// Assert that `cap` is supported, naming `backend` in the error so the
+    /// refusal is attributable.
+    pub fn require(&self, backend: &str, cap: Capability) -> Result<(), MissingCapability> {
+        if self.supports(cap) {
+            Ok(())
+        } else {
+            Err(MissingCapability {
+                backend: backend.to_owned(),
+                capability: cap,
+            })
+        }
+    }
+}
+
 /// Abstract interface for all graph database operations.
 ///
 /// Every public async method of `Neo4jClient` (excluding `new`, `init_schema`,
@@ -124,6 +221,17 @@ pub trait GraphStore:
     /// there is deliberately no default, so a new adapter cannot inherit a
     /// flattering manifest by accident.
     fn capabilities(&self) -> StoreCapabilities;
+
+    /// When the process ends: nothing more is asked of the store. What was written is safe without that; a base whose files
+    /// are its own has nothing to finish at its next start.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Why nothing can be written at the moment, if it is so.
+    fn refuses_writes(&self) -> Option<Unavailable> {
+        None
+    }
 
     /// Task counters for many entities at once (one round trip for list cards).
     ///
@@ -195,8 +303,9 @@ pub trait ProjectStore: Send + Sync {
     /// Update project analytics_computed_at timestamp
     async fn update_project_analytics_timestamp(&self, id: Uuid) -> Result<()>;
 
-    /// Delete a project and all its data.
-    /// `project_name` is used to tag archived notes/decisions with the source project.
+    /// Delete a project with its work and its code. Its notes and decisions are archived, tagged with
+    /// `project_name`; a plan or a decision that another project has too, and a commit that another one
+    /// knows, stay.
     async fn delete_project(&self, id: Uuid, project_name: &str) -> Result<()>;
 }
 
@@ -314,7 +423,7 @@ pub trait WorkspaceStore: Send + Sync {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> Result<bool>;
 
     /// Delete a workspace milestone
@@ -701,7 +810,7 @@ pub trait CodeStore: Send + Sync {
     /// Find types that implement a specific trait
     async fn find_trait_implementors(&self, trait_name: &str) -> Result<Vec<String>>;
 
-    /// Get all traits implemented by a type
+    /// Get all traits implemented by a type, each once, by name.
     async fn get_type_traits(&self, type_name: &str) -> Result<Vec<String>>;
 
     /// Get all impl blocks for a type
@@ -772,23 +881,23 @@ pub trait CodeStore: Send + Sync {
     /// Get files directly imported by a file
     async fn get_file_direct_imports(&self, path: &str) -> Result<Vec<FileImportNode>>;
 
-    /// Get callers chain for a function name (by name, variable depth).
-    /// When project_id is provided, scopes start/end to the same project.
+    /// The functions that call those of this name, up to `depth` calls away: the name and the file of each, once. With a
+    /// project, both ends are of it.
     async fn get_function_callers_by_name(
         &self,
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>>;
+    ) -> Result<Vec<(String, String)>>;
 
-    /// Get callees chain for a function name (by name, variable depth).
-    /// When project_id is provided, scopes start/end to the same project.
+    /// The functions that those of this name call, up to `depth` calls away, as
+    /// [`CodeStore::get_function_callers_by_name`] tells them.
     async fn get_function_callees_by_name(
         &self,
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>>;
+    ) -> Result<Vec<(String, String)>>;
 
     /// Get direct callers with confidence scores (depth 1 only).
     /// Returns (name, file_path, confidence, reason) tuples.
@@ -804,6 +913,16 @@ pub trait CodeStore: Send + Sync {
         function_name: &str,
         project_id: Option<Uuid>,
     ) -> Result<Vec<(String, String, f64, String)>>;
+
+    /// The files of a project, or all of them, by path: how much each holds, and whether it is linked to others.
+    async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>>;
+
+    /// Where the functions of this name are, by path then by line: those that a project contains, when one is given.
+    async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>>;
 
     /// Get language statistics across all files
     async fn get_language_stats(&self) -> Result<Vec<LanguageStatsNode>>;
@@ -885,7 +1004,8 @@ pub trait CodeStore: Send + Sync {
     /// Detect circular dependencies between files (import cycles).
     async fn get_circular_dependencies(&self, project_id: Uuid) -> Result<Vec<Vec<String>>>;
 
-    /// Get GDS metrics for a specific node (file or function) in a project.
+    /// What the analysis says of a `file` of a project, by its path, or of a `function`, by its name: of several, the
+    /// most central. Its degrees are the imports of a file, by others and of others, and the calls of a function.
     async fn get_node_gds_metrics(
         &self,
         node_path: &str,
@@ -893,8 +1013,13 @@ pub trait CodeStore: Send + Sync {
         project_id: Uuid,
     ) -> Result<Option<NodeGdsMetrics>>;
 
-    /// Get statistical percentiles for GDS metrics across all nodes in a project.
-    async fn get_project_percentiles(&self, project_id: Uuid) -> Result<ProjectPercentiles>;
+    /// How the ranks of the files of a project are spread, or those of its functions (`node_type`: `file`,
+    /// `function`). The two are not to be compared: a function is one of many more.
+    async fn get_project_percentiles(
+        &self,
+        project_id: Uuid,
+        node_type: &str,
+    ) -> Result<ProjectPercentiles>;
 
     /// Get top N files by betweenness centrality (bridge files).
     async fn get_top_bridges_by_betweenness(
@@ -923,7 +1048,7 @@ pub trait CodeStore: Send + Sync {
         trait_name: &str,
     ) -> Result<Vec<TraitImplementorNode>>;
 
-    /// Get all traits implemented by a type, with details
+    /// Get all traits implemented by a type, with details, by name.
     async fn get_type_trait_implementations(
         &self,
         type_name: &str,
@@ -939,6 +1064,61 @@ pub trait CodeStore: Send + Sync {
 // ============================================================================
 // Plan domain
 // ============================================================================
+
+/// Champ de tri de [`PlanStore::list_plan_tasks_scoped`]. Exactement les champs que le
+/// QuerySchema du pin `99e58ed` accepte pour `task` : `priority` et `due_date` (déclarés
+/// triables), `created_at` et `updated_at` (champs de base triables, non redéclarés).
+/// `status` n'a PAS de variante : son refus est porté par le QuerySchema de l'hôte, avant
+/// l'appel au store (`this.query.field_not_sortable`), et le type ne l'admet pas non plus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChampTri {
+    /// `COALESCE(priority, 0)` : null vaut 0, comme dans l'ordre historique PO.
+    Priorite,
+    /// `due_date`. Null avant les valeurs, quel que soit le sens.
+    DateEcheance,
+    /// `created_at`, jamais null.
+    CreeLe,
+    /// `updated_at`. Null avant les valeurs, quel que soit le sens.
+    MisAJourLe,
+}
+
+/// Sens d'un champ de tri.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensTri {
+    Asc,
+    Desc,
+}
+
+/// Tri demandé : clés ordonnées, puis `id` ASC en dernier recours, toujours.
+///
+/// `cles` vide = ordre historique PO : `priority` coalesce 0 DESC, `created_at` ASC, `id`
+/// ASC (celui de `get_plan_tasks`). Une clé répétée est ignorée (la première compte).
+/// Aucun texte client n'entre dans une requête : chaque clé est un variant fixe.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TriTaches {
+    pub cles: Vec<(ChampTri, SensTri)>,
+}
+
+impl TriTaches {
+    /// Clés effectives, dédoublonnées, sans l'`id` (implicite) ; l'ordre historique si vide.
+    pub fn effectives(&self) -> Vec<(ChampTri, SensTri)> {
+        if self.cles.is_empty() {
+            return vec![
+                (ChampTri::Priorite, SensTri::Desc),
+                (ChampTri::CreeLe, SensTri::Asc),
+            ];
+        }
+        let mut vues: Vec<ChampTri> = Vec::new();
+        let mut out = Vec::new();
+        for (champ, sens) in &self.cles {
+            if !vues.contains(champ) {
+                vues.push(*champ);
+                out.push((*champ, *sens));
+            }
+        }
+        out
+    }
+}
 
 /// The planning domain: plans and their tasks, steps, day plan and constraints.
 ///
@@ -1004,6 +1184,35 @@ pub trait PlanStore: Send + Sync {
     /// Get tasks for a plan
     async fn get_plan_tasks(&self, plan_id: Uuid) -> Result<Vec<TaskNode>>;
 
+    /// La plus petite lecture scopée des tâches d'un plan, sur le **même snapshot** :
+    /// l'intersection d'un projet **attesté** (identité du porteur résolue par l'hôte —
+    /// jamais un getter, ni un claim PO inexistant, ni un filtre demandé au SDK) et d'un
+    /// plan, triée et paginée en un seul passage.
+    ///
+    /// * `None` : la portée est invisible (projet absent, plan absent, plan hors projet,
+    ///   ou plan sans projet) → l'hôte répond `NotFound`.
+    /// * `Some((page, total))` : la portée est visible ; `page` est la page triée selon
+    ///   `tri` (ordre historique PO si `tri` est vide : `priority` coalesce 0 DESC,
+    ///   `created_at` ASC, `id` ASC), `total` le compte complet (fiable).
+    ///
+    /// Défaut : **non porté**. Chaque moteur fournit sa version — Obrain en une seule
+    /// `lire` de l'index publié (`plans.par_id`, `projets.contient`, `Entree::appartient_a`,
+    /// `IndexTaches::plan_complet`, refs par plan), Neo4j en une requête paramétrée
+    /// intersectant projet attesté et plan. Aucune API globale ni large trait.
+    async fn list_plan_tasks_scoped(
+        &self,
+        projet_atteste: Uuid,
+        plan_id: Uuid,
+        tri: TriTaches,
+        limite: usize,
+        decalage: usize,
+    ) -> Result<Option<(Vec<TaskNode>, usize)>> {
+        let _ = (projet_atteste, plan_id, tri, limite, decalage);
+        Err(anyhow::anyhow!(
+            "PlanStore::list_plan_tasks_scoped non porté (source-only)"
+        ))
+    }
+
     /// Get full task details including steps, decisions, dependencies, and modified files
     async fn get_task_with_full_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>>;
 
@@ -1019,9 +1228,6 @@ pub trait PlanStore: Send + Sync {
     /// Marks a task `Interrupted` with a reason. Finished work (completed, failed) is left alone:
     /// the answer says whether anything changed.
     async fn interrupt_task(&self, task_id: Uuid, reason: &str) -> Result<bool>;
-
-    /// Assign task to an agent
-    async fn assign_task(&self, task_id: Uuid, agent_id: &str) -> Result<()>;
 
     /// Add task dependency
     async fn add_task_dependency(&self, task_id: Uuid, depends_on_id: Uuid) -> Result<()>;
@@ -1151,7 +1357,8 @@ pub trait PlanStore: Send + Sync {
     /// Create a constraint for a plan
     async fn create_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()>;
 
-    /// Get constraints for a plan
+    /// Get constraints for a plan, by type then by description: they have no date, and an agent reads
+    /// them in this order.
     async fn get_plan_constraints(&self, plan_id: Uuid) -> Result<Vec<ConstraintNode>>;
 
     /// Get a single constraint by ID
@@ -1244,8 +1451,8 @@ pub trait DecisionStore: Send + Sync {
     /// Retrieve the stored vector embedding for a Decision node
     async fn get_decision_embedding(&self, decision_id: Uuid) -> Result<Option<Vec<f32>>>;
 
-    /// Get all decisions with their linked task_id (for MeiliSearch reindex)
-    async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>>;
+    /// Every decision of the base, once, the latest first.
+    async fn list_every_decision(&self) -> Result<Vec<DecisionNode>>;
 
     /// Get all Decision IDs that have no embedding yet (for backfill)
     async fn get_decisions_without_embedding(&self) -> Result<Vec<(Uuid, String, String)>>;
@@ -1341,14 +1548,6 @@ pub trait CommitStore: Send + Sync {
         depth: u32,
         project_id: Option<Uuid>,
     ) -> Result<Vec<String>>;
-
-    /// Find all functions that call a given function
-    /// When project_id is provided, only return callers from the same project.
-    async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>>;
 
     // ========================================================================
     // Task-file linking
@@ -1506,8 +1705,8 @@ pub trait ReleaseStore: Send + Sync {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()>;
@@ -1603,8 +1802,8 @@ pub trait ReleaseStore: Send + Sync {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()>;
@@ -1724,7 +1923,8 @@ pub trait ReleaseStore: Send + Sync {
         sort_order: &str,
     ) -> Result<(Vec<MilestoneNode>, usize)>;
 
-    /// List projects with search and pagination
+    /// A page of the projects. The words that are searched are in the name, the slug or the
+    /// description of a project, whatever the case.
     async fn list_projects_filtered(
         &self,
         search: Option<&str>,
@@ -1916,13 +2116,13 @@ pub trait NoteStore: Send + Sync {
 
     /// Link a document to any knowledge entity via `LINKED_TO` — the same
     /// relation `link_note_to_entity` writes, so documents live *in* the
-    /// knowledge graph rather than beside it.
+    /// knowledge graph rather than beside it. `false` when one of them is not there: nothing is linked.
     async fn link_document_to_entity(
         &self,
         document_id: Uuid,
         entity_type: &EntityType,
         entity_id: &str,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Remove the `LINKED_TO` edge between a document and an entity
     async fn unlink_document_from_entity(
@@ -1983,7 +2183,8 @@ pub trait NoteStore: Send + Sync {
         filters: &NoteFilters,
     ) -> Result<(Vec<Note>, usize)>;
 
-    /// Link a note to an entity (File, Function, Task, etc.)
+    /// Link a note to an entity (File, Function, Task, etc.), once however many times it is asked, and say
+    /// whether it is linked: `false` when the note or the entity is not there.
     async fn link_note_to_entity(
         &self,
         note_id: Uuid,
@@ -1991,7 +2192,7 @@ pub trait NoteStore: Send + Sync {
         entity_id: &str,
         signature_hash: Option<&str>,
         body_hash: Option<&str>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Propagate LINKED_TO relationships via structural code relations (IMPORTS, CALLS, CO_CHANGED).
     /// Returns the number of propagated links created.
@@ -2227,9 +2428,8 @@ pub trait AnalyticsStore: Send + Sync {
     // Graph visualization batch queries (Intelligence Visualization)
     // ========================================================================
 
-    /// Get all LINKED_TO edges from notes in a project to code entities.
-    /// Returns Vec<(note_id_string, entity_type, entity_id)>.
-    /// Used by the graph visualization endpoint to build the Knowledge layer.
+    /// What the notes of a project are linked to (`LINKED_TO`): `(note id, kind, id)`, the kind as an
+    /// `EntityType` says it, and a file under its path. The knowledge layer of the graph.
     async fn get_project_note_entity_links(
         &self,
         project_id: Uuid,
@@ -2496,10 +2696,12 @@ pub trait AnalyticsStore: Send + Sync {
     // Graph visualization queries (PM + Chat layers)
     // ========================================================================
 
-    /// Get all PM entities (plans, tasks, steps, milestones, releases) and their
-    /// inter-entity edges for the graph visualization layer.
-    /// Returns (nodes, edges) where nodes are tuples of (id, type, label, attributes_json)
-    /// and edges are tuples of (source_id, target_id, rel_type, attributes_json).
+    /// What a project holds, in numbers: each one is exact, however much there is.
+    async fn count_project(&self, project_id: Uuid) -> Result<ProjectCounts>;
+
+    /// The work of a project for its graph: its plans, tasks, steps, milestones, releases, and the commits that came
+    /// of the plans and of the tasks; at most `limit` of each kind, the plans by priority and the latest commits
+    /// first. With what links them, and the files that the commits shown touched.
     async fn get_pm_graph_data(
         &self,
         project_id: Uuid,
@@ -2613,7 +2815,8 @@ pub trait AnalyticsStore: Send + Sync {
         path: &str,
     ) -> Result<Option<Vec<f64>>>;
 
-    /// IMPORTS edges of a project restricted to the given file paths.
+    /// IMPORTS edges of a project restricted to the given file paths. A file that imports itself is not
+    /// one of them, nor of [`Self::get_project_import_edges`].
     ///
     /// The multi-layer graph endpoint used to load EVERY import edge of the project and
     /// drop the ones outside the requested window in Rust. Pushing the filter into
@@ -2948,8 +3151,8 @@ pub trait AnalyticsStore: Send + Sync {
     /// List all topology rules for a project.
     async fn list_topology_rules(&self, project_id: &str) -> Result<Vec<TopologyRule>>;
 
-    /// Delete a topology rule by id.
-    async fn delete_topology_rule(&self, rule_id: &str) -> Result<()>;
+    /// Delete a topology rule, and say which project it was of: none when it is not there.
+    async fn delete_topology_rule(&self, rule_id: &str) -> Result<Option<String>>;
 
     /// Check all topology rules for a project and return violations.
     ///
@@ -3095,9 +3298,13 @@ pub trait AnalyticsStore: Send + Sync {
     // System Inference — Audit Gaps
     // ========================================================================
 
-    /// Audit the knowledge graph for gaps: orphan notes, decisions without AFFECTS,
-    /// commits without TOUCHES, skills without members.
+    /// What nothing is linked to in a project: the notes that are about nothing, the decisions that affect nothing,
+    /// the commits of its plans and of its tasks that touch no file, the skills without a member.
     async fn audit_knowledge_gaps(&self, project_id: Uuid) -> Result<AuditGapsReport>;
+
+    /// How many relationships of each type the whole base has, by name. It may walk them all: for a maintenance, not
+    /// for a page.
+    async fn count_relationships(&self) -> Result<Vec<RelTypeCount>>;
 
     // ========================================================================
     // Graph visualization helpers (sub-file symbols, inheritance, constraints)
@@ -3831,6 +4038,37 @@ pub trait ChatStore: Send + Sync {
     async fn store_chat_events(&self, session_id: Uuid, events: Vec<ChatEventRecord>)
         -> Result<()>;
 
+    /// Store ONE `user_message` row together with the provenance of its author, in the
+    /// SAME write: never a second write, which a stop between the two would lose after
+    /// the message was acknowledged. A store that cannot do it atomically refuses (this
+    /// default): the caller keeps the unattributed [`Self::store_chat_events`], and the
+    /// provenance is never written apart. Existing callers are unchanged.
+    async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let _ = (session_id, event);
+        Err(anyhow::anyhow!(
+            "this store cannot store an attributed chat event atomically"
+        ))
+    }
+
+    /// The provenance stored with the event `event_id` of `session_id`: a private read,
+    /// scoped to that pair (another session's event id answers `None`). `None` too for
+    /// every event stored without a provenance, which is all the history. `Err` when two
+    /// lines carry the pair (ambiguous) or the stored value is partial or invalid
+    /// (`crate::chat::provenance::decode_stored_provenance`): never read as an absence.
+    /// The ordinary readers of the trace (`get_chat_events*`) never carry it.
+    async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        let _ = (session_id, event_id);
+        Ok(None)
+    }
+
     /// Get chat events for a session after a given sequence number (for replay)
     async fn get_chat_events(
         &self,
@@ -3861,6 +4099,10 @@ pub trait ChatStore: Send + Sync {
     /// `input_request` is deliberately NOT read: it is a dead type, never
     /// emitted in production, and counting it would invent phantom requests.
     async fn get_attention_events(&self, session_ids: &[Uuid]) -> Result<Vec<ChatEventRecord>>;
+
+    /// What each turn of a session ended with (its `result` events), in order: a long conversation holds megabytes of
+    /// what its tools said, and none of it is read.
+    async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>>;
 
     /// Get the latest sequence number for a session (0 if no events)
     async fn get_latest_chat_event_seq(&self, session_id: Uuid) -> Result<i64>;
@@ -3926,8 +4168,6 @@ pub trait ChatStore: Send + Sync {
         session_ids: &[Uuid],
     ) -> Result<std::collections::HashMap<Uuid, LinkedSessionInfo>>;
 
-    /// Get the plan_id for a task (via HAS_TASK relation).
-    async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>>;
     // ========================================================================
     // Session episodes (the episode a chat session leaves at its close)
     // ========================================================================
@@ -4057,7 +4297,8 @@ pub trait AuthStore: Send + Sync {
     // Refresh Tokens
     // ================================================================
 
-    /// Store a new refresh token (hashed) linked to a user.
+    /// Store a new refresh token (hashed) linked to a user, in the place of those of the same user that open nothing any
+    /// more: a session leaves one behind each time it is renewed, every quarter of an hour.
     async fn create_refresh_token(
         &self,
         user_id: Uuid,
@@ -4583,37 +4824,6 @@ pub trait FederationStore: Send + Sync {
 
     /// Delete all tools for an MCP server
     async fn delete_mcp_tools_for_server(&self, server_id: &str) -> Result<()>;
-
-    /// Create SIMILAR_TO relation between two MCP tools
-    async fn create_mcp_similar_to(
-        &self,
-        tool_fqn: &str,
-        similar_to_fqn: &str,
-        score: f64,
-    ) -> Result<()>;
-
-    /// Create CO_ACTIVATED_WITH relation (tools used in the same session)
-    async fn create_mcp_co_activated(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-    ) -> Result<()>;
-
-    /// Create OFTEN_FOLLOWS relation (tool B called after tool A)
-    async fn create_mcp_often_follows(
-        &self,
-        tool_fqn_a: &str,
-        tool_fqn_b: &str,
-        count: i64,
-        avg_delta_ms: f64,
-    ) -> Result<()>;
-
-    /// Backfill CO_ACTIVATED_WITH relations from chat event history
-    async fn backfill_co_activated_with(&self) -> Result<usize>;
-
-    /// Backfill OFTEN_FOLLOWS relations from consecutive tool use events
-    async fn backfill_often_follows(&self) -> Result<usize>;
 }
 
 // ============================================================================
@@ -4994,7 +5204,8 @@ pub trait SharingStore: Send + Sync {
         event: &crate::episodes::distill_models::SharingEvent,
     ) -> Result<()>;
 
-    /// List sharing events for a project (newest first).
+    /// The sharing events that a project's history tells, newest first: its own, and those written
+    /// before an event said its project.
     async fn list_sharing_events(
         &self,
         project_id: Uuid,
@@ -5026,7 +5237,7 @@ pub trait FeatureGraphStore: Send + Sync {
     // Feature Graphs
     // ================================================================
 
-    /// Create a feature graph
+    /// Create a feature graph, under a project that is there.
     async fn create_feature_graph(&self, graph: &FeatureGraphNode) -> Result<()>;
 
     /// Get a feature graph by ID (without entities)
@@ -5041,9 +5252,10 @@ pub trait FeatureGraphStore: Send + Sync {
     /// Delete a feature graph and all its INCLUDES_ENTITY relationships
     async fn delete_feature_graph(&self, id: Uuid) -> Result<bool>;
 
-    /// Add an entity (file, function, struct, trait) to a feature graph.
+    /// Add an entity (file, function, struct, trait, enum) to a feature graph.
     /// When `project_id` is provided, MATCH queries for Function/Struct/Trait/Enum
     /// are scoped to that project to avoid cross-project contamination.
+    /// `false` when the code has no such entity, or when there is no such graph: nothing is added.
     async fn add_entity_to_feature_graph(
         &self,
         feature_graph_id: Uuid,
@@ -5051,7 +5263,7 @@ pub trait FeatureGraphStore: Send + Sync {
         entity_id: &str,
         role: Option<&str>,
         project_id: Option<Uuid>,
-    ) -> Result<()>;
+    ) -> Result<bool>;
 
     /// Remove an entity from a feature graph
     async fn remove_entity_from_feature_graph(
@@ -5064,6 +5276,7 @@ pub trait FeatureGraphStore: Send + Sync {
     /// Automatically build a feature graph from a function entry point.
     /// Uses the call graph (callers + callees) to discover related functions and files,
     /// creates a FeatureGraph, and populates it with the discovered entities.
+    /// `None` when the project has no function of this name: nothing is created.
     #[allow(clippy::too_many_arguments)]
     async fn auto_build_feature_graph(
         &self,
@@ -5074,12 +5287,12 @@ pub trait FeatureGraphStore: Send + Sync {
         depth: u32,
         include_relations: Option<&[String]>,
         filter_community: Option<bool>,
-    ) -> Result<FeatureGraphDetail>;
+    ) -> Result<Option<FeatureGraphDetail>>;
 
-    /// Refresh an auto-built feature graph by re-running the BFS with the
-    /// same parameters (entry_function, depth, include_relations).
+    /// Build an auto-built feature graph again, as it was built (entry_function, depth, include_relations,
+    /// filter_community), from what the code has become.
     /// Returns None if the graph was manually created (no entry_function).
-    /// Returns Err if the graph doesn't exist.
+    /// Returns Err if the graph doesn't exist, or if there is no such function any more: it stays as it is.
     async fn refresh_feature_graph(&self, id: Uuid) -> Result<Option<FeatureGraphDetail>>;
 
     /// Get the top N most connected functions for a project, ranked by
@@ -5118,8 +5331,9 @@ pub trait TriggerStore: Send + Sync {
     // Alert operations (Heartbeat Engine)
     // ========================================================================
 
-    /// Create a new alert node.
-    async fn create_alert(&self, alert: &AlertNode) -> Result<()>;
+    /// Raises an alert. The same one met again (its `dedup_key`) is counted once more, and written as it is now, under
+    /// the id that it has: what is given back is the one that is kept.
+    async fn create_alert(&self, alert: &AlertNode) -> Result<AlertNode>;
 
     /// List pending (unacknowledged) alerts, optionally filtered by project.
     /// Returns alerts ordered by created_at DESC.
@@ -5129,7 +5343,8 @@ pub trait TriggerStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<AlertNode>>;
 
-    /// Acknowledge an alert by ID. Sets acknowledged=true and records who/when.
+    /// Acknowledge an alert by ID. Sets acknowledged=true and records who/when. It presses no more: its priority is
+    /// zero, and those that nobody has seen come before it in every list.
     async fn acknowledge_alert(&self, alert_id: Uuid, acknowledged_by: &str) -> Result<()>;
 
     /// Get a single alert by ID.
@@ -5288,5 +5503,82 @@ mod tests {
                 .expect("bool");
             assert!(!v, "default capability `{key}` must be false");
         }
+    }
+
+    #[test]
+    fn require_refuses_and_names_backend_and_capability() {
+        let caps = StoreCapabilities::default(); // everything false
+        let err = caps
+            .require("test-backend", Capability::DatetimeArithmetic)
+            .expect_err("a missing capability must refuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("test-backend"),
+            "error must name the backend: {msg}"
+        );
+        assert!(
+            msg.contains("datetime_arithmetic"),
+            "error must name the capability: {msg}"
+        );
+    }
+
+    #[test]
+    fn require_accepts_a_supported_capability() {
+        let caps = StoreCapabilities {
+            vector_search: true,
+            ..Default::default()
+        };
+        assert!(
+            caps.require("test-backend", Capability::VectorSearch)
+                .is_ok(),
+            "a supported capability must be accepted"
+        );
+        assert!(
+            caps.require("test-backend", Capability::CompositeUnique)
+                .is_err(),
+            "an unsupported capability must still refuse"
+        );
+    }
+
+    #[test]
+    fn supports_mirrors_the_manifest_flags() {
+        let empty = StoreCapabilities::default();
+        assert!(!empty.supports(Capability::VectorSearch));
+        assert!(!empty.supports(Capability::CompositeUnique));
+        assert!(!empty.supports(Capability::DatetimeArithmetic));
+        let caps = StoreCapabilities {
+            vector_search: true,
+            composite_unique: true,
+            datetime_arithmetic: true,
+            ..Default::default()
+        };
+        assert!(caps.supports(Capability::VectorSearch));
+        assert!(caps.supports(Capability::CompositeUnique));
+        assert!(caps.supports(Capability::DatetimeArithmetic));
+    }
+
+    #[test]
+    fn mock_backend_refuses_what_it_does_not_do() {
+        // The mock advertises no datetime arithmetic and no composite
+        // uniqueness (it is an in-memory store); `require` must refuse them by
+        // name, while accepting the vector search it does perform.
+        let caps = crate::neo4j::mock::MockGraphStore::default().capabilities();
+        let err = caps
+            .require("mock", Capability::CompositeUnique)
+            .expect_err("the mock must refuse composite uniqueness");
+        assert!(err.to_string().contains("mock"), "names the backend: {err}");
+        assert!(
+            err.to_string().contains("composite_unique"),
+            "names the capability: {err}"
+        );
+        assert!(
+            caps.require("mock", Capability::DatetimeArithmetic)
+                .is_err(),
+            "the mock must refuse datetime arithmetic"
+        );
+        assert!(
+            caps.require("mock", Capability::VectorSearch).is_ok(),
+            "the mock does perform vector search"
+        );
     }
 }

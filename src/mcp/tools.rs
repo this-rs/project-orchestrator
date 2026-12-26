@@ -381,15 +381,15 @@ fn project_tool() -> ToolDefinition {
                 },
                 "slug": {"type": "string", "description": "Project slug (get/update/delete/sync/get_roadmap/list_plans/get_graph/get_intelligence_summary/get_embeddings_projection/get_scaffolding_level/set_scaffolding_override/get_health_dashboard/get_auto_roadmap)"},
                 "name": {"type": "string", "description": "Project name (create/update)"},
-                "root_path": {"type": "string", "description": "Path to codebase root (create/update). Optional: omit it for a `work` project (no code to index); on update an empty string clears it"},
+                "root_path": {"type": "string", "description": "Absolute path to codebase root (create/update): its code is read, then watched. Optional: omit it for a `work` project (no code to index); on update an empty string clears it"},
                 "profile": {"type": "string", "enum": ["software", "work"], "description": "Project kind (create/update). `software` (default) = a codebase that is synced and watched; `work` = documents, plans, tasks and notes with no source tree"},
                 "description": {"type": "string", "description": "Project description (create/update)"},
-                "search": {"type": "string", "description": "Search filter (list)"},
+                "search": {"type": "string", "description": "Words of the name, the slug or the description (list)"},
                 "limit": {"type": "integer", "description": "Max items (list/get_graph)"},
                 "offset": {"type": "integer", "description": "Skip items (list)"},
                 "sort_by": {"type": "string", "description": "Sort field (list)"},
                 "sort_order": {"type": "string", "description": "asc or desc (list)"},
-                "layers": {"type": "string", "description": "Comma-separated layers: code,knowledge,fabric,neural,skills,behavioral (get_graph, default: code)"},
+                "layers": {"type": "string", "description": "Comma-separated layers: code,fabric,knowledge,neural,skills,behavioral,pm,chat (get_graph, default: code)"},
                 "community": {"type": "integer", "description": "Filter by community_id (get_graph)"},
                 "level": {"type": "integer", "description": "Scaffolding level 0-4 to override, or null to clear (set_scaffolding_override)"},
                 "force": {"type": "boolean", "description": "Force a full re-sync, ignoring file hashes (sync)"},
@@ -468,7 +468,7 @@ fn task_tool() -> ToolDefinition {
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags (create/update)"},
                 "assigned_to": {"type": "string", "description": "Assignee (update)"},
                 "acceptance_criteria": {"type": "array", "items": {"type": "string"}, "description": "Criteria (create/update: replaces the list; [] clears it)"},
-                "affected_files": {"type": "array", "items": {"type": "string"}, "description": "Files (create/update: replaces the list; [] clears it)"},
+                "affected_files": {"type": "array", "items": {"type": "string"}, "description": "Files that the task touches, from the directory of its project: its agent is told what is known of them (create/update: replaces the list; [] clears it)"},
                 "dependency_ids": {"type": "array", "items": {"type": "string"}, "description": "Task UUIDs to depend on (add_dependencies)"},
                 "dependency_id": {"type": "string", "description": "Dependency task UUID to remove (remove_dependency)"},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Task UUIDs this task depends on (create)"},
@@ -616,7 +616,7 @@ fn release_tool() -> ToolDefinition {
                 "title": {"type": "string", "description": "Title (create/update)"},
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update): planned, in_progress, released, cancelled"},
-                "target_date": {"type": "string", "description": "Target date ISO (create/update)"},
+                "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
                 "task_id": {"type": "string", "description": "Task UUID (add_task)"},
                 "commit_sha": {"type": "string", "description": "Commit SHA (add_commit/remove_commit)"},
                 "released_at": {"type": "string", "description": "Release date ISO (update)"},
@@ -666,7 +666,7 @@ fn environment_tool() -> ToolDefinition {
 fn provider_tool() -> ToolDefinition {
     ToolDefinition {
         name: "provider".to_string(),
-        description: "Manage the provider instances (harnesses/engines) a chat session can run on: Claude Code locally or on a remote machine over ssh, an OpenAI-compatible endpoint, codex, acp. A credential is named by REFERENCE only (`vault:<name>` or `env:<VAR>`), never by value. `scan_host_key` reads the public key a machine presents and its fingerprint so a human can compare them before an instance pins it. `allow_trust` (a machine that runs without asking) and a pinned `host_key` need a person's agreement: on a session that does not run in trust they are refused with `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` — ask the user to set it in Settings → Providers.".to_string(),
+        description: "Manage the provider instances (harnesses/engines) a chat session can run on: Claude Code locally or on a remote machine over ssh, an OpenAI-compatible endpoint, codex, acp. A credential is named by REFERENCE only (`vault:<name>` or `env:<VAR>`), never by value. `scan_host_key` reads the public key a machine presents and its fingerprint so a human can compare them before an instance pins it. `allow_trust` (a machine that runs without asking), a pinned `host_key`, `auto_consent` and a credential that would go to another place (`base_url` or `credential_ref` changed) need a person's agreement: on a session that does not run in trust they are refused with `provider_trust_needs_a_human` / `provider_host_key_needs_a_human` / `provider_consent_needs_a_human` / `provider_credential_needs_a_human` — ask the user to set it in Settings → Providers.".to_string(),
         input_schema: InputSchema {
             schema_type: "object".to_string(),
             properties: Some(json!({
@@ -734,7 +734,7 @@ fn milestone_tool() -> ToolDefinition {
                 "title": {"type": "string", "description": "Title (create/update)"},
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update)"},
-                "target_date": {"type": "string", "description": "Target date ISO (create/update)"},
+                "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
                 "task_id": {"type": "string", "description": "Task UUID (add_task)"},
                 "plan_id": {"type": "string", "description": "Plan UUID (link_plan/unlink_plan)"},
                 "include_tasks": {"type": "boolean", "description": "Include flat top-level tasks list in get response (default false). Plans with their tasks/steps are always returned."},
@@ -800,7 +800,7 @@ fn note_tool() -> ToolDefinition {
                 "content": {"type": "string", "description": "Note content (create/update)"},
                 "importance": {"type": "string", "description": "Importance: critical, high, medium, low"},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags"},
-                "status": {"type": "string", "description": "Status filter (list)"},
+                "status": {"type": "string", "description": "Status filter (list); where an RFC stands (list_rfcs): draft, proposed, under_review, accepted, planning, in_progress, implemented, rejected, superseded"},
                 "query": {"type": "string", "description": "Search query (search/search_semantic)"},
                 "old_note_id": {"type": "string", "description": "UUID of the note being superseded (supersede). The new note is created from note_type/content/importance/tags/... in the same call"},
                 "reason": {"type": "string", "description": "Why the note is invalid (invalidate, required)"},
@@ -818,7 +818,7 @@ fn note_tool() -> ToolDefinition {
                 "temperature": {"type": "number", "description": "Thermal noise 0.0-1.0 for stochastic exploration (search_semantic, default 0 = deterministic)"},
                 "profile": {"type": "string", "description": "Optional profile name to override auto-detection for search_semantic (e.g., 'debug', 'explore', 'impact', 'plan', 'security', 'architect', 'onboarding', 'refactoring')"},
                 "intent_mode": {"type": "string", "description": "Optional intent mode to force for search_semantic (debug/explore/impact/plan) — auto-detected from query if not provided"},
-                "trigger": {"type": "string", "description": "Transition trigger to fire on the RFC's protocol run (advance_rfc)"},
+                "trigger": {"type": "string", "description": "What makes the RFC go one state further (advance_rfc): propose, submit_review, accept, start_planning, start_work, complete; else revise, replan, reject, supersede"},
                 "search": {"type": "string", "description": "Text filter (list)"},
                 "global_only": {"type": "boolean", "description": "Only notes without a project (list)"},
                 "min_staleness": {"type": "number", "description": "Min staleness 0-1 filter (list)"},
@@ -881,7 +881,7 @@ fn workspace_milestone_tool() -> ToolDefinition {
                 "title": {"type": "string", "description": "Title (create/update)"},
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update/list filter)"},
-                "target_date": {"type": "string", "description": "Target date ISO (create/update)"},
+                "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
                 "task_id": {"type": "string", "description": "Task UUID (add_task)"},
                 "plan_id": {"type": "string", "description": "Plan UUID (link_plan/unlink_plan)"},
                 "limit": {"type": "integer", "description": "Max items"},
@@ -1066,11 +1066,13 @@ fn code_tool() -> ToolDefinition {
                     "description": "Operation to perform"
                 },
                 "query": {"type": "string", "description": "Search query (search/search_project/search_workspace)"},
-                "workspace_slug": {"type": "string", "description": "Workspace slug (search_workspace/find_cross_project_twins)"},
-                "project_slug": {"type": "string", "description": "Project slug (search_project/get_communities/get_health/get_node_importance/plan_implementation/get_architecture/get_context_card/get_fingerprint/find_isomorphic/get_structural_profile/find_structural_twins/cluster_dna/find_bridges/predict_missing_links/stress_test_node/stress_test_edge/stress_test_cascade/refresh_context_cards/get_bridge/check_topology/list_topology_rules/create_topology_rule/check_file_topology/check_link_plausibility/suggest_structural_templates)"},
-                "file_path": {"type": "string", "description": "File path (get_file_symbols/get_file_dependencies/get_context_card/get_fingerprint/get_structural_profile/find_structural_twins/find_cross_project_twins/check_file_topology)"},
+                "workspace_slug": {"type": "string", "description": "Workspace slug (search_workspace/get_architecture/find_cross_project_twins)"},
+                "project_slug": {"type": "string", "description": "Project slug: the answer is about this project alone, and a relative path is from its directory (search/search_project/get_file_symbols/get_file_dependencies/find_references/get_call_graph/find_similar/find_trait_implementations/find_type_traits/get_impl_blocks/get_class_hierarchy/find_subclasses/find_interface_implementors/analyze_impact/get_communities/get_health/get_node_importance/plan_implementation/get_architecture/get_context_card/get_fingerprint/find_isomorphic/get_structural_profile/find_structural_twins/cluster_dna/find_bridges/predict_missing_links/stress_test_node/stress_test_edge/stress_test_cascade/refresh_context_cards/get_bridge/check_topology/list_topology_rules/create_topology_rule/check_file_topology/check_link_plausibility/suggest_structural_templates)"},
+                "file_path": {"type": "string", "description": "File path, from the root, or from the directory of project_slug (get_file_symbols/get_file_dependencies/get_context_card/get_fingerprint/get_structural_profile/find_structural_twins/find_cross_project_twins/check_file_topology)"},
                 "symbol": {"type": "string", "description": "Symbol name (find_references)"},
                 "function": {"type": "string", "description": "Function name (get_call_graph)"},
+                "depth": {"type": "integer", "description": "How many calls away to go (get_call_graph, default 2, max 5)"},
+                "direction": {"type": "string", "description": "callers, callees or both (get_call_graph, default both)"},
                 "snippet": {"type": "string", "description": "Code snippet to find similar code for (find_similar, required)"},
                 "trait_name": {"type": "string", "description": "Trait name (find_trait_implementations)"},
                 "type_name": {"type": "string", "description": "Type name (find_type_traits/get_impl_blocks/get_class_hierarchy)"},
@@ -1078,43 +1080,43 @@ fn code_tool() -> ToolDefinition {
                 "interface_name": {"type": "string", "description": "Interface name (find_interface_implementors)"},
                 "process_id": {"type": "string", "description": "Process ID (get_process)"},
                 "max_depth": {"type": "integer", "description": "Max traversal depth (get_class_hierarchy, default 10)"},
-                "node_path": {"type": "string", "description": "Node path (get_node_importance)"},
-                "node_type": {"type": "string", "description": "Node type (get_node_importance)"},
-                "description": {"type": "string", "description": "Implementation description (plan_implementation)"},
+                "node_path": {"type": "string", "description": "Path of a file, from the root or from the directory of project_slug, or name of a function (get_node_importance)"},
+                "node_type": {"type": "string", "description": "file (default) or function (get_node_importance)"},
+                "description": {"type": "string", "description": "What the change is, or what the rule is for (plan_implementation/create_topology_rule, required)"},
                 "entry_points": {"type": "array", "items": {"type": "string"}, "description": "Entry points (plan_implementation)"},
                 "scope": {"type": "string", "description": "Scope: file, module, project (plan_implementation)"},
                 "auto_create_plan": {"type": "boolean", "description": "Auto-create plan (plan_implementation)"},
-                "path_prefix": {"type": "string", "description": "Path prefix filter (search)"},
-                "min_size": {"type": "integer", "description": "Min community size (get_communities)"},
-                "top_n": {"type": "integer", "description": "Max twins to return (find_structural_twins/find_cross_project_twins, default 10)"},
+                "path_prefix": {"type": "string", "description": "Only files under this directory, from the root or from that of the project (search/search_project/search_workspace)"},
+                "min_size": {"type": "integer", "description": "Min files in a community (get_communities, default 2)"},
+                "top_n": {"type": "integer", "description": "Max twins to return (find_structural_twins/find_cross_project_twins, default 10), max links (predict_missing_links, default 20)"},
                 "n_clusters": {"type": "integer", "description": "Number of clusters for K-means (cluster_dna, default 5)"},
                 "source_project_slug": {"type": "string", "description": "Source project slug (find_cross_project_twins)"},
                 "min_plausibility": {"type": "number", "description": "Minimum plausibility score (0-1) for predicted links"},
-                "source": {"type": "string", "description": "Source node path (check_link_plausibility/get_bridge)"},
+                "source": {"type": "string", "description": "Path of a file, from the root or from the directory of project_slug (check_link_plausibility/get_bridge)"},
                 "target": {"type": "string", "description": "Target for impact analysis (analyze_impact: a file absent from the graph is a 404, not an empty result); target node path (check_link_plausibility/get_bridge)"},
-                "target_id": {"type": "string", "description": "Target node ID (stress_test_node/stress_test_cascade)"},
-                "from_id": {"type": "string", "description": "Source node ID (stress_test_edge)"},
-                "to_id": {"type": "string", "description": "Target node ID (stress_test_edge)"},
+                "target_id": {"type": "string", "description": "Path of the file that goes, from the root or from the directory of project_slug (stress_test_node/stress_test_cascade)"},
+                "from_id": {"type": "string", "description": "Path of a file at one end of the import that goes (stress_test_edge)"},
+                "to_id": {"type": "string", "description": "Path of the file at the other end (stress_test_edge)"},
                 "max_iterations": {"type": "integer", "description": "Max cascade iterations (stress_test_cascade, default 10)"},
                 "max_hops": {"type": "integer", "description": "Max hops for bridge subgraph (get_bridge, default 4)"},
                 "top_bottlenecks": {"type": "integer", "description": "Number of top bottleneck nodes to return (get_bridge, default 5)"},
                 "rule_id": {"type": "string", "description": "Topology rule UUID (delete_topology_rule)"},
                 "rule_type": {"type": "string", "description": "Topology rule type (create_topology_rule): must_not_import, must_not_call, max_distance, max_fan_out, no_circular"},
-                "source_pattern": {"type": "string", "description": "Source glob pattern (create_topology_rule)"},
-                "target_pattern": {"type": "string", "description": "Target glob pattern (create_topology_rule)"},
-                "threshold": {"type": "integer", "description": "Threshold value for max_distance/max_fan_out rules (create_topology_rule)"},
-                "severity": {"type": "string", "description": "Rule severity (create_topology_rule): error, warning"},
+                "source_pattern": {"type": "string", "description": "Files that the rule is about: a glob from the directory of the project, e.g. src/store/** (create_topology_rule, required)"},
+                "target_pattern": {"type": "string", "description": "Files that they must not import or call, or must be far from: a glob, all files when absent (create_topology_rule)"},
+                "threshold": {"type": "integer", "description": "Most imports of a file for max_fan_out (default 20), least distance for max_distance (default 2) (create_topology_rule)"},
+                "severity": {"type": "string", "description": "Rule severity (create_topology_rule): error (default), warning"},
                 "new_imports": {"type": "array", "items": {"type": "string"}, "description": "New import paths to check against topology rules (check_file_topology)"},
-                "limit": {"type": "integer", "description": "Max results / depth (search/get_call_graph/find_similar)"},
+                "limit": {"type": "integer", "description": "Max results (search/search_project/search_workspace/find_references/find_similar; get_hotspots/get_knowledge_gaps/get_risk_assessment, default 20; get_entry_points, default 50)"},
                 "language": {"type": "string", "description": "Language filter (search/search_project/search_workspace)"},
                 "multi": {"type": "boolean", "description": "Multi-signal impact analysis (analyze_impact, default false)"},
                 "profile": {"type": "string", "description": "Analysis profile name (analyze_impact)"},
                 "target_type": {"type": "string", "description": "Target kind, e.g. file, function (analyze_impact)"},
                 "path": {"type": "string", "description": "Node path (get_context_card/get_fingerprint); file_path or node_path are accepted as fallbacks"},
-                "god_function_threshold": {"type": "integer", "description": "Min outgoing calls to flag a god function (get_health)"},
+                "god_function_threshold": {"type": "integer", "description": "How many functions must call one to flag it as a god function (get_health, default 10)"},
                 "min_count": {"type": "integer", "description": "Min co-change count (get_co_change_graph/get_file_co_changers)"},
-                "min_group_size": {"type": "integer", "description": "Min isomorphic group size (find_isomorphic)"},
-                "min_occurrences": {"type": "integer", "description": "Min occurrences of a pattern (suggest_structural_templates)"},
+                "min_group_size": {"type": "integer", "description": "Min files that have the same surroundings (find_isomorphic, default 2)"},
+                "min_occurrences": {"type": "integer", "description": "Min files that have the same shape (suggest_structural_templates, default 3)"},
                 "warning_threshold": {"type": "number", "description": "Drift warning threshold (get_structural_drift)"},
                 "critical_threshold": {"type": "number", "description": "Drift critical threshold (get_structural_drift)"}
             })),
@@ -1211,7 +1213,7 @@ fn admin_tool() -> ToolDefinition {
                     "enum": ["sync_directory", "start_watch", "stop_watch", "watch_status", "meilisearch_stats", "delete_meilisearch_orphans", "cleanup_cross_project_calls", "cleanup_builtin_calls", "migrate_calls_confidence", "cleanup_sync_data", "update_staleness_scores", "update_energy_scores", "search_neurons", "reinforce_neurons", "decay_synapses", "backfill_synapses", "reindex_decisions", "backfill_decision_embeddings", "backfill_note_embeddings", "backfill_note_embeddings_status", "backfill_touches", "backfill_discussed", "update_fabric_scores", "bootstrap_knowledge_fabric", "reinforce_isomorphic", "detect_skills", "detect_skill_fission", "detect_skill_fusion", "maintain_skills", "auto_anchor_notes", "reconstruct_knowledge", "heal_scars", "consolidate_memory", "purge_auto_observed", "archive_inactive_synapses", "detect_stagnation", "deep_maintenance", "seed_prompt_fragments", "audit_gaps", "persist_health_report", "learning_metrics", "get_learning_stats", "analyze_runner_feedback", "install_hooks"],
                     "description": "Operation to perform"
                 },
-                "path": {"type": "string", "description": "Directory path (sync_directory/start_watch)"},
+                "path": {"type": "string", "description": "Absolute directory path (sync_directory/start_watch). With project_id: the directory of the project or one inside it, and start_watch can do without"},
                 "dry_run": {"type": "boolean", "description": "Report only, write nothing (purge_auto_observed/archive_inactive_synapses, default true)"},
                 "project_id": {"type": "string", "description": "Project UUID (sync_directory/start_watch/update_staleness_scores/update_energy_scores/update_fabric_scores/bootstrap_knowledge_fabric/detect_skills/audit_gaps/persist_health_report/detect_stagnation/deep_maintenance/learning_metrics/seed_prompt_fragments/analyze_runner_feedback/purge_auto_observed/archive_inactive_synapses — archive_inactive_synapses requires it when dry_run=false)"},
                 "query": {"type": "string", "description": "Search query (search_neurons)"},
@@ -1327,12 +1329,12 @@ fn protocol_tool() -> ToolDefinition {
                 "states": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline states to create with the protocol (create): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
+                    "description": "Inline states to create with the protocol (create/compose): [{\"name\": \"...\", \"state_type\": \"start|intermediate|terminal\", \"description\": \"...\", \"action\": \"...\"}]"
                 },
                 "transitions": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "Inline transitions to create with the protocol (create): [{\"from_state\": \"uuid\", \"to_state\": \"uuid\", \"trigger\": \"...\", \"guard\": \"...\"}]"
+                    "description": "Inline transitions to create with the protocol (create/compose), between the states above, by their names: [{\"from_state\": \"begin\", \"to_state\": \"end\", \"trigger\": \"...\", \"guard\": \"...\"}]"
                 },
                 "limit": {"type": "integer", "description": "Max items (list/list_runs)"},
                 "offset": {"type": "integer", "description": "Skip items (list/list_runs)"},
@@ -1406,7 +1408,7 @@ fn persona_tool() -> ToolDefinition {
 fn sharing_tool() -> ToolDefinition {
     ToolDefinition {
         name: "sharing".to_string(),
-        description: "Manage sharing policies and consent for P2P knowledge federation."
+        description: "Manage sharing policies and consent for P2P knowledge federation: what a project lets go, what is said of each note, what was taken back. A note that is denied leaves in no exported skill."
             .to_string(),
         input_schema: InputSchema {
             schema_type: "object".to_string(),
@@ -1436,7 +1438,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "type_overrides": {
                     "type": "object",
-                    "description": "Per note-type overrides for set_policy. Keys are note types, values are: auto, never, review"
+                    "description": "Per note-type overrides for set_policy, which replace those that were there. Keys are note types (guideline, gotcha, pattern, context, tip, observation, assertion, rfc), values are: auto, never, review"
                 },
                 "min_shareability_score": {
                     "type": "number",
@@ -1444,7 +1446,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max results for history"
+                    "description": "Max results for history (default 50, max 200), preview and suggest (default: all)"
                 },
                 "content_hash": {
                     "type": "string",
@@ -1456,7 +1458,7 @@ fn sharing_tool() -> ToolDefinition {
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "Offset for history pagination"
+                    "description": "Offset for history, preview and suggest"
                 }
             })),
             required: Some(vec!["action".to_string()]),

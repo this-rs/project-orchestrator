@@ -5,52 +5,14 @@ use crate::neo4j::traits::*;
 use crate::chat::provider::policy::SessionAccess;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use uuid::Uuid;
 
 // ============================================================================
 // Project Node (multi-project support)
 // ============================================================================
 
-/// What kind of work a project holds.
-///
-/// Drives which parts of the product are relevant, not what is possible: a
-/// `work` project (a marketing plan, a budget, a hiring pipeline) has plans,
-/// tasks, notes and attachments like any other, but no source tree to index.
-/// Stored on the node as a lowercase string; a node with no `profile` property
-/// predates the field and is `software`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectProfile {
-    /// A codebase: has a root path, is synced, parsed and watched.
-    #[default]
-    Software,
-    /// Knowledge work around documents and tasks; no code to analyse.
-    Work,
-}
-
-impl ProjectProfile {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Software => "software",
-            Self::Work => "work",
-        }
-    }
-}
-
-impl std::str::FromStr for ProjectProfile {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "software" => Ok(Self::Software),
-            "work" => Ok(Self::Work),
-            other => Err(format!(
-                "unknown project profile {other:?} (expected \"software\" or \"work\")"
-            )),
-        }
-    }
-}
+pub use po_contract::dates::DateChange;
+pub use po_contract::workspaces::ProjectProfile;
 
 /// Serialize an absent path as `null` rather than `""`.
 fn serialize_root_path<S: serde::Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
@@ -136,20 +98,8 @@ fn default_watch_enabled() -> bool {
 // Workspace Node (multi-project grouping)
 // ============================================================================
 
-/// A workspace that groups related projects together
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceNode {
-    pub id: Uuid,
-    pub name: String,
-    /// URL-safe unique identifier
-    pub slug: String,
-    pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: Option<DateTime<Utc>>,
-    /// Extensible metadata as JSON
-    #[serde(default)]
-    pub metadata: serde_json::Value,
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::workspaces::WorkspaceNode;
 
 // ============================================================================
 // Chat Session Node
@@ -583,6 +533,19 @@ pub struct LinkedRfcInfo {
     pub title: String,
 }
 
+impl LinkedRfcInfo {
+    /// Its title is the first line of the note that is not blank, without the marks of a heading,
+    /// 100 characters at most.
+    pub(crate) fn of_note(id: Uuid, content: &str) -> Self {
+        let first = content.lines().find(|l| !l.trim().is_empty());
+        let first = first.unwrap_or("RFC").trim_start_matches('#').trim();
+        Self {
+            id,
+            title: first.chars().take(100).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkedSessionInfo {
     #[serde(default)]
@@ -655,13 +618,45 @@ pub struct SessionWithLinks {
 // Graph visualization — PM layer lightweight structs
 // ============================================================================
 
-/// A PM entity for the graph visualization (plan, task, step, milestone, release)
+/// A PM entity for the graph visualization (plan, task, step, milestone, release, commit)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PmGraphNode {
     pub id: String,
     pub node_type: String,
     pub label: String,
     pub attributes: serde_json::Value,
+}
+
+/// What a [`PmGraphNode`] says beside its label.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PmGraphDetails {
+    /// As it is stored: each kind has its own spelling.
+    pub status: Option<String>,
+    pub priority: Option<i64>,
+    pub target_date: Option<String>,
+    pub version: Option<String>,
+    /// Of a step, inside its task.
+    pub order: Option<i64>,
+    /// Of a commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+impl PmGraphNode {
+    /// Its label is the first line of what is said of it, cut past 80 characters.
+    pub fn new(id: impl ToString, node_type: &str, said: &str, details: PmGraphDetails) -> Self {
+        let line = said.lines().next().unwrap_or_default();
+        let label = match line.chars().count() > 80 {
+            true => line.chars().take(79).chain(['…']).collect(),
+            false => line.to_string(),
+        };
+        Self {
+            id: id.to_string(),
+            node_type: node_type.to_string(),
+            label,
+            attributes: serde_json::to_value(details).unwrap_or_default(),
+        }
+    }
 }
 
 /// A PM edge for the graph visualization
@@ -884,6 +879,25 @@ pub enum Visibility {
     InPath(String),
 }
 
+impl Visibility {
+    /// The visibility that a node of the graph stores: its `Debug` form, whatever its case. Anything
+    /// else is private.
+    pub fn from_stored(stored: &str) -> Self {
+        let in_path = stored
+            .strip_prefix("InPath(\"")
+            .and_then(|path| path.strip_suffix("\")"));
+        if let Some(path) = in_path {
+            return Self::InPath(path.to_string());
+        }
+        match stored.to_ascii_lowercase().as_str() {
+            "public" => Self::Public,
+            "crate" => Self::Crate,
+            "super" => Self::Super,
+            _ => Self::Private,
+        }
+    }
+}
+
 // ============================================================================
 // Plan Nodes (for coordination)
 // ============================================================================
@@ -908,28 +922,8 @@ pub struct PlanNode {
     pub persona: Option<String>,
 }
 
-/// Status of a plan
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStatus {
-    Draft,
-    Approved,
-    InProgress,
-    Completed,
-    Cancelled,
-}
-
-impl fmt::Display for PlanStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Draft => "draft",
-            Self::Approved => "approved",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::plans::{ConstraintType, PlanStatus};
 
 /// A task within a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -984,34 +978,8 @@ pub struct TaskNode {
     pub prompt_cache: Option<String>,
 }
 
-/// Status of a task
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Pending,
-    InProgress,
-    Blocked,
-    Completed,
-    Failed,
-    /// Work that was under way when whatever was driving it disappeared (the server stopped, a
-    /// session ended). Neither `Pending` (the information that something was started would be
-    /// lost) nor `Failed` (nothing failed). Never picked up by the scheduler on its own and never
-    /// counted as done for the tasks that depend on it: it waits for somebody to resume it.
-    Interrupted,
-}
-
-impl fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Blocked => "blocked",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Interrupted => "interrupted",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::tasks::{StepStatus, TaskStatus};
 
 /// Task counters for one entity (plan, project or milestone).
 ///
@@ -1032,12 +1000,10 @@ pub struct TaskCounts {
 
 impl TaskCounts {
     /// Count tasks by status.
-    pub fn from_tasks(tasks: &[TaskNode]) -> Self {
-        let mut c = Self {
-            total: tasks.len() as u32,
-            ..Self::default()
-        };
+    pub fn from_tasks<'a>(tasks: impl IntoIterator<Item = &'a TaskNode>) -> Self {
+        let mut c = Self::default();
         for t in tasks {
+            c.total += 1;
             match t.status {
                 TaskStatus::Completed => c.completed += 1,
                 TaskStatus::InProgress => c.in_progress += 1,
@@ -1049,6 +1015,28 @@ impl TaskCounts {
         }
         c
     }
+}
+
+/// What a project holds, in numbers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectCounts {
+    pub files: usize,
+    pub functions: usize,
+    /// By what they are (`gotcha`, `pattern`...), whatever became of them.
+    pub notes: std::collections::BTreeMap<String, usize>,
+    /// Those to look at again: to review, or stale.
+    pub to_review: usize,
+    pub decisions: usize,
+    pub plans: usize,
+    pub tasks: TaskCounts,
+    pub steps: usize,
+    pub milestones: usize,
+    pub releases: usize,
+    pub conversations: usize,
+    pub messages: i64,
+    pub cost_usd: f64,
+    /// The files, the symbols and the rest that its conversations mentioned, each once.
+    pub discussed: usize,
 }
 
 /// Entity kind a batch progress request is computed for.
@@ -1115,141 +1103,10 @@ pub struct TaskDeletion {
     pub detached_decision_ids: Vec<Uuid>,
 }
 
-/// Status of a step
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Skipped,
-}
-
-impl fmt::Display for StepStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Skipped => "skipped",
-        })
-    }
-}
-
-/// Decision status lifecycle: proposed → accepted → deprecated/superseded
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionStatus {
-    /// Newly created, not yet validated
-    Proposed,
-    /// Validated and active
-    Accepted,
-    /// No longer recommended but not replaced
-    Deprecated,
-    /// Replaced by another decision (via SUPERSEDES relation)
-    Superseded,
-}
-
-impl std::fmt::Display for DecisionStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Proposed => write!(f, "proposed"),
-            Self::Accepted => write!(f, "accepted"),
-            Self::Deprecated => write!(f, "deprecated"),
-            Self::Superseded => write!(f, "superseded"),
-        }
-    }
-}
-
-impl std::str::FromStr for DecisionStatus {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "proposed" => Ok(Self::Proposed),
-            "accepted" => Ok(Self::Accepted),
-            "deprecated" => Ok(Self::Deprecated),
-            "superseded" => Ok(Self::Superseded),
-            _ => Err(anyhow::anyhow!("Invalid decision status: {}", s)),
-        }
-    }
-}
-
-/// An architectural decision
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionNode {
-    pub id: Uuid,
-    pub description: String,
-    pub rationale: String,
-    pub alternatives: Vec<String>,
-    pub chosen_option: Option<String>,
-    pub decided_by: String,
-    pub decided_at: DateTime<Utc>,
-    /// Lifecycle status: proposed, accepted, deprecated, superseded
-    #[serde(default = "default_decision_status")]
-    pub status: DecisionStatus,
-    /// Vector embedding (768d, nomic-embed-text) for semantic search.
-    /// Stored via `db.create.setNodeVectorProperty` for HNSW index compatibility.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embedding: Option<Vec<f64>>,
-    /// Name of the embedding model used (for traceability on re-embed).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embedding_model: Option<String>,
-    /// Scar intensity from negative reasoning feedback (0.0 = no scar, 1.0 = max).
-    /// Biomimicry: Elun HypersphereIdentity.Scar — penalizes decisions in search scoring.
-    #[serde(default)]
-    pub scar_intensity: f64,
-    /// Consent to share this decision beyond its project. `NotSet` for every
-    /// node written before this field existed (absent property); the project
-    /// policy decides for cross-project reads, see `sharing::consent_gate::may_read`.
-    #[serde(default)]
-    pub sharing_consent: crate::episodes::distill_models::SharingConsent,
-}
-
-fn default_decision_status() -> DecisionStatus {
-    DecisionStatus::Proposed
-}
-
-/// An AFFECTS relation from a Decision to an entity
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AffectsRelation {
-    /// Type of the affected entity (File, Function, Struct, Trait, etc.)
-    pub entity_type: String,
-    /// Identifier of the affected entity (path for File, id for others)
-    pub entity_id: String,
-    /// Human-readable name of the entity
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entity_name: Option<String>,
-    /// Optional description of how the decision impacts this entity
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub impact_description: Option<String>,
-}
-
-/// A decision as listed by status (cockpit "to decide" lane), with the
-/// task that recorded it and the project that task belongs to so the caller
-/// can attach it to a workspace lane without a second round trip.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionListItem {
-    #[serde(flatten)]
-    pub decision: DecisionNode,
-    /// Task that recorded the decision (INFORMED_BY), if still linked.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub task_id: Option<Uuid>,
-    /// Project owning that task's plan, if any.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub project_id: Option<Uuid>,
-}
-
-/// A decision in a timeline view, with its supersession chain
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionTimelineEntry {
-    pub decision: DecisionNode,
-    /// IDs of decisions this one supersedes (chain from newest to oldest)
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub supersedes_chain: Vec<Uuid>,
-    /// ID of the decision that supersedes this one (if any)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<Uuid>,
-}
+// The decisions are shared with the screens: `crates/po-contract`.
+pub use po_contract::decisions::{
+    AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
+};
 
 /// A constraint on a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1258,31 +1115,6 @@ pub struct ConstraintNode {
     pub constraint_type: ConstraintType,
     pub description: String,
     pub enforced_by: Option<String>,
-}
-
-/// Type of constraint
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConstraintType {
-    Performance,
-    Compatibility,
-    Security,
-    Style,
-    Testing,
-    Other,
-}
-
-impl fmt::Display for ConstraintType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Performance => "performance",
-            Self::Compatibility => "compatibility",
-            Self::Security => "security",
-            Self::Style => "style",
-            Self::Testing => "testing",
-            Self::Other => "other",
-        })
-    }
 }
 
 /// An agent that executes tasks
@@ -1484,26 +1316,8 @@ pub struct ReleaseNode {
     pub project_id: Uuid,
 }
 
-/// Status of a release
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ReleaseStatus {
-    Planned,
-    InProgress,
-    Released,
-    Cancelled,
-}
-
-impl fmt::Display for ReleaseStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Planned => "planned",
-            Self::InProgress => "in_progress",
-            Self::Released => "released",
-            Self::Cancelled => "cancelled",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::projects::ReleaseStatus;
 
 // ============================================================================
 // Environments & deployments
@@ -1666,28 +1480,8 @@ pub struct MilestoneNode {
     pub project_id: Uuid,
 }
 
-/// Status of a milestone
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MilestoneStatus {
-    Planned,
-    Open,
-    InProgress,
-    Completed,
-    Closed,
-}
-
-impl fmt::Display for MilestoneStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Planned => "planned",
-            Self::Open => "open",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Closed => "closed",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::projects::MilestoneStatus;
 
 // ============================================================================
 // Workspace Milestone Node (cross-project coordination)
@@ -1922,6 +1716,40 @@ pub struct FunctionSummaryNode {
     pub docstring: Option<String>,
 }
 
+impl FunctionNode {
+    /// `async fn name(a: A, b) -> R`
+    pub fn signature(&self) -> String {
+        let param = |p: &Parameter| match &p.type_name {
+            Some(type_name) => format!("{}: {type_name}", p.name),
+            None => p.name.clone(),
+        };
+        let params: Vec<String> = self.params.iter().map(param).collect();
+        let returned = self.return_type.as_ref();
+        format!(
+            "{}fn {}({}){}",
+            if self.is_async { "async " } else { "" },
+            self.name,
+            params.join(", "),
+            returned.map_or_else(String::new, |t| format!(" -> {t}")),
+        )
+    }
+}
+
+impl FunctionSummaryNode {
+    /// What the summary of a file says of one of its functions.
+    pub fn of(function: &FunctionNode) -> Self {
+        Self {
+            name: function.name.clone(),
+            signature: function.signature(),
+            line: function.line_start,
+            is_async: function.is_async,
+            is_public: function.visibility == Visibility::Public,
+            complexity: function.complexity,
+            docstring: function.docstring.clone(),
+        }
+    }
+}
+
 /// Summary of a struct for code exploration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructSummaryNode {
@@ -1938,6 +1766,26 @@ pub struct SymbolReferenceNode {
     pub line: u32,
     pub context: String,
     pub reference_type: String,
+}
+
+/// What the layout of the code is made of: a file, with how much it holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileShapeNode {
+    pub path: String,
+    /// None for a file that was read for no project.
+    pub project_id: Option<Uuid>,
+    pub language: String,
+    pub functions: usize,
+    pub structs: usize,
+    /// Whether it imports a file, or a file imports it.
+    pub linked: bool,
+}
+
+/// Where a function is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionPlaceNode {
+    pub file_path: String,
+    pub line: u32,
 }
 
 /// Language statistics for architecture overview
@@ -1990,7 +1838,7 @@ pub struct FileImportNode {
 }
 
 /// Aggregated symbol names for a file
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileSymbolNamesNode {
     pub functions: Vec<String>,
     pub structs: Vec<String>,
@@ -2056,8 +1904,13 @@ pub struct GodFunction {
 /// Structural health report for a project's codebase.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeHealthReport {
+    /// The first ten, those that the most functions call first.
     pub god_functions: Vec<GodFunction>,
+    /// How many there are, those that are not told included.
+    pub god_function_count: usize,
+    /// The first twenty, by path.
     pub orphan_files: Vec<String>,
+    pub orphan_file_count: usize,
     pub coupling_metrics: Option<CouplingMetrics>,
     /// WorldModel prediction accuracy (biomimicry T7)
     pub prediction_accuracy: Option<PredictionAccuracy>,
@@ -2179,6 +2032,59 @@ pub struct StagnationReport {
     pub recommendations: Vec<String>,
 }
 
+impl StagnationReport {
+    /// What the four signals say: three of them make a project stagnate. `mean_energy` is that of the
+    /// active notes, 1.0 when there is none.
+    pub fn of(
+        tasks_completed_48h: i64,
+        avg_frustration: f64,
+        mean_energy: f64,
+        commits_48h: i64,
+    ) -> Self {
+        // Negative below the middle: a proxy, there is no history of the energy.
+        let energy_trend = mean_energy - 0.5;
+        let mut recommendations: Vec<String> = Vec::new();
+        if tasks_completed_48h == 0 {
+            recommendations.push(
+                "No tasks completed in 48h — consider reviewing blocked tasks or splitting large tasks."
+                    .to_string(),
+            );
+        }
+        if avg_frustration > 0.6 {
+            recommendations.push(format!(
+                "High avg frustration ({avg_frustration:.2}) — consider abandoning stuck tasks or \
+                 reassessing scope."
+            ));
+        }
+        if energy_trend < 0.0 {
+            recommendations.push(format!(
+                "Note energy declining (mean: {mean_energy:.2}) — run deep_maintenance to \
+                 consolidate knowledge."
+            ));
+        }
+        if commits_48h == 0 {
+            recommendations
+                .push("No commits in 48h — project may be abandoned or blocked.".to_string());
+        }
+        let signals = recommendations.len() as u8;
+        let is_stagnating = signals >= 3;
+        if is_stagnating {
+            recommendations.push(
+                "⚠️ Global stagnation detected — recommend running deep_maintenance.".to_string(),
+            );
+        }
+        Self {
+            is_stagnating,
+            tasks_completed_48h,
+            avg_frustration,
+            energy_trend,
+            commits_48h,
+            signals_triggered: signals,
+            recommendations,
+        }
+    }
+}
+
 /// Coupling metrics from clustering coefficients.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CouplingMetrics {
@@ -2187,33 +2093,38 @@ pub struct CouplingMetrics {
     pub most_coupled_file: Option<String>,
 }
 
-/// Knowledge graph audit report — gaps found in entity relations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What nothing is linked to in a project: how many of each kind, and the first of them, each by the beginning of
+/// its identifier and of its text.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuditGapsReport {
-    /// Total gaps found across all categories (uses true counts, not capped samples)
     pub total_gaps: usize,
-    /// Notes without any LINKED_TO relations to code entities (sample, capped at 100)
+    /// The notes that are about nothing.
     pub orphan_notes: Vec<String>,
-    /// True total count of orphan notes (not capped by the sample limit)
-    #[serde(default)]
     pub orphan_notes_total: usize,
-    /// Decisions without AFFECTS relations (sample, capped at 100)
     pub decisions_without_affects: Vec<String>,
-    /// True total count of decisions without AFFECTS
-    #[serde(default)]
     pub decisions_without_affects_total: usize,
-    /// Commits without TOUCHES relations to files (sample, capped at 100)
+    /// The commits of its plans and of its tasks whose files are not known.
     pub commits_without_touches: Vec<String>,
-    /// True total count of commits without TOUCHES
-    #[serde(default)]
     pub commits_without_touches_total: usize,
-    /// Skills without HAS_MEMBER relations (sample, capped at 50)
     pub skills_without_members: Vec<String>,
-    /// True total count of skills without members
-    #[serde(default)]
     pub skills_without_members_total: usize,
-    /// Relationship types in the graph with their counts
-    pub relationship_type_counts: Vec<RelTypeCount>,
+}
+
+impl AuditGapsReport {
+    /// Of the notes, of the decisions, of the commits, then of the skills.
+    pub fn of([notes, decisions, commits, skills]: [(usize, Vec<String>); 4]) -> Self {
+        Self {
+            total_gaps: notes.0 + decisions.0 + commits.0 + skills.0,
+            orphan_notes_total: notes.0,
+            orphan_notes: notes.1,
+            decisions_without_affects_total: decisions.0,
+            decisions_without_affects: decisions.1,
+            commits_without_touches_total: commits.0,
+            commits_without_touches: commits.1,
+            skills_without_members_total: skills.0,
+            skills_without_members: skills.1,
+        }
+    }
 }
 
 /// A relationship type and its count in the graph.
@@ -2469,6 +2380,9 @@ pub struct FeatureGraphNode {
     pub build_depth: Option<u32>,
     /// Relation types traversed during auto_build (None = all).
     pub include_relations: Option<Vec<String>>,
+    /// Whether auto_build stayed in the community of the entry function (None = it did).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_community: Option<bool>,
 }
 
 /// Role of an entity within a feature graph.
@@ -3429,6 +3343,33 @@ mod tests {
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
+    // ── Projects ──
+
+    #[test]
+    fn a_project_from_before_the_profiles_has_code() {
+        let mut said = serde_json::to_value(crate::test_helpers::test_project()).unwrap();
+        said.as_object_mut().unwrap().remove("profile");
+        let read = |said: &serde_json::Value| serde_json::from_value::<ProjectNode>(said.clone());
+        assert_eq!(read(&said).unwrap().profile, ProjectProfile::Software);
+
+        // No directory is said by a `null`, by nothing, or by an empty text.
+        said["root_path"] = serde_json::Value::Null;
+        assert_eq!(read(&said).unwrap().root_path_opt(), None);
+        said.as_object_mut().unwrap().remove("root_path");
+        let project = read(&said).unwrap();
+        assert_eq!(project.root_path_opt(), None);
+        assert_eq!(project.root_path, "");
+        let said = serde_json::to_value(&project).unwrap();
+        assert!(said["root_path"].is_null());
+    }
+
+    #[test]
+    fn a_profile_is_read_whatever_its_case() {
+        assert_eq!("work".parse(), Ok(ProjectProfile::Work));
+        assert_eq!(" Software ".parse(), Ok(ProjectProfile::Software));
+        assert!("nope".parse::<ProjectProfile>().is_err());
+    }
+
     // ── FeatureGraphEntity enrichment ──
 
     #[test]
@@ -3729,6 +3670,13 @@ mod tests {
             "external".parse::<ComponentType>().unwrap(),
             ComponentType::External
         );
+        for library in ["library", "framework"] {
+            assert_eq!(
+                library.parse::<ComponentType>().unwrap(),
+                ComponentType::Library
+            );
+        }
+        assert_eq!("cli".parse::<ComponentType>().unwrap(), ComponentType::Cli);
         assert_eq!(
             "other".parse::<ComponentType>().unwrap(),
             ComponentType::Other
@@ -4558,4 +4506,81 @@ mod status_display_tests {
             "\"interrupted\""
         );
     }
+}
+
+// ============================================================================
+// Scoped propagation over SYNAPSE — INTERNAL test oracle: `cfg(test)` only, no public
+// entry point, no route. These types exist for the witness in `src/obrain/propagation.rs`.
+// ============================================================================
+
+/// The ATTESTED scope of a scoped propagation: the caller (the authorization layer)
+/// vouches for it, the store checks that it holds it and resolves it. Only the notes of
+/// the resolved projects may be reached; a note without a project never is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+#[cfg(test)]
+pub enum PropagationScope {
+    /// One project, which the store must hold.
+    Project(Uuid),
+    /// A workspace, which the store must hold: its projects are those linked to it by
+    /// `BELONGS_TO_WORKSPACE`, read in the same snapshot as the walk.
+    Workspace(Uuid),
+}
+
+/// A scoped propagation request: attested scope, seeds, the rule, and the budget.
+///
+/// The rule is the one of `crate::neurons::activation::apply_hop` (bounded sum of
+/// `parent × weight × energy × decay × scar penalty`, a node reached once, ties broken
+/// by id). The budget is a hard bound: past `max_edges_examined` the call REFUSES (a
+/// truncated walk would be a partial map, and an order-dependent one); `max_results`
+/// cuts a COMPLETE result by rank (score descending, id ascending) and says how many it
+/// cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+pub struct ScopedPropagation {
+    pub scope: PropagationScope,
+    /// Seed notes and their activation, in `(0, 1]`. Their origin (a vector search, a
+    /// mention) is the caller's: the store checks only that each is a note of the scope.
+    pub seeds: Vec<(Uuid, f64)>,
+    /// The instant note energies are decayed to (`Note::computed_energy_at`): fixed by
+    /// the caller, so the same request on the same base answers the same.
+    pub at: DateTime<Utc>,
+    pub max_hops: usize,
+    pub decay_per_hop: f64,
+    pub min_activation: f64,
+    pub min_energy: f64,
+    pub max_seeds: usize,
+    /// Edges listed from the frontier (every type, read by degree BEFORE any is listed).
+    pub max_edges_examined: usize,
+    pub max_results: usize,
+}
+
+/// One note of a scoped activation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg(test)]
+pub struct ActivatedNote {
+    pub note_id: Uuid,
+    pub score: f64,
+    /// The strongest parent; `None` for a seed.
+    pub via: Option<Uuid>,
+    /// 0 for a seed.
+    pub hops: usize,
+}
+
+/// The answer of a scoped propagation: complete over the scope, ranked, cut to
+/// `max_results`, with what was left out counted by reason (edges, not nodes).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg(test)]
+pub struct ScopedActivation {
+    pub activated: Vec<ActivatedNote>,
+    /// Notes reached but cut by `max_results`.
+    pub truncated: usize,
+    pub edges_examined: usize,
+    /// `SYNAPSE` edges towards a note of a project outside the scope.
+    pub excluded_foreign: usize,
+    /// `SYNAPSE` edges towards a note with no project, or whose project the store does
+    /// not hold.
+    pub excluded_unscoped: usize,
+    /// `SYNAPSE` edges towards a node that is not a note (a decision, anything else).
+    pub excluded_not_note: usize,
 }

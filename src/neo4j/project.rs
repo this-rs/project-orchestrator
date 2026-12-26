@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{Neo4jClient, WhereBuilder};
+use super::client::{Neo4jClient, WhereBuilder, WhereParam};
 use super::file_uid::{
     canonical_path_update, canonical_root, declared_root_of, try_canonical_root, PathPolicy,
 };
@@ -116,7 +116,7 @@ impl Neo4jClient {
             r#"
             MATCH (p:Project)
             RETURN p
-            ORDER BY p.name
+            ORDER BY p.name, p.id ASC
             "#,
         );
 
@@ -393,6 +393,57 @@ impl Neo4jClient {
 
     /// Delete a project and all its data
     pub async fn delete_project(&self, id: Uuid, project_name: &str) -> Result<()> {
+        // A plan that another project has too only leaves this one.
+        let q = query(
+            r#"
+            MATCH (p:Project {id: $id})-[r:HAS_PLAN]->(plan:Plan)<-[:HAS_PLAN]-(other:Project)
+            WITH r, plan, min(other.id) AS other
+            DELETE r
+            SET plan.project_id = CASE plan.project_id WHEN $id THEN other
+                                  ELSE plan.project_id END
+            "#,
+        )
+        .param("id", id.to_string());
+        self.graph.run(q).await?;
+
+        // The commits that it alone knows, while what knows them is there.
+        let q = query(
+            r#"
+            MATCH (p:Project {id: $id})
+            CALL {
+                WITH p
+                MATCH (p)-[:HAS_PLAN]->(:Plan)-[:RESULTED_IN]->(c:Commit)
+                RETURN c
+                UNION
+                WITH p
+                MATCH (p)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(:Task)-[:RESOLVED_BY]->(c:Commit)
+                RETURN c
+                UNION
+                WITH p
+                MATCH (p)-[:HAS_RELEASE]->(:Release)-[:INCLUDES_COMMIT]->(c:Commit)
+                RETURN c
+                UNION
+                WITH p
+                MATCH (p)-[:CONTAINS]->(:File)<-[:TOUCHES]-(c:Commit)
+                RETURN c
+            }
+            WITH p, c
+            WHERE NOT EXISTS { MATCH (plan:Plan)-[:RESULTED_IN]->(c) WHERE NOT (p)-[:HAS_PLAN]->(plan) }
+              AND NOT EXISTS {
+                  MATCH (task:Task)-[:RESOLVED_BY]->(c)
+                  WHERE NOT (p)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(task)
+              }
+              AND NOT EXISTS {
+                  MATCH (release:Release)-[:INCLUDES_COMMIT]->(c)
+                  WHERE NOT (p)-[:HAS_RELEASE]->(release)
+              }
+              AND NOT EXISTS { MATCH (c)-[:TOUCHES]->(f:File) WHERE NOT (p)-[:CONTAINS]->(f) }
+            DETACH DELETE c
+            "#,
+        )
+        .param("id", id.to_string());
+        self.graph.run(q).await?;
+
         // ================================================================
         // Phase 1: Archive knowledge (Notes + Decisions) — preserve, don't delete
         // ================================================================
@@ -419,12 +470,29 @@ impl Neo4jClient {
         // Archive decisions: detach from tasks + files, set status=archived
         let q = query(
             r#"
-            MATCH (p:Project {id: $id})-[:HAS_PLAN]->(plan:Plan)-[:HAS_TASK]->(task:Task)-[r_inf:INFORMED_BY]->(d:Decision)
+            MATCH (p:Project {id: $id})
+            CALL {
+                WITH p
+                MATCH (p)-[r:HAS_DECISION]->(d:Decision)
+                RETURN d, r
+                UNION
+                WITH p
+                MATCH (p)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(:Task)-[r:INFORMED_BY]->(d:Decision)
+                RETURN d, r
+            }
             // Remove AFFECTS relationships to files of THIS project
             OPTIONAL MATCH (d)-[aff:AFFECTS]->(target)
                 WHERE (target:File OR target:Function OR target:Struct)
                 AND EXISTS { MATCH (target)<-[:CONTAINS*1..2]-(p) }
-            DELETE aff, r_inf
+            DELETE aff, r
+            // One that another project has too stays as it is.
+            WITH DISTINCT d
+            WHERE NOT EXISTS {
+                MATCH (d)<-[:HAS_DECISION]-(other:Project) WHERE other.id <> $id
+            } AND NOT EXISTS {
+                MATCH (d)<-[:INFORMED_BY]-(:Task)<-[:HAS_TASK]-(:Plan)<-[:HAS_PLAN]-(other:Project)
+                WHERE other.id <> $id
+            }
             SET d.status = 'archived',
                 d.archived_from_project = $project_name,
                 d.archived_at = datetime()
@@ -510,16 +578,6 @@ impl Neo4jClient {
         .param("id", id.to_string());
         self.graph.run(q).await?;
 
-        // Delete commits linked to this project's plans/tasks
-        let q = query(
-            r#"
-            MATCH (c:Commit {project_id: $id})
-            DETACH DELETE c
-            "#,
-        )
-        .param("id", id.to_string());
-        self.graph.run(q).await?;
-
         // ================================================================
         // Phase 3: Delete code structure (files + symbols)
         // ================================================================
@@ -534,6 +592,7 @@ impl Neo4jClient {
         )
         .param("id", id.to_string());
         self.graph.run(q).await?;
+        self.delete_project_processes(id).await?;
 
         // ================================================================
         // Phase 4: Delete the project node itself
@@ -668,7 +727,7 @@ impl Neo4jClient {
             r#"
             MATCH (project:Project {id: $project_id})-[:HAS_PLAN]->(p:Plan)-[:HAS_TASK]->(t:Task)
             RETURN t
-            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at
+            ORDER BY COALESCE(t.priority, 0) DESC, t.created_at, t.id ASC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -694,7 +753,12 @@ impl Neo4jClient {
         sort_order: &str,
     ) -> Result<(Vec<ProjectNode>, usize)> {
         let mut where_builder = WhereBuilder::new();
-        where_builder.add_search_filter("p", search);
+        if let Some(words) = search.filter(|words| !words.trim().is_empty()) {
+            where_builder.add_bound(
+                "any(said IN [p.name, p.slug, p.description] WHERE toLower(said) CONTAINS {})",
+                WhereParam::Str(words.to_lowercase()),
+            );
+        }
 
         let where_clause = where_builder.build();
         let order_field = match sort_by {
@@ -723,7 +787,7 @@ impl Neo4jClient {
             MATCH (p:Project)
             {}
             RETURN p
-            ORDER BY {} {}
+            ORDER BY {} {}, p.id
             SKIP {}
             LIMIT {}
             "#,

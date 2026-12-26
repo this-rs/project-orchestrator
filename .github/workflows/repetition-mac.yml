@@ -1,0 +1,170 @@
+name: La bascule sur un Mac
+
+# La vraie base est sur un Mac : c'est là que la bascule se répète (docs/migration/GATES.md, « La répétition de la
+# bascule »), et les autres jobs sont sous Linux. À la demande, en posant une étiquette sur une PR :
+# - `mac` : sur Apple Silicon, les suites d'Obrain, la comparaison des lectures (G6), puis les étapes de la répétition,
+#   avec le Python et les outils qu'un Mac a d'origine. Deux heures ;
+# - `po-obrain-mac` : le PO de la répétition, compilé ici pour que le Mac n'ait rien à compiler.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main, "consolidation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Ceux de `ci.yml` et de `parite-rest.yml`.
+  NEO4J_VERSION: 5.26.31
+  MEILISEARCH_VERSION: v1.34.3
+  # 17687 et 17700 : ni l'un ni l'autre n'est le port de ce qui sert.
+  NEO4J_URI: bolt://127.0.0.1:17687
+  MEILISEARCH_URL: http://127.0.0.1:17700
+  MEILISEARCH_KEY: test-master-key
+
+jobs:
+  mac:
+    name: Répéter la bascule sur un Mac
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'mac'
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      # L'historique : PO relève les commits du dépôt qu'il synchronise.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 60
+
+      # Avant la compilation : ce qui manque se sait tout de suite.
+      - name: Un Neo4j et un Meilisearch
+        run: |
+          mkdir -p "$RUNNER_TEMP/outils" && cd "$RUNNER_TEMP/outils"
+          curl -fsSL "https://dist.neo4j.org/neo4j-community-$NEO4J_VERSION-unix.tar.gz" | tar xz
+          curl -fsSL -o meilisearch \
+            "https://github.com/meilisearch/meilisearch/releases/download/$MEILISEARCH_VERSION/meilisearch-macos-apple-silicon"
+          chmod +x meilisearch && ./meilisearch --version
+          mv "neo4j-community-$NEO4J_VERSION" neo4j
+          cp neo4j/labs/apoc-*-core.jar neo4j/plugins/
+          # Ce que l'image Docker règle d'elle-même quand on lui demande APOC.
+          cat >> neo4j/conf/neo4j.conf <<'CONF'
+          dbms.security.procedures.unrestricted=apoc.*
+          dbms.security.auth_enabled=false
+          server.bolt.listen_address=127.0.0.1:17687
+          server.http.listen_address=127.0.0.1:17474
+          server.memory.heap.initial_size=512m
+          server.memory.heap.max_size=2g
+          server.memory.pagecache.size=512m
+          CONF
+          echo "JAVA_HOME=$JAVA_HOME_21_arm64" >> "$GITHUB_ENV"
+          JAVA_HOME="$JAVA_HOME_21_arm64" neo4j/bin/neo4j --version
+          # `parite.sh`, le banc de la CI, demande un bash et des outils récents. La répétition, non.
+          brew install --quiet bash coreutils
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.memsize; /usr/bin/python3 --version; df -h /
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      # Une compilation pour tout : elle donne aussi `target/debug/orchestrator`.
+      - name: Compiler PO avec Obrain
+        run: cargo test --locked --features obrain-backend --test store_conformance --no-run
+
+      - name: Jouer les suites d'Obrain
+        run: SANS_BIBLIOTHEQUE=1 scripts/boucle-obrain.sh 1 "$RUNNER_TEMP/suites"
+
+      - name: Ce que dit chaque test qui a échoué
+        if: failure()
+        run: grep -hE -A12 "^thread .* panicked|^error" "$RUNNER_TEMP"/suites/*.log | head -400 || true
+
+      - name: Lire les mêmes routes sur un Neo4j et sur sa copie (G6)
+        if: success() || failure()
+        run: |
+          cd "$RUNNER_TEMP/outils"
+          neo4j/bin/neo4j start
+          for _ in $(seq 60); do neo4j/bin/cypher-shell -a "$NEO4J_URI" 'RETURN 1' > /dev/null 2>&1 && break; sleep 2; done
+          neo4j/bin/cypher-shell -a "$NEO4J_URI" < "$GITHUB_WORKSPACE/tests/parite/index.cypher"
+          MEILI_MASTER_KEY="$MEILISEARCH_KEY" MEILI_NO_ANALYTICS=true MEILI_HTTP_ADDR=127.0.0.1:17700 \
+            nohup ./meilisearch > meilisearch.log 2>&1 &
+          for _ in $(seq 60); do curl -sf "$MEILISEARCH_URL/health" > /dev/null && break; sleep 1; done
+          cd "$GITHUB_WORKSPACE"
+          export PATH="$(brew --prefix)/bin:$(brew --prefix coreutils)/libexec/gnubin:$PATH"
+          tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
+
+      # Avec ce qu'un Mac a d'origine, comme chez celui qui les jouera. Ces Mac n'ont pas Docker : les étapes que
+      # `scripts/repeter-la-bascule.sh` enchaîne se jouent ici une à une.
+      - name: Répéter la bascule de bout en bout (G7 à G10)
+        if: success() || failure()
+        run: |
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          /bin/bash -n scripts/repeter-la-bascule.sh
+          repeter() {
+            /usr/bin/python3 tests/parite/parite_rest.py repeter "$1" target/debug/orchestrator \
+              "$RUNNER_TEMP/repetition" "${@:2}"
+          }
+          etat=0
+          repeter copie
+          repeter lectures "$RUNNER_TEMP/parite/copie.log" || etat=1
+          "$RUNNER_TEMP/outils/neo4j/bin/cypher-shell" -a "$NEO4J_URI" \
+            'MATCH (n) CALL { WITH n DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS'
+          for index in code decisions notes nexus_messages; do
+            curl -sf -X DELETE -H "authorization: Bearer $MEILISEARCH_KEY" "$MEILISEARCH_URL/indexes/$index"
+          done
+          repeter retour "$RUNNER_TEMP/parite/copie.log" || etat=1
+          exit $etat
+
+      - name: Ce que les serveurs disent de leurs erreurs
+        if: failure()
+        run: |
+          grep -hE "ERROR|panicked" "$RUNNER_TEMP"/parite/*.log "$RUNNER_TEMP"/repetition/*.log |
+            sed $'s/\x1b\\[[0-9;]*m//g' | cut -c1-600 | sort -u | head -40 || true
+
+      - name: Publier les mesures
+        if: always()
+        run: |
+          for tableau in repetition/repetition repetition/rejeu repetition/rejeu-retour parite/rapport; do
+            printf '\n## %s\n\n' "$tableau"
+            cat "$RUNNER_TEMP/$tableau.md" || true
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Garder les journaux des échecs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bascule-mac
+          path: |
+            ${{ runner.temp }}/suites
+            ${{ runner.temp }}/parite/*.*
+            ${{ runner.temp }}/repetition/*.*
+          retention-days: 7
+          if-no-files-found: ignore
+
+  binaire:
+    name: Compiler PO avec Obrain pour un Mac
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-obrain-mac'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      # Une archive : un artefact perd le droit d'exécuter.
+      - name: Compiler
+        run: |
+          cargo build --release --locked --features obrain-backend --bin orchestrator
+          target/release/orchestrator --help > /dev/null
+          tar czf po-obrain-mac.tar.gz -C target/release orchestrator
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-obrain-mac
+          path: po-obrain-mac.tar.gz
+          retention-days: 30
+          if-no-files-found: error

@@ -38,7 +38,8 @@ use crate::chat::provider::settings::{
     parse_credential_ref, CredentialSource as SettingsCredential,
 };
 use crate::chat::provider::store as provider_store;
-use crate::events::{EntityType, EventEmitter};
+use crate::cockpit::alerts::raise;
+use crate::events::EventEmitter;
 use crate::neo4j::models::{AlertNode, AlertSeverity};
 #[allow(unused_imports)]
 use crate::neo4j::GraphStore;
@@ -915,31 +916,22 @@ impl ModelCatalogCache {
                 &model.id,
             );
 
-            if let Err(e) = notifier.graph.create_alert(&alert).await {
-                tracing::warn!(model = %model.id, error = %e, "Failed to record new-model alert");
-                continue;
+            // It is no project's, which is what makes it app-wide: the WS filter lets such an event through
+            // whatever project a client subscribed to. The models that were there first are not told.
+            let bus = (!baseline).then_some(&*notifier.emitter);
+            let says = serde_json::json!({
+                "model_id": model.id,
+                "full_label": model.full_label,
+                "family": model.family,
+                "version": model.version,
+            });
+            match raise(&*notifier.graph, bus, &alert, says).await {
+                Err(e) => {
+                    tracing::warn!(model = %model.id, error = %e, "Failed to record new-model alert")
+                }
+                Ok(_) if baseline => {}
+                Ok(_) => tracing::info!(model = %model.id, "New Claude model available"),
             }
-
-            if baseline {
-                continue;
-            }
-
-            tracing::info!(model = %model.id, "New Claude model available");
-            // `project_id: None` is what makes this app-wide: the WS filter
-            // lets project-less events through whatever project a client
-            // subscribed to.
-            notifier.emitter.emit_created(
-                EntityType::Alert,
-                &alert.id.to_string(),
-                serde_json::json!({
-                    "alert_type": MODEL_ADDED_ALERT,
-                    "model_id": model.id,
-                    "full_label": model.full_label,
-                    "family": model.family,
-                    "version": model.version,
-                }),
-                None,
-            );
         }
 
         if baseline {

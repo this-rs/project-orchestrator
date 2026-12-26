@@ -4,6 +4,10 @@ use crate::neo4j::traits::*;
 
 use serde::{Deserialize, Serialize};
 
+use super::client::MeiliClient;
+use crate::neo4j::models::{DecisionNode, FunctionNode, ProjectNode};
+use crate::notes::{Note, NoteAnchor, NoteScope};
+
 /// Search result with ranking score
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit<T> {
@@ -41,11 +45,6 @@ pub struct DecisionDocument {
     pub id: String,
     pub description: String,
     pub rationale: String,
-    /// The task the decision belongs to, if any. `None` for a decision taken
-    /// outside any plan: an empty string would be a task id that names nothing,
-    /// and would look like a real one to every filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<String>,
     pub agent: String,
     pub timestamp: String,
     pub tags: Vec<String>,
@@ -101,6 +100,127 @@ pub struct NoteDocument {
     pub memory_horizon: String,
 }
 
+/// What is searched of a file, but for the project that it is of.
+pub struct SearchedFile<'a> {
+    pub path: &'a str,
+    pub language: &'a str,
+    pub symbols: Vec<SearchedSymbol<'a>>,
+    /// What it names besides, and that the graph does not keep.
+    pub others: Vec<String>,
+    /// Each with its line.
+    pub imports: Vec<(u32, String)>,
+}
+
+/// A function, a struct, a trait or an enum. In a document they are in the order of their lines.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub struct SearchedSymbol<'a> {
+    pub line: u32,
+    pub name: &'a str,
+    /// That of a function.
+    pub signature: Option<String>,
+    pub docstring: Option<&'a str>,
+}
+
+impl<'a> SearchedSymbol<'a> {
+    pub fn function(function: &'a FunctionNode) -> Self {
+        Self {
+            line: function.line_start,
+            name: &function.name,
+            signature: Some(function.signature()),
+            docstring: function.docstring.as_deref(),
+        }
+    }
+
+    /// A struct, a trait or an enum.
+    pub fn of_type(line: u32, name: &'a str, docstring: Option<&'a str>) -> Self {
+        Self {
+            line,
+            name,
+            signature: None,
+            docstring,
+        }
+    }
+}
+
+impl CodeDocument {
+    pub fn of(mut file: SearchedFile<'_>, project_id: &str, project_slug: &str) -> Self {
+        file.symbols.sort_unstable();
+        file.imports.sort_unstable();
+        let symbols = file.symbols.iter().map(|s| s.name.to_string());
+        let docstrings = file.symbols.iter().filter_map(|s| s.docstring);
+        let docstrings = docstrings.collect::<Vec<_>>().join("\n\n");
+        Self {
+            id: MeiliClient::path_to_id(file.path),
+            path: file.path.to_string(),
+            language: file.language.to_string(),
+            symbols: symbols.chain(file.others).collect(),
+            docstrings,
+            signatures: file
+                .symbols
+                .into_iter()
+                .filter_map(|s| s.signature)
+                .collect(),
+            imports: file.imports.into_iter().map(|(_, path)| path).collect(),
+            project_id: project_id.to_string(),
+            project_slug: project_slug.to_string(),
+        }
+    }
+}
+
+impl DecisionDocument {
+    /// What is searched of a decision, with the project that it is of.
+    pub fn of(decision: &DecisionNode, project: Option<&ProjectNode>) -> Self {
+        Self {
+            id: decision.id.to_string(),
+            description: decision.description.clone(),
+            rationale: decision.rationale.clone(),
+            agent: decision.decided_by.clone(),
+            timestamp: decision.decided_at.to_rfc3339(),
+            tags: vec![],
+            project_id: project.map(|p| p.id.to_string()),
+            project_slug: project.map(|p| p.slug.clone()),
+        }
+    }
+}
+
+impl NoteDocument {
+    /// What is searched of a note, with the slug of its project (`""` when it has none) and what it is
+    /// anchored to.
+    pub fn of(note: &Note, project_slug: String, anchors: &[NoteAnchor]) -> Self {
+        let (scope_type, scope_path) = match &note.scope {
+            NoteScope::Workspace => ("workspace", ""),
+            NoteScope::Project => ("project", ""),
+            NoteScope::Module(path) => ("module", path.as_str()),
+            NoteScope::File(path) => ("file", path.as_str()),
+            NoteScope::Function(name) => ("function", name.as_str()),
+            NoteScope::Struct(name) => ("struct", name.as_str()),
+            NoteScope::Trait(name) => ("trait", name.as_str()),
+        };
+        let anchors = anchors.iter();
+        Self {
+            id: note.id.to_string(),
+            project_id: note.project_id.map(|id| id.to_string()).unwrap_or_default(),
+            project_slug,
+            note_type: note.note_type.to_string(),
+            status: note.status.to_string(),
+            importance: note.importance.to_string(),
+            scope_type: scope_type.to_string(),
+            scope_path: scope_path.to_string(),
+            content: note.content.clone(),
+            tags: note.tags.clone(),
+            anchor_entities: anchors
+                .map(|a| format!("{}:{}", a.entity_type, a.entity_id))
+                .collect(),
+            created_at: note.created_at.timestamp(),
+            created_by: note.created_by.clone(),
+            staleness_score: note.staleness_score,
+            author_kind: note.author_kind.as_str().to_string(),
+            human_confirmed: note.is_human_confirmed(),
+            memory_horizon: note.memory_horizon.to_string(),
+        }
+    }
+}
+
 /// Statistics for a Meilisearch index
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {
@@ -120,6 +240,24 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    #[test]
+    fn a_document_tells_a_file_in_the_order_of_its_lines() {
+        let file = SearchedFile {
+            path: "src/lib.rs",
+            language: "rust",
+            symbols: vec![
+                SearchedSymbol::of_type(9, "Late", Some("last")),
+                SearchedSymbol::of_type(2, "Early", Some("first")),
+            ],
+            others: vec!["aside".into()],
+            imports: vec![(4, "b".into()), (4, "a".into()), (1, "c".into())],
+        };
+        let document = CodeDocument::of(file, "p", "slug");
+        assert_eq!(document.symbols, ["Early", "Late", "aside"]);
+        assert_eq!(document.docstrings, "first\n\nlast");
+        assert_eq!(document.imports, ["c", "a", "b"]);
+    }
 
     #[test]
     fn test_code_document_serialization() {
@@ -150,7 +288,6 @@ mod tests {
             id: "dec-1".to_string(),
             description: "Use async/await".to_string(),
             rationale: "Better performance".to_string(),
-            task_id: Some("task-1".to_string()),
             agent: "claude".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             tags: vec!["architecture".to_string()],
@@ -173,7 +310,6 @@ mod tests {
             "id": "dec-1",
             "description": "Test",
             "rationale": "Test reason",
-            "task_id": "task-1",
             "agent": "test",
             "timestamp": "2024-01-01",
             "tags": []

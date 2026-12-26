@@ -2,6 +2,9 @@
 /target/
 # xtask/ is outside the workspace: its own target dir when run without CARGO_TARGET_DIR
 /xtask/target/
+# front/ (the screens in Leptos) too, and what Trunk builds of it goes next to the React build
+/front/target/
+/dist/next/
 
 # Environment
 .env
@@ -57,3 +60,7 @@ desktop/dist/
 # Roues Python déposées à la racine par un outil (tiktoken et ses dépendances).
 # Ancrées à la racine : un `*.whl` global masquerait d'éventuelles fixtures de test.
 /*.whl
+
+# Python (scripts/migration D05)
+__pycache__/
+*.pyc

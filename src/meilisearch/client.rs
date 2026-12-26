@@ -110,13 +110,7 @@ impl MeiliClient {
 
         let settings = Settings::new()
             .with_searchable_attributes(["description", "rationale", "tags"])
-            .with_filterable_attributes([
-                "task_id",
-                "agent",
-                "timestamp",
-                "project_id",
-                "project_slug",
-            ])
+            .with_filterable_attributes(["agent", "timestamp", "project_id", "project_slug"])
             .with_sortable_attributes(["timestamp"]);
 
         let task = index.set_settings(&settings).await?;
@@ -166,25 +160,30 @@ impl MeiliClient {
     // Code indexing
     // ========================================================================
 
-    /// Index a code document
+    /// Index a code document.
     pub async fn index_code(&self, doc: &CodeDocument) -> Result<()> {
-        let index = self.client.index(index_names::CODE);
-        let task = index.add_documents(&[doc], Some("id")).await?;
-        task.wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
-            .await?;
-        Ok(())
+        self.index_code_batch(std::slice::from_ref(doc)).await
     }
 
-    /// Index multiple code documents
+    /// Wait for successful application of the code documents.
     pub async fn index_code_batch(&self, docs: &[CodeDocument]) -> Result<()> {
         if docs.is_empty() {
             return Ok(());
         }
         let index = self.client.index(index_names::CODE);
-        let task = index.add_documents(docs, Some("id")).await?;
-        task.wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
+        let task = index
+            .add_documents(docs, Some("id"))
+            .await?
+            .wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
             .await?;
-        Ok(())
+        match task {
+            meilisearch_sdk::tasks::Task::Succeeded { .. } => Ok(()),
+            meilisearch_sdk::tasks::Task::Failed { content } => Err(content.error.into()),
+            other => anyhow::bail!(
+                "indexation du code sans confirmation finale (tâche {})",
+                other.get_uid()
+            ),
+        }
     }
 
     /// Search code
@@ -408,21 +407,6 @@ impl MeiliClient {
         let index = self.client.index(index_names::DECISIONS);
         let mut query = DocumentDeletionQuery::new(&index);
         let filter = meili_filter_eq("project_slug", project_slug);
-        query.with_filter(&filter);
-
-        let task = index.delete_documents_with(&query).await?;
-        task.wait_for_completion(&self.client, None, Some(std::time::Duration::from_secs(30)))
-            .await?;
-        Ok(())
-    }
-
-    /// Delete all decision documents for a task
-    pub async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()> {
-        use meilisearch_sdk::documents::DocumentDeletionQuery;
-
-        let index = self.client.index(index_names::DECISIONS);
-        let mut query = DocumentDeletionQuery::new(&index);
-        let filter = meili_filter_eq("task_id", task_id);
         query.with_filter(&filter);
 
         let task = index.delete_documents_with(&query).await?;

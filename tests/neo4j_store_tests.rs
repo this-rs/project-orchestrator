@@ -281,7 +281,7 @@ async fn test_constraint_lifecycle_and_error_cases() {
         .await
         .expect_err("create_constraint must fail when the plan does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(
@@ -338,8 +338,8 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
         .update_milestone(
             milestone.id,
             Some(MilestoneStatus::InProgress),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             Some("M1 renamed".to_string()),
             None,
         )
@@ -392,8 +392,8 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
         .update_milestone(
             unknown,
             Some(MilestoneStatus::Closed),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )
@@ -406,7 +406,14 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
 
     // --- error case: empty update ---
     store
-        .update_milestone(milestone.id, None, None, None, None, None)
+        .update_milestone(
+            milestone.id,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+            None,
+            None,
+        )
         .await
         .expect("an update with nothing to set is a no-op");
     let still = store.get_milestone(milestone.id).await.unwrap().unwrap();
@@ -462,8 +469,8 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .update_release(
             release.id,
             Some(ReleaseStatus::Released),
-            None,
-            Some(released_at),
+            DateChange::Left,
+            DateChange::To(released_at),
             None,
             Some("shipped".to_string()),
         )
@@ -553,8 +560,8 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .update_release(
             unknown,
             Some(ReleaseStatus::Cancelled),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )
@@ -567,7 +574,14 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
 
     // --- error case: empty update ---
     store
-        .update_release(release.id, None, None, None, None, None)
+        .update_release(
+            release.id,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+            None,
+            None,
+        )
         .await
         .expect("an update with nothing to set is a no-op");
     assert_eq!(
@@ -584,7 +598,7 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .await
         .expect_err("create_release must fail when the project does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(
@@ -793,7 +807,7 @@ async fn test_decision_lifecycle_and_error_cases() {
         .await
         .expect_err("create_decision must fail when the task does not exist");
     assert!(
-        err.to_string().contains("not found in Neo4j"),
+        err.to_string().contains("not found"),
         "error message must name the missing parent: {err}"
     );
     assert!(
@@ -949,7 +963,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
             Some("WM1 renamed".to_string()),
             None,
             Some(MilestoneStatus::InProgress),
-            None,
+            DateChange::Left,
         )
         .await
         .unwrap();
@@ -965,7 +979,13 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
     // --- the case that used to lie: unknown id ---
     let unknown = Uuid::new_v4();
     let matched = store
-        .update_workspace_milestone(unknown, Some("ghost".to_string()), None, None, None)
+        .update_workspace_milestone(
+            unknown,
+            Some("ghost".to_string()),
+            None,
+            None,
+            DateChange::Left,
+        )
         .await
         .expect("an unknown id is a normal answer, not an error");
     assert!(
@@ -983,7 +1003,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
 
     // --- empty update: nothing to SET, but existence is still reported ---
     let matched = store
-        .update_workspace_milestone(milestone.id, None, None, None, None)
+        .update_workspace_milestone(milestone.id, None, None, None, DateChange::Left)
         .await
         .unwrap();
     assert!(
@@ -991,7 +1011,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
         "an empty update on an existing milestone still reports true"
     );
     let matched = store
-        .update_workspace_milestone(Uuid::new_v4(), None, None, None, None)
+        .update_workspace_milestone(Uuid::new_v4(), None, None, None, DateChange::Left)
         .await
         .unwrap();
     assert!(
@@ -1799,10 +1819,13 @@ async fn test_chat_lineage_runs_and_plan_task_links() {
     assert_eq!(for_task[0].session.id, grandchild.id);
     assert_eq!(for_task[0].source, "chat");
     assert_eq!(
-        store.get_task_plan_id(task.id).await.unwrap(),
+        store.get_plan_id_for_task(task.id).await.unwrap(),
         Some(plan.id)
     );
-    assert_eq!(store.get_task_plan_id(Uuid::new_v4()).await.unwrap(), None);
+    assert_eq!(
+        store.get_plan_id_for_task(Uuid::new_v4()).await.unwrap(),
+        None
+    );
 
     // --- cleanup ---
     for s in [&root, &child, &grandchild] {
@@ -2570,6 +2593,17 @@ async fn the_belief_reads_tell_unknown_from_absent_and_keep_the_last_verdict() {
         query("MATCH (f:Function) WHERE f.name IN [$a, $b] DETACH DELETE f")
             .param("a", caller)
             .param("b", callee),
+    )
+    .await
+    .unwrap();
+    // The two bare `Project` nodes (id and slug only) must not outlive the test: `list_projects`
+    // decodes every Project of the instance and fails as a whole on one without a `name`
+    // (« The property does not exist »), so a leftover breaks every later suite that lists
+    // projects on the same Neo4j — found by the project conformance checks.
+    raw.run(
+        query("MATCH (p:Project) WHERE p.id IN [$a, $b] DETACH DELETE p")
+            .param("a", synced.to_string())
+            .param("b", unsynced.to_string()),
     )
     .await
     .unwrap();

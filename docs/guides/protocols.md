@@ -779,7 +779,7 @@ protocol(action: "get_run_children", run_id: "<parent-run-id>")
 
 - Maximum hierarchy depth: **5** (prevents infinite nesting)
 - Cycle detection: a protocol can't appear twice in its ancestor chain
-- Concurrency: max 1 running instance per protocol
+- Concurrency: max 1 running instance per protocol (each RFC has a run of its own)
 
 ---
 
@@ -801,16 +801,22 @@ note(action: "create", project_id: "...",
 ### Lifecycle
 
 ```
-draft ──propose──> proposed ──accept──> accepted ──implement──> implemented
-                      │
-                      └──reject──> rejected
+draft ──propose──> proposed ──submit_review──> under_review ──accept──> accepted
+  ^                    │                          │   │                    │
+  └──────revise────────┼──────────────────────────┘   │              start_planning
+                       └──reject──> rejected <──reject┘                    v
+implemented <──complete── in_progress <──────────start_work────────── planning
+                               └───────────────────replan───────────────>
 ```
 
+Each state but the last ones can also go to `superseded` (`supersede`). Every RFC goes through its own run of the
+protocol: several can be under way in a project.
+
 ```
-# Advance through states
+# Advance through states: the answer says where the RFC stands, and what can come next (available_transitions)
 note(action: "advance_rfc", note_id: "...", trigger: "propose")
+note(action: "advance_rfc", note_id: "...", trigger: "submit_review")
 note(action: "advance_rfc", note_id: "...", trigger: "accept")
-note(action: "advance_rfc", note_id: "...", trigger: "implement")
 
 # Check status
 note(action: "get_rfc_status", note_id: "...")
@@ -853,8 +859,10 @@ protocol(action: "compose", project_id: "...",
   trigger_config: { events: ["post_sync"] },
   states: [
     { name: "detect-changes",   state_type: "start",        description: "Identify what changed since last sync" },
-    { name: "update-fabric",    state_type: "intermediate",  description: "Recompute fabric scores for changed files" },
-    { name: "check-new-gaps",   state_type: "intermediate",  description: "Flag new knowledge gaps from new files" },
+    { name: "update-fabric",    state_type: "intermediate",  description: "Recompute fabric scores for changed files",
+      action: "admin(update_fabric_scores)" },
+    { name: "check-new-gaps",   state_type: "intermediate",  description: "Flag new knowledge gaps from new files",
+      action: "admin(persist_health_report)" },
     { name: "done",             state_type: "terminal",      description: "Post-sync maintenance complete" }
   ],
   transitions: [
@@ -868,6 +876,19 @@ protocol(action: "compose", project_id: "...",
 Available events:
 - `post_sync` — after `project(action: "sync")` or `admin(action: "sync_directory")`
 - `post_import` — after `skill(action: "import")`
+
+A run that starts this way is driven by the server, from state to state, with nobody to watch it. The upkeep that a
+state's `action` asks of `admin` is done before the run moves on, as if you had called the tool for the project of the
+protocol: `update_fabric_scores`, `persist_health_report`, `maintain_skills`, `detect_skills`, `backfill_touches`,
+`backfill_synapses`, `update_staleness_scores`, `decay_synapses`, `audit_gaps`…
+
+```
+{ name: "update-fabric", action: "admin(update_fabric_scores) + admin(maintain_skills, 'weekly')" }
+```
+
+What could not be done, because it failed or because nobody knows this action, does not stop the run: it takes the
+`fail` transition when there is one, and its `error` says what was not done. What an `action` asks of `note`, `code` or
+`project` is for an agent: the server passes over it.
 
 ### Scheduled
 

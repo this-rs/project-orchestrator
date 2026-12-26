@@ -65,3 +65,38 @@ launchctl kickstart -k gui/$(id -u)/land.ffs.orchestrator
 Never `./target/release/orchestrator serve` by hand: that instance owns the port
 and the supervised one can never take it, which is exactly how the 590-relaunch
 loop starts. If a hand-started instance is already running, stop it first.
+
+## Stopping
+
+`SIGTERM` (launchd, systemd, `docker stop`) or Ctrl-C asks the server to stop:
+
+1. Nothing new comes in. Who is being answered is, and each WebSocket is told that the server closes (`1001`). That lasts 5
+   seconds at most.
+2. The base is closed, when PO holds it itself (Obrain), in 4 seconds at most: its next start has nothing to finish.
+3. The process ends by the signal that it was sent. A supervisor sees what it saw before: launchd's `KeepAlive` starts it
+   again, systemd takes it for a clean stop.
+
+Asked a second time, it ends at once. What agents were doing is cut: the next start takes it up again.
+
+Killed (`SIGKILL`), or stopped while it starts, it loses nothing either: what was written is on disk, and the next start
+finishes what was cut.
+
+## When the disk is full
+
+On Obrain, PO holds its base itself, on a disk that other programs fill too. It keeps 256 MB of it free. Below that:
+
+- What would write is refused: `507`, code `storage_full`, with how much is left. Nothing of it was written.
+- What is read still is. `GET /health` answers `200`, `degraded`, and says why in `storage_refuses_writes`.
+- Once there is room again, PO writes again. It needs no restart.
+
+Should a write be lost all the same (the disk itself fails), PO no longer knows what it holds. It answers `503`, code
+`storage_stopped`, to everything until it is started again; every write that it had acknowledged is there then.
+
+## Backing the base up
+
+On Obrain the base is one folder, `storage.obrain_path`. Stop PO, copy the folder, start PO again. On a Mac, `cp -cR` takes
+no time and no room; elsewhere, `cp -R` takes what it takes to copy the files. Never copy it while PO runs: its files change
+under the copy.
+
+To go back to it, start PO on the copy: it is a base like any other. The files that people attached are not in it, but in
+the folder of the documents (`documents.storage_dir`).

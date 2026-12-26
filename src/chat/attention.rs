@@ -41,8 +41,8 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::api::attention::{OrphanRequest, QuestionOption, RequestKind, WaitingRequest};
 use crate::chat::types::ChatEvent;
+use crate::cockpit::attention::{OrphanRequest, QuestionOption, RequestKind, WaitingRequest};
 use crate::neo4j::models::ChatEventRecord;
 /// Everything the derivation needs to know about one session, except its
 /// events (passed separately so the grouped read can be split per session).

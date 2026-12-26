@@ -1,7 +1,7 @@
 //! CRUD event types for WebSocket notifications.
 //!
 //! Defines the core types used by the event system:
-//! - [`EntityType`] — all entity kinds that can emit events (30 variants)
+//! - [`EntityType`] — all entity kinds that can emit events (34 variants)
 //! - [`CrudAction`] — the mutation action performed (8 variants)
 //! - [`CrudEvent`] — the event payload sent over WebSocket/NATS
 //! - [`EventEmitter`] — trait with convenience methods for emitting events
@@ -9,164 +9,8 @@
 use crate::neo4j::traits::*;
 
 use super::graph::GraphEvent;
-use serde::{Deserialize, Serialize};
 
-/// The type of entity that was mutated.
-///
-/// Each variant corresponds to a Neo4j node label. Serialized as `snake_case`
-/// for JSON (e.g., `FeatureGraph` → `"feature_graph"`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntityType {
-    /// Tracked codebase — emitters: handlers.rs, project_handlers.rs
-    Project,
-    /// Development objective — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged)
-    Plan,
-    /// Unit of work within a plan — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged)
-    Task,
-    /// A user's ordered per-day task list — emitters: handlers.rs (Updated, Linked, Unlinked)
-    DayPlan,
-    /// Atomic sub-step within a task — emitters: handlers.rs (Updated, Deleted)
-    Step,
-    /// Architectural decision record — emitters: handlers.rs (Created, Linked via AFFECTS)
-    Decision,
-    /// Plan constraint (performance, security, etc.) — emitters: handlers.rs
-    Constraint,
-    /// Git commit record — emitters: handlers.rs (Created, Linked to Task/Plan)
-    Commit,
-    /// Deliverable version — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
-    Release,
-    /// Progress marker — emitters: handlers.rs (Created, Updated, Deleted, StatusChanged, Linked)
-    Milestone,
-    /// Place where a project runs (dev/staging/production) — emitters: environment_handlers.rs (Created, Updated, Deleted)
-    Environment,
-    /// Deployment of a version to an environment — emitters: environment_handlers.rs (Created, Updated, StatusChanged)
-    Deployment,
-    /// Multi-project container
-    Workspace,
-    /// Cross-project milestone
-    WorkspaceMilestone,
-    /// Shared API contract or schema
-    Resource,
-    /// Service/library/database in workspace topology
-    Component,
-    /// Knowledge note (guideline, gotcha, pattern, etc.) — emitters: note_handlers.rs
-    Note,
-    /// Conversation session — emitters: chat_handlers.rs
-    ChatSession,
-    /// FSM protocol execution instance — emitters: protocol_handlers.rs
-    ProtocolRun,
-    /// Autonomous plan execution agent — emitters: runner.rs
-    Runner,
-    /// System-generated alert
-    Alert,
-    /// Adaptive knowledge agent — emitters: persona_handlers.rs (full CRUD + 7 link pairs + StatusChanged)
-    Persona,
-    /// Emergent knowledge cluster — emitters: skill_handlers.rs (CRUD + member links + StatusChanged + split/merge)
-    Skill,
-    /// FSM definition (states + transitions) — emitters: protocol_handlers.rs (CRUD + state/transition/skill links)
-    Protocol,
-    /// Code feature subgraph — emitters: code_handlers.rs (Created, Deleted)
-    FeatureGraph,
-    /// Cognitive snapshot from protocol run — emitters: episode_handlers.rs (Created)
-    Episode,
-    /// Edge/fusion weight preset — emitters: profile_handlers.rs (Created, Deleted)
-    AnalysisProfile,
-    /// Automated plan trigger (schedule/webhook/event) — emitters: handlers.rs (Created, Updated, Deleted)
-    Trigger,
-    /// Graph topology constraint rule — emitters: code_handlers.rs (Created, Deleted)
-    TopologyRule,
-    /// Lifecycle hook (automatic action on status change) — emitters: handlers.rs (Created, Updated, Deleted)
-    LifecycleHook,
-    /// Learning system — emitters: reactions.rs (PatternsDetected after episode analysis)
-    Learning,
-    /// A thread entered or left an attention band (waiting on the user, orphan,
-    /// plan/task failure...) — emitters: chat manager, runner. Payload is
-    /// minimal (ids + `workspace_slug` + `reasons`), NEVER the text of a command
-    /// or question: consumers refetch `/api/attention`.
-    AttentionChanged,
-    /// Activity of the ingestion pipeline itself (scan, parse, store, index):
-    /// `Progress` while a sync runs, `Synced` once at the end.
-    ///
-    /// Not an entity in the graph — a subject for the orchestrator's own work,
-    /// so that a client can show "the orchestrator is indexing" instead of
-    /// waiting for the single `Project/Synced` that used to be the only signal.
-    /// Emitters: `orchestrator/runner.rs` via `crate::events::IngestionReporter`.
-    Ingestion,
-}
-
-/// The CRUD action performed on an entity.
-///
-/// Serialized as `snake_case` for JSON. Each action has specific semantics
-/// for the frontend and the EventReactor system.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CrudAction {
-    /// Entity was created — frontend should add it to lists/caches
-    Created,
-    /// Entity fields were updated (NOT status) — frontend should refresh the entity
-    Updated,
-    /// Entity was deleted — frontend should remove it from lists/caches
-    Deleted,
-    /// Entity was linked to another entity — payload contains `related` field
-    Linked,
-    /// Entity was unlinked from another entity — payload contains `related` field
-    Unlinked,
-    /// In-flight progress update for long-running operations (e.g., protocol state execution).
-    /// Payload contains `processed`, `total`, `elapsed_ms`.
-    Progress,
-    /// Entity has been synchronized from an external source (e.g., project sync from filesystem).
-    /// Payload contains sync stats: `files_parsed`, `duration_ms`, `is_first_sync`.
-    Synced,
-    /// Entity status has changed (distinct from a field update).
-    /// Payload contains `old_status` and `new_status` strings.
-    /// Used for lifecycle transitions (plan: draft→approved, task: pending→in_progress, etc.).
-    StatusChanged,
-    /// An episode has been collected from a completed run.
-    /// Payload contains `episode_id`, `run_id`, `project_id`.
-    /// Used by the learning loop to trigger pattern detection (T2).
-    Collected,
-    /// Patterns have been detected from collected episodes.
-    /// Payload contains `project_id`, `patterns_count`.
-    /// Used by the learning loop to trigger materialization (T3).
-    PatternsDetected,
-    /// Feedback patterns detected from runner observation notes.
-    /// Payload contains `project_id`, `patterns_count`, `suggestion_note_ids`.
-    /// Emitted by the FeedbackAnalyzer reaction for frontend notification.
-    FeedbackPatternsDetected,
-}
-
-/// A related entity for Linked/Unlinked actions
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelatedEntity {
-    pub entity_type: EntityType,
-    pub entity_id: String,
-}
-
-/// A CRUD event emitted after a successful mutation
-///
-/// Sent to WebSocket clients for real-time UI updates.
-/// Must be Clone for `tokio::sync::broadcast`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CrudEvent {
-    /// The type of entity that was mutated
-    pub entity_type: EntityType,
-    /// The action performed
-    pub action: CrudAction,
-    /// The ID of the mutated entity
-    pub entity_id: String,
-    /// Related entity (for Linked/Unlinked actions)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub related: Option<RelatedEntity>,
-    /// Optional payload with entity data (e.g. new status, title)
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub payload: serde_json::Value,
-    /// ISO 8601 timestamp
-    pub timestamp: String,
-    /// Optional project ID for client-side filtering
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
-}
+pub use po_contract::events::{CrudAction, CrudEvent, EntityType, RelatedEntity};
 
 /// State of the transport that carries events, as the emitter reports it.
 ///
@@ -345,42 +189,6 @@ pub trait EventEmitter: Send + Sync {
     }
 }
 
-impl CrudEvent {
-    /// Create a new CrudEvent with the current timestamp
-    pub fn new(entity_type: EntityType, action: CrudAction, entity_id: impl Into<String>) -> Self {
-        Self {
-            entity_type,
-            action,
-            entity_id: entity_id.into(),
-            related: None,
-            payload: serde_json::Value::Null,
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            project_id: None,
-        }
-    }
-
-    /// Set the related entity (for Linked/Unlinked)
-    pub fn with_related(mut self, entity_type: EntityType, entity_id: impl Into<String>) -> Self {
-        self.related = Some(RelatedEntity {
-            entity_type,
-            entity_id: entity_id.into(),
-        });
-        self
-    }
-
-    /// Set the payload
-    pub fn with_payload(mut self, payload: serde_json::Value) -> Self {
-        self.payload = payload;
-        self
-    }
-
-    /// Set the project ID
-    pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
-        self.project_id = Some(project_id.into());
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +214,7 @@ mod tests {
             EntityType::WorkspaceMilestone,
             EntityType::Resource,
             EntityType::Component,
+            EntityType::Document,
             EntityType::Note,
             EntityType::ChatSession,
             EntityType::ProtocolRun,
@@ -530,9 +339,9 @@ mod tests {
     }
 
     #[test]
-    fn test_entity_type_has_30_variants() {
+    fn test_entity_type_has_34_variants() {
         // Ensure we don't accidentally add/remove variants
-        let all: [EntityType; 33] = [
+        let all: [EntityType; 34] = [
             EntityType::Project,
             EntityType::Plan,
             EntityType::Task,
@@ -549,6 +358,7 @@ mod tests {
             EntityType::WorkspaceMilestone,
             EntityType::Resource,
             EntityType::Component,
+            EntityType::Document,
             EntityType::Note,
             EntityType::ChatSession,
             EntityType::ProtocolRun,
@@ -567,7 +377,7 @@ mod tests {
             EntityType::AttentionChanged,
             EntityType::Ingestion,
         ];
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 34);
     }
 
     // ================================================================

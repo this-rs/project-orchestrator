@@ -10,6 +10,7 @@ use crate::meilisearch::SearchStore;
 use crate::neo4j::models::*;
 use crate::neo4j::GraphStore;
 use anyhow::Result;
+use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -52,10 +53,10 @@ impl PlanManager {
         self
     }
 
-    /// Emit a CRUD event (no-op if event_emitter is None)
-    fn emit(&self, event: CrudEvent) {
+    /// Sends the events that a write answered, to those who follow what changes: nobody, without an emitter.
+    pub fn tell(&self, events: impl IntoIterator<Item = CrudEvent>) {
         if let Some(emitter) = &self.event_emitter {
-            emitter.emit(event);
+            events.into_iter().for_each(|event| emitter.emit(event));
         }
     }
 
@@ -63,50 +64,42 @@ impl PlanManager {
     // Plan operations
     // ========================================================================
 
-    /// Create a new plan
-    pub async fn create_plan(&self, req: CreatePlanRequest, created_by: &str) -> Result<PlanNode> {
-        let plan = if let Some(project_id) = req.project_id {
-            PlanNode::new_for_project(
-                req.title,
-                req.description,
-                created_by.to_string(),
-                req.priority.unwrap_or(0),
-                project_id,
-            )
-        } else {
-            PlanNode::new(
-                req.title,
-                req.description,
-                created_by.to_string(),
-                req.priority.unwrap_or(0),
-            )
+    /// Create a new plan, with the events that say so: its caller sends them
+    pub async fn create_plan(
+        &self,
+        req: CreatePlanRequest,
+        created_by: &str,
+    ) -> Result<(PlanNode, Vec<CrudEvent>)> {
+        let (by, priority) = (created_by.to_string(), req.priority.unwrap_or(0));
+        let plan = match req.project_id {
+            Some(project_id) => {
+                PlanNode::new_for_project(req.title, req.description, by, priority, project_id)
+            }
+            None => PlanNode::new(req.title, req.description, by, priority),
         };
-
         self.neo4j.create_plan(&plan).await?;
 
-        // Create constraints if provided
-        if let Some(constraints) = req.constraints {
-            for constraint_req in constraints {
-                let constraint = ConstraintNode::new(
-                    constraint_req.constraint_type,
-                    constraint_req.description,
-                    constraint_req.enforced_by,
-                );
-                self.add_constraint(plan.id, &constraint).await?;
-            }
+        let mut events = Vec::new();
+        for held in req.constraints.into_iter().flatten() {
+            let (kind, description) = (held.constraint_type, held.description);
+            let constraint = ConstraintNode::new(kind, description, held.enforced_by);
+            self.neo4j.create_constraint(plan.id, &constraint).await?;
+            let id = constraint.id.to_string();
+            let event = CrudEvent::new(EntityType::Constraint, CrudAction::Created, id);
+            events.push(event.with_payload(serde_json::json!({
+                "plan_id": plan.id, "constraint_type": constraint.constraint_type,
+            })));
         }
+        let event = CrudEvent::new(EntityType::Plan, CrudAction::Created, plan.id.to_string());
+        let event = event.with_payload(serde_json::json!({
+            "title": &plan.title, "status": plan.status.to_string(),
+        }));
+        events.push(match plan.project_id {
+            Some(project_id) => event.with_project_id(project_id.to_string()),
+            None => event,
+        });
 
-        {
-            let mut event =
-                CrudEvent::new(EntityType::Plan, CrudAction::Created, plan.id.to_string())
-                    .with_payload(serde_json::json!({"title": &plan.title}));
-            if let Some(pid) = plan.project_id {
-                event = event.with_project_id(pid.to_string());
-            }
-            self.emit(event);
-        }
-
-        Ok(plan)
+        Ok((plan, events))
     }
 
     /// Get a plan by ID
@@ -117,39 +110,6 @@ impl PlanManager {
     /// List all active plans
     pub async fn list_active_plans(&self) -> Result<Vec<PlanNode>> {
         self.neo4j.list_active_plans().await
-    }
-
-    /// Update plan fields (title, description, priority)
-    pub async fn update_plan(&self, plan_id: Uuid, req: UpdatePlanRequest) -> Result<()> {
-        self.neo4j.update_plan(plan_id, &req).await?;
-        self.emit(
-            CrudEvent::new(EntityType::Plan, CrudAction::Updated, plan_id.to_string())
-                .with_payload(serde_json::to_value(&req).unwrap_or_default()),
-        );
-        Ok(())
-    }
-
-    /// Update plan status
-    pub async fn update_plan_status(&self, plan_id: Uuid, status: PlanStatus) -> Result<()> {
-        self.neo4j
-            .update_plan_status(plan_id, status.clone())
-            .await?;
-        self.emit(
-            CrudEvent::new(EntityType::Plan, CrudAction::Updated, plan_id.to_string())
-                .with_payload(serde_json::json!({"status": status})),
-        );
-        Ok(())
-    }
-
-    /// Delete a plan and all its related data
-    pub async fn delete_plan(&self, plan_id: Uuid) -> Result<()> {
-        self.neo4j.delete_plan(plan_id).await?;
-        self.emit(CrudEvent::new(
-            EntityType::Plan,
-            CrudAction::Deleted,
-            plan_id.to_string(),
-        ));
-        Ok(())
     }
 
     /// Get full plan details including tasks
@@ -183,8 +143,12 @@ impl PlanManager {
     // Task operations
     // ========================================================================
 
-    /// Add a task to a plan
-    pub async fn add_task(&self, plan_id: Uuid, req: CreateTaskRequest) -> Result<TaskNode> {
+    /// Add a task to a plan, with the events that say so: its caller sends them
+    pub async fn add_task(
+        &self,
+        plan_id: Uuid,
+        req: CreateTaskRequest,
+    ) -> Result<(TaskNode, Vec<CrudEvent>)> {
         let mut task = TaskNode::new_full(
             req.title,
             req.description,
@@ -207,21 +171,19 @@ impl PlanManager {
         }
 
         // Add steps
-        if let Some(steps) = req.steps {
-            for (i, step_req) in steps.into_iter().enumerate() {
-                let step = StepNode::new(i as u32, step_req.description, step_req.verification);
-                self.add_step(task.id, &step).await?;
-            }
+        let mut events = Vec::new();
+        for (i, step_req) in req.steps.into_iter().flatten().enumerate() {
+            let step = StepNode::new(i as u32, step_req.description, step_req.verification);
+            events.push(self.add_step(task.id, &step).await?);
         }
-
-        self.emit(
+        events.push(
             CrudEvent::new(EntityType::Task, CrudAction::Created, task.id.to_string())
                 .with_payload(
                     serde_json::json!({"title": &task.title, "plan_id": plan_id.to_string()}),
                 ),
         );
 
-        Ok(task)
+        Ok((task, events))
     }
 
     /// Get task details
@@ -229,8 +191,8 @@ impl PlanManager {
         self.neo4j.get_task_with_full_details(task_id).await
     }
 
-    /// Update task fields
-    pub async fn update_task(&self, task_id: Uuid, req: UpdateTaskRequest) -> Result<()> {
+    /// Update task fields, with the event that says so: its caller sends it
+    pub async fn update_task(&self, task_id: Uuid, req: UpdateTaskRequest) -> Result<CrudEvent> {
         // Handle status change separately (has side effects like timestamps)
         if let Some(status) = req.status.clone() {
             self.neo4j.update_task_status(task_id, status).await?;
@@ -256,23 +218,10 @@ impl PlanManager {
             self.drop_cached_prompt(task_id).await?;
         }
 
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Task, CrudAction::Updated, task_id.to_string())
                 .with_payload(serde_json::to_value(&req).unwrap_or_default()),
-        );
-
-        Ok(())
-    }
-
-    /// Delete a task and its steps, detach its decisions, and report both.
-    pub async fn delete_task(&self, task_id: Uuid) -> Result<crate::neo4j::models::TaskDeletion> {
-        let report = self.neo4j.delete_task(task_id).await?;
-        self.emit(CrudEvent::new(
-            EntityType::Task,
-            CrudAction::Deleted,
-            task_id.to_string(),
-        ));
-        Ok(report)
+        )
     }
 
     /// Get next available task from a plan
@@ -286,16 +235,15 @@ impl PlanManager {
     }
 
     // ========================================================================
-    // Step operations
+    // Step operations: each answers the event that says it, which its caller sends
     // ========================================================================
 
     /// Drop the prompt `task enrich` cached on the task.
     ///
-    /// The runner serves `prompt_cache` as is when it is set. A write that
-    /// changes what the prompt renders (criteria, statement, steps) and leaves
-    /// the cache in place never reaches the executing agent (issue #1189). An
-    /// empty string is how the cache is cleared: the store reads it back as
-    /// "no cache", and the runner then builds the prompt from the graph.
+    /// It is kept for who looks at it before a run. A write that changes what the
+    /// prompt says (criteria, statement, steps) and leaves it in place would show
+    /// another task than the one that the run sends (issue #1189). An empty string
+    /// is how it is cleared: the store reads it back as "none".
     async fn drop_cached_prompt(&self, task_id: Uuid) -> Result<()> {
         self.neo4j
             .update_task_enrichment(task_id, None, None, Some(""))
@@ -311,35 +259,47 @@ impl PlanManager {
     }
 
     /// Add a step to a task
-    pub async fn add_step(&self, task_id: Uuid, step: &StepNode) -> Result<()> {
+    pub async fn add_step(&self, task_id: Uuid, step: &StepNode) -> Result<CrudEvent> {
         self.neo4j.create_step(task_id, step).await?;
         self.drop_cached_prompt(task_id).await?;
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Step, CrudAction::Created, step.id.to_string())
                 .with_payload(
                     serde_json::json!({"task_id": task_id.to_string(), "order": step.order}),
                 ),
-        );
-        Ok(())
+        )
+    }
+
+    /// Delete a step. The prompt of its task no longer says it.
+    pub async fn delete_step(&self, step_id: Uuid) -> Result<CrudEvent> {
+        let task = self.neo4j.get_step_parent_task_id(step_id).await?;
+        self.neo4j.delete_step(step_id).await?;
+        if let Some(task_id) = task {
+            self.drop_cached_prompt(task_id).await?;
+        }
+        Ok(CrudEvent::new(
+            EntityType::Step,
+            CrudAction::Deleted,
+            step_id.to_string(),
+        ))
     }
 
     /// Update step fields (description, verification)
-    pub async fn update_step(&self, step_id: Uuid, req: &UpdateStepRequest) -> Result<()> {
+    pub async fn update_step(&self, step_id: Uuid, req: &UpdateStepRequest) -> Result<CrudEvent> {
         self.neo4j.update_step(step_id, req).await?;
         self.drop_cached_prompt_of_step(step_id).await?;
-        self.emit(
+        Ok(
             CrudEvent::new(EntityType::Step, CrudAction::Updated, step_id.to_string())
                 .with_payload(serde_json::to_value(req).unwrap_or_default()),
-        );
-        Ok(())
+        )
     }
 
     /// Update step status
     ///
-    /// Emits `StatusChanged` (not `Updated`): a client animating "a step was
+    /// Says `StatusChanged` (not `Updated`): a client animating "a step was
     /// crossed" needs to tell a status transition apart from a description
     /// edit, and needs both sides of the transition.
-    pub async fn update_step_status(&self, step_id: Uuid, status: StepStatus) -> Result<()> {
+    pub async fn update_step_status(&self, step_id: Uuid, status: StepStatus) -> Result<CrudEvent> {
         // Read the previous status *before* writing: a transition that carries
         // only the new value cannot drive an animation.
         let previous_status = self
@@ -362,32 +322,29 @@ impl PlanManager {
         // transition and must not fail the write.
         if let Ok(Some(task_id)) = self.neo4j.get_step_parent_task_id(step_id).await {
             payload["task_id"] = serde_json::json!(task_id.to_string());
-            if let Ok(Some(plan_id)) = self.neo4j.get_task_plan_id(task_id).await {
+            if let Ok(Some(plan_id)) = self.neo4j.get_plan_id_for_task(task_id).await {
                 payload["plan_id"] = serde_json::json!(plan_id.to_string());
             }
         }
-        self.emit(
-            CrudEvent::new(
-                EntityType::Step,
-                CrudAction::StatusChanged,
-                step_id.to_string(),
-            )
-            .with_payload(payload),
+        let event = CrudEvent::new(
+            EntityType::Step,
+            CrudAction::StatusChanged,
+            step_id.to_string(),
         );
-        Ok(())
+        Ok(event.with_payload(payload))
     }
 
     // ========================================================================
     // Decision operations
     // ========================================================================
 
-    /// Record a decision for a task
+    /// Record a decision for a task, with the event that says so: its caller sends it
     pub async fn add_decision(
         &self,
         task_id: Uuid,
         req: CreateDecisionRequest,
         decided_by: &str,
-    ) -> Result<DecisionNode> {
+    ) -> Result<(DecisionNode, CrudEvent)> {
         let decision = Self::new_decision(
             req.description,
             req.rationale,
@@ -406,9 +363,10 @@ impl PlanManager {
             .ok()
             .flatten();
 
-        self.record_decision(&decision, Some(task_id), project.as_ref(), decided_by)
+        let event = self
+            .record_decision(&decision, Some(task_id), project.as_ref())
             .await?;
-        Ok(decision)
+        Ok((decision, event))
     }
 
     /// Record a decision attached to NO task.
@@ -429,13 +387,13 @@ impl PlanManager {
         &self,
         req: CreateGlobalDecisionRequest,
         decided_by: &str,
-    ) -> Result<DecisionNode> {
+    ) -> Result<(DecisionNode, CrudEvent)> {
         let project = match req.project_id {
             Some(project_id) => Some(
                 self.neo4j
                     .get_project(project_id)
                     .await?
-                    .ok_or_else(|| anyhow::anyhow!("Project {project_id} not found in Neo4j"))?,
+                    .ok_or_else(|| Missing::new("Project", project_id))?,
             ),
             None => None,
         };
@@ -451,9 +409,24 @@ impl PlanManager {
             .create_decision_global(&decision, project.as_ref().map(|p| p.id))
             .await?;
 
-        self.record_decision(&decision, None, project.as_ref(), decided_by)
+        let event = self
+            .record_decision(&decision, None, project.as_ref())
             .await?;
-        Ok(decision)
+        Ok((decision, event))
+    }
+
+    /// Makes known a decision that was written straight to the store, as an import does: what follows the creation of
+    /// any other. It is written whatever happens here.
+    pub async fn introduce(
+        &self,
+        decision: &DecisionNode,
+        project: &ProjectNode,
+    ) -> Option<CrudEvent> {
+        let recorded = self.record_decision(decision, None, Some(project)).await;
+        if let Err(error) = &recorded {
+            tracing::warn!(decision = %decision.id, %error, "a decision could not be given to the search");
+        }
+        recorded.ok()
     }
 
     /// A new, proposed decision as both paths build it.
@@ -480,34 +453,57 @@ impl PlanManager {
         }
     }
 
-    /// What follows the creation of a decision node, on both paths: the search
-    /// document (scoped to `project` when known), the embedding, the CRUD event
-    /// (naming the task and the project it has), and the auto-anchoring to the
-    /// files its text names.
+    /// Changes what is told of a decision. `None` when there is no such decision.
+    pub async fn update_decision(
+        &self,
+        id: Uuid,
+        description: Option<String>,
+        rationale: Option<String>,
+        chosen_option: Option<String>,
+        status: Option<DecisionStatus>,
+    ) -> Result<Option<DecisionNode>> {
+        let words = [&description, &rationale, &chosen_option];
+        let rewritten = words.iter().any(|said| said.is_some());
+        let store = self.neo4j.as_ref();
+        let changed = store.update_decision(id, description, rationale, chosen_option, status);
+        changed.await?;
+        // The stores change nothing when it is not there, and do not say so.
+        let Some(decision) = store.get_decision(id).await? else {
+            return Ok(None);
+        };
+        if rewritten {
+            let project = match store.get_decision_project_id(id).await? {
+                Some(project) => store.get_project(project.parse()?).await?,
+                None => None,
+            };
+            self.make_known(&decision, project.as_ref()).await?;
+        }
+        Ok(Some(decision))
+    }
+
+    /// A decision is found by its words, among those of its project, and by their meaning when it can be computed. The
+    /// files that it names are linked to it, behind the answer.
+    async fn make_known(
+        &self,
+        decision: &DecisionNode,
+        project: Option<&ProjectNode>,
+    ) -> Result<()> {
+        let document = DecisionDocument::of(decision, project);
+        self.meili.index_decision(&document).await?;
+        self.embed_decision(decision.id, &decision.description, &decision.rationale)
+            .await;
+        self.spawn_auto_anchor_decision(decision, project);
+        Ok(())
+    }
+
+    /// What follows the creation of a decision, on both paths. The event names the task and the project that it has.
     async fn record_decision(
         &self,
         decision: &DecisionNode,
         task_id: Option<Uuid>,
         project: Option<&ProjectNode>,
-        decided_by: &str,
-    ) -> Result<()> {
-        let doc = DecisionDocument {
-            id: decision.id.to_string(),
-            description: decision.description.clone(),
-            rationale: decision.rationale.clone(),
-            task_id: task_id.map(|t| t.to_string()),
-            agent: decided_by.to_string(),
-            timestamp: decision.decided_at.to_rfc3339(),
-            tags: vec![],
-            project_id: project.map(|p| p.id.to_string()),
-            project_slug: project.map(|p| p.slug.clone()),
-        };
-        self.meili.index_decision(&doc).await?;
-
-        // Generate and store embedding (best-effort, non-blocking)
-        self.embed_decision(decision.id, &decision.description, &decision.rationale)
-            .await;
-
+    ) -> Result<CrudEvent> {
+        self.make_known(decision, project).await?;
         let mut payload = serde_json::json!({"description": &decision.description});
         if let Some(task_id) = task_id {
             payload["task_id"] = serde_json::Value::String(task_id.to_string());
@@ -521,11 +517,7 @@ impl PlanManager {
         if let Some(project) = project {
             event = event.with_project_id(project.id.to_string());
         }
-        self.emit(event);
-
-        // Auto-anchor decision to files mentioned in content (fire-and-forget)
-        self.spawn_auto_anchor_decision(decision, project);
-        Ok(())
+        Ok(event)
     }
 
     /// Automatically create AFFECTS anchors from file paths mentioned in decision content.
@@ -539,7 +531,7 @@ impl PlanManager {
     ) {
         let neo4j = self.neo4j.clone();
         let decision_clone = decision.clone();
-        let root_path = project.and_then(|p| p.root_path_opt().map(str::to_string));
+        let root_path = project.and_then(|p| p.expanded_root_path());
 
         tokio::spawn(async move {
             match crate::skills::activation::auto_anchor_decision(
@@ -644,127 +636,31 @@ impl PlanManager {
         Ok((total, created))
     }
 
-    /// Reindex all decisions from Neo4j into MeiliSearch.
-    ///
-    /// Reads every Decision node (with its linked Task), resolves the project
-    /// via Task → Plan → Project, and upserts the corresponding DecisionDocument
-    /// into MeiliSearch. Useful after MeiliSearch data loss or rebuild.
-    ///
-    /// Returns `(total_decisions, indexed_count)`.
+    /// The search is told every decision again, with the project that it is of: when it lost what it knew, or when it was
+    /// not told whose they are. How many there are, and how many it took.
     pub async fn reindex_decisions(&self) -> Result<(usize, usize)> {
-        let decisions = self.neo4j.get_all_decisions_with_task_id().await?;
-        let total = decisions.len();
+        let decisions = self.neo4j.list_every_decision().await?;
+        let ids: Vec<Uuid> = decisions.iter().map(|decision| decision.id).collect();
+        let of = self.neo4j.get_decision_project_ids(&ids).await?;
+        let projects = self.neo4j.list_projects().await?.into_iter();
+        let projects: HashMap<Uuid, ProjectNode> = projects.map(|p| (p.id, p)).collect();
         let mut indexed = 0;
-
-        for (decision, task_id) in &decisions {
-            // Resolve project info via Task → Plan → Project
-            let (project_id, project_slug) = match self.neo4j.get_project_for_task(*task_id).await {
-                Ok(Some(project)) => (Some(project.id.to_string()), Some(project.slug.clone())),
-                _ => (None, None),
-            };
-
-            let doc = DecisionDocument {
-                id: decision.id.to_string(),
-                description: decision.description.clone(),
-                rationale: decision.rationale.clone(),
-                task_id: Some(task_id.to_string()),
-                agent: decision.decided_by.clone(),
-                timestamp: decision.decided_at.to_rfc3339(),
-                tags: vec![],
-                project_id,
-                project_slug,
-            };
-
-            match self.meili.index_decision(&doc).await {
+        for decision in &decisions {
+            let project = of.get(&decision.id).and_then(|id| projects.get(id));
+            let document = DecisionDocument::of(decision, project);
+            match self.meili.index_decision(&document).await {
                 Ok(()) => indexed += 1,
-                Err(e) => {
-                    tracing::warn!(
-                        decision_id = %decision.id,
-                        error = %e,
-                        "Failed to reindex decision into MeiliSearch"
-                    );
+                Err(error) => {
+                    tracing::warn!(decision = %decision.id, %error, "the search was not told a decision")
                 }
             }
         }
-
-        tracing::info!(total, indexed, "Decision MeiliSearch reindex complete");
-        Ok((total, indexed))
-    }
-
-    /// Backfill `project_id` and `project_slug` for all DecisionDocuments in Meilisearch.
-    ///
-    /// Fetches all decisions from the Meilisearch index, resolves each one's project
-    /// via the `Task → Plan → Project` chain in Neo4j, and re-indexes documents
-    /// that were missing project info.
-    ///
-    /// Idempotent: re-running updates documents with the same values (Meilisearch upsert).
-    /// Returns `(total_decisions, updated_count)`.
-    pub async fn backfill_decision_project_slugs(&self) -> Result<(usize, usize)> {
-        // Fetch all decisions from Meilisearch (broad search)
-        let all_docs = self.meili.search_decisions("*", 10000).await?;
-        let total = all_docs.len();
-        let mut updated = 0;
-
-        for doc in all_docs {
-            // Skip if already has project_slug populated
-            if doc.project_slug.is_some() {
-                continue;
-            }
-
-            // Parse task_id and resolve project. A global decision has no task:
-            // there is nothing to backfill, and it is not an error.
-            let task_id: Uuid = match doc.task_id.as_deref() {
-                None => continue,
-                Some(raw) => match raw.parse() {
-                    Ok(id) => id,
-                    Err(e) => {
-                        tracing::warn!(
-                            decision_id = %doc.id,
-                            task_id = %raw,
-                            error = %e,
-                            "Failed to parse task_id during backfill, skipping"
-                        );
-                        continue;
-                    }
-                },
-            };
-
-            match self.neo4j.get_project_for_task(task_id).await {
-                Ok(Some(project)) => {
-                    let updated_doc = DecisionDocument {
-                        project_id: Some(project.id.to_string()),
-                        project_slug: Some(project.slug.clone()),
-                        ..doc
-                    };
-                    if let Err(e) = self.meili.index_decision(&updated_doc).await {
-                        tracing::warn!(
-                            decision_id = %updated_doc.id,
-                            error = %e,
-                            "Failed to re-index decision during backfill"
-                        );
-                    } else {
-                        updated += 1;
-                    }
-                }
-                Ok(None) => {
-                    tracing::debug!(
-                        decision_id = %doc.id,
-                        task_id = ?doc.task_id,
-                        "No project found for decision's task, skipping"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        decision_id = %doc.id,
-                        error = %e,
-                        "Failed to resolve project for decision during backfill"
-                    );
-                }
-            }
-        }
-
-        tracing::info!(total, updated, "Decision project_slug backfill complete");
-        Ok((total, updated))
+        tracing::info!(
+            total = decisions.len(),
+            indexed,
+            "the search was told the decisions again"
+        );
+        Ok((decisions.len(), indexed))
     }
 
     /// Search for related decisions
@@ -779,25 +675,18 @@ impl PlanManager {
             .search_decisions_in_project(query, limit, project_slug)
             .await?;
 
-        // Convert documents to nodes
-        let decisions = docs
-            .into_iter()
-            .map(|doc| DecisionNode {
-                id: doc.id.parse().unwrap_or_else(|_| Uuid::new_v4()),
-                description: doc.description,
-                rationale: doc.rationale,
-                alternatives: vec![],
-                chosen_option: None,
-                decided_by: doc.agent,
-                decided_at: doc.timestamp.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                status: DecisionStatus::Accepted,
-                embedding: None,
-                embedding_model: None,
-                scar_intensity: 0.0,
-                sharing_consent: Default::default(),
-            })
-            .collect();
+        self.decisions_of(docs).await
+    }
 
+    /// The decisions that a search found, as they are now. Its documents know neither their status nor what
+    /// was chosen, and one stays when its decision is deleted.
+    async fn decisions_of(&self, found: Vec<DecisionDocument>) -> Result<Vec<DecisionNode>> {
+        let mut decisions = Vec::with_capacity(found.len());
+        for document in found {
+            if let Ok(id) = document.id.parse() {
+                decisions.extend(self.neo4j.get_decision(id).await?);
+            }
+        }
         Ok(decisions)
     }
 
@@ -813,25 +702,7 @@ impl PlanManager {
             .search_decisions_in_projects(query, limit, project_slugs)
             .await?;
 
-        let decisions = docs
-            .into_iter()
-            .map(|doc| DecisionNode {
-                id: doc.id.parse().unwrap_or_else(|_| Uuid::new_v4()),
-                description: doc.description,
-                rationale: doc.rationale,
-                alternatives: vec![],
-                chosen_option: None,
-                decided_by: doc.agent,
-                decided_at: doc.timestamp.parse().unwrap_or_else(|_| chrono::Utc::now()),
-                status: DecisionStatus::Accepted,
-                embedding: None,
-                embedding_model: None,
-                scar_intensity: 0.0,
-                sharing_consent: Default::default(),
-            })
-            .collect();
-
-        Ok(decisions)
+        self.decisions_of(docs).await
     }
 
     /// Semantic search for decisions using vector embeddings.
@@ -857,20 +728,6 @@ impl PlanManager {
             .into_iter()
             .map(|(decision, score)| DecisionSearchHit { decision, score })
             .collect())
-    }
-
-    // ========================================================================
-    // Constraint operations
-    // ========================================================================
-
-    /// Add a constraint to a plan
-    pub async fn add_constraint(&self, plan_id: Uuid, constraint: &ConstraintNode) -> Result<()> {
-        self.neo4j.create_constraint(plan_id, constraint).await?;
-        self.emit(
-            CrudEvent::new(EntityType::Constraint, CrudAction::Created, constraint.id.to_string())
-                .with_payload(serde_json::json!({"plan_id": plan_id.to_string(), "type": constraint.constraint_type})),
-        );
-        Ok(())
     }
 
     // ========================================================================
@@ -918,7 +775,7 @@ mod tests {
             constraints: None,
         };
 
-        let plan = pm.create_plan(req, "test-agent").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "test-agent").await.unwrap();
         assert_eq!(plan.title, "Test Plan");
         assert_eq!(plan.description, "A plan for testing");
         assert_eq!(plan.created_by, "test-agent");
@@ -956,7 +813,7 @@ mod tests {
             ]),
         };
 
-        let plan = pm.create_plan(req, "architect").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "architect").await.unwrap();
         assert_eq!(plan.title, "Constrained Plan");
 
         // Verify constraints were stored via get_plan_details
@@ -970,7 +827,7 @@ mod tests {
         let types: Vec<ConstraintType> = details
             .constraints
             .iter()
-            .map(|c| c.constraint_type.clone())
+            .map(|c| c.constraint_type)
             .collect();
         assert!(types.contains(&ConstraintType::Performance));
         assert!(types.contains(&ConstraintType::Security));
@@ -989,7 +846,7 @@ mod tests {
             constraints: None,
         };
 
-        let plan = pm.create_plan(req, "agent").await.unwrap();
+        let (plan, _) = pm.create_plan(req, "agent").await.unwrap();
         assert_eq!(plan.project_id, Some(project_id));
 
         let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
@@ -1034,67 +891,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_update_plan_status() {
-        let pm = create_plan_manager();
-        let req = CreatePlanRequest {
-            title: "Status Test".to_string(),
-            description: "Will update status".to_string(),
-            project_id: None,
-            priority: Some(1),
-            constraints: None,
-        };
-        let plan = pm.create_plan(req, "agent").await.unwrap();
-
-        // Update to InProgress
-        pm.update_plan_status(plan.id, PlanStatus::InProgress)
-            .await
-            .unwrap();
-
-        let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
-        assert_eq!(fetched.status, PlanStatus::InProgress);
-
-        // Update to Completed
-        pm.update_plan_status(plan.id, PlanStatus::Completed)
-            .await
-            .unwrap();
-
-        let fetched = pm.get_plan(plan.id).await.unwrap().unwrap();
-        assert_eq!(fetched.status, PlanStatus::Completed);
-
-        // Completed plans should not appear in list_active_plans
-        let active = pm.list_active_plans().await.unwrap();
-        assert!(
-            active.iter().all(|p| p.id != plan.id),
-            "Completed plan should not appear in active plans"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_delete_plan() {
-        let pm = create_plan_manager();
-        let req = CreatePlanRequest {
-            title: "Delete Me".to_string(),
-            description: "Will be deleted".to_string(),
-            project_id: None,
-            priority: Some(1),
-            constraints: None,
-        };
-        let plan = pm.create_plan(req, "agent").await.unwrap();
-
-        // Verify it exists
-        assert!(pm.get_plan(plan.id).await.unwrap().is_some());
-
-        // Delete it
-        pm.delete_plan(plan.id).await.unwrap();
-
-        // Verify it's gone
-        assert!(
-            pm.get_plan(plan.id).await.unwrap().is_none(),
-            "Plan should be deleted"
-        );
-    }
-
     // =========================================================================
     // Task CRUD
     // =========================================================================
@@ -1102,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1130,7 +926,7 @@ mod tests {
             estimated_minutes: Some(90),
         };
 
-        let task = pm.add_task(plan.id, task_req).await.unwrap();
+        let (task, _) = pm.add_task(plan.id, task_req).await.unwrap();
         assert_eq!(task.title, Some("Implement feature".to_string()));
         assert_eq!(task.description, "Add the new endpoint");
         assert_eq!(task.priority, Some(7));
@@ -1154,7 +950,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task_with_steps() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1195,7 +991,7 @@ mod tests {
             estimated_minutes: None,
         };
 
-        let task = pm.add_task(plan.id, task_req).await.unwrap();
+        let (task, _) = pm.add_task(plan.id, task_req).await.unwrap();
 
         // Verify steps via task details
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
@@ -1224,7 +1020,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_task_with_dependencies() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1239,7 +1035,7 @@ mod tests {
             .unwrap();
 
         // Create task A (no deps)
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1260,7 +1056,7 @@ mod tests {
             .unwrap();
 
         // Create task B that depends on A
-        let task_b = pm
+        let (task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1298,7 +1094,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_task_details() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1312,7 +1108,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1336,19 +1132,20 @@ mod tests {
             .unwrap();
 
         // Add a decision to the task
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Use REST over gRPC".to_string(),
-                rationale: "Simpler for frontend integration".to_string(),
-                alternatives: Some(vec!["gRPC".to_string(), "GraphQL".to_string()]),
-                chosen_option: Some("REST".to_string()),
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Use REST over gRPC".to_string(),
+                    rationale: "Simpler for frontend integration".to_string(),
+                    alternatives: Some(vec!["gRPC".to_string(), "GraphQL".to_string()]),
+                    chosen_option: Some("REST".to_string()),
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
         assert_eq!(details.task.title, Some("Detailed Task".to_string()));
@@ -1373,7 +1170,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1387,7 +1184,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1408,19 +1205,20 @@ mod tests {
             .unwrap();
 
         // Update multiple fields
-        pm.update_task(
-            task.id,
-            UpdateTaskRequest {
-                title: Some("Updated Title".to_string()),
-                status: Some(TaskStatus::InProgress),
-                assigned_to: Some("agent-1".to_string()),
-                priority: Some(9),
-                tags: Some(vec!["urgent".to_string()]),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .update_task(
+                task.id,
+                UpdateTaskRequest {
+                    title: Some("Updated Title".to_string()),
+                    status: Some(TaskStatus::InProgress),
+                    assigned_to: Some("agent-1".to_string()),
+                    priority: Some(9),
+                    tags: Some(vec!["urgent".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         let details = pm.get_task_details(task.id).await.unwrap().unwrap();
         assert_eq!(details.task.title, Some("Updated Title".to_string()));
@@ -1434,59 +1232,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_delete_task() {
-        let pm = create_plan_manager();
-        let plan = pm
-            .create_plan(
-                CreatePlanRequest {
-                    title: "Plan".to_string(),
-                    description: "Desc".to_string(),
-                    project_id: None,
-                    priority: Some(1),
-                    constraints: None,
-                },
-                "agent",
-            )
-            .await
-            .unwrap();
-
-        let task = pm
-            .add_task(
-                plan.id,
-                CreateTaskRequest {
-                    title: Some("Doomed Task".to_string()),
-                    description: "Will be deleted".to_string(),
-                    priority: None,
-                    tags: None,
-                    acceptance_criteria: None,
-                    affected_files: None,
-                    depends_on: None,
-                    steps: Some(vec![CreateStepRequest {
-                        description: "Step".to_string(),
-                        verification: None,
-                    }]),
-                    estimated_complexity: None,
-                    due_date: None,
-                    estimated_minutes: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        // Verify it exists
-        assert!(pm.get_task_details(task.id).await.unwrap().is_some());
-
-        // Delete it
-        pm.delete_task(task.id).await.unwrap();
-
-        // Verify it's gone
-        assert!(
-            pm.get_task_details(task.id).await.unwrap().is_none(),
-            "Task should be deleted"
-        );
-    }
-
     // =========================================================================
     // Task Dependencies & Ordering
     // =========================================================================
@@ -1494,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_next_available_task() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1509,7 +1254,7 @@ mod tests {
             .unwrap();
 
         // Task A: no dependencies
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1530,7 +1275,7 @@ mod tests {
             .unwrap();
 
         // Task B: depends on A
-        let _task_b = pm
+        let (_task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1563,7 +1308,7 @@ mod tests {
     #[tokio::test]
     async fn test_get_next_available_task_after_completion() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1578,7 +1323,7 @@ mod tests {
             .unwrap();
 
         // Task A: no deps
-        let task_a = pm
+        let (task_a, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1599,7 +1344,7 @@ mod tests {
             .unwrap();
 
         // Task B: depends on A
-        let task_b = pm
+        let (task_b, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1620,15 +1365,16 @@ mod tests {
             .unwrap();
 
         // Complete Task A
-        pm.update_task(
-            task_a.id,
-            UpdateTaskRequest {
-                status: Some(TaskStatus::Completed),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .update_task(
+                task_a.id,
+                UpdateTaskRequest {
+                    status: Some(TaskStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         // Now Task B should be available
         let next = pm.get_next_available_task(plan.id).await.unwrap();
@@ -1647,7 +1393,7 @@ mod tests {
     #[tokio::test]
     async fn test_add_decision() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1661,7 +1407,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1681,7 +1427,7 @@ mod tests {
             .await
             .unwrap();
 
-        let decision = pm
+        let (decision, _) = pm
             .add_decision(
                 task.id,
                 CreateDecisionRequest {
@@ -1717,7 +1463,7 @@ mod tests {
         let project = test_project();
         state.neo4j.create_project(&project).await.unwrap();
 
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan with project".to_string(),
@@ -1738,7 +1484,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1790,165 +1536,50 @@ mod tests {
         );
     }
 
+    /// Whatever they hang on, or nothing; and whatever the search was told of them before.
     #[tokio::test]
-    async fn test_reindex_decisions_indexes_task_decisions() {
+    async fn the_search_is_told_every_decision_again() {
         let state = mock_app_state();
         let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-        let task = test_task();
-        let decision = test_decision("Reindex me", "because");
-        state
-            .neo4j
-            .create_task(Uuid::new_v4(), &task)
-            .await
-            .unwrap();
-        state
-            .neo4j
-            .create_decision(task.id, &decision)
-            .await
-            .unwrap();
-
-        let (total, indexed) = pm.reindex_decisions().await.unwrap();
-        assert_eq!((total, indexed), (1, 1));
-        let hits = state.meili.search_decisions("Reindex", 10).await.unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(
-            hits[0].task_id.as_deref(),
-            Some(task.id.to_string().as_str())
-        );
-    }
-
-    #[tokio::test]
-    async fn test_backfill_skips_global_and_unparsable_task_ids() {
-        let state = mock_app_state();
-        let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-        let mk =
-            |desc: &str, task_id: Option<&str>| crate::meilisearch::indexes::DecisionDocument {
-                id: Uuid::new_v4().to_string(),
-                description: desc.to_string(),
-                rationale: "r".to_string(),
-                task_id: task_id.map(str::to_string),
-                agent: "a".to_string(),
-                timestamp: chrono::Utc::now().to_rfc3339(),
-                tags: vec![],
-                project_id: None,
-                project_slug: None,
-            };
-        // Décision globale (sans tâche) : rien à rattraper, pas une erreur.
-        state
-            .meili
-            .index_decision(&mk("Global one", None))
-            .await
-            .unwrap();
-        // task_id illisible : ignorée avec un avertissement.
-        state
-            .meili
-            .index_decision(&mk("Broken one", Some("not-a-uuid")))
-            .await
-            .unwrap();
-
-        let (total, updated) = pm.backfill_decision_project_slugs().await.unwrap();
-        assert_eq!(total, 2);
-        assert_eq!(updated, 0);
-    }
-
-    #[tokio::test]
-    async fn test_backfill_decision_project_slugs() {
-        let state = mock_app_state();
-        let pm = PlanManager::new(state.neo4j.clone(), state.meili.clone());
-
-        // Create a project
+        let store = &state.neo4j;
         let project = test_project();
-        state.neo4j.create_project(&project).await.unwrap();
+        store.create_project(&project).await.unwrap();
+        let mut plan = test_plan();
+        plan.project_id = Some(project.id);
+        store.create_plan(&plan).await.unwrap();
+        let task = test_task();
+        store.create_task(plan.id, &task).await.unwrap();
+        let [of_task, of_project, global] =
+            ["of a task", "of the project", "of nobody"].map(|text| test_decision(text, "why"));
+        store.create_decision(task.id, &of_task).await.unwrap();
+        for (decision, project) in [(&of_project, Some(project.id)), (&global, None)] {
+            let created = store.create_decision_global(decision, project);
+            created.await.unwrap();
+        }
+        // It was told of this one when nobody said whose it was.
+        let before = DecisionDocument::of(&of_task, None);
+        state.meili.index_decision(&before).await.unwrap();
 
-        // Create a plan linked to the project
-        let plan = pm
-            .create_plan(
-                CreatePlanRequest {
-                    title: "Plan".to_string(),
-                    description: "Desc".to_string(),
-                    project_id: Some(project.id),
-                    priority: Some(1),
-                    constraints: None,
-                },
-                "agent",
-            )
-            .await
-            .unwrap();
-        state
-            .neo4j
-            .link_plan_to_project(plan.id, project.id)
-            .await
-            .unwrap();
-
-        let task = pm
-            .add_task(
-                plan.id,
-                CreateTaskRequest {
-                    title: Some("Task".to_string()),
-                    description: "Task desc".to_string(),
-                    priority: None,
-                    tags: None,
-                    acceptance_criteria: None,
-                    affected_files: None,
-                    depends_on: None,
-                    steps: None,
-                    estimated_complexity: None,
-                    due_date: None,
-                    estimated_minutes: None,
-                },
-            )
-            .await
-            .unwrap();
-
-        // Manually index a decision WITHOUT project_slug (simulates the old behavior)
-        let doc = crate::meilisearch::indexes::DecisionDocument {
-            id: uuid::Uuid::new_v4().to_string(),
-            description: "Old decision without project".to_string(),
-            rationale: "Some rationale".to_string(),
-            task_id: Some(task.id.to_string()),
-            agent: "old-agent".to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
-            tags: vec![],
-            project_id: None,
-            project_slug: None,
-        };
-        state.meili.index_decision(&doc).await.unwrap();
-
-        // Verify it's indexed without project_slug
-        let before = state
-            .meili
-            .search_decisions("Old decision", 10)
-            .await
-            .unwrap();
-        assert_eq!(before.len(), 1);
-        assert!(before[0].project_slug.is_none());
-
-        // Run backfill
-        let (total, updated) = pm.backfill_decision_project_slugs().await.unwrap();
-        assert!(total >= 1, "Should have at least 1 decision");
-        assert_eq!(updated, 1, "Should have updated exactly 1 decision");
-
-        // Verify the decision now has project_slug
-        let after = state
-            .meili
-            .search_decisions("Old decision", 10)
-            .await
-            .unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(
-            after[0].project_slug.as_deref(),
-            Some(project.slug.as_str())
-        );
-        assert_eq!(
-            after[0].project_id.as_deref(),
-            Some(project.id.to_string().as_str())
-        );
+        assert_eq!(pm.reindex_decisions().await.unwrap(), (3, 3));
+        for (decision, of) in [
+            (&of_task, Some(&project)),
+            (&of_project, Some(&project)),
+            (&global, None),
+        ] {
+            let text = &decision.description;
+            let found = state.meili.search_decisions(text, 10).await.unwrap();
+            let [found] = &found[..] else {
+                panic!("{text}: {found:?}");
+            };
+            let told = found.project_slug.as_deref();
+            assert_eq!(told, of.map(|p| p.slug.as_str()), "{text}");
+        }
     }
 
     #[tokio::test]
     async fn test_search_decisions() {
         let pm = create_plan_manager();
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Plan".to_string(),
@@ -1962,7 +1593,7 @@ mod tests {
             .await
             .unwrap();
 
-        let task = pm
+        let (task, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -1983,33 +1614,35 @@ mod tests {
             .unwrap();
 
         // Add decisions
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Adopt microservices architecture".to_string(),
-                rationale: "Better scalability".to_string(),
-                alternatives: None,
-                chosen_option: None,
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Adopt microservices architecture".to_string(),
+                    rationale: "Better scalability".to_string(),
+                    alternatives: None,
+                    chosen_option: None,
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
-        pm.add_decision(
-            task.id,
-            CreateDecisionRequest {
-                description: "Use PostgreSQL database".to_string(),
-                rationale: "Strong ACID compliance".to_string(),
-                alternatives: None,
-                chosen_option: None,
-                run_id: None,
-            },
-            "architect",
-        )
-        .await
-        .unwrap();
+        let _ = pm
+            .add_decision(
+                task.id,
+                CreateDecisionRequest {
+                    description: "Use PostgreSQL database".to_string(),
+                    rationale: "Strong ACID compliance".to_string(),
+                    alternatives: None,
+                    chosen_option: None,
+                    run_id: None,
+                },
+                "architect",
+            )
+            .await
+            .unwrap();
 
         // Search for "microservices" should find first decision
         let results = pm
@@ -2037,7 +1670,7 @@ mod tests {
         let pm = create_plan_manager();
 
         // Create plan with constraints
-        let plan = pm
+        let (plan, _) = pm
             .create_plan(
                 CreatePlanRequest {
                     title: "Full Plan".to_string(),
@@ -2056,7 +1689,7 @@ mod tests {
             .unwrap();
 
         // Add tasks
-        let task1 = pm
+        let (task1, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
@@ -2079,7 +1712,7 @@ mod tests {
             .await
             .unwrap();
 
-        let _task2 = pm
+        let (_task2, _) = pm
             .add_task(
                 plan.id,
                 CreateTaskRequest {
