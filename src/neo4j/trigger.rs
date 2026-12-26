@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use crate::runner::{
     PlanContent, SignalReservation, Trigger, TriggerAuthor, TriggerFiring, TriggerType,
 };
@@ -104,13 +104,11 @@ impl Neo4jClient {
         Ok(triggers)
     }
 
-    /// The trigger of a row of a list; `None` when it was deleted while the list was read. The
-    /// server can then give its node without any property: it is gone, and the others are not.
+    /// The trigger of a row of a list; `None` when it was deleted while the list was read.
     fn trigger_of_row(node: &neo4rs::Node) -> Result<Option<Trigger>> {
-        if node.keys().is_empty() {
-            return Ok(None);
-        }
-        Self::node_to_trigger(node).map(Some)
+        still_there(node)
+            .then(|| Self::node_to_trigger(node))
+            .transpose()
     }
 
     /// List all triggers, optionally filtered by type.
