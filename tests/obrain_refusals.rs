@@ -9,7 +9,7 @@ use common::on_obrain::{again, open, refused};
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::{Note, NoteStatus, NoteType};
-use project_orchestrator::obrain::{Interruption, ObrainGraphStore};
+use project_orchestrator::obrain::{Durabilite, Interruption, ObrainGraphStore};
 use serde::Serialize;
 use serde_json::{from_value, json, to_value, Value};
 use uuid::Uuid;
@@ -296,4 +296,57 @@ async fn a_value_that_the_engine_refuses_is_never_acknowledged() {
             }
         }
     }
+}
+
+/// A disk without room refuses what is written, and nothing else. No write starts on it, so none is lost, and PO needs no
+/// restart to write again.
+#[tokio::test]
+async fn a_full_disk_refuses_a_write_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("base");
+    let store = open(&path).await;
+    let project = a_project("kept");
+    store.create_project(&project).await.unwrap();
+    let written = store.get_project(project.id).await.unwrap();
+    assert_eq!(store.refuses_writes(), None);
+
+    store.garder_libre(u64::MAX);
+    let refused = store
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap_err();
+    let why = refused.downcast_ref::<Unavailable>();
+    assert!(
+        matches!(why, Some(Unavailable::NoRoom { .. })),
+        "{refused:#}"
+    );
+    assert_eq!(store.refuses_writes().as_ref(), why);
+    assert!(store.health_check().await.unwrap(), "it is still read");
+    let read = store.get_project(project.id).await.unwrap();
+    assert_eq!(to_value(read).unwrap(), to_value(&written).unwrap());
+
+    store.garder_libre(0);
+    store
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+    let store = again(&store, &path).await;
+    assert!(store.get_project(project.id).await.unwrap().is_none());
+}
+
+/// A base that could not keep a write says so to whoever asks it anything, and says what to do.
+#[tokio::test]
+async fn a_base_that_lost_a_write_says_that_it_has_stopped() {
+    let store = ObrainGraphStore::open_temporary_avec(Durabilite::EchoueAPourTest).unwrap();
+    let project = a_project("lost");
+    let lost = store.create_project(&project).await.unwrap_err();
+    let after = store.get_project(project.id).await.unwrap_err();
+    for error in [lost, after] {
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&Unavailable::Stopped),
+            "{error:#}"
+        );
+    }
+    assert_eq!(store.refuses_writes(), Some(Unavailable::Stopped));
 }

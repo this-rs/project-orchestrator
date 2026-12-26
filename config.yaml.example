@@ -87,8 +87,9 @@ meilisearch:
 #   default  (default) — Neo4j + Meilisearch
 #   memory   — in-memory stores, nothing persisted (test builds only)
 #   obrain   — embedded obrain base; needs a binary built with
-#              `--features obrain-backend`, and `obrain_path`. Ported one domain
-#              at a time: a method not ported yet answers a named error.
+#              `--features obrain-backend`, and `obrain_path`. PO then runs without
+#              Neo4j nor Meilisearch. It keeps 256 MB of that disk free, and refuses
+#              to write below that (docs/guides/supervision.md).
 # An unknown value fails startup (naming the accepted values).
 # storage:
 #   backend: "default"               # STORAGE_BACKEND env override (default|memory|obrain)

@@ -42,6 +42,21 @@ impl Missing {
     }
 }
 
+/// Nothing can be written, or nothing can be asked at all. Whoever looks after PO can act on it, so the API says which one,
+/// with these words (507, 503).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unavailable {
+    /// Nothing was written, and what is read is still read. In MB.
+    #[error(
+        "The disk of the base is full: {left} MB are left, and PO keeps {kept} MB free. Nothing was written. Make room: PO \
+         writes again by itself"
+    )]
+    NoRoom { left: u64, kept: u64 },
+    /// What the disk holds is not known until the base is opened again.
+    #[error("The base could not keep a write, and answers nothing until PO is started again")]
+    Stopped,
+}
+
 /// Manifest of the storage capabilities an adapter actually provides.
 ///
 /// Each flag describes one concrete feature of the underlying engine. Adapters
@@ -211,6 +226,11 @@ pub trait GraphStore:
     /// are its own has nothing to finish at its next start.
     async fn close(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// Why nothing can be written at the moment, if it is so.
+    fn refuses_writes(&self) -> Option<Unavailable> {
+        None
     }
 
     /// Task counters for many entities at once (one round trip for list cards).

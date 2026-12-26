@@ -328,11 +328,25 @@ impl IntoResponse for AppError {
     }
 }
 
+impl From<Unavailable> for AppError {
+    fn from(why: Unavailable) -> Self {
+        let (status, code) = match why {
+            Unavailable::NoRoom { .. } => (StatusCode::INSUFFICIENT_STORAGE, "storage_full"),
+            Unavailable::Stopped => (StatusCode::SERVICE_UNAVAILABLE, "storage_stopped"),
+        };
+        Self::refused(status, code, why.to_string())
+    }
+}
+
 impl From<anyhow::Error> for AppError {
     fn from(err: anyhow::Error) -> Self {
         // Their author alone can act on these, and has to be told why: they are no failure of the server.
         let err = match err.downcast::<crate::neo4j::Missing>() {
             Ok(missing) => return AppError::NotFound(missing.to_string()),
+            Err(err) => err,
+        };
+        let err = match err.downcast::<Unavailable>() {
+            Ok(why) => return why.into(),
             Err(err) => err,
         };
         match err.downcast::<crate::notes::HoldsSecrets>() {
@@ -367,6 +381,27 @@ pub(crate) mod tests {
     async fn an_unclassified_opening_error_stays_an_internal_error() {
         let resp = AppError::from_open_error(anyhow::anyhow!("neo4j down"), None).into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn what_the_base_cannot_do_is_told_and_not_where_it_is() {
+        let answer = async |error: anyhow::Error| {
+            let answer = AppError::from(error.context("la base /home/me/base")).into_response();
+            let status = answer.status().as_u16();
+            let body = axum::body::to_bytes(answer.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let why = body["error"].as_str().unwrap().to_string();
+            assert!(!why.contains("/home"), "{why}");
+            (status, body["code"].clone(), why)
+        };
+        let (status, code, why) = answer(Unavailable::NoRoom { left: 3, kept: 256 }.into()).await;
+        assert_eq!((status, code), (507, "storage_full".into()));
+        assert!(why.contains("3 MB are left"), "{why}");
+        let (status, code, why) = answer(Unavailable::Stopped.into()).await;
+        assert_eq!((status, code), (503, "storage_stopped".into()));
+        assert!(why.contains("started again"), "{why}");
     }
 
     #[tokio::test]

@@ -82,7 +82,7 @@ pub use traits::{
     AnalyticsStore, AuthStore, ChampTri, ChatStore, CodeStore, CommitStore, DecisionStore,
     FeatureGraphStore, FederationStore, GraphStore, Missing, NoteStore, PersonaStore, PlanRunStore,
     PlanStore, ProjectStore, ProtocolRunStore, ProtocolStore, ReleaseStore, SensTri, SharingStore,
-    SkillStore, StoreCapabilities, TriTaches, TriggerStore, WorkspaceStore,
+    SkillStore, StoreCapabilities, TriTaches, TriggerStore, Unavailable, WorkspaceStore,
 };
 
 // The in-memory store. Unit tests get it through `cfg(test)`; the integration

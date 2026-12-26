@@ -13908,7 +13908,7 @@ async fn what_the_server_says_of_itself() {
     let whole = json!({
         "status": health["status"], "version": env!("CARGO_PKG_VERSION"), "storage_backend": health["storage_backend"],
         "services": {"neo4j": "connected", "meilisearch": "connected", "nats": "disabled"},
-        "storage_capabilities": health["storage_capabilities"],
+        "storage_capabilities": health["storage_capabilities"], "storage_refuses_writes": null,
     });
     assert_eq!((status, &health), (200, &whole));
     // It may be short of files, on a machine that plays all of this at once.

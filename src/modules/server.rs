@@ -89,9 +89,10 @@ async fn health(State(state): Server) -> (StatusCode, Json<Value>) {
         true => StatusCode::OK,
         false => StatusCode::SERVICE_UNAVAILABLE,
     };
+    let refused = store.refuses_writes();
     let connected = |it: bool| if it { "connected" } else { "disconnected" };
     let says = json!({
-        "status": verdict(answered.0, answered.1, knows_what_it_holds()),
+        "status": verdict(answered.0, answered.1 && refused.is_none(), knows_what_it_holds()),
         "version": env!("CARGO_PKG_VERSION"),
         "storage_backend": state.orchestrator.config().storage_backend,
         "services": {
@@ -100,12 +101,14 @@ async fn health(State(state): Server) -> (StatusCode, Json<Value>) {
             "nats": transport_label(transport),
         },
         "storage_capabilities": store.capabilities(),
+        // `null` when it takes them.
+        "storage_refuses_writes": refused.map(|why| why.to_string()),
     });
     (status, Json(says))
 }
 
-/// Without its base, the server is of no use; without its search, or when it no longer knows how many files it holds
-/// open, it still is.
+/// Without its base, the server is of no use; when it can only read it, without its search, or when it no longer knows how
+/// many files it holds open, it still is.
 fn verdict(store: bool, search: bool, meter: bool) -> &'static str {
     match (store, search && meter) {
         (false, _) => "unhealthy",

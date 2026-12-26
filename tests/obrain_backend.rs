@@ -5318,8 +5318,12 @@ mod with_the_feature {
         let refused = methodes_refusees();
         let written = methodes_portees();
         let kept = defauts_conserves();
-        // The two written methods that are not `async`.
-        let at_once = ["GraphStore::capabilities", "SearchStore::messages"];
+        // The written methods that are not `async`.
+        let at_once = [
+            "GraphStore::capabilities",
+            "GraphStore::refuses_writes",
+            "SearchStore::messages",
+        ];
         let written_async = written.iter().filter(|m| !at_once.contains(m)).count();
         assert_eq!(
             refused.len() + written_async + kept.len(),
