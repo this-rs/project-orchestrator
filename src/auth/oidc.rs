@@ -201,9 +201,10 @@ impl OidcClient {
         &self.redirect_uri
     }
 
-    /// Where somebody signs in, to come back to `redirect`.
-    pub async fn sign_in_url(&self, redirect: &str) -> Result<String, Refused> {
-        self.url(redirect, &[]).await
+    /// Where somebody signs in, to come back to `redirect` with a code that is good for whoever has the verifier of this
+    /// `challenge` (PKCE, RFC 7636), and for nobody else.
+    pub async fn sign_in_url(&self, redirect: &str, challenge: &str) -> Result<String, Refused> {
+        self.url(redirect, &proven_by(challenge)).await
     }
 
     async fn url(&self, redirect: &str, own: &[(&str, &str)]) -> Result<String, Refused> {
@@ -225,17 +226,17 @@ impl OidcClient {
         &self,
         code: &str,
         redirect: &str,
-        verifier: Option<&str>,
+        verifier: &str,
     ) -> Result<OidcUserInfo, Refused> {
         let endpoints = self.endpoints().await?;
-        let mut form = vec![
+        let form = [
             ("code", code),
+            ("code_verifier", verifier),
             ("client_id", &self.client_id),
             ("client_secret", &self.client_secret),
             ("redirect_uri", redirect),
             ("grant_type", "authorization_code"),
         ];
-        form.extend(verifier.map(|it| ("code_verifier", it)));
         let asked = self.http.post(&endpoints.token).form(&form);
         let given: Given = self.told("token", asked).await?;
 
@@ -260,11 +261,8 @@ impl OidcClient {
             self.endpoints().await?;
         }
         let begun = self.native_logins.begin(NATIVE_PROFILE_ID)?;
-        let own = [
-            ("state", begun.state.as_str()),
-            ("code_challenge", &begun.code_challenge),
-            ("code_challenge_method", "S256"),
-        ];
+        let [challenge, method] = proven_by(&begun.code_challenge);
+        let own = [("state", begun.state.as_str()), challenge, method];
         let url = self.url(&begun.redirect_uri, &own).await?;
         Ok((begun, url))
     }
@@ -319,6 +317,13 @@ impl OidcClient {
             why,
         }
     }
+}
+
+fn proven_by(challenge: &str) -> [(&str, &str); 2] {
+    [
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ]
 }
 
 /// `My Okta` is `my-okta`.
@@ -448,7 +453,7 @@ mod tests {
             extra_auth_params: HashMap::new(),
         };
         let client = OidcClient::new(&config).unwrap();
-        let refused = client.who("good", client.redirect_uri(), None).await;
+        let refused = client.who("good", client.redirect_uri(), "proof").await;
         let why = refused.unwrap_err().why();
         let size = format!("{} bytes of application/json", body.len());
         assert!(why.contains("userinfo") && why.contains(&size), "{why}");

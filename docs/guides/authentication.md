@@ -563,6 +563,9 @@ Response:
 }
 ```
 
+The address carries a `code_challenge` (PKCE, RFC 7636). What answers it is in the `sign_in` cookie that comes with the
+response, for ten minutes: the code opens a session only in the browser that asked for it.
+
 `502` when the provider does not say where its endpoints are; the next request asks it again.
 
 ---
@@ -573,6 +576,7 @@ Exchanges an OIDC authorization code for a JWT token and user info, and sets the
 
 ```bash
 curl -X POST http://localhost:8080/auth/oidc/callback \
+  -H "Cookie: sign_in=..." \
   -H "Content-Type: application/json" \
   -d '{"code": "abc123...", "origin": "https://po.example.com"}'
 ```
@@ -592,7 +596,7 @@ Response:
 }
 ```
 
-`400` for a code that the provider refuses, `403` for an address that it says is not verified or that this server does
+`400` for a code that the provider refuses, or without the cookie of `GET /auth/oidc`; `403` for an address that it says is not verified or that this server does
 not let in, `502` when it does not answer.
 
 ---
