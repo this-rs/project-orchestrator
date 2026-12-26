@@ -2,8 +2,13 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::future::Future;
+use std::sync::{Arc, LazyLock};
+
 use anyhow::Result;
+use dashmap::DashMap;
 use serde_json::json;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::runner::{FeatureGraphProposal, Orchestrator};
@@ -12,6 +17,11 @@ use crate::neo4j::models::FeatureGraphNode;
 
 /// How many are made of the functions that are linked the most, when no model proposes any.
 const BY_DEFAULT: usize = 10;
+
+type Proposed = Vec<FeatureGraphProposal>;
+
+/// Whose turn it is, for each project.
+static TURNS: LazyLock<DashMap<Uuid, Arc<Mutex<()>>>> = LazyLock::new(DashMap::new);
 
 /// What the clients hear of a feature: where it is, and its name.
 pub fn event(graph: &FeatureGraphNode, action: CrudAction) -> CrudEvent {
@@ -24,17 +34,29 @@ pub fn event(graph: &FeatureGraphNode, action: CrudAction) -> CrudEvent {
 impl Orchestrator {
     /// Once the code of a project was read, and analysed: a feature stays in the community of its function.
     pub(super) async fn follow_with_features(&self, project: Uuid) {
-        if let Err(error) = self.build_features_again(project).await {
+        let proposed = Self::propose_feature_graphs_with_llm(self.neo4j(), project);
+        self.follow(project, proposed).await;
+    }
+
+    /// One at a time: two readings of a new project that end together would each find it without features, ask a model, and
+    /// build the same ones.
+    async fn follow(&self, project: Uuid, proposed: impl Future<Output = Proposed>) {
+        let turn = TURNS.entry(project).or_default().clone();
+        let _mine = turn.lock().await;
+        if let Err(error) = self.build_features_again(project, proposed).await {
             tracing::warn!(%project, %error, "its features do not follow its code");
         }
     }
 
-    async fn build_features_again(&self, project: Uuid) -> Result<()> {
+    async fn build_features_again(
+        &self,
+        project: Uuid,
+        proposed: impl Future<Output = Proposed>,
+    ) -> Result<()> {
         let store = self.neo4j();
         let there = store.list_feature_graphs(Some(project)).await?;
         if there.is_empty() {
-            let proposed = Self::propose_feature_graphs_with_llm(store, project).await;
-            if self.build_features(project, proposed).await == 0 {
+            if self.build_features(project, proposed.await).await == 0 {
                 let linked = store.get_top_entry_functions(project, BY_DEFAULT).await?;
                 let proposed = linked.into_iter().map(FeatureGraphProposal::of_function);
                 self.build_features(project, proposed.collect()).await;
@@ -55,7 +77,7 @@ impl Orchestrator {
     }
 
     /// Builds those that can be, and says how many.
-    async fn build_features(&self, project: Uuid, proposed: Vec<FeatureGraphProposal>) -> usize {
+    async fn build_features(&self, project: Uuid, proposed: Proposed) -> usize {
         let store = self.neo4j();
         let mut built = 0;
         for asked in proposed {
@@ -106,10 +128,29 @@ mod tests {
     use super::*;
     use crate::neo4j::mock::MockGraphStore;
     use crate::test_helpers::{mock_app_state_with_graph, test_project};
-    use std::sync::Arc;
 
+    /// It is read when it is created, and again when somebody asks for it at once.
     #[tokio::test]
-    async fn the_features_of_a_project_follow_its_code() {
+    async fn a_project_that_is_read_twice_at_once_has_each_feature_once() {
+        let (graph, project) = a_project().await;
+        let state = mock_app_state_with_graph(graph.clone());
+        let orchestrator = Orchestrator::new(state).await.unwrap();
+        // The model that is asked takes a while.
+        let proposed = || async {
+            tokio::task::yield_now().await;
+            let around = |name: &str| FeatureGraphProposal::of_function(name.into());
+            ["run", "stop"].map(around).to_vec()
+        };
+        let follow = || orchestrator.follow(project.id, proposed());
+        tokio::join!(follow(), follow());
+        let features = graph.list_feature_graphs(Some(project.id)).await.unwrap();
+        let mut names: Vec<&str> = features.iter().map(|it| it.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["run", "stop"]);
+    }
+
+    /// Two functions, `run` and `stop`, and no feature.
+    async fn a_project() -> (Arc<MockGraphStore>, crate::neo4j::models::ProjectNode) {
         let graph = Arc::new(MockGraphStore::new());
         let project = test_project();
         graph.create_project(&project).await.unwrap();
@@ -121,6 +162,12 @@ mod tests {
             }));
             graph.upsert_function(&function.unwrap()).await.unwrap();
         }
+        (graph, project)
+    }
+
+    #[tokio::test]
+    async fn the_features_of_a_project_follow_its_code() {
+        let (graph, project) = a_project().await;
         let bus = Arc::new(crate::events::HybridEmitter::new(Arc::new(
             crate::events::EventBus::default(),
         )));

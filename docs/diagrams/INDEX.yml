@@ -512,7 +512,7 @@ diagrams:
     # src/lib.rs ni src/main.rs (deja possedes ailleurs) : seul le fichier neuf est
     # revendique, le cablage est cite dans les SOURCES LUES du diagramme.
     covers:
-      - "backend:src/single_instance.rs"
+      - "backend:src/{single_instance,stop}.rs"
   - name: po-yaml
     owner: theotime
     status: verified

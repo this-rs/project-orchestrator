@@ -7,6 +7,7 @@ use crate::neo4j::traits::*;
 
 use super::handlers::OrchestratorState;
 use crate::auth::middleware::require_auth;
+use crate::modules::remote_tools::says_where_to_ask;
 use axum::http::{header, Method};
 use axum::{middleware::from_fn_with_state, Router};
 use tower_http::cors::CorsLayer;
@@ -127,12 +128,16 @@ pub(crate) fn create_router_with_gate_configured(
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(60);
-    let protected = crate::modules::routes(&state)
-        .layer(from_fn_with_state(state.clone(), require_auth))
-        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            axum::http::StatusCode::REQUEST_TIMEOUT,
-            std::time::Duration::from_secs(timeout_secs),
-        ));
+    let protected =
+        crate::modules::routes(&state).layer(from_fn_with_state(state.clone(), require_auth));
+    let protected = match state.remote_mcp.enabled {
+        true => protected.layer(from_fn_with_state(state.clone(), says_where_to_ask)),
+        false => protected,
+    };
+    let protected = protected.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+        axum::http::StatusCode::REQUEST_TIMEOUT,
+        std::time::Duration::from_secs(timeout_secs),
+    ));
 
     let router = public
         .merge(bounded_public)
@@ -630,6 +635,14 @@ mod tests {
             mcp.status(),
             StatusCode::UNAUTHORIZED,
             "/mcp must remain behind require_auth (401 without a token)"
+        );
+        // It is what a program follows to ask for one.
+        let says = mcp.headers()["www-authenticate"].to_str().unwrap();
+        let metadata = says.strip_prefix("Bearer resource_metadata=\"").unwrap();
+        let metadata = metadata.strip_suffix('"').unwrap();
+        assert!(
+            metadata.ends_with("/.well-known/oauth-protected-resource"),
+            "{says}"
         );
     }
 

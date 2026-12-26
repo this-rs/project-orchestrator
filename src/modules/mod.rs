@@ -64,7 +64,7 @@ mod reasoning;
 mod refs;
 mod registry;
 mod releases;
-mod remote_tools;
+pub(crate) mod remote_tools;
 mod reports;
 pub mod resources;
 mod rfcs;

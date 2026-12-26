@@ -15,6 +15,8 @@ use crate::api::handlers::OrchestratorState;
 mod consent;
 mod tools;
 
+pub(crate) use consent::says_where_to_ask;
+
 /// To whoever asks: a program has no token yet.
 pub(super) fn open_domain(state: &OrchestratorState) -> Domain {
     let entities = match state.remote_mcp.enabled {

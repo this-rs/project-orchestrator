@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
@@ -38,6 +40,8 @@ struct Rig {
     graph: Arc<MockGraphStore>,
     manager: Arc<ChatManager>,
     addr: std::net::SocketAddr,
+    stop: oneshot::Sender<()>,
+    serving: JoinHandle<std::io::Result<()>>,
 }
 
 /// A server without authentication, over a store where nothing is. A test tells what happens on its bus.
@@ -57,14 +61,16 @@ async fn rig_that_asks(auth: Option<AuthConfig>) -> Rig {
     let app = crate::api::routes::create_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let (stop, asked) = oneshot::channel();
+    let asked = async { asked.await.unwrap_or_default() };
+    let serving = tokio::spawn(crate::listener::serve_until(listener, app, asked));
     Rig {
         state,
         graph,
         manager,
         addr,
+        stop,
+        serving,
     }
 }
 
@@ -107,21 +113,24 @@ impl Rig {
 }
 
 /// The next frame that is as asked.
-async fn frame_where(ws: &mut Client, pred: impl Fn(&Value) -> bool) -> Value {
+async fn frame_that(ws: &mut Client, pred: impl Fn(&WsMessage) -> bool) -> WsMessage {
     loop {
         let msg = tokio::time::timeout(WAIT, ws.next())
             .await
             .expect("a frame within 10 s")
             .expect("the socket is open")
             .expect("a frame");
-        if let WsMessage::Text(t) = msg {
-            if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
-                if pred(&v) {
-                    return v;
-                }
-            }
+        if pred(&msg) {
+            return msg;
         }
     }
+}
+
+/// The next one that says something as asked.
+async fn frame_where(ws: &mut Client, pred: impl Fn(&Value) -> bool) -> Value {
+    let says = |frame: &WsMessage| serde_json::from_str::<Value>(frame.to_text().ok()?).ok();
+    let frame = frame_that(ws, |frame| says(frame).is_some_and(|v| pred(&v)));
+    says(&frame.await).expect("it says something")
 }
 
 async fn kind(ws: &mut Client, wanted: &'static str) -> Value {

@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
-use super::{frame_where, kind, rig, Client};
+use super::{frame_that, frame_where, kind, rig, Client, WsMessage};
 use crate::chat::manager::test_support;
 use crate::chat::types::ChatEvent;
 use crate::events::{EntityType, GraphEvent, GraphEventType, GraphLayer};
@@ -109,4 +109,22 @@ async fn a_socket_says_that_it_closes() {
         }
     });
     last.await.expect("the connection ends");
+}
+
+/// Nobody takes it for a failure, and nobody keeps it from stopping.
+#[tokio::test]
+async fn a_server_that_stops_says_so_to_who_listens() {
+    let rig = rig().await;
+    let mut ws = rig.connect("/ws/events").await;
+    let mut gone = rig.connect("/ws/activity").await;
+    rig.stop.send(()).unwrap();
+    let last = frame_that(&mut ws, |frame| frame.is_close()).await;
+    let WsMessage::Close(Some(says)) = last else {
+        panic!("it does not say why: {last}");
+    };
+    assert_eq!(u16::from(says.code), 1001);
+    // This one hears nothing more, and does not answer.
+    let ended = tokio::time::timeout(crate::listener::GRACE, rig.serving).await;
+    ended.expect("the server stops").unwrap().unwrap();
+    frame_that(&mut gone, |frame| frame.is_close()).await;
 }

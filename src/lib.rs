@@ -159,6 +159,7 @@ pub mod setup_claude;
 pub mod sharing;
 pub mod single_instance;
 pub mod skills;
+pub mod stop;
 pub mod storage;
 pub mod tool_digest;
 pub mod transport;
@@ -2007,21 +2008,23 @@ pub struct EngineOptions {
     pub instance_lock: Option<std::path::PathBuf>,
     /// Receives the router once the engine is ready to serve.
     pub publish: Option<tokio::sync::watch::Sender<Option<EngineRouter>>>,
+    /// Asks the engine to stop: what is under way ends, and the base is closed. Without it, it lasts as long as the process.
+    pub stop: Option<futures::future::BoxFuture<'static, ()>>,
 }
 
 /// Start the HTTP server: the explicit entry point (`orchestrator serve`).
 ///
-/// Binds `server.bind_addr` on `server.port`, exactly as before.
-pub async fn start_server(config: Config) -> Result<()> {
-    let listen = Some(config.server_bind_addr);
-    start_engine(
-        config,
-        EngineOptions {
-            listen,
-            ..Default::default()
-        },
-    )
-    .await
+/// Binds `server.bind_addr` on `server.port`, and serves until `stop` resolves.
+pub async fn start_server(
+    config: Config,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let options = EngineOptions {
+        listen: Some(config.server_bind_addr),
+        stop: Some(Box::pin(stop)),
+        ..Default::default()
+    };
+    start_engine(config, options).await
 }
 
 /// Keep an engine that has no listener alive: its background tasks run on the
@@ -2047,15 +2050,26 @@ fn listener_from(
     })
 }
 
-async fn hold_without_listener() -> Result<()> {
+async fn hold_without_listener(stop: impl std::future::Future<Output = ()>) {
     tracing::info!("No HTTP listener: the engine is served in-process only");
-    std::future::pending::<()>().await;
-    Ok(())
+    stop.await;
+}
+
+/// How long the base has to close. What was written is safe without that, and who supervises this process would kill it.
+const CLOSING: std::time::Duration = std::time::Duration::from_secs(4);
+
+async fn close(store: &dyn neo4j::GraphStore) {
+    match tokio::time::timeout(CLOSING, store.close()).await {
+        Ok(Ok(())) => tracing::info!("Stopped"),
+        Ok(Err(error)) => tracing::warn!(%error, "Stopped, and the base was not closed"),
+        Err(_) => tracing::warn!("Stopped, and the base was not closed in time"),
+    }
 }
 
 /// Start the engine, with or without an HTTP listener ([`EngineOptions`]).
-pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<()> {
-    use std::net::SocketAddr;
+pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Result<()> {
+    let never = || Box::pin(std::future::pending()) as futures::future::BoxFuture<'static, ()>;
+    let stop = options.stop.take().unwrap_or_else(never);
 
     // First of all: lift the soft RLIMIT_NOFILE (a launchd job inherits 256),
     // before anything opens a socket or a file. Never fatal, never silent.
@@ -2096,7 +2110,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             config.server_port
         );
         boot::tracker().finish();
-        return start_setup_server(config.server_port, options).await;
+        return start_setup_server(config.server_port, options, stop).await;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -2124,7 +2138,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // refused.
     let (listener, addr) = match options.listen {
         Some(ip) => {
-            let addr = SocketAddr::new(ip, config.server_port);
+            let addr = std::net::SocketAddr::new(ip, config.server_port);
             (
                 Some(bind_engine_listener(boot, addr, config.server_port).await?),
                 Some(addr),
@@ -3301,6 +3315,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         std::mem::forget(storage::migrate::process_gate().enter());
         tracing::warn!("Read-only server: writes are refused, and nothing runs on its own");
     }
+    let store = server_state.orchestrator.neo4j_arc();
     let app = api::create_router(server_state);
 
     if let Some(warning) = addr
@@ -3365,14 +3380,16 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     let (Some(listener), Some(addr)) = (listener, addr) else {
         boot.skip("listening", "no HTTP listener (in-process engine)");
         boot.finish();
-        return hold_without_listener().await;
+        hold_without_listener(stop).await;
+        close(store.as_ref()).await;
+        return Ok(());
     };
     boot.start("listening");
     tracing::info!("Server listening on {}", addr);
     boot.done("listening");
     boot.finish();
     #[cfg(unix)]
-    {
+    let (listener, app) = {
         use axum::serve::ListenerExt;
         // Cap on simultaneous inbound connections, with a clean 503 beyond it
         // (see `fd_guard`), and the fd usage watch (warns at 80 %).
@@ -3387,8 +3404,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             fd_guard::ENV_CONN_STATS
         );
         fd_guard::install_global(tracker.clone());
-        let _fd_monitor =
-            fd_guard::spawn_fd_monitor(std::time::Duration::from_secs(60), tracker.clone());
+        fd_guard::spawn_fd_monitor(std::time::Duration::from_secs(60), tracker.clone());
         // `tap_io` (a no-op) gives the listener the `Connected<SocketAddr>`
         // impl that `ConnectInfo<SocketAddr>` needs.
         // Quota-loopback connections serve short requests only (see `fd_guard`).
@@ -3397,19 +3413,10 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             fd_guard::quota_guard,
         ));
         let listener = fd_guard::GuardedListener::new(listener, tracker).tap_io(|_| {});
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
-    }
-    #[cfg(not(unix))]
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-
+        (listener, app)
+    };
+    listener::serve_until(listener, app, stop).await?;
+    close(store.as_ref()).await;
     Ok(())
 }
 
@@ -3459,7 +3466,11 @@ async fn bind_engine_listener(
 /// Without frontend serving, `http://localhost:{port}/` returns 404 (white page).
 /// The Tauri desktop app sets `SERVE_FRONTEND=true` + `FRONTEND_PATH` in the
 /// `setup` callback, so the SPA loads and the React `SetupGuard` redirects to `/setup`.
-async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
+async fn start_setup_server(
+    port: u16,
+    options: EngineOptions,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     let engine = EngineRouter::setup_only();
     let app = engine.router.clone();
     // Bind before publishing, as the configured engine does: "published" then
@@ -3480,9 +3491,10 @@ async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
         publish.send_replace(Some(EngineRouter { control, ..engine }));
     }
     let Some(listener) = listener else {
-        return hold_without_listener().await;
+        hold_without_listener(stop).await;
+        return Ok(());
     };
-    axum::serve(listener, app).await?;
+    listener::serve_until(listener, app, stop).await?;
 
     Ok(())
 }
@@ -4812,7 +4824,8 @@ chat:
         config.server_port = port;
         config.neo4j_uri = "bolt://127.0.0.1:1".to_string();
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), start_server(config))
+        let serving = start_server(config, std::future::pending());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
             .await
             .expect("a taken port must fail fast, not wait on initialization");
         let err = outcome
@@ -4842,7 +4855,8 @@ chat:
         config.server_port = port;
         config.neo4j_uri = "bolt://127.0.0.1:1".to_string();
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), start_server(config))
+        let serving = start_server(config, std::future::pending());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
             .await
             .expect("a taken port must fail fast, not wait on initialization");
         let error = outcome.expect_err("a taken port must be an error");
@@ -5321,6 +5335,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
 
@@ -5347,6 +5362,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx2),
+                ..Default::default()
             },
         )
         .await
@@ -5361,15 +5377,17 @@ mod engine_exposure_tests {
     }
 
     #[tokio::test]
-    async fn on_listens_on_the_chosen_interface_and_still_publishes_the_router() {
+    async fn on_listens_on_the_chosen_interface_until_it_is_asked_to_stop() {
         let port = free_port();
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let (stop, asked) = tokio::sync::oneshot::channel::<()>();
         let engine = tokio::spawn(start_engine(
             setup_config(port),
             EngineOptions {
                 listen: Some("127.0.0.1".parse().unwrap()),
                 instance_lock: None,
                 publish: Some(tx),
+                stop: Some(Box::pin(async { asked.await.unwrap() })),
             },
         ));
         let engine_router = published(rx).await;
@@ -5391,7 +5409,11 @@ mod engine_exposure_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(ok, "ON must listen on 127.0.0.1:{port}");
-        engine.abort();
+
+        stop.send(()).unwrap();
+        let ended = tokio::time::timeout(listener::GRACE, engine).await;
+        ended.expect("it stops").unwrap().unwrap();
+        assert!(refuses(port).await);
     }
 
     #[tokio::test]
@@ -5409,6 +5431,7 @@ mod engine_exposure_tests {
                     listen: Some("127.0.0.1".parse().unwrap()),
                     instance_lock: None,
                     publish: Some(tx),
+                    ..Default::default()
                 },
             ),
         )
@@ -5455,6 +5478,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
         let router = published(rx).await;
@@ -5505,6 +5529,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
         let router = published(rx).await;

@@ -487,6 +487,7 @@ fn main() {
                     listen: None,
                     instance_lock: config_path.parent().map(|dir| dir.join("engine.lock")),
                     publish: Some(publish),
+                    ..Default::default()
                 };
                 let engine_handle = handle.clone();
 

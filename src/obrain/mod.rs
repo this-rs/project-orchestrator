@@ -1666,6 +1666,10 @@ impl GraphStore for ObrainGraphStore {
         }
     }
 
+    async fn close(&self) -> Result<()> {
+        ObrainGraphStore::close(self).await
+    }
+
     async fn get_progress_batch(
         &self,
         kind: ProgressKind,

@@ -207,6 +207,12 @@ pub trait GraphStore:
     /// flattering manifest by accident.
     fn capabilities(&self) -> StoreCapabilities;
 
+    /// When the process ends: nothing more is asked of the store. What was written is safe without that; a base whose files
+    /// are its own has nothing to finish at its next start.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Task counters for many entities at once (one round trip for list cards).
     ///
     /// The default implementation loops over the per-entity task getters so

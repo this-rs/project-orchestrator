@@ -166,7 +166,8 @@ async fn run() -> Result<()> {
             }
             // Dates every (re)start in the log file.
             project_orchestrator::logging::log_startup(&config.log, &log_guard);
-            let outcome = project_orchestrator::start_server(config).await;
+            let stop = project_orchestrator::stop::asked();
+            let outcome = project_orchestrator::start_server(config, stop).await;
             // A duplicate that found the port already served by a LIVE
             // orchestrator is not a failure: it must exit SUCCESSFULLY, or its
             // supervisor (launchd `KeepAlive { SuccessfulExit = false }`,
@@ -176,6 +177,11 @@ async fn run() -> Result<()> {
             // Anything else that stops the server keeps the failure code.
             if let Some(code) = project_orchestrator::single_instance::duplicate_exit(&outcome) {
                 std::process::exit(code);
+            }
+            if outcome.is_ok() {
+                // The last lines of the journal are written first.
+                drop(log_guard);
+                project_orchestrator::stop::end();
             }
             outcome
         }
