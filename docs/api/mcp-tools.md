@@ -19,6 +19,9 @@ Each mega-tool uses an **`action` parameter** to select the operation. This cons
 }
 ```
 
+What comes through the tools is a model's, whoever's token it carries: a note that it writes is confirmed by nobody
+(`author_kind: agent`), and a task that it ends says nothing of what the delivery is worth.
+
 ---
 
 ## Quick Reference

@@ -33,6 +33,7 @@ use project_orchestrator::graph::models::{
 use project_orchestrator::graph::neighborhood::{InMemoryGraph, RawNode};
 use project_orchestrator::identity::InstanceIdentity;
 use project_orchestrator::lifecycle::{LifecycleActionType, LifecycleHook, LifecycleScope};
+use project_orchestrator::mcp::{RouterClient, ToolTransport};
 use project_orchestrator::meilisearch::indexes::CodeDocument;
 use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::SearchStore;
@@ -12840,6 +12841,16 @@ async fn somebody_thinks_something_of_a_result() {
     let done = Some(json!({"status": "completed"}));
     let to = format!("/api/tasks/{}", task.as_str().unwrap());
     assert!(api.ask("PATCH", &to, done.clone()).await.0 < 300);
+    // Nor for a model that goes through the tools with the token of somebody.
+    let token = person.strip_prefix("Bearer ").map(str::to_string);
+    let tools = RouterClient::new(api.app.clone(), token);
+    let said = json!({"target_type": "task", "target_id": task, "score": 1.0});
+    let refused = tools.post("/api/feedback", &said).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("for a person to say"),
+        "{refused}"
+    );
+    tools.patch(&to, done.as_ref().unwrap()).await.unwrap();
     let count = async |api: &Api, query: &str| {
         let (status, counted) = api.get(&format!("/api/feedback/stats?{query}")).await;
         assert_eq!(status, 200, "{counted}");
