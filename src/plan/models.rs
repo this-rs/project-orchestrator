@@ -694,7 +694,7 @@ mod tests {
         ];
 
         for constraint_type in types {
-            let constraint = ConstraintNode::new(constraint_type.clone(), "test".to_string(), None);
+            let constraint = ConstraintNode::new(constraint_type, "test".to_string(), None);
             assert_eq!(constraint.constraint_type, constraint_type);
         }
     }
