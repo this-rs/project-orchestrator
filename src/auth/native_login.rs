@@ -189,7 +189,7 @@ impl CodeExchange for OidcClient {
         redirect_uri: &str,
         code_verifier: &str,
     ) -> impl Future<Output = Result<OidcUserInfo, Refused>> + Send {
-        self.who(code, redirect_uri, Some(code_verifier))
+        self.who(code, redirect_uri, code_verifier)
     }
 }
 
