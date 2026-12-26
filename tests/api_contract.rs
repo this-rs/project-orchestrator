@@ -422,12 +422,12 @@ async fn the_releases_of_a_project() {
     };
     assert_eq!(api.get(&of_project).await, (200, page(vec![])));
 
-    let asked = json!({"version": "1.0.0", "title": "First"});
+    let asked = json!({"version": "1.0.0", "title": "First", "target_date": "2027-01-01"});
     let (status, made) = api.ask("POST", &of_project, Some(asked)).await;
     let id = made["id"].clone();
     let whole = json!({
         "id": id, "version": "1.0.0", "title": "First", "description": null, "status": "planned",
-        "target_date": null, "released_at": null, "created_at": made["created_at"], "project_id": project.id,
+        "target_date": "2027-01-01T00:00:00Z", "released_at": null, "created_at": made["created_at"], "project_id": project.id,
     });
     assert_eq!((status, &made), (200, &whole));
     let payload = json!({"version": "1.0.0", "title": "First"});
@@ -492,7 +492,7 @@ async fn the_milestones_of_a_project() {
     let of_project = format!("/api/projects/{}/milestones", project.id);
     assert_eq!(api.get(&of_project).await.1["items"], json!([]));
 
-    let asked = json!({"title": "Alpha", "target_date": "2027-01-01T00:00:00Z"});
+    let asked = json!({"title": "Alpha", "target_date": "2027-01-01"});
     let (status, made) = api.ask("POST", &of_project, Some(asked)).await;
     let id = made["id"].clone();
     let whole = json!({
@@ -594,13 +594,17 @@ async fn the_milestones_of_a_workspace() {
         json!({"items": items, "total": total, "limit": 50, "offset": 0, "has_more": false})
     };
 
-    // A date that cannot be read is no date.
-    let asked = json!({"title": "Beta", "target_date": "soon", "tags": ["x"]});
+    // A date that cannot be read is refused: it was kept as none. A day is a date.
+    let soon = json!({"title": "Beta", "target_date": "soon"});
+    let (status, why) = api.ask("POST", of_team, Some(soon)).await;
+    assert_eq!(status, 422);
+    assert!(why.to_string().contains("'soon' is no date"), "{why}");
+    let asked = json!({"title": "Beta", "target_date": "2027-01-31", "tags": ["x"]});
     let (status, made) = api.ask("POST", of_team, Some(asked)).await;
     let id = made["id"].clone();
     let whole = json!({
         "id": id, "workspace_id": workspace["id"], "title": "Beta", "description": null, "status": "open",
-        "target_date": null, "closed_at": null, "created_at": made["created_at"], "tags": ["x"],
+        "target_date": "2027-01-31T00:00:00+00:00", "closed_at": null, "created_at": made["created_at"], "tags": ["x"],
     });
     assert_eq!((status, &made), (201, &whole));
     let kind = "workspace_milestone";

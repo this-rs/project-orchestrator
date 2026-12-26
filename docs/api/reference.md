@@ -1087,10 +1087,13 @@ curl -X POST http://localhost:8080/api/workspaces/e-commerce-platform/milestones
   -d '{
     "title": "Q1 Launch",
     "description": "Cross-project launch milestone",
-    "target_date": "2024-03-31T00:00:00Z",
+    "target_date": "2024-03-31",
     "tags": ["launch", "q1"]
   }'
 ```
+
+A date is a day (`2024-03-31`: when it begins, in UTC) or a moment
+(`2024-03-31T09:00:00Z`). What cannot be read as either is refused (`422`).
 
 ### GET /api/workspace-milestones/{milestone_id} -- Protected
 
@@ -1987,9 +1990,12 @@ curl -X POST http://localhost:8080/api/projects/{project_id}/releases \
     "version": "1.0.0",
     "title": "Initial Release",
     "description": "First production release",
-    "target_date": "2024-03-01T00:00:00Z"
+    "target_date": "2024-03-01"
   }'
 ```
+
+A date is a day (`2024-03-31`: when it begins, in UTC) or a moment
+(`2024-03-31T09:00:00Z`). What cannot be read as either is refused (`422`).
 
 ### GET /api/releases/{release_id} -- Protected
 
@@ -2068,9 +2074,12 @@ curl -X POST http://localhost:8080/api/projects/{project_id}/milestones \
   -d '{
     "title": "MVP Complete",
     "description": "Minimum viable product ready",
-    "target_date": "2024-02-15T00:00:00Z"
+    "target_date": "2024-02-15"
   }'
 ```
+
+A date is a day (`2024-03-31`: when it begins, in UTC) or a moment
+(`2024-03-31T09:00:00Z`). What cannot be read as either is refused (`422`).
 
 ### GET /api/milestones/{milestone_id} -- Protected
 

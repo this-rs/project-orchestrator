@@ -28,7 +28,7 @@ use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
@@ -94,12 +94,6 @@ fn event(milestone: Uuid, action: CrudAction) -> CrudEvent {
         action,
         milestone.to_string(),
     )
-}
-
-/// The date of a request: one that cannot be read is no date.
-fn read_date(text: Option<String>) -> Option<DateTime<Utc>> {
-    let date = DateTime::parse_from_rfc3339(&text?).ok()?;
-    Some(date.with_timezone(&Utc))
 }
 
 fn read_status(text: &str) -> Result<MilestoneStatus> {
@@ -223,7 +217,8 @@ impl Read for Milestones {
 pub struct CreateWorkspaceMilestoneRequest {
     pub title: String,
     pub description: Option<String>,
-    pub target_date: Option<String>,
+    #[serde(default, deserialize_with = "a_date")]
+    pub target_date: Option<DateTime<Utc>>,
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -244,7 +239,7 @@ impl Create for Milestones {
             title: req.title,
             description: req.description,
             status: MilestoneStatus::Open,
-            target_date: read_date(req.target_date),
+            target_date: req.target_date,
             closed_at: None,
             created_at: Utc::now(),
             tags: req.tags,
@@ -264,7 +259,8 @@ pub struct UpdateWorkspaceMilestoneRequest {
     pub title: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
-    pub target_date: Option<String>,
+    #[serde(default, deserialize_with = "a_date")]
+    pub target_date: Option<DateTime<Utc>>,
 }
 
 impl Update for Milestones {
@@ -278,9 +274,8 @@ impl Update for Milestones {
     ) -> Result<Written<WorkspaceMilestoneResponse>> {
         let id = read_id(&id, "milestone")?;
         let status = req.status.as_deref().map(read_status).transpose()?;
-        let date = read_date(req.target_date);
         self.0
-            .update_workspace_milestone(id, req.title, req.description, status, date)
+            .update_workspace_milestone(id, req.title, req.description, status, req.target_date)
             .await?;
         // Nothing to read is nothing changed, or gone since: 404 in both cases.
         let now = self.0.get_workspace_milestone(id).await?;

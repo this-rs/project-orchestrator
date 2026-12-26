@@ -10,6 +10,7 @@
 pub mod accounts;
 pub mod consent;
 pub mod conversations;
+pub mod dates;
 pub mod decisions;
 pub mod documents;
 pub mod events;
