@@ -27,6 +27,8 @@ use super::{
     Act, Caller, Change, Delete, Domain, Draw, Entity, Erase, List, NoFilter, Read, Resource,
     Result, Sign, Written,
 };
+use po_contract::decisions::DecisionChange;
+
 use crate::api::handlers::{normalize_slug, AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams};
 use crate::events::graph::{GraphEventType, GraphLayer};
@@ -278,19 +280,10 @@ fn not_found() -> AppError {
     AppError::NotFound("Decision not found".into())
 }
 
-/// Request to update a decision
-#[derive(Deserialize)]
-struct UpdateDecisionRequest {
-    description: Option<String>,
-    rationale: Option<String>,
-    chosen_option: Option<String>,
-    status: Option<DecisionStatus>,
-}
-
 impl Change for Decisions {
-    type Request = UpdateDecisionRequest;
+    type Request = DecisionChange;
 
-    async fn change(&self, id: Uuid, req: UpdateDecisionRequest) -> Result<Vec<CrudEvent>> {
+    async fn change(&self, id: Uuid, req: DecisionChange) -> Result<Vec<CrudEvent>> {
         let plans = self.0.orchestrator.plan_manager();
         let (description, rationale) = (req.description, req.rationale);
         let changed =

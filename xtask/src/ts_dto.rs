@@ -4,7 +4,7 @@
 //!
 //! Le front a 473 sites d'appel REST et 507 DTO copiés À LA MAIN depuis les
 //! types Rust ; sur 16 paires comparées, 10 divergent. Ce sous-programme lit
-//! `src/**/*.rs`, extrait les `struct`/`enum` dérivant `Serialize`, et écrit
+//! `src/**/*.rs` et `crates/po-contract/src/`, extrait les `struct`/`enum` dérivant `Serialize`, et écrit
 //! `frontend/src/types/generated/*.ts`. Périmètre du premier lot : `Note`,
 //! `Task` (+ `TaskStatus`), `Project`, `Plan`.
 //!
@@ -848,7 +848,10 @@ pub fn run(args: &[String]) -> i32 {
 
     let registry = {
         let mut files = Vec::new();
-        walk_rs(&root.join("src"), &mut files);
+        // Ceux que les écrans en Leptos partagent avec le serveur sont dans leur propre crate.
+        for sources in ["src", "crates/po-contract/src"] {
+            walk_rs(&root.join(sources), &mut files);
+        }
         let mut reg: BTreeMap<String, Decl> = BTreeMap::new();
         for f in files {
             let content = match std::fs::read_to_string(&f) {
