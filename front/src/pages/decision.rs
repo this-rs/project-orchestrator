@@ -1,9 +1,7 @@
 use gloo_net::http::Method;
-use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_params_map};
-use po_contract::conversations::{AnchorSeen, Anchored, AnchoredPage};
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
@@ -11,17 +9,19 @@ use po_contract::events::EntityType;
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::conversations::Conversations;
 use super::decisions::{change_status, title_of};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept};
+use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
+use crate::ui::things::{drawing_of, kind_of};
 use crate::ui::{
-    Action, Choice, Confirm, Empty, Fact, Facts, Field, Page, Prose, RelativeTime, Row, RowMenu,
-    Rows, RowsToCome, Section, Select, Sheet, Status, StatusChoice, TextArea, Tone, TryAgain, icon,
-    use_notices, words,
+    Action, Choice, Confirm, Empty, Fact, Facts, Field, Form, Page, Prose, RelativeTime, Row,
+    RowMenu, Rows, RowsToCome, Section, Select, Status, StatusChoice, TextArea, Tone, TryAgain,
+    icon, use_notices, words,
 };
 use crate::{tr, trn};
 
@@ -50,7 +50,7 @@ pub fn Decision() -> impl IntoView {
     move || {
         match known.get() {
         Known::Waiting => view! { <div class="po-page"><RowsToCome rows=3 /></div> }.into_any(),
-        Known::No(why) if why.is_not_found() || matches!(why, api::Failure::Refused { status: 400 | 422, .. }) => view! {
+        Known::No(why) if why.is_not_there() => view! {
             <Page title=tr!("siteKnowledge.decision.notFound")>
                 <Empty title=tr!("siteKnowledge.shared.notFoundHint") action=ViewFnOnce::from(move || view! {
                     <a class="vw-bouton" href=list>{tr!("siteKnowledge.decision.backToDecisions")}</a>
@@ -226,7 +226,7 @@ fn Whole(id: Uuid, decision: Reading<DecisionNode>) -> impl IntoView {
 
             <Changes id=id affects=affects on_add=Callback::new(move |()| adds.set(true)) />
             <TimeLine id=id decision=it />
-            <Conversations id=id />
+            <Conversations of="decision" id=id />
 
             <Section title=tr!("siteKnowledge.decision.details")>
                 {move || it.get().map(|it| {
@@ -264,28 +264,6 @@ fn Alternative(chosen: bool, says: String) -> impl IntoView {
 // ============================================================================
 // What it changes
 // ============================================================================
-
-fn drawing_of(kind: &str) -> Icon {
-    match kind.to_ascii_lowercase().as_str() {
-        "file" => lu::LuFileCode,
-        "function" => lu::LuSquareFunction,
-        "struct" | "trait" | "enum" => lu::LuBraces,
-        "task" => lu::LuSquareCheck,
-        "plan" => lu::LuClipboardList,
-        "note" => lu::LuFileText,
-        _ => lu::LuBox,
-    }
-}
-
-fn kind_of(wire: String) -> String {
-    match wire.as_str() {
-        "File" => tr!("forms.entityType.file"),
-        "Function" => tr!("forms.entityType.function"),
-        "Struct" => tr!("forms.entityType.struct"),
-        "Trait" => tr!("forms.entityType.trait"),
-        _ => wire,
-    }
-}
 
 #[component]
 fn Changes(
@@ -330,7 +308,7 @@ fn Changes(
             );
         let (drawing, href) = (
             drawing_of(&it.entity_type),
-            nav::of_entity(&here.slug.read(), &it.entity_type, &it.entity_id),
+            here.leads_to(&it.entity_type, &it.entity_id),
         );
         let is_named = it
             .entity_name
@@ -341,7 +319,7 @@ fn Changes(
             <Row title=name href=href says=it.impact_description.unwrap_or_default()
                 leading=ViewFnOnce::from(move || icon(drawing))
                 facts=ViewFnOnce::from(move || view! {
-                    <Fact says=kind_of(it.entity_type) />{is_named.then(|| view! { <code>{it.entity_id}</code> })}
+                    <Fact says=kind_of(&it.entity_type) />{is_named.then(|| view! { <code>{it.entity_id}</code> })}
                 })
                 menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=vec![unlink] /> }) />
         }
@@ -435,34 +413,6 @@ fn AddChange(
     }
 }
 
-/// A sheet that one fills, and saves or leaves.
-#[component]
-fn Form(
-    #[prop(into)] title: String,
-    #[prop(into)] save: String,
-    open: RwSignal<bool>,
-    busy: RwSignal<bool>,
-    on_save: impl Fn() + Send + 'static,
-    children: Children,
-) -> impl IntoView {
-    let close = Callback::new(move |()| open.set(false));
-    let submit = move |event: web_sys::SubmitEvent| {
-        event.prevent_default();
-        if !busy.get_untracked() {
-            on_save();
-        }
-    };
-    const FORM: &str = "po-form";
-    view! {
-        <Sheet title=title on_close=close actions=move || view! {
-            <button type="button" class="vw-bouton vw-bouton--fantome" on:click=move |_| close.run(())>{tr!("ui.cancel")}</button>
-            <button type="submit" form=FORM class="vw-bouton vw-bouton--primaire" disabled=busy>{save}</button>
-        }>
-            <form id=FORM class="po-form" on:submit=submit>{children()}</form>
-        </Sheet>
-    }
-}
-
 #[component]
 fn Edit(it: DecisionNode, decision: Reading<DecisionNode>, open: RwSignal<bool>) -> impl IntoView {
     let notices = use_notices();
@@ -544,7 +494,7 @@ fn TimeLine(id: Uuid, decision: Memo<Option<DecisionNode>>) -> impl IntoView {
         let ms = entry.decision.decided_at.timestamp_millis();
         let after = entry
             .superseded_by
-            .map(|it| Concept::Decisions.one_at(&here.slug.read(), &it.to_string()));
+            .map(|it| here.one(Concept::Decisions, it));
         view! {
             <Rows label=tr!("siteKnowledge.decision.timelineAria")>
                 <Row title=title_of(&entry.decision) trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
@@ -573,88 +523,5 @@ fn TimeLine(id: Uuid, decision: Memo<Option<DecisionNode>>) -> impl IntoView {
                 }
             }}
         </Section>
-    }
-}
-
-// ============================================================================
-// The conversations about it
-// ============================================================================
-
-#[component]
-fn Conversations(id: Uuid) -> impl IntoView {
-    const AT_ONCE: usize = 20;
-    let (here, live) = (Here::using(), live::using());
-    let most = RwSignal::new(AT_ONCE);
-    let page = reading(move || {
-        live.follow(EntityType::ChatSession);
-        let limit = most.get().min(100).to_string();
-        let id = id.to_string();
-        let query = [
-            ("target_type", Some("decision")),
-            ("target_id", Some(&*id)),
-            ("limit", Some(&*limit)),
-        ];
-        let at = with_query("/api/chat/anchored-sessions", &query);
-        async move { api::get::<AnchoredPage>(&at).await }
-    });
-    let role = |role: &String| match role.as_str() {
-        "focus" => tr!("anchors.role.focus"),
-        "mention" => tr!("anchors.role.mention"),
-        "origin" => tr!("anchors.role.origin"),
-        _ => role.clone(),
-    };
-    let row = move |Anchored { session, anchor }: Anchored| {
-        let title = session.title.filter(|it| !it.trim().is_empty());
-        let title = title.unwrap_or_else(|| tr!("anchors.linked.untitled"));
-        let AnchorSeen { roles, state, .. } = anchor;
-        let roles = roles.iter().map(role).collect::<Vec<_>>().join(" · ");
-        let works = session.activity.is_some_and(|it| it.streaming);
-        let ms = session.updated_at.timestamp_millis();
-        let (tone, state) = anchor_state(&state);
-        view! {
-            <Row title=title href=nav::of_entity(&here.slug.read(), "chat_session", &session.id.to_string())
-                leading=ViewFnOnce::from(|| icon(lu::LuMessageSquare))
-                trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
-                facts=ViewFnOnce::from(move || view! {
-                    {works.then(|| view! {
-                        <span class=format!("po-status {}", Tone::Progress.class())>
-                            {icon(Tone::Progress.icon())}{tr!("anchors.linked.active")}
-                        </span>
-                    })}
-                    <Fact says=roles />
-                    <span class=format!("po-status {}", tone.class())>{icon(tone.icon())}{state}</span>
-                }) />
-        }
-    };
-    view! {
-        <Section title=tr!("anchors.linked.title") says=tr!("anchors.linked.description")
-            count=Signal::derive(move || page.ready().filter(|page| page.next_cursor.is_none()).map(|page| page.items.len()))>
-            {move || match page.get() {
-                Answer::Waiting => view! { <RowsToCome rows=2 /> }.into_any(),
-                Answer::Failed(why) => {
-                    let again = Callback::new(move |()| page.again());
-                    view! { <TryAgain title=tr!("anchors.linked.error") why=why again=again /> }.into_any()
-                }
-                Answer::Ready(page) if page.items.is_empty() => view! { <Empty title=tr!("anchors.linked.empty") /> }.into_any(),
-                Answer::Ready(page) => view! {
-                    <Rows>{page.items.into_iter().map(row).collect_view()}</Rows>
-                    {(page.next_cursor.is_some() && most.get() < 100).then(|| view! {
-                        <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
-                            {tr!("anchors.linked.more")}
-                        </button>
-                    })}
-                }.into_any(),
-            }}
-        </Section>
-    }
-}
-
-fn anchor_state(state: &str) -> (Tone, String) {
-    match state {
-        "live" => (Tone::Success, tr!("anchors.state.live")),
-        "moved" => (Tone::Info, tr!("anchors.state.moved")),
-        "archived" => (Tone::Muted, tr!("anchors.state.archived")),
-        "dangling" => (Tone::Danger, tr!("anchors.state.dangling")),
-        _ => (Tone::Warning, tr!("anchors.state.unknown")),
     }
 }

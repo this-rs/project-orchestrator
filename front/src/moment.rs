@@ -89,7 +89,7 @@ pub fn in_full(at: &Moment) -> String {
 }
 
 /// How a list that goes back in time is cut.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Recency {
     Today,
     Yesterday,

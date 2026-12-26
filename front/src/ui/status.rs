@@ -2,6 +2,7 @@ use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
+use po_contract::notes::{NoteImportance, NoteStatus};
 
 use super::icon;
 use super::menu::{Menu, MenuItem};
@@ -84,7 +85,64 @@ impl Status for DecisionStatus {
     }
 }
 
-fn shown<S: Status>(status: &S) -> impl IntoView + use<S> {
+impl Status for NoteStatus {
+    fn all() -> Vec<Self> {
+        vec![
+            Self::Active,
+            Self::NeedsReview,
+            Self::Stale,
+            Self::Obsolete,
+            Self::Archived,
+        ]
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Active => Tone::Success,
+            Self::NeedsReview => Tone::Warning,
+            Self::Stale => Tone::Neutral,
+            Self::Obsolete => Tone::Danger,
+            Self::Archived => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Active => tr!("ui.status.active"),
+            Self::NeedsReview => tr!("ui.status.needs_review"),
+            Self::Stale => tr!("ui.status.stale"),
+            Self::Obsolete => tr!("ui.status.obsolete"),
+            Self::Archived => tr!("ui.status.archived"),
+        }
+    }
+}
+
+impl Status for NoteImportance {
+    fn all() -> Vec<Self> {
+        vec![Self::Low, Self::Medium, Self::High, Self::Critical]
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Low => Tone::Muted,
+            Self::Medium => Tone::Neutral,
+            Self::High => Tone::Warning,
+            Self::Critical => Tone::Danger,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Low => tr!("ui.status.low"),
+            Self::Medium => tr!("ui.status.medium"),
+            Self::High => tr!("ui.status.high"),
+            Self::Critical => tr!("ui.status.critical"),
+        }
+    }
+}
+
+/// A status that is only said.
+pub fn shown<S: Status>(status: &S) -> impl IntoView + use<S> {
     let tone = status.tone();
     view! {
         <span class=format!("po-status {}", tone.class())>{icon(tone.icon())}{status.word()}</span>

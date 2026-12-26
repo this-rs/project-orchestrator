@@ -90,7 +90,7 @@ impl Group {
 impl Concept {
     /// The screens that came here. The others open in the React front end.
     pub const fn is_here(self) -> bool {
-        matches!(self, Decisions)
+        matches!(self, Decisions | Notes)
     }
 
     pub const fn segment(self) -> &'static str {
@@ -218,6 +218,7 @@ pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept>
 pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
     let segment = match kind.to_ascii_lowercase().as_str() {
         "decision" => return Some(Decisions.one_at(workspace, id)),
+        "note" => return Some(Notes.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
@@ -225,7 +226,6 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         }
         "task" => "tasks",
         "plan" => "plans",
-        "note" => "notes",
         "milestone" => "project-milestones",
         "workspace_milestone" => "milestones",
         "skill" => "skills",

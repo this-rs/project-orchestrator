@@ -91,6 +91,9 @@ pub fn FilterBar(
     #[prop(into)]
     on: Signal<Vec<String>>,
     on_clear: Callback<()>,
+    /// Next to the words: how they are looked for.
+    #[prop(optional, into)]
+    beside: ViewFnOnce,
     children: ChildrenFn,
 ) -> impl IntoView {
     let id = unique("filters");
@@ -105,6 +108,7 @@ pub fn FilterBar(
         <div class="po-filters">
             <div class="po-filters-line">
                 <Search words=words hint=hint />
+                {beside.run()}
                 <button type="button" class="po-icon-button" class:po-icon-button--on=move || count() != 0
                     aria-expanded=move || is_open.get().to_string() aria-controls=id aria-label=label title=label
                     on:click=move |_| is_open.update(|it| *it = !*it)>

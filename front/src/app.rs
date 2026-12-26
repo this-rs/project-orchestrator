@@ -2,16 +2,17 @@ use leptos::prelude::*;
 use leptos_router::components::{ParentRoute, Route, Router, Routes};
 use leptos_router::path;
 
-use crate::pages::{Decision, Decisions, Elsewhere, SignIn, Workspaces};
+use crate::pages::{Decision, Decisions, Elsewhere, Note, Notes, SignIn, Workspaces};
 use crate::session::{self, Session};
 use crate::shell::{Splash, Workspace};
 use crate::tr;
-use crate::ui::{NoticeHost, provide_notices};
+use crate::ui::{NoticeHost, provide_notices, provide_time};
 
 #[component]
 pub fn App() -> impl IntoView {
     let session = session::provide();
     provide_notices();
+    provide_time();
     // Nothing that reads the server is there before one knows who reads.
     let screen = move || match session.get() {
         Session::Opening => view! { <Splash /> }.into_any(),
@@ -40,6 +41,8 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/") view=Decisions />
                     <Route path=path!("/decisions") view=Decisions />
                     <Route path=path!("/decisions/:id") view=Decision />
+                    <Route path=path!("/notes") view=Notes />
+                    <Route path=path!("/notes/:id") view=Note />
                     <Route path=path!("/*rest") view=Elsewhere />
                 </ParentRoute>
             </Routes>

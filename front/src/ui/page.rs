@@ -12,6 +12,9 @@ pub fn Page(
     #[prop(into)] title: String,
     #[prop(optional, into)] says: String,
     #[prop(optional, into)] count: Signal<Option<usize>>,
+    /// What one does first here, at the end of the title.
+    #[prop(optional, into)]
+    action: ViewFnOnce,
     /// Between the title and what follows.
     #[prop(optional, into)]
     under: ViewFnOnce,
@@ -21,11 +24,14 @@ pub fn Page(
     view! {
         <article class="po-page">
             <header class="po-page-head">
-                <h1>
-                    {title}
-                    {move || count.get().map(|n| view! { <span class="po-page-count">{n}</span> })}
-                </h1>
-                {(!says.is_empty()).then(|| view! { <p>{says}</p> })}
+                <div>
+                    <h1>
+                        {title}
+                        {move || count.get().map(|n| view! { <span class="po-page-count">{n}</span> })}
+                    </h1>
+                    {(!says.is_empty()).then(|| view! { <p>{says}</p> })}
+                </div>
+                {action.run()}
             </header>
             {under.run()}
             {children()}
@@ -71,7 +77,11 @@ pub fn Explained(
 
 /// A part of a list, under a name.
 #[component]
-pub fn ListGroup(#[prop(into)] title: String, count: usize, children: Children) -> impl IntoView {
+pub fn ListGroup(
+    #[prop(into)] title: String,
+    #[prop(into)] count: Signal<usize>,
+    children: Children,
+) -> impl IntoView {
     view! {
         <section class="po-group">
             <h2>{title.clone()}<span>{count}</span></h2>

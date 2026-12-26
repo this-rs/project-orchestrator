@@ -1,29 +1,27 @@
 use gloo_net::http::Method;
-use gloo_timers::callback::Timeout;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::NavigateOptions;
-use leptos_router::hooks::{use_location, use_navigate, use_query_map};
+use leptos_router::hooks::use_query_map;
 use po_contract::decisions::{DecisionChange, DecisionNode, DecisionStatus};
 use po_contract::events::EntityType;
 use uuid::Uuid;
 
-use crate::api::{self, encoded, with_query};
+use crate::address::{keep, settle};
+use crate::api::{self, with_query};
 use crate::live;
 use crate::moment::{Moment, Recency, by_recency};
 use crate::nav::Concept;
-use crate::reading::{Answer, Reading, reading};
+use crate::reading::{Reading, Shape, reading};
 use crate::shell::Here;
 use crate::ui::{
-    Action, Choice, Empty, Explained, Fact, FilterBar, ListGroup, Notices, Page, RelativeTime, Row,
-    RowMenu, RowsToCome, Select, Status, StatusChoice, TryAgain, use_notices, words,
+    Action, Choice, Each, Empty, Explained, Fact, FilterBar, ListGroup, Notices, Page,
+    RelativeTime, Row, RowMenu, RowsToCome, Select, Status, StatusChoice, TryAgain, use_notices,
+    words,
 };
 use crate::{tr, trn};
 
 /// How many are read at once.
 const AT_ONCE: usize = 100;
-/// The words are looked for once one stops typing.
-const TYPING_MS: u32 = 300;
 /// The filter that keeps everything.
 const ALL: &str = "";
 
@@ -72,7 +70,7 @@ pub fn Decisions() -> impl IntoView {
     let looked_for = RwSignal::new(typed.get_untracked());
     let most = RwSignal::new(AT_ONCE);
     settle(typed, looked_for);
-    keep_in_address([("q", looked_for), ("status", status), ("project", project)]);
+    keep([("q", looked_for), ("status", status), ("project", project)]);
 
     let found = reading(move || {
         live.follow(EntityType::Decision);
@@ -142,38 +140,53 @@ pub fn Decisions() -> impl IntoView {
         typed.set(String::new());
     };
 
-    let list = move || match found.get() {
-        Answer::Waiting => view! { <RowsToCome rows=6 /> }.into_any(),
-        Answer::Failed(why) => {
+    // In groups, by how long ago.
+    let groups = Memo::new(move |_| {
+        let now = Moment::now();
+        let when =
+            |it: &DecisionNode| Recency::of(&Moment::at(it.decided_at.timestamp_millis()), &now);
+        by_recency(shown().unwrap_or_default(), when)
+    });
+    let of = move |recency: Recency| {
+        Signal::derive(move || {
+            let groups = groups.read();
+            let known = groups.iter().find(|(it, _)| *it == recency);
+            known.map(|(_, items)| items.clone()).unwrap_or_default()
+        })
+    };
+    let recencies = move || -> Vec<Recency> { groups.read().iter().map(|(it, _)| *it).collect() };
+    let row = move |it: DecisionNode| view! { <DecisionRow decision=it found=found /> };
+    let there_may_be_more =
+        Memo::new(move |_| found.ready().is_some_and(|all| all.len() >= most.get()));
+    let shape = Memo::new(move |_| {
+        let nothing = groups.read().is_empty() && !there_may_be_more.get();
+        found.state.with(|answer| Shape::of(answer, |_| nothing))
+    });
+    let list = move || {
+        match shape.get() {
+        Shape::Waiting => view! { <RowsToCome rows=6 /> }.into_any(),
+        Shape::Failed(why) => {
             let again = Callback::new(move |()| found.again());
             view! { <TryAgain title=tr!("siteKnowledge.decisions.loadFailed") why=why again=again /> }.into_any()
         }
-        Answer::Ready(all) => {
-            let shown = shown().unwrap_or_default();
-            let there_may_be_more = all.len() >= most.get();
-            if shown.is_empty() && !there_may_be_more {
-                let anything = !on.read().is_empty() || !looked_for.read().is_empty();
-                return nothing(anything, &here.slug.read(), everything_again);
-            }
-            let now = Moment::now();
-            let when = |it: &DecisionNode| {
-                Recency::of(&Moment::at(it.decided_at.timestamp_millis()), &now)
-            };
-            let groups = by_recency(shown, when);
-            view! {
-                {groups.into_iter().map(|(recency, items)| view! {
-                    <ListGroup title=recency.title() count=items.len()>
-                        {items.into_iter().map(|it| view! { <DecisionRow decision=it found=found /> }).collect_view()}
-                    </ListGroup>
-                }).collect_view()}
-                {there_may_be_more.then(|| view! {
-                    <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
-                        {tr!("ui.loadMore.more")}
-                    </button>
-                })}
-            }
-            .into_any()
+        Shape::Nothing => {
+            let anything = !on.read().is_empty() || !looked_for.read().is_empty();
+            nothing(anything, &here.slug.read(), everything_again)
         }
+        Shape::Something => view! {
+            <For each=recencies key=|it| *it let(recency)>
+                <ListGroup title=recency.title() count=Signal::derive(move || of(recency).read().len())>
+                    <Each of=of(recency) row=row />
+                </ListGroup>
+            </For>
+            <Show when=move || there_may_be_more.get()>
+                <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
+                    {tr!("ui.loadMore.more")}
+                </button>
+            </Show>
+        }
+        .into_any(),
+    }
     };
     let count = Signal::derive(move || shown().map(|shown| shown.len()));
     let statuses = StoredValue::new(statuses);
@@ -192,44 +205,6 @@ pub fn Decisions() -> impl IntoView {
             {list}
         </Page>
     }
-}
-
-/// What is typed becomes what is looked for, a little later.
-fn settle(typed: RwSignal<String>, looked_for: RwSignal<String>) {
-    let waits = StoredValue::new_local(None::<Timeout>);
-    Effect::new(move |before: Option<()>| {
-        let words = typed.get();
-        if before.is_some() {
-            let later = Timeout::new(TYPING_MS, move || {
-                looked_for.try_set(words);
-            });
-            waits.set_value(Some(later));
-        }
-    });
-}
-
-/// Writes what is not empty in the address, in the place of what was there.
-fn keep_in_address<const N: usize>(what: [(&'static str, RwSignal<String>); N]) {
-    let (go, path) = (use_navigate(), use_location().pathname);
-    Effect::new(move |before: Option<()>| {
-        let query: Vec<String> = what
-            .iter()
-            .filter(|(_, value)| !value.read().is_empty())
-            .map(|(name, value)| format!("{name}={}", encoded(&value.read())))
-            .collect();
-        if before.is_none() {
-            return;
-        }
-        let path = path.get_untracked();
-        let path = path.strip_prefix(crate::nav::BASE).unwrap_or(&path);
-        let at = format!("{path}?{}", query.join("&"));
-        let options = NavigateOptions {
-            replace: true,
-            scroll: false,
-            ..Default::default()
-        };
-        go(at.trim_end_matches('?'), options);
-    });
 }
 
 fn nothing(
@@ -309,7 +284,7 @@ fn DecisionRow(decision: DecisionNode, found: Reading<Vec<DecisionNode>>) -> imp
     let ms = decision.decided_at.timestamp_millis();
     let menu_of = title.clone();
     view! {
-        <Row title=title href=Concept::Decisions.one_at(&here.slug.read_untracked(), &id.to_string())
+        <Row title=title href=here.one(Concept::Decisions, id)
             says=words::preview(&decision.description)
             tone=Signal::derive(move || status.read().tone())
             over=Signal::derive(move || *status.read() == DecisionStatus::Superseded)
