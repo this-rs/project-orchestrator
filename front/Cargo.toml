@@ -1,0 +1,53 @@
+[package]
+name = "po-front"
+version = "0.1.0"
+edition = "2024"
+description = "The screens of Project Orchestrator, in Leptos: compiled to WebAssembly, with the types of the server"
+license = "MIT"
+publish = false
+
+# On its own: a server build pulls no web framework, and a build of the screens pulls no store.
+[workspace]
+
+[lib]
+name = "po_front"
+doctest = false
+
+[dependencies]
+po-contract = { path = "../crates/po-contract" }
+# The components that every this-rs application shares (Atelier uses the same ones).
+this-ui = { git = "https://github.com/this-rs/this.git", rev = "cc91dd8d06434490f6912966967b6d3f3091daae" }
+this-app = { git = "https://github.com/this-rs/this.git", rev = "cc91dd8d06434490f6912966967b6d3f3091daae" }
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_router = "0.8.17"
+gloo-net = { version = "0.6", default-features = false, features = ["http"] }
+gloo-timers = "0.3"
+icondata_core = "0.1"
+icondata_lu = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1.11", default-features = false, features = ["serde"] }
+js-sys = "0.3"
+# Exactly the one that Trunk runs on what is compiled: Atelier has the same.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+    "Clipboard", "Element", "Event", "HtmlDialogElement", "HtmlElement", "KeyboardEvent", "Location", "MessageEvent",
+    "MouseEvent", "Navigator", "Node", "NodeList", "Storage", "SubmitEvent", "WebSocket", "Window",
+] }
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.release]
+# What is downloaded is what is waited for.
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.clippy]
+# `view!` builds deep types; they are erased at the edges of the components.
+type_complexity = "allow"

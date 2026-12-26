@@ -527,6 +527,46 @@ jobs:
           fi
 
   # ==========================================================================
+  # Front (Leptos) - the screens of front/, a workspace of its own, for WebAssembly
+  # ==========================================================================
+  # They read the server with its own types (crates/po-contract): a field that the server renames
+  # fails here. On every PR, since a change of the server is what breaks them.
+  front:
+    name: Front (Leptos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/trunk
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: front
+          shared-key: "ci-front-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: ${{ env.CACHE_SAVE == 'true' && env.CACHE_FRESH == '' }}
+
+      - name: Format, clippy, tests
+        working-directory: front
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      # What a release publishes, and what somebody waits for the first time.
+      - name: Build, and say what is downloaded
+        working-directory: front
+        run: |
+          trunk build --release --locked
+          cd ../dist/next
+          { echo "| file | bytes | gzip |"; echo "|---|---|---|"
+            for f in *.wasm *.js *.css; do echo "| $f | $(wc -c < "$f") | $(gzip -9c "$f" | wc -c) |"; done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
   # Desktop - the Tauri crate compiles and its tests pass
   # ==========================================================================
   # Every other job excludes project-orchestrator-desktop (it needs the WebKitGTK
