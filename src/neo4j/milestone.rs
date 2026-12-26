@@ -265,6 +265,47 @@ impl Neo4jClient {
         Ok(())
     }
 
+    /// The plans that are linked to a milestone, whether they have tasks or not: the latest first
+    pub async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>> {
+        let (label, id) = match milestone {
+            MilestoneRef::OfProject(id) => ("Milestone", id),
+            MilestoneRef::OfWorkspace(id) => ("WorkspaceMilestone", id),
+        };
+        let cypher = format!(
+            "MATCH (p:Plan)-[:TARGETS_MILESTONE]->(m:{label} {{id: $id}})
+             RETURN DISTINCT p ORDER BY p.created_at DESC, p.id"
+        );
+        let q = query(&cypher).param("id", id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let mut plans = Vec::new();
+        while let Some(row) = result.next().await? {
+            plans.push(self.node_to_plan(&row.get("p")?)?);
+        }
+        Ok(plans)
+    }
+
+    /// The milestones that a plan is linked to: those of its project first
+    pub async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
+        let q = query(
+            r#"
+            MATCH (p:Plan {id: $id})-[:TARGETS_MILESTONE]->(m)
+            WITH DISTINCT m, m:WorkspaceMilestone AS of_workspace
+            RETURN m.id AS id, of_workspace ORDER BY of_workspace, id
+            "#,
+        )
+        .param("id", plan_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let mut milestones = Vec::new();
+        while let Some(row) = result.next().await? {
+            let id = row.get::<String>("id")?.parse()?;
+            milestones.push(match row.get("of_workspace")? {
+                true => MilestoneRef::OfWorkspace(id),
+                false => MilestoneRef::OfProject(id),
+            });
+        }
+        Ok(milestones)
+    }
+
     /// Get milestone details with tasks
     /// Returns tasks from both direct links (INCLUDES_TASK) and
     /// plan-based links (TARGETS_MILESTONE → HAS_TASK), each task once

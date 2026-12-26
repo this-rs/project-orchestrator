@@ -52,6 +52,7 @@ mod network_tools;
 mod neural_routing;
 pub(crate) mod neurons;
 mod notes;
+mod objectives;
 mod overviews;
 mod personas;
 pub(crate) mod plan_runs;
@@ -127,6 +128,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         releases::domain(state),
         milestones::domain(state),
         workspace_milestones::domain(state),
+        objectives::domain(state),
         resources::domain(state),
         components::domain(state),
         workspaces::domain(state),

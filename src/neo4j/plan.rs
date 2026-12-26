@@ -1494,35 +1494,37 @@ impl Neo4jClient {
             return Ok(out);
         }
 
-        let cypher = match kind {
-            ProgressKind::Plan => {
+        let of_milestones = |label: &str| {
+            format!(
                 r#"
-                MATCH (e:Plan) WHERE e.id IN $ids
-                OPTIONAL MATCH (e)-[:HAS_TASK]->(t:Task)
-                WITH e, collect(t) AS tasks
-                RETURN e.id AS id, tasks
-                "#
-            }
-            ProgressKind::Project => {
-                r#"
-                MATCH (e:Project) WHERE e.id IN $ids
-                OPTIONAL MATCH (e)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)
-                WITH e, collect(DISTINCT t) AS tasks
-                RETURN e.id AS id, tasks
-                "#
-            }
-            ProgressKind::Milestone => {
-                r#"
-                MATCH (e:Milestone) WHERE e.id IN $ids
+                MATCH (e:{label}) WHERE e.id IN $ids
                 OPTIONAL MATCH (e)-[:INCLUDES_TASK]->(t1:Task)
                 OPTIONAL MATCH (p:Plan)-[:TARGETS_MILESTONE]->(e), (p)-[:HAS_TASK]->(t2:Task)
                 WITH e, collect(DISTINCT t1) AS a, collect(DISTINCT t2) AS b
                 RETURN e.id AS id, a + [y IN b WHERE NOT y IN a] AS tasks
                 "#
-            }
+            )
+        };
+        let cypher = match kind {
+            ProgressKind::Plan => r#"
+                MATCH (e:Plan) WHERE e.id IN $ids
+                OPTIONAL MATCH (e)-[:HAS_TASK]->(t:Task)
+                WITH e, collect(t) AS tasks
+                RETURN e.id AS id, tasks
+                "#
+            .to_string(),
+            ProgressKind::Project => r#"
+                MATCH (e:Project) WHERE e.id IN $ids
+                OPTIONAL MATCH (e)-[:HAS_PLAN]->(:Plan)-[:HAS_TASK]->(t:Task)
+                WITH e, collect(DISTINCT t) AS tasks
+                RETURN e.id AS id, tasks
+                "#
+            .to_string(),
+            ProgressKind::Milestone => of_milestones("Milestone"),
+            ProgressKind::WorkspaceMilestone => of_milestones("WorkspaceMilestone"),
         };
 
-        let q = query(cypher).param("ids", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>());
+        let q = query(&cypher).param("ids", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>());
         let mut result = self.graph.execute(q).await?;
         while let Some(row) = result.next().await? {
             let Ok(id_str) = row.get::<String>("id") else {

@@ -1069,6 +1069,30 @@ curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/workspace-milestones?status=open"
 ```
 
+### GET /api/workspaces/{slug}/objectives -- Protected
+
+What a workspace goes toward: its own milestones and those of its projects, in
+one list. What goes on comes first, by its date, then what has none, then what is
+over, the last first.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/workspaces/e-commerce-platform/objectives?status=open,in_progress"
+```
+
+**Query Parameters:** `limit`, `offset`, `status` (several, separated by commas),
+`search` (in the title, the description and the tags), `of` (`workspace`: its own;
+`projects`: those of its projects), `project_id` (those of one project).
+
+`project_id` is `null` for a milestone of the workspace, which is read and
+changed at `/api/workspace-milestones/{id}`; one of a project is at
+`/api/milestones/{id}`.
+
+### GET /api/plans/{plan_id}/objectives -- Protected
+
+The milestones that a plan is linked to, of its project or of a workspace, in
+the same shape and the same order.
+
 ### GET /api/workspaces/{slug}/milestones -- Protected
 
 List workspace milestones for a specific workspace.
@@ -1117,7 +1141,9 @@ curl -X PATCH http://localhost:8080/api/workspace-milestones/{milestone_id} \
   -d '{"status": "closed"}'
 ```
 
-An empty text takes the date away (`"target_date": ""`); `null`, or nothing, leaves it.
+One that is completed or closed is dated (`closed_at`): now, unless a date is
+said. One that goes on again has no such date. An empty text takes a date away
+(`"target_date": ""`); `null`, or nothing, leaves it.
 
 ### DELETE /api/workspace-milestones/{milestone_id} -- Protected
 

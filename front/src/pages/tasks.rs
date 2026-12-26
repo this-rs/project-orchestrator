@@ -393,8 +393,8 @@ impl OnBoard for TaskListed {
     type Change = UpdateTaskRequest;
     const CARRIED: &'static str = "application/x-po-task";
 
-    fn at(id: Uuid) -> String {
-        at(id)
+    fn at(&self) -> String {
+        at(self.id())
     }
 
     fn to(status: TaskStatus) -> UpdateTaskRequest {
