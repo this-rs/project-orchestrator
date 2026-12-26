@@ -13,7 +13,9 @@
 //! Output: one `mesure<TAB>valeur<TAB>unité` line per measure.
 
 use chrono::Utc;
-use project_orchestrator::neo4j::models::{MilestoneStatus, WorkspaceMilestoneNode, WorkspaceNode};
+use project_orchestrator::neo4j::models::{
+    DateChange, MilestoneStatus, WorkspaceMilestoneNode, WorkspaceNode,
+};
 use project_orchestrator::neo4j::traits::WorkspaceStore;
 use project_orchestrator::obrain::{Creation, ObrainGraphStore};
 use std::time::{Duration, Instant};
@@ -128,7 +130,13 @@ async fn main() {
     for (k, id) in jalons.iter().take(200).enumerate() {
         let t = Instant::now();
         store
-            .update_workspace_milestone(*id, Some(format!("renomme {k}")), None, None, None)
+            .update_workspace_milestone(
+                *id,
+                Some(format!("renomme {k}")),
+                None,
+                None,
+                DateChange::Left,
+            )
             .await
             .unwrap();
         mesures.push(t.elapsed());
