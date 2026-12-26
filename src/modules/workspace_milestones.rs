@@ -99,14 +99,18 @@ fn event(milestone: Uuid, action: CrudAction) -> CrudEvent {
 /// Accept the calendar day sent by older forms as midnight UTC; malformed
 /// dates are errors, never silently transformed into an omitted date.
 fn read_date(text: Option<String>) -> Result<Option<DateTime<Utc>>> {
-    let Some(text) = text else { return Ok(None); };
+    let Some(text) = text else {
+        return Ok(None);
+    };
     if let Ok(date) = DateTime::parse_from_rfc3339(&text) {
         return Ok(Some(date.with_timezone(&Utc)));
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
         return Ok(Some(date.and_hms_opt(0, 0, 0).unwrap().and_utc()));
     }
-    Err(AppError::BadRequest("target_date must be RFC3339 or YYYY-MM-DD".into()))
+    Err(AppError::BadRequest(
+        "target_date must be RFC3339 or YYYY-MM-DD".into(),
+    ))
 }
 
 fn read_status(text: &str) -> Result<MilestoneStatus> {

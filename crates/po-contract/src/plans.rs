@@ -111,15 +111,6 @@ pub struct PlanSeen {
     pub project_id: Option<Uuid>,
 }
 
-/// One of the projects linked to a plan. PlanSeen.project_id is the default
-/// execution project, not the membership set.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanProject {
-    pub id: Uuid,
-    pub slug: String,
-    pub name: String,
-}
-
 /// What its tasks must respect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConstraintSeen {
@@ -151,7 +142,6 @@ pub struct TasksDone {
 
 /// Request to add a constraint to a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AddConstraintRequest {
     pub constraint_type: ConstraintType,
     pub description: String,

@@ -1,4 +1,8 @@
 {
+ "forms.executionProject": "Projet d’exécution",
+ "forms.inheritExecutionProject": "Hériter du projet principal",
+ "forms.invalidExecutionProject": "Aucun projet d’exécution valide",
+ "forms.saveExecutionProject": "Enregistrer le projet d’exécution",
  "planDetail.details.primaryProject": "Projet principal",
  "planDetail.header.unlinkAllWarning": "Cette action retirera tous les rattachements du plan.",
  "planDetail.header.unlinkAllTitle": "Délier tous les projets ?",

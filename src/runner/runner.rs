@@ -1848,6 +1848,23 @@ impl PlanRunner {
             }
         };
 
+        // The current runner owns ONE repository, one git branch and one durable
+        // cwd. Never silently execute an explicitly targeted task elsewhere.
+        for task in waves.iter().flat_map(|wave| &wave.tasks) {
+            if task.status == TaskStatus::Completed {
+                continue;
+            }
+            if let Some(target) = self.graph.get_task_execution_project(task.id).await? {
+                let project = self.graph.get_project_for_task(task.id).await?
+                    .ok_or_else(|| anyhow!("Task {} has no execution project", task.id))?;
+                if project.id != target || project.root_path.is_empty()
+                    || std::fs::canonicalize(&project.root_path).ok() != std::fs::canonicalize(&cwd).ok()
+                    || std::fs::canonicalize(&cwd).is_err() {
+                    return Err(anyhow!("Task {} targets project {}; multi-repository run requires project-aware scheduling", task.id, project.slug));
+                }
+            }
+        }
+
         // Persist the directory the run really executes in, so a resume after a
         // restart goes back to the SAME place (and refuses to guess otherwise).
         self.persist_run_cwd(run_id, &cwd).await;

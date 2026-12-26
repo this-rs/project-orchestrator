@@ -1,4 +1,8 @@
 {
+ "forms.executionProject": "Execution project",
+ "forms.inheritExecutionProject": "Inherit plan default",
+ "forms.invalidExecutionProject": "No valid execution project",
+ "forms.saveExecutionProject": "Save execution project",
  "planDetail.details.primaryProject": "Default project",
  "planDetail.header.unlinkAllWarning": "This will remove every project membership from the plan.",
  "planDetail.header.unlinkAllTitle": "Unlink all projects?",

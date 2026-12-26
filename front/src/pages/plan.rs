@@ -5,8 +5,8 @@ use leptos_router::hooks::{use_navigate, use_query_map};
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::plans::{
-    AddConstraintRequest, ConstraintSeen, ConstraintType, CreateTaskRequest, PlanSeen, PlanStatus,
-    PlanProject, PlanWhole, TasksDone,
+    AddConstraintRequest, ConstraintSeen, ConstraintType, CreateTaskRequest, PlanProject, PlanSeen,
+    PlanStatus, PlanWhole, TasksDone,
 };
 use po_contract::tasks::{CommitSeen, TaskSeen, TaskStatus, TaskWhole};
 use uuid::Uuid;
@@ -139,14 +139,27 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         Action::new(tr!("siteKnowledge.shared.copyId"), lu::LuHash, move || {
             copied(notices, id.to_string(), tr!("siteKnowledge.note.copied"))
         }),
-        Action::new(tr!("planDetail.header.unlinkAllProjects"), lu::LuUnlink, move || {
-            leptos::task::spawn_local(async move {
-                match api::change(Method::DELETE, &format!("{}/project", at(id)), None::<&()>).await {
-                    Ok(()) => { plan.again(); projects.again(); },
-                    Err(why) => notices.failed(why.said()),
-                }
-            });
-        }).once_sure(tr!("planDetail.header.unlinkAllTitle"), tr!("planDetail.header.unlinkAllWarning")),
+        Action::new(
+            tr!("planDetail.header.unlinkAllProjects"),
+            lu::LuUnlink,
+            move || {
+                leptos::task::spawn_local(async move {
+                    match api::change(Method::DELETE, &format!("{}/project", at(id)), None::<&()>)
+                        .await
+                    {
+                        Ok(()) => {
+                            plan.again();
+                            projects.again();
+                        }
+                        Err(why) => notices.failed(why.said()),
+                    }
+                });
+            },
+        )
+        .once_sure(
+            tr!("planDetail.header.unlinkAllTitle"),
+            tr!("planDetail.header.unlinkAllWarning"),
+        ),
         delete(remove),
     ];
 
@@ -215,7 +228,10 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         ];
         Some(view! { <Facts items=all.into() /> })
     };
-    let again = Callback::new(move |()| { plan.again(); projects.again(); });
+    let again = Callback::new(move |()| {
+        plan.again();
+        projects.again();
+    });
     view! {
         <article class="po-page">
             <header class="po-thing">

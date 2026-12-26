@@ -1299,6 +1299,14 @@ pub trait PlanStore: Send + Sync {
     /// Traverses: `(Task)-[:PART_OF]->(Plan)-[:BELONGS_TO]->(Project)`
     /// Returns `None` if the task doesn't exist or has no linked project.
     async fn get_project_for_task(&self, task_id: Uuid) -> Result<Option<ProjectNode>>;
+    /// Explicit execution target, independent of the plan's default.
+    async fn get_task_execution_project(&self, task_id: Uuid) -> Result<Option<Uuid>>;
+    /// Set only a project belonging to the parent plan; None restores inheritance.
+    async fn set_task_execution_project(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<()>;
 
     /// Get the plan UUID that owns a given task.
     ///

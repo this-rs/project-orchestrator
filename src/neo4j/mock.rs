@@ -117,6 +117,7 @@ pub struct MockGraphStore {
     pub workspaces: RwLock<HashMap<Uuid, WorkspaceNode>>,
     pub plans: RwLock<HashMap<Uuid, PlanNode>>,
     pub tasks: RwLock<HashMap<Uuid, TaskNode>>,
+    pub task_execution_projects: RwLock<HashMap<Uuid, Uuid>>,
     /// Day plans: (user_id, date) -> ordered (task_id, order) entries.
     #[allow(clippy::type_complexity)]
     pub day_plans: RwLock<HashMap<(Uuid, String), Vec<(Uuid, u32)>>>,
@@ -646,6 +647,7 @@ impl MockGraphStore {
             workspaces: RwLock::new(HashMap::new()),
             plans: RwLock::new(HashMap::new()),
             tasks: RwLock::new(HashMap::new()),
+            task_execution_projects: RwLock::new(HashMap::new()),
             day_plans: RwLock::new(HashMap::new()),
             steps: RwLock::new(HashMap::new()),
             decisions: RwLock::new(HashMap::new()),
@@ -10125,6 +10127,7 @@ impl PlanStore for MockGraphStore {
                 }
             }
         }
+        self.task_execution_projects.write().await.remove(&task_id);
         self.task_dependencies.write().await.remove(&task_id);
         self.task_files.write().await.remove(&task_id);
         self.task_commits.write().await.remove(&task_id);
@@ -10137,35 +10140,57 @@ impl PlanStore for MockGraphStore {
     }
 
     async fn get_project_for_task(&self, task_id: Uuid) -> Result<Option<ProjectNode>> {
-        // Reverse lookup: task_id → plan_id (via plan_tasks)
-        let plan_tasks = self.plan_tasks.read().await;
-        let plan_id = plan_tasks
-            .iter()
-            .find(|(_, tasks)| tasks.contains(&task_id))
-            .map(|(plan_id, _)| *plan_id);
-
-        let plan_id = match plan_id {
-            Some(id) => id,
-            None => return Ok(None),
+        let Some(plan_id) = self.get_plan_id_for_task(task_id).await? else {
+            return Ok(None);
         };
-        drop(plan_tasks);
-
-        // Reverse lookup: plan_id → project_id (via project_plans)
-        let project_plans = self.project_plans.read().await;
-        let project_id = project_plans
-            .iter()
-            .find(|(_, plans)| plans.contains(&plan_id))
-            .map(|(project_id, _)| *project_id);
-
-        let project_id = match project_id {
+        let explicit = self.get_task_execution_project(task_id).await?;
+        let primary = self.plans.read().await.get(&plan_id).and_then(|p| p.project_id);
+        let mut members: Vec<Uuid> = self.project_plans.read().await.iter()
+            .filter(|(_, plans)| plans.contains(&plan_id))
+            .map(|(id, _)| *id).chain(primary).collect();
+        members.sort();
+        members.dedup();
+        let target = match explicit.or(primary) {
             Some(id) => id,
-            None => return Ok(None),
+            None if members.len() == 1 => members[0],
+            None if members.is_empty() => return Ok(None),
+            None => anyhow::bail!("Task {task_id} has no unambiguous default project"),
         };
-        drop(project_plans);
+        if !members.contains(&target) {
+            anyhow::bail!("Task {task_id} has an invalid execution project");
+        }
+        let project = self.projects.read().await.get(&target).cloned()
+            .ok_or_else(|| anyhow::anyhow!("Task {task_id} execution project missing"))?;
+        Ok(Some(project))
+    }
 
-        // Get the project
-        let projects = self.projects.read().await;
-        Ok(projects.get(&project_id).cloned())
+    async fn get_task_execution_project(&self, task_id: Uuid) -> Result<Option<Uuid>> {
+        if !self.tasks.read().await.contains_key(&task_id) {
+            anyhow::bail!("Task {task_id} not found");
+        }
+        Ok(self.task_execution_projects.read().await.get(&task_id).copied())
+    }
+
+    async fn set_task_execution_project(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
+        let task = self.get_task(task_id).await?.ok_or_else(|| anyhow::anyhow!("Task {task_id} not found"))?;
+        if task.status == TaskStatus::InProgress {
+            anyhow::bail!("Task {task_id} is running");
+        }
+        if let Some(id) = project_id {
+            let plan = self.get_plan_id_for_task(task_id).await?.ok_or_else(|| anyhow::anyhow!("task plan missing"))?;
+            let project = self.get_project(id).await?.ok_or_else(|| anyhow::anyhow!("project missing"))?;
+            if !self.list_plan_project_slugs(plan).await?.contains(&project.slug) {
+                anyhow::bail!("Project {id} not in task plan");
+            }
+            self.task_execution_projects.write().await.insert(task_id, id);
+        } else {
+            self.task_execution_projects.write().await.remove(&task_id);
+        }
+        Ok(())
     }
 
     async fn get_plan_id_for_task(&self, task_id: Uuid) -> Result<Option<Uuid>> {

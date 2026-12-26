@@ -880,8 +880,10 @@ mod tests {
             let store = ObrainGraphStore::open(&chemin, Creation::Permise).unwrap();
             store.create_plan(&p).await.unwrap();
             store.create_constraint(p.id, &c).await.unwrap();
-            store.update_constraint(c.id, Some(long.clone()), None, Some(long.clone()))
-                .await.unwrap();
+            store
+                .update_constraint(c.id, Some(long.clone()), None, Some(long.clone()))
+                .await
+                .unwrap();
         }
         {
             let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
@@ -890,7 +892,10 @@ mod tests {
             assert_eq!(got.description, long);
             assert_eq!(got.enforced_by.as_deref(), Some(long.as_str()));
             assert_eq!(store.get_plan_constraints(p.id).await.unwrap().len(), 1);
-            store.update_constraint(c.id, None, None, Some(String::new())).await.unwrap();
+            store
+                .update_constraint(c.id, None, None, Some(String::new()))
+                .await
+                .unwrap();
         }
         {
             let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();

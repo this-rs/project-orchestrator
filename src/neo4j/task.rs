@@ -855,28 +855,74 @@ impl Neo4jClient {
         })
     }
 
-    /// Get the project that owns a task (via Plan←Task, Project←Plan chain).
-    ///
-    /// Traverses: `(Project)-[:HAS_PLAN]->(Plan)-[:HAS_TASK]->(Task)`
-    /// Returns `None` if the task doesn't exist or has no linked project.
+    /// Resolve the explicit task target, or the plan default. Never pick an
+    /// arbitrary HAS_PLAN edge when the plan spans several projects.
     pub async fn get_project_for_task(&self, task_id: Uuid) -> Result<Option<ProjectNode>> {
         let q = query(
             r#"
-            MATCH (proj:Project)-[:HAS_PLAN]->(p:Plan)-[:HAS_TASK]->(t:Task {id: $task_id})
-            RETURN proj
-            LIMIT 1
+            MATCH (p:Plan)-[:HAS_TASK]->(t:Task {id: $task_id})
+            OPTIONAL MATCH (member:Project)-[:HAS_PLAN]->(p)
+            WITH p, t, collect(DISTINCT member.id) AS members
+            WITH p, t, members,
+                 coalesce(t.execution_project_id, p.project_id,
+                     CASE WHEN size(members) = 1 THEN head(members) END) AS target
+            OPTIONAL MATCH (proj:Project {id: target})
+            WHERE target = p.project_id OR target IN members
+            RETURN target, proj, size(members) AS member_count
             "#,
         )
         .param("task_id", task_id.to_string());
-
         let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            let node: neo4rs::Node = row.get("proj")?;
-            let project = self.node_to_project(&node)?;
-            Ok(Some(project))
-        } else {
-            Ok(None)
+        let Some(row) = result.next().await? else {
+            return Ok(None);
+        };
+        let target: Option<String> = row.get("target")?;
+        let project: Option<neo4rs::Node> = row.get("proj")?;
+        let count: i64 = row.get("member_count")?;
+        match (target, project) {
+            (_, Some(node)) => Ok(Some(self.node_to_project(&node)?)),
+            (Some(_), None) => anyhow::bail!("Task {task_id} has an invalid execution project"),
+            (None, None) if count > 1 => anyhow::bail!("Task {task_id} has no unambiguous default project"),
+            _ => Ok(None),
         }
+    }
+
+    pub async fn get_task_execution_project(&self, task_id: Uuid) -> Result<Option<Uuid>> {
+        let q = query("MATCH (t:Task {id: $id}) RETURN t.execution_project_id AS target")
+            .param("id", task_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let Some(row) = result.next().await? else {
+            anyhow::bail!("Task {task_id} not found");
+        };
+        let target: Option<String> = row.get("target")?;
+        target.map(|id| Uuid::parse_str(&id)).transpose().map_err(Into::into)
+    }
+
+    pub async fn set_task_execution_project(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
+        let q = if let Some(project_id) = project_id {
+            query(
+                r#"
+                MATCH (p:Plan)-[:HAS_TASK]->(t:Task {id: $id}), (proj:Project {id: $project})
+                WHERE (p.project_id = $project OR (proj)-[:HAS_PLAN]->(p))
+                  AND NOT t.status IN ['InProgress', 'in_progress']
+                SET t.execution_project_id = $project
+                RETURN t.id AS id
+                "#,
+            ).param("project", project_id.to_string())
+        } else {
+            query(
+                "MATCH (t:Task {id: $id}) WHERE NOT t.status IN ['InProgress', 'in_progress'] REMOVE t.execution_project_id RETURN t.id AS id",
+            )
+        }.param("id", task_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        if result.next().await?.is_none() {
+            anyhow::bail!("Task {task_id} not found, running, or project not in its plan");
+        }
+        Ok(())
     }
 
     /// Get the plan UUID that owns a given task.

@@ -1,8 +1,0 @@
-{
-  "constraint": {"constraint_type":"testing","description":"Le débit est vérifié / قياس","enforced_by":"cargo test --locked"},
-  "constraint_clear": {"enforced_by":""},
-  "task_tags_clear": {"tags":[]},
-  "model_alias_clear": {"model_alias":""},
-  "note_global": {"note_type":"guideline","content":"Contrat global — sans projet","tags":[]},
-  "commit": {"hash":"8db0167fc7c149679f7871dfb881b41cbd9ee4f2","message":"oracle de contrats","author":"PO contract tests"}
-}

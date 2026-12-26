@@ -290,9 +290,14 @@ impl Delete for Commits {
 #[test]
 fn form_calendar_date_must_be_rfc3339() {
     let date = "2027-01-27T00:00:00Z";
-    let created: CreateReleaseRequest = serde_json::from_value(serde_json::json!({"version":"v1","target_date":date})).unwrap();
-    let changed: UpdateReleaseRequest = serde_json::from_value(serde_json::json!({"target_date":date})).unwrap();
+    let created: CreateReleaseRequest =
+        serde_json::from_value(serde_json::json!({"version":"v1","target_date":date})).unwrap();
+    let changed: UpdateReleaseRequest =
+        serde_json::from_value(serde_json::json!({"target_date":date})).unwrap();
     assert_eq!(created.target_date, changed.target_date);
     assert!(created.target_date.is_some());
-    assert!(serde_json::from_value::<CreateReleaseRequest>(serde_json::json!({"version":"v1","target_date":"2027-01-27"})).is_err());
+    assert!(serde_json::from_value::<CreateReleaseRequest>(
+        serde_json::json!({"version":"v1","target_date":"2027-01-27"})
+    )
+    .is_err());
 }

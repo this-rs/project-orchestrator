@@ -56,7 +56,9 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let project = Router::new()
         .route(
             "/api/plans/{plan_id}/project",
-            get(read::<ItsProject>).put(add::<ItsProject>).delete(delete::<ItsProject>),
+            get(read::<ItsProject>)
+                .put(add::<ItsProject>)
+                .delete(delete::<ItsProject>),
         )
         .with_state(serve(state, ItsProject(store())));
     let next = Router::new()
@@ -223,7 +225,11 @@ impl Read for ItsProject {
         let mut projects = Vec::new();
         for slug in self.0.list_plan_project_slugs(plan).await? {
             if let Some(project) = self.0.get_project_by_slug(&slug).await? {
-                projects.push(PlanProject { id: project.id, slug: project.slug, name: project.name });
+                projects.push(PlanProject {
+                    id: project.id,
+                    slug: project.slug,
+                    name: project.name,
+                });
             }
         }
         projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));

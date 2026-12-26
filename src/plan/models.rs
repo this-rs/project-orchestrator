@@ -392,7 +392,7 @@ impl ConstraintNode {
             id: Uuid::new_v4(),
             constraint_type,
             description,
-            enforced_by: enforced_by.filter(|value| !value.is_empty()),
+            enforced_by,
         }
     }
 

@@ -799,9 +799,6 @@ impl Neo4jClient {
             r#"
             MATCH (project:Project {id: $project_id})
             MATCH (plan:Plan {id: $plan_id})
-            OPTIONAL MATCH (previous:Project) WHERE previous.id = plan.project_id
-            FOREACH (_ IN CASE WHEN previous IS NULL THEN [] ELSE [1] END |
-                MERGE (previous)-[:HAS_PLAN]->(plan))
             SET plan.project_id = $project_id
             MERGE (project)-[:HAS_PLAN]->(plan)
             "#,
@@ -817,8 +814,7 @@ impl Neo4jClient {
     pub async fn unlink_plan_from_project(&self, plan_id: Uuid) -> Result<()> {
         let q = query(
             r#"
-            MATCH (plan:Plan {id: $plan_id})
-            OPTIONAL MATCH (:Project)-[r:HAS_PLAN]->(plan)
+            MATCH (project:Project)-[r:HAS_PLAN]->(plan:Plan {id: $plan_id})
             DELETE r
             SET plan.project_id = null
             "#,

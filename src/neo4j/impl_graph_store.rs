@@ -1193,6 +1193,18 @@ impl PlanStore for Neo4jClient {
         self.get_project_for_task(task_id).await
     }
 
+    async fn get_task_execution_project(&self, task_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+        self.get_task_execution_project(task_id).await
+    }
+
+    async fn set_task_execution_project(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> anyhow::Result<()> {
+        self.set_task_execution_project(task_id, project_id).await
+    }
+
     async fn get_plan_id_for_task(&self, task_id: Uuid) -> anyhow::Result<Option<Uuid>> {
         self.get_plan_id_for_task(task_id).await
     }

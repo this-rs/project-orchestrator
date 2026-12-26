@@ -19,13 +19,13 @@ use crate::live;
 use crate::nav::{self, Concept};
 use crate::reading::{Known, Paged, Reading, reading};
 use crate::shell::{Here, PageOf, listed};
-use po_contract::workspaces::ProjectSeen;
 use crate::ui::{
     Action, Choice, Empty, Explained, Fact, Field, FilterBar, Form, ListOrBoard, Listing, Notices,
     OnBoard, Page, Priority, RelativeTime, RemoveAll, Row, RowMenu, Select, Selection, Status,
     StatusChoice, TextArea, Tick, Tone, board, icon, on_the_board, use_notices, words,
 };
 use crate::{tr, trn};
+use po_contract::workspaces::ProjectSeen;
 
 /// How many are read at once: in the list, and in a column of the board.
 const AT_ONCE: usize = 50;
@@ -418,26 +418,44 @@ pub fn Write(
             let mut offset = 0;
             if was.is_some() {
                 loop {
-                    let at = format!("/api/projects?limit=100&offset={offset}&sort_by=name&sort_order=asc");
+                    let at = format!(
+                        "/api/projects?limit=100&offset={offset}&sort_by=name&sort_order=asc"
+                    );
                     let PageOf { items, total } = api::get::<PageOf<ProjectSeen>>(&at).await?;
                     if items.is_empty() && offset < total {
                         return Err(api::Failure::Unreadable { what: at });
                     }
                     offset += items.len();
                     for project in items {
-                        if !all.iter().any(|it| it.id == project.id) { all.push(project); }
+                        if !all.iter().any(|it| it.id == project.id) {
+                            all.push(project);
+                        }
                     }
-                    if offset >= total { break; }
+                    if offset >= total {
+                        break;
+                    }
                 }
             }
             Ok(all)
         }
     });
     let projects = Signal::derive(move || {
-        let known = if was.is_some() { all_projects.ready() } else { here.projects.ready() };
+        let known = if was.is_some() {
+            all_projects.ready()
+        } else {
+            here.projects.ready()
+        };
         let known = known.unwrap_or_default().into_iter();
-        let known = known.map(|it| Choice::new(it.id.to_string(), format!("{} ({})", it.name, it.slug)));
-        with_all(if was.is_some() { tr!("forms.keepPlanProjects") } else { tr!("forms.noProject") }, known)
+        let known =
+            known.map(|it| Choice::new(it.id.to_string(), format!("{} ({})", it.name, it.slug)));
+        with_all(
+            if was.is_some() {
+                tr!("forms.keepPlanProjects")
+            } else {
+                tr!("forms.noProject")
+            },
+            known,
+        )
     });
     let save = move || {
         let said = |of: RwSignal<String>| of.read_untracked().trim().to_string();
@@ -480,7 +498,9 @@ pub fn Write(
                     };
                     let written = api::change(Method::PATCH, &at(id), Some(&changed)).await;
                     match written {
-                        Ok(()) if project_id.is_some() && was_for != project_id => is_for(id, project_id).await,
+                        Ok(()) if project_id.is_some() && was_for != project_id => {
+                            is_for(id, project_id).await
+                        }
                         written => written,
                     }
                     .map(|()| None)
