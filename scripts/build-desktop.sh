@@ -70,6 +70,16 @@ is_dist_stale() {
     [ -n "$newer" ]
 }
 
+# The screens in Leptos (front/), next to the React ones, under /next/. Without Trunk, the app has the React ones alone.
+build_next() {
+    if ! command -v trunk >/dev/null; then
+        log_warn "trunk not found (cargo install trunk --locked): the app will not have the screens in Leptos (/next/)"
+        return 0
+    fi
+    (cd "$PROJECT_DIR/front" && trunk build --release --locked --dist "$DESKTOP_DIST/next")
+    log_ok "Screens in Leptos built"
+}
+
 # ── Step 1: Build frontend ─────────────────────────────────────────────────
 if [ "$SKIP_FRONT" = false ]; then
     log_step "Building frontend"
@@ -87,6 +97,7 @@ if [ "$SKIP_FRONT" = false ]; then
     log_step "Copying dist → desktop/dist"
     rm -rf "$DESKTOP_DIST"
     cp -r "$FRONTEND_DIR/dist" "$DESKTOP_DIST"
+    build_next
 
     # Also copy splash.html into dist if it exists alongside src-tauri
     if [ -f "$DESKTOP_DIR/src-tauri/splash.html" ]; then
@@ -114,6 +125,7 @@ else
                 (cd "$FRONTEND_DIR" && npm run build)
                 rm -rf "$DESKTOP_DIST"
                 cp -r "$FRONTEND_DIR/dist" "$DESKTOP_DIST"
+                build_next
                 if [ -f "$DESKTOP_DIR/src-tauri/splash.html" ]; then
                     cp "$DESKTOP_DIR/src-tauri/splash.html" "$DESKTOP_DIST/splash.html"
                 fi

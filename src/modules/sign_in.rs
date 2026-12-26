@@ -19,12 +19,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
+use po_contract::accounts::{Credentials, Renewed, SignInWay, SignInWays, SignedIn, SocketTicket};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use super::accounts::Account;
+use super::accounts::account;
 use super::code::{Answer, Server};
 use super::{Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
@@ -70,35 +71,40 @@ fn bounded_public_routes(state: &OrchestratorState) -> Vec<Entity> {
 }
 
 /// How one signs in here: what the first screen shows. It names nobody.
-async fn ways(State(state): Server) -> Json<Value> {
+async fn ways(State(state): Server) -> Json<SignInWays> {
     let Some(auth) = state.auth_config.as_ref() else {
         // One person uses it, who decides for everybody.
-        return Json(json!({
-            "auth_required": false, "providers": [], "allow_registration": false, "has_deciding_account": true,
-        }));
+        return Json(SignInWays {
+            auth_required: false,
+            providers: Vec::new(),
+            allow_registration: false,
+            has_deciding_account: true,
+        });
     };
     let mut ways = Vec::new();
     if auth.has_password_auth() {
-        ways.push(json!({"id": "password", "name": "Email & Password", "type": "password"}));
+        ways.push(SignInWay::Password {
+            id: "password".into(),
+            name: "Email & Password".into(),
+        });
     }
     if let Some(oidc) = auth.effective_oidc() {
         // Without a scheme of its own to come back on, the desktop application needs the HTTP server.
         let native = NativeRedirect::parse(native_login::native_redirect_of(&oidc)).ok();
-        let mut way = json!({
-            "id": "oidc", "name": oidc.provider_name, "type": "oidc",
-            "native": native.is_some(), "needs_http": native.is_none(),
+        ways.push(SignInWay::Oidc {
+            id: "oidc".into(),
+            native: native.is_some(),
+            needs_http: native.is_none(),
+            native_scheme: native.map(|native| native.scheme()),
+            name: oidc.provider_name,
         });
-        if let Some(native) = native {
-            way["native_scheme"] = native.scheme().into();
-        }
-        ways.push(way);
     }
-    Json(json!({
-        "auth_required": true,
-        "providers": ways,
-        "allow_registration": auth.allow_registration,
-        "has_deciding_account": auth.deciding_email().is_some(),
-    }))
+    Json(SignInWays {
+        auth_required: true,
+        providers: ways,
+        allow_registration: auth.allow_registration,
+        has_deciding_account: auth.deciding_email().is_some(),
+    })
 }
 
 /// Who they are, the token, and the cookie that renews it.
@@ -110,19 +116,14 @@ async fn let_in(
 ) -> Result<Response> {
     let token = who.token(auth)?;
     let cookie = session::cookie_of(state, auth, who.id).await?;
-    let says = json!({"token": token, "user": Account::of(who, picture_url, Some(auth))});
+    let user = account(who, picture_url, Some(auth));
+    let says = SignedIn { token, user };
     Ok(([(SET_COOKIE, cookie)], Json(says)).into_response())
 }
 
 // ============================================================================
 // With a password
 // ============================================================================
-
-#[derive(Deserialize)]
-struct Credentials {
-    email: String,
-    password: String,
-}
 
 /// The refusal is the same whatever is wrong, and takes as long.
 async fn log_in(State(state): Server, Json(asked): Json<Credentials>) -> Result<Response> {
@@ -414,7 +415,7 @@ async fn renew(State(state): Server, headers: HeaderMap) -> Result<Response> {
     let who = session::last_holder(store, auth, &cookie).await?;
     let token = who.token(auth)?;
     let cookie = session::cookie_of(&state, auth, who.id).await?;
-    Ok(([(SET_COOKIE, cookie)], Json(json!({"token": token}))).into_response())
+    Ok(([(SET_COOKIE, cookie)], Json(Renewed { token })).into_response())
 }
 
 /// The browser forgets the cookie whatever happens. One that the base could not revoke still opens a session to whoever
@@ -437,13 +438,13 @@ async fn log_out(State(state): Server, headers: HeaderMap) -> Result<Response> {
 
 /// What opens a WebSocket once, within thirty seconds, for a client whose sockets carry no cookie (the web view of macOS)
 /// or that is not at the address of the server (the desktop application).
-async fn ticket(State(state): Server, headers: HeaderMap) -> Answer<Value> {
+async fn ticket(State(state): Server, headers: HeaderMap) -> Answer<SocketTicket> {
     let claims = match state.auth_config.as_ref() {
         Some(auth) => who_asks(&state, auth, &headers).await?,
         None => Claims::anonymous(),
     };
     let ticket = state.tickets.give(claims);
-    Ok(Json(json!({"ticket": ticket})))
+    Ok(Json(SocketTicket { ticket }))
 }
 
 /// By their cookie, else by their token, which answers to the same rules as on any other route.

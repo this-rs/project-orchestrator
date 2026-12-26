@@ -2,6 +2,9 @@
 /target/
 # xtask/ is outside the workspace: its own target dir when run without CARGO_TARGET_DIR
 /xtask/target/
+# front/ (the screens in Leptos) too, and what Trunk builds of it goes next to the React build
+/front/target/
+/dist/next/
 
 # Environment
 .env

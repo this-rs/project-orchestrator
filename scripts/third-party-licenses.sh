@@ -10,9 +10,10 @@
 #   2. nexus-tools, built from the this-rs/nexus revision Cargo.toml pins (scripts/build-nexus-tools.sh),
 #      with the features it is built with (NEXUS_TOOLS_FEATURES, default tls,obscura): the LICENSE of
 #      that repository verbatim, then its crates;
-#   3. every `--cargo` component given (another binary shipped next to the server);
-#   4. the vendored notices of native libraries, licenses/third-party/<name>/ (ONNX Runtime...);
-#   5. every `--notices` path given (e.g. the web interface's own dist/third-party-licenses.txt).
+#   3. the crates of the screens in Leptos (front/, a workspace of its own, for WebAssembly);
+#   4. every `--cargo` component given (another binary shipped next to the server);
+#   5. the vendored notices of what is not a crate, licenses/third-party/<name>/ (ONNX Runtime, fonts, icons...);
+#   6. every `--notices` path given (e.g. the web interface's own dist/third-party-licenses.txt).
 # For each Rust section, the NOTICE files of the crates (Apache-2.0 section 4(d)) are appended verbatim.
 #
 # Usage: scripts/third-party-licenses.sh [--offline] [--cargo NAME=MANIFEST[:FEATURES]]...
@@ -172,7 +173,14 @@ nexus_tools="$(cargo metadata "${meta_args[@]}" 2>/dev/null \
 nexus_features="${NEXUS_TOOLS_FEATURES:-tls,obscura}"
 cargo_component "nexus-tools (this-rs/nexus, features: $nexus_features)" "$nexus_tools" "$nexus_features"
 
-# --- 3. other Rust binaries shipped next to the server -----------------------------------------------
+# --- 3. the screens in Leptos (front/, dist/next/): a workspace of its own, compiled to WebAssembly ---
+begin_section "Rust crates of the screens in Leptos (front/, in the full variant and the desktop app)"
+front_args=(-m "$root/front/Cargo.toml" --target wasm32-unknown-unknown)
+[ "$offline" -eq 1 ] && front_args+=(--frozen) || front_args+=(--locked)
+about_json "$tmp/front.json" "${front_args[@]}"
+render_crates "$tmp/front.json"
+
+# --- 4. other Rust binaries shipped next to the server -----------------------------------------------
 for c in ${cargo_components[@]+"${cargo_components[@]}"}; do
   name="${c%%=*}"; spec="${c#*=}"
   [ "$name" != "$c" ] || { echo "::error::--cargo expects NAME=MANIFEST[:FEATURES], got: $c" >&2; exit 2; }
@@ -181,7 +189,7 @@ for c in ${cargo_components[@]+"${cargo_components[@]}"}; do
   cargo_component "$name" "$manifest" "$features"
 done
 
-# --- 4/5. native libraries (vendored notices) and the given notice paths -----------------------------
+# --- 5/6. what is not a crate (vendored notices) and the given notice paths -----------------------------
 notice_component() { # <name> <path>
   local name="$1" path="$2" f
   begin_section "$name"

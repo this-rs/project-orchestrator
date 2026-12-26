@@ -10,7 +10,9 @@ members = [".", "crates/*", "desktop/src-tauri"]
 # its formatting and lints stay out of `cargo fmt --all` and `cargo clippy
 # --workspace`; it enters the dependency graph through [patch], and the Docker
 # build copies vendor/ for that reason.
-exclude = ["xtask", "vendor/neo4rs"]
+# front/ is the screens in Leptos: they are compiled to WebAssembly, with their own Cargo.lock, so that no server build
+# pulls a web framework.
+exclude = ["xtask", "vendor/neo4rs", "front"]
 resolver = "2"
 
 # =============================================================================
@@ -102,7 +104,7 @@ axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 hyper = { version = "1.10", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1.20", default-features = false, features = ["tokio"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["cors", "trace", "fs", "set-header", "timeout"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "fs", "timeout", "compression-gzip"] }
 
 # Serialization
 serde = { workspace = true }
@@ -147,6 +149,8 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 
 # Error handling
+# What the server and the screens (front/) say to each other: one definition, compiled into both.
+po-contract = { path = "crates/po-contract", features = ["make"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 

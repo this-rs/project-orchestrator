@@ -79,6 +79,7 @@ Le « 427 actions MCP » du brief est un instantané : `grep` sur `src/mcp/` rel
 **Ce qu'elle coûte (l'honnêteté)**
 - **L'inversion du stockage** : réécrire l'accès neo4j/meilisearch de ~10 domaines derrière `Request`/`Effect`. C'est le gros du travail, invisible à l'écran.
 - **Le front ne se réécrit pas d'un coup, mais il se dédouble** : PO a 397 942 lignes de front React (`frontend/src`). Le front `this-ui`/`atelier` est Leptos/wasm et ne rend que le vocabulaire fermé. Migrer les écrans = réimplémenter les vues riches (graphe three.js, kanban, chat temps réel) hors vocabulaire. Le graphe et le chat ne passeront **pas** par `Brick`.
+  *Commencé le 26/12/2026* : `front/`, servi sous `/next/` à côté de React, un écran après l'autre (`front/README.md`). Les écrans sont écrits en Leptos sur les composants de `this-ui`, pas déduits d'un descripteur ; leurs types sont ceux du serveur (`crates/po-contract`).
 - **Le chat ne se réécrit pas comme module** : ses 205 577 lignes restent du socle. Le module `chat` ne peut être que la *persistance et l'affichage* de la conversation, pas le moteur.
 - **Les 490 actions MCP ne deviennent pas des opérations propres** : celles qui ne sont pas du CRUD (analyse de code, runs de protocole, requêtes graphe) restent des services du socle exposés à l'agent, avec un corps d'opération « libre » qui ne bénéficie plus du vocabulaire fermé.
 

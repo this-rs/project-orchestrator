@@ -243,6 +243,10 @@ src/
 ├── update.rs            # Self-update via GitHub Releases (update command)
 └── main.rs              # CLI entry point
 
+crates/po-contract/      # What the server answers, as types shared with the screens in Leptos
+front/                   # The screens in Leptos (WebAssembly, no npm), served under /next/ next to the
+                         # React ones they replace one by one. Its own workspace: see front/README.md
+
 tests/
 ├── api_contract.rs      # What the API answers for the domains of src/modules/ (no server, mock stores)
 ├── api_tests.rs         # HTTP API tests (29)

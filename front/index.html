@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f1117" />
+    <title>Project Orchestrator</title>
+    <link data-trunk rel="copy-file" href="assets/favicon.ico" />
+    <link data-trunk rel="copy-file" href="assets/logo-192.png" />
+    <link data-trunk rel="copy-dir" href="assets/fonts" />
+    <link data-trunk rel="copy-dir" href="texts" />
+    <link rel="icon" href="/next/favicon.ico" />
+    <link rel="apple-touch-icon" href="/next/logo-192.png" />
+    <link rel="preload" href="/next/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="css" href="styles/po.css" />
+    <!-- No wasm-opt: the compiler already optimises for size, and a version of it that is too old breaks what wasm-bindgen wrote. -->
+    <link data-trunk rel="rust" data-bin="po-front" data-wasm-opt="0" data-integrity="none" />
+    <style>
+      /* Before the screens are there: their background, so that nothing flashes. */
+      html { background: #0f1117; }
+    </style>
+  </head>
+  <body></body>
+</html>

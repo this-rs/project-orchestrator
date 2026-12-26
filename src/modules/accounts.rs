@@ -9,9 +9,9 @@ use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Extension, Json, Router};
 use chrono::{Duration, Utc};
-use serde::{Deserialize, Serialize};
+use po_contract::accounts::Account;
+use serde::Deserialize;
 use serde_json::{json, Value};
-use uuid::Uuid;
 
 use super::code::{Answer, Server};
 use super::{Domain, Entity, Result};
@@ -49,25 +49,17 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
 }
 
 /// What the screens know of somebody.
-#[derive(Serialize)]
-pub(super) struct Account {
-    id: Uuid,
-    email: String,
-    name: String,
+pub(super) fn account(
+    who: Person,
     picture_url: Option<String>,
-    /// Decides for everybody on this server.
-    is_root: bool,
-}
-
-impl Account {
-    pub(super) fn of(who: Person, picture_url: Option<String>, auth: Option<&AuthConfig>) -> Self {
-        Self {
-            is_root: auth.is_some_and(|auth| auth.is_deciding_account(who.id, &who.email)),
-            id: who.id,
-            email: who.email,
-            name: who.name,
-            picture_url,
-        }
+    auth: Option<&AuthConfig>,
+) -> Account {
+    Account {
+        is_root: auth.is_some_and(|auth| auth.is_deciding_account(who.id, &who.email)),
+        id: who.id,
+        email: who.email,
+        name: who.name,
+        picture_url,
     }
 }
 
@@ -83,7 +75,7 @@ async fn me(State(state): Server, user: AuthUser) -> Answer<Account> {
         }
     };
     let auth = state.auth_config.as_ref();
-    Ok(Json(Account::of(who, picture, auth)))
+    Ok(Json(account(who, picture, auth)))
 }
 
 // ============================================================================

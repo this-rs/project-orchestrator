@@ -1,0 +1,159 @@
+//! What the screens in Leptos (`front/`) ask is what the server answers.
+//!
+//! Most types are the same on both sides (`po-contract`): what is left to check is that each address answers with the one
+//! that the screens read there, and that the parts that they read (`ProjectSeen`, `AnchoredPage`) are parts of the whole.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use po_contract::accounts::{Account, SignInWays, SocketTicket};
+use po_contract::conversations::AnchoredPage;
+use po_contract::decisions::{
+    AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
+};
+use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::neo4j::mock::MockGraphStore;
+#[allow(unused_imports)]
+use crate::neo4j::traits::*;
+use crate::test_helpers::{
+    router_with_auth, test_bearer_token, test_chat_session, test_project_named, test_workspace,
+};
+
+struct Screens(axum::Router);
+
+impl Screens {
+    async fn ask(&self, method: &str, at: &str, with: Option<Value>) -> (StatusCode, Vec<u8>) {
+        let asked = Request::builder().method(method).uri(at);
+        let asked = asked.header("authorization", test_bearer_token());
+        let asked = asked.header("content-type", "application/json");
+        let body = with.map_or(Body::empty(), |with| Body::from(with.to_string()));
+        let answer = self.0.clone().oneshot(asked.body(body).unwrap()).await;
+        let answer = answer.unwrap();
+        let status = answer.status();
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        (status, body.unwrap().to_vec())
+    }
+
+    async fn reads<T: DeserializeOwned>(&self, at: &str) -> T {
+        let (status, body) = self.ask("GET", at, None).await;
+        let said = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::OK, "{at}: {said}");
+        serde_json::from_slice(&body).unwrap_or_else(|why| panic!("{at}: {why}: {said}"))
+    }
+
+    async fn changes(&self, method: &str, at: &str, with: Option<Value>) {
+        let (status, body) = self.ask(method, at, with).await;
+        let said = String::from_utf8_lossy(&body);
+        assert!(status.is_success(), "{method} {at}: {status} {said}");
+    }
+}
+
+#[derive(Deserialize)]
+struct PageOf<T> {
+    items: Vec<T>,
+}
+
+#[tokio::test]
+async fn the_screens_read_what_the_server_answers() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, mut project) = (test_workspace(), test_project_named("alpha"));
+    project.profile = ProjectProfile::Work;
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let joined = graph.add_project_to_workspace(workspace.id, project.id);
+    joined.await.unwrap();
+    let talk = test_chat_session(Some("alpha"));
+    graph.create_chat_session(&talk).await.unwrap();
+    let screens = Screens(router_with_auth(graph).await);
+
+    // Who looks, and at which workspace.
+    assert!(
+        screens
+            .reads::<SignInWays>("/auth/providers")
+            .await
+            .auth_required
+    );
+    let who: Account = screens.reads("/auth/me").await;
+    assert!(!who.email.is_empty());
+    let (status, ticket) = screens.ask("POST", "/auth/ws-ticket", None).await;
+    assert_eq!(status, StatusCode::OK);
+    serde_json::from_slice::<SocketTicket>(&ticket).unwrap();
+    let all: PageOf<WorkspaceNode> = screens
+        .reads("/api/workspaces?limit=100&sort_by=name&sort_order=asc")
+        .await;
+    assert_eq!(all.items[0].slug, workspace.slug);
+    let projects = format!("/api/workspaces/{}/projects", workspace.slug);
+    let projects: Vec<ProjectSeen> = screens.reads(&projects).await;
+    assert_eq!(
+        (projects[0].id, projects[0].profile),
+        (project.id, ProjectProfile::Work)
+    );
+
+    // A decision, from the list to its page.
+    let says = json!({"description": "One index for each domain", "rationale": "reads stay out of the engine",
+        "alternatives": ["read everything again"], "project_id": project.id});
+    screens.changes("POST", "/api/decisions", Some(says)).await;
+    let list = format!(
+        "/api/decisions/search?q=%2A&limit=100&workspace_slug={}",
+        workspace.slug
+    );
+    let found: Vec<DecisionNode> = screens.reads(&list).await;
+    let list = "/api/decisions/search?q=%2A&limit=100&project_slug=alpha";
+    assert_eq!(screens.reads::<Vec<DecisionNode>>(list).await, found);
+    let id = found[0].id;
+    let one = format!("/api/decisions/{id}");
+    let change = DecisionChange {
+        status: Some(DecisionStatus::Accepted),
+        chosen_option: Some("an index".into()),
+        ..Default::default()
+    };
+    let change = serde_json::to_value(change).unwrap();
+    screens.changes("PATCH", &one, Some(change)).await;
+    let decision: DecisionNode = screens.reads(&one).await;
+    assert_eq!(decision.status, DecisionStatus::Accepted);
+    assert_eq!(decision.rationale, "reads stay out of the engine");
+
+    let affects = format!("{one}/affects");
+    let what =
+        json!({"entity_type": "File", "entity_id": "src/a.rs", "impact_description": "it moves"});
+    screens.changes("POST", &affects, Some(what)).await;
+    let changed: Vec<AffectsRelation> = screens.reads(&affects).await;
+    assert_eq!(changed[0].entity_id, "src/a.rs");
+    let gone = format!("{affects}?entity_type=File&entity_id=src%2Fa.rs");
+    screens.changes("DELETE", &gone, None).await;
+    assert!(screens
+        .reads::<Vec<AffectsRelation>>(&affects)
+        .await
+        .is_empty());
+
+    let when = decision.decided_at.to_rfc3339().replace('+', "%2B");
+    let line = format!("/api/decisions/timeline?from={when}&to={when}");
+    let line: Vec<DecisionTimelineEntry> = screens.reads(&line).await;
+    assert_eq!(
+        line.iter()
+            .map(|entry| entry.decision.id)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+
+    // The conversations about it.
+    let on = json!({"target_type": "decision", "target_id": id});
+    let anchors = format!("/api/chat/sessions/{}/anchors", talk.id);
+    screens.changes("POST", &anchors, Some(on)).await;
+    let about = format!("/api/chat/anchored-sessions?target_type=decision&target_id={id}&limit=20");
+    let about: AnchoredPage = screens.reads(&about).await;
+    assert_eq!(about.items[0].session.id, talk.id);
+    assert_eq!((about.items.len(), about.next_cursor), (1, None));
+
+    screens.changes("DELETE", &one, None).await;
+    assert_eq!(
+        screens.ask("GET", &one, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}

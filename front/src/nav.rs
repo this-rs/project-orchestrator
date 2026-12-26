@@ -1,0 +1,295 @@
+//! The screens, what they are called, and where each is: here, or still in the React front end.
+
+use icondata_core::Icon;
+use icondata_lu as lu;
+use po_contract::workspaces::ProjectProfile;
+
+use crate::tr;
+
+/// Under which the server serves these screens. The React ones have everything else.
+pub const BASE: &str = "/next";
+
+/// What a workspace has a screen for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Concept {
+    Overview,
+    Trajectory,
+    Projects,
+    Objectives,
+    Plans,
+    Tasks,
+    Notes,
+    Decisions,
+    Proposals,
+    Documents,
+    Activity,
+    Automation,
+    Triggers,
+    Personas,
+    Skills,
+    Protocols,
+    Code,
+    FeatureGraphs,
+    Architecture,
+    Deployments,
+    Sharing,
+    McpFederation,
+    NeuralRouting,
+    Admin,
+}
+
+use Concept::*;
+
+pub struct Group {
+    pub id: &'static str,
+    pub items: &'static [Concept],
+    /// Folded until somebody opens it, or is on one of its screens.
+    pub folded: bool,
+}
+
+pub const GROUPS: [Group; 5] = [
+    Group {
+        id: "work",
+        items: &[Overview, Trajectory, Projects, Objectives, Plans, Tasks],
+        folded: false,
+    },
+    Group {
+        id: "memory",
+        items: &[Notes, Decisions, Proposals, Documents],
+        folded: false,
+    },
+    Group {
+        id: "assistants",
+        items: &[Activity, Automation, Triggers, Personas, Skills, Protocols],
+        folded: false,
+    },
+    Group {
+        id: "code",
+        items: &[Code, FeatureGraphs, Architecture, Deployments],
+        folded: false,
+    },
+    Group {
+        id: "system",
+        items: &[Sharing, McpFederation, NeuralRouting, Admin],
+        folded: true,
+    },
+];
+
+impl Group {
+    pub fn title(&self) -> String {
+        match self.id {
+            "work" => tr!("nav.groups.work"),
+            "memory" => tr!("nav.groups.memory"),
+            "assistants" => tr!("nav.groups.assistants"),
+            "code" => tr!("nav.groups.code"),
+            _ => tr!("nav.groups.system"),
+        }
+    }
+}
+
+impl Concept {
+    /// The screens that came here. The others open in the React front end.
+    pub const fn is_here(self) -> bool {
+        matches!(self, Decisions)
+    }
+
+    pub const fn segment(self) -> &'static str {
+        match self {
+            Overview => "overview",
+            Trajectory => "trajectory",
+            Projects => "projects",
+            Objectives => "milestones",
+            Plans => "plans",
+            Tasks => "tasks",
+            Notes => "notes",
+            Decisions => "decisions",
+            Proposals => "rfcs",
+            Documents => "documents",
+            Activity => "activity",
+            Automation => "pipelines",
+            Triggers => "triggers",
+            Personas => "personas",
+            Skills => "skills",
+            Protocols => "protocols",
+            Code => "code",
+            FeatureGraphs => "feature-graphs",
+            Architecture => "architecture",
+            Deployments => "deployments",
+            Sharing => "sharing",
+            McpFederation => "mcp-federation",
+            NeuralRouting => "neural-routing",
+            Admin => "admin",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Overview => lu::LuHouse,
+            Trajectory => lu::LuGitBranch,
+            Projects => lu::LuBox,
+            Objectives => lu::LuFlag,
+            Plans => lu::LuClipboardList,
+            Tasks => lu::LuSquareCheck,
+            Notes => lu::LuFileText,
+            Decisions => lu::LuScale,
+            Proposals => lu::LuScrollText,
+            Documents => lu::LuFiles,
+            Activity => lu::LuRadio,
+            Automation => lu::LuActivity,
+            Triggers => lu::LuZap,
+            Personas => lu::LuUsers,
+            Skills => lu::LuBrain,
+            Protocols => lu::LuWorkflow,
+            Code => lu::LuCode,
+            FeatureGraphs => lu::LuNetwork,
+            Architecture => lu::LuBlocks,
+            Deployments => lu::LuRocket,
+            Sharing => lu::LuShare2,
+            McpFederation => lu::LuPlug,
+            NeuralRouting => lu::LuRoute,
+            Admin => lu::LuSettings,
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Overview => tr!("nav.concepts.overview"),
+            Trajectory => tr!("nav.concepts.trajectory"),
+            Projects => tr!("nav.concepts.projects"),
+            Objectives => tr!("nav.concepts.objectives"),
+            Plans => tr!("nav.concepts.plans"),
+            Tasks => tr!("nav.concepts.tasks"),
+            Notes => tr!("nav.concepts.notes"),
+            Decisions => tr!("nav.concepts.decisions"),
+            Proposals => tr!("nav.concepts.proposals"),
+            Documents => tr!("nav.concepts.documents"),
+            Activity => tr!("nav.concepts.activity"),
+            Automation => tr!("nav.concepts.automation"),
+            Triggers => tr!("nav.concepts.triggers"),
+            Personas => tr!("nav.concepts.personas"),
+            Skills => tr!("nav.concepts.skills"),
+            Protocols => tr!("nav.concepts.protocols"),
+            Code => tr!("nav.concepts.code"),
+            FeatureGraphs => tr!("nav.concepts.featureGraphs"),
+            Architecture => tr!("nav.concepts.architecture"),
+            Deployments => tr!("nav.concepts.deployments"),
+            Sharing => tr!("nav.concepts.sharing"),
+            McpFederation => tr!("nav.concepts.mcpFederation"),
+            NeuralRouting => tr!("nav.concepts.neuralRouting"),
+            Admin => tr!("nav.concepts.admin"),
+        }
+    }
+
+    /// Of use only where there is code.
+    pub const fn is_about_code(self) -> bool {
+        matches!(self, Code | FeatureGraphs | Architecture | Deployments)
+    }
+
+    /// Its list, wherever it is: the whole address.
+    pub fn at(self, workspace: &str) -> String {
+        in_workspace(self.is_here(), workspace, self.segment())
+    }
+
+    /// One of them.
+    pub fn one_at(self, workspace: &str, id: &str) -> String {
+        let id = crate::api::encoded(id);
+        in_workspace(
+            self.is_here(),
+            workspace,
+            &format!("{}/{id}", self.segment()),
+        )
+    }
+}
+
+pub fn in_workspace(here: bool, workspace: &str, rest: &str) -> String {
+    let base = if here { BASE } else { "" };
+    format!("{base}/workspace/{}/{rest}", crate::api::encoded(workspace))
+}
+
+/// What a menu shows of a group: the screens about code only where a project has some. A list of projects that could not be
+/// read hides nothing.
+pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept> {
+    let code = profiles.is_none_or(|all| all.contains(&ProjectProfile::Software));
+    let items = group.items.iter().copied();
+    items.filter(|it| code || !it.is_about_code()).collect()
+}
+
+/// Where a thing is shown, by what it is called on the wire. None: it has no screen (a function, a trait).
+pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
+    let segment = match kind.to_ascii_lowercase().as_str() {
+        "decision" => return Some(Decisions.one_at(workspace, id)),
+        // The screen of the code opens the history of the file.
+        "file" => {
+            let file = format!("code?file={}", crate::api::encoded(id));
+            return Some(in_workspace(false, workspace, &file));
+        }
+        "task" => "tasks",
+        "plan" => "plans",
+        "note" => "notes",
+        "milestone" => "project-milestones",
+        "workspace_milestone" => "milestones",
+        "skill" => "skills",
+        "protocol" => "protocols",
+        "feature_graph" => "feature-graphs",
+        "chat_session" => "chat",
+        _ => return None,
+    };
+    let one = format!("{segment}/{}", crate::api::encoded(id));
+    Some(in_workspace(false, workspace, &one))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
+        assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
+        assert_eq!(Plans.at("atelier"), "/workspace/atelier/plans");
+        assert_eq!(
+            Decisions.one_at("a b", "x/y"),
+            "/next/workspace/a%20b/decisions/x%2Fy"
+        );
+    }
+
+    #[test]
+    fn what_is_about_code_leaves_where_there_is_none() {
+        let code = &GROUPS[3];
+        assert!(shown(code, Some(&[ProjectProfile::Work])).is_empty());
+        assert_eq!(
+            shown(
+                code,
+                Some(&[ProjectProfile::Work, ProjectProfile::Software])
+            )
+            .len(),
+            4
+        );
+        assert_eq!(shown(code, None).len(), 4);
+        assert_eq!(shown(&GROUPS[0], Some(&[])).len(), 6);
+    }
+
+    #[test]
+    fn a_thing_leads_to_its_screen_when_it_has_one() {
+        let of = |kind, id| of_entity("w", kind, id);
+        assert_eq!(
+            of("decision", "d").as_deref(),
+            Some("/next/workspace/w/decisions/d")
+        );
+        assert_eq!(
+            of("File", "src/a.rs").as_deref(),
+            Some("/workspace/w/code?file=src%2Fa.rs")
+        );
+        assert_eq!(of("Task", "t").as_deref(), Some("/workspace/w/tasks/t"));
+        assert_eq!(of("Function", "main"), None);
+    }
+
+    #[test]
+    fn every_group_has_its_screens_once() {
+        let mut seen = Vec::new();
+        for concept in GROUPS.iter().flat_map(|group| group.items) {
+            assert!(!seen.contains(concept), "{concept:?}");
+            seen.push(*concept);
+        }
+        assert_eq!(seen.len(), 24);
+    }
+}

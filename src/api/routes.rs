@@ -6,6 +6,8 @@
 use crate::neo4j::traits::*;
 
 use super::handlers::OrchestratorState;
+#[cfg(not(feature = "embedded-frontend"))]
+use super::screens::page_of;
 use crate::auth::middleware::require_auth;
 use crate::modules::remote_tools::says_where_to_ask;
 use axum::http::{header, Method};
@@ -175,7 +177,11 @@ pub(crate) fn create_router_with_gate_configured(
 #[cfg(feature = "embedded-frontend")]
 fn attach_frontend(router: Router, _state: &OrchestratorState) -> Router {
     tracing::info!("Frontend serving: embedded (rust-embed, compiled into binary)");
-    router.fallback(super::embedded_frontend::serve_embedded)
+    use axum::handler::HandlerWithoutStateExt;
+    super::screens::attach(
+        router,
+        super::embedded_frontend::serve_embedded.into_service(),
+    )
 }
 
 #[cfg(not(feature = "embedded-frontend"))]
@@ -183,14 +189,14 @@ fn attach_frontend(router: Router, state: &OrchestratorState) -> Router {
     if state.serve_frontend {
         // Uses `fallback()` (not `not_found_service()`) to preserve 200 status
         // on SPA routes — `not_found_service` would force 404 on every fallback.
-        let index_path = format!("{}/index.html", state.frontend_path);
+        let dist = std::path::PathBuf::from(&state.frontend_path);
 
         // SPA fallback: serve index.html for client-side routes, but 404 for a
         // missing static asset. Serving index.html (text/html) for a *.js/*.css
         // request makes the browser fail module loading with a cryptic "MIME type
         // text/html" error that hides the real "frontend out of sync" cause.
         let fallback = tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
-            let index_path = index_path.clone();
+            let dist = dist.clone();
             async move {
                 use axum::response::IntoResponse;
                 let path = req.uri().path().trim_start_matches('/').to_string();
@@ -199,7 +205,7 @@ fn attach_frontend(router: Router, state: &OrchestratorState) -> Router {
                         (axum::http::StatusCode::NOT_FOUND, "Not found").into_response(),
                     );
                 }
-                match tokio::fs::read(&index_path).await {
+                match tokio::fs::read(dist.join(page_of(&path))).await {
                     Ok(data) => Ok::<_, std::convert::Infallible>(
                         axum::response::Response::builder()
                             .status(axum::http::StatusCode::OK)
@@ -216,19 +222,7 @@ fn attach_frontend(router: Router, state: &OrchestratorState) -> Router {
 
         let serve_dir = ServeDir::new(&state.frontend_path).fallback(fallback);
 
-        // Prevent stale caching: WKWebView (Tauri desktop) aggressively caches
-        // HTTP responses using heuristic expiration when no Cache-Control is set.
-        // Without this, index.html can be served from a previous app version even
-        // after reinstalling — the WebKit cache lives in ~/Library/WebKit/ and
-        // ~/Library/Caches/<bundle-id>/, NOT inside the .app bundle.
-        let service = tower::ServiceBuilder::new()
-            .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
-                header::CACHE_CONTROL,
-                header::HeaderValue::from_static("no-cache, no-store, must-revalidate"),
-            ))
-            .service(serve_dir);
-
-        router.fallback_service(service)
+        super::screens::attach(router, serve_dir)
     } else {
         router
     }
@@ -1078,6 +1072,38 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("SPA"), "SPA route should return index.html");
+    }
+
+    /// The screens in Leptos have their own page, under `/next`, and the React ones keep every other address. A server
+    /// that was built without them says so, instead of showing the others in their place.
+    #[tokio::test]
+    async fn the_screens_in_leptos_are_under_next_and_only_there() {
+        let dist = create_fake_dist();
+        let app = test_app_with_frontend(dist.path()).await;
+        let get = |at: &'static str| {
+            let app = app.clone();
+            async move {
+                let asked = Request::get(at).body(Body::empty()).unwrap();
+                let answer = app.oneshot(asked).await.unwrap();
+                let status = answer.status().as_u16();
+                let body = axum::body::to_bytes(answer.into_body(), 10_000).await;
+                (status, String::from_utf8(body.unwrap().to_vec()).unwrap())
+            }
+        };
+        assert_eq!(get("/next/workspace/w/decisions").await.0, 404);
+
+        let next = dist.path().join(crate::api::screens::NEXT);
+        std::fs::create_dir(&next).unwrap();
+        std::fs::write(next.join("index.html"), "LEPTOS").unwrap();
+        std::fs::write(next.join("po-front.js"), "init()").unwrap();
+        for at in ["/next/", "/next/workspace/w/decisions"] {
+            assert_eq!(get(at).await, (200, "LEPTOS".to_string()), "{at}");
+        }
+        assert_eq!(get("/next/po-front.js").await, (200, "init()".to_string()));
+        assert_eq!(get("/next/gone.wasm").await.0, 404);
+        for at in ["/", "/workspace/next/plans", "/nextcloud"] {
+            assert!(get(at).await.1.contains("SPA"), "{at}");
+        }
     }
 
     // ====================================================================

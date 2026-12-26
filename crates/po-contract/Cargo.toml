@@ -1,0 +1,20 @@
+[package]
+name = "po-contract"
+version = "0.1.0"
+edition = "2021"
+description = "What the server and the screens of Project Orchestrator say to each other: one definition, read by both"
+license = "MIT"
+# First-party: not published, and skipped by the third-party notices (about.toml, private.ignore).
+publish = false
+
+[features]
+# What only the server does: make a new decision, or an event, with its id and its date. A page has neither a source of
+# randomness nor a clock without the browser, and has no use for them.
+make = ["uuid/v4", "chrono/clock"]
+
+# Nothing here may pull a runtime, a store or a socket: the crate is compiled to WebAssembly for the screens.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { version = "1.11", default-features = false, features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["serde", "alloc"] }

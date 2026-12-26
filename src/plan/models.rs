@@ -3,8 +3,8 @@
 use crate::neo4j::traits::*;
 
 use crate::neo4j::models::{
-    ConstraintNode, ConstraintType, DecisionNode, DecisionStatus, PlanNode, PlanStatus, StepNode,
-    StepStatus, TaskNode, TaskStatus,
+    ConstraintNode, ConstraintType, DecisionNode, PlanNode, PlanStatus, StepNode, StepStatus,
+    TaskNode, TaskStatus,
 };
 use chrono::{NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -500,31 +500,6 @@ impl StepNode {
             completed_at: None,
             execution_context: None,
             persona: None,
-        }
-    }
-}
-
-impl DecisionNode {
-    /// Create a new decision node
-    pub fn new(
-        description: String,
-        rationale: String,
-        alternatives: Vec<String>,
-        decided_by: String,
-    ) -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            description,
-            rationale,
-            alternatives,
-            chosen_option: None,
-            decided_by,
-            decided_at: Utc::now(),
-            status: DecisionStatus::Proposed,
-            embedding: None,
-            embedding_model: None,
-            scar_intensity: 0.0,
-            sharing_consent: Default::default(),
         }
     }
 }

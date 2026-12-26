@@ -17,6 +17,7 @@ mod retrieval_ledger_tests;
 #[cfg(all(test, feature = "obrain-backend"))]
 mod roadmap_tests;
 pub mod routes;
+pub(crate) mod screens;
 pub mod this_mount;
 /// T02 — descripteur effectif de `task` (surcharge de `name`) et tri validé avant le store.
 #[cfg(feature = "this-mount")]
@@ -24,6 +25,8 @@ pub mod this_task_descripteur;
 
 #[cfg(feature = "embedded-frontend")]
 pub mod embedded_frontend;
+#[cfg(test)]
+mod front_contract_tests;
 
 pub use query::*;
 pub use routes::create_router;

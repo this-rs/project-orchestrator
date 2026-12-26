@@ -1,0 +1,191 @@
+//! What is asked to the server, and what it refuses.
+
+use gloo_net::http::{Method, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use web_sys::RequestCredentials;
+
+use crate::session;
+use crate::tr;
+
+/// Why something could not be had.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The server refused, and said why.
+    Refused { status: u16, why: String },
+    /// Nobody answered.
+    Unreachable,
+    /// Something else than the server answered: a page of a proxy, or the JSON of another version.
+    Unreadable { what: String },
+}
+
+impl Failure {
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Refused { status: 404, .. })
+    }
+
+    /// The sentence for whoever looks.
+    pub fn said(&self) -> String {
+        match self {
+            Self::Refused { status: 401, .. } => tr!("app.api.sessionExpired"),
+            Self::Refused { why, .. } if !why.is_empty() => why.clone(),
+            Self::Refused { status, .. } => format!("HTTP {status}"),
+            Self::Unreachable => tr!("auth.bootRefreshFailed.description"),
+            Self::Unreadable { what } => {
+                tr!("app.api.nonJson", request = what, status = "", type = "")
+            }
+        }
+    }
+}
+
+pub type Asked<T> = Result<T, Failure>;
+
+/// How the server says no: `{"error": "…"}`.
+#[derive(Deserialize)]
+struct Refusal {
+    error: String,
+}
+
+/// The sentence of a refusal. A page of HTML says nothing that anybody can use.
+fn why(body: &str) -> String {
+    if let Ok(Refusal { error }) = serde_json::from_str(body) {
+        return error;
+    }
+    let body = body.trim();
+    let a_sentence = !body.starts_with('<') && body.len() < 500;
+    let body = if a_sentence { body } else { "" };
+    body.to_string()
+}
+
+/// One round trip, as whoever is signed in. A token that is past its time is renewed, once.
+async fn ask(method: Method, at: &str, body: Option<String>) -> Asked<Response> {
+    let mut answer = send(&method, at, &body).await?;
+    if answer.status() == 401 {
+        match session::renew().await {
+            Ok(()) => answer = send(&method, at, &body).await?,
+            Err(Failure::Refused { .. }) => {}
+            // Nobody said that the session is over.
+            Err(away) => return Err(away),
+        }
+    }
+    if answer.status() == 401 {
+        session::over();
+    }
+    refused(answer).await
+}
+
+async fn send(method: &Method, at: &str, body: &Option<String>) -> Asked<Response> {
+    let mut asked = RequestBuilder::new(at)
+        .method(method.clone())
+        .credentials(RequestCredentials::Include);
+    if let Some(token) = session::token() {
+        asked = asked.header("Authorization", &format!("Bearer {token}"));
+    }
+    let sent = match body {
+        None => asked.send().await,
+        Some(body) => {
+            let asked = asked.header("Content-Type", "application/json");
+            let ready = asked.body(body.clone());
+            ready.map_err(|_| Failure::Unreachable)?.send().await
+        }
+    };
+    sent.map_err(|_| Failure::Unreachable)
+}
+
+async fn refused(answer: Response) -> Asked<Response> {
+    if answer.ok() {
+        return Ok(answer);
+    }
+    let (status, body) = (answer.status(), answer.text().await.unwrap_or_default());
+    Err(Failure::Refused {
+        status,
+        why: why(&body),
+    })
+}
+
+async fn read<T: DeserializeOwned>(answer: Response, at: &str) -> Asked<T> {
+    let what = || Failure::Unreadable {
+        what: at.split('?').next().unwrap_or(at).to_string(),
+    };
+    let body = answer.text().await.map_err(|_| what())?;
+    serde_json::from_str(&body).map_err(|error| {
+        leptos::logging::error!("{at}: {error}");
+        what()
+    })
+}
+
+pub async fn get<T: DeserializeOwned>(at: &str) -> Asked<T> {
+    read(ask(Method::GET, at, None).await?, at).await
+}
+
+/// Changes something: what the server answers besides "done" is not looked at.
+pub async fn change(method: Method, at: &str, with: Option<&impl Serialize>) -> Asked<()> {
+    let body = with.map(|with| serde_json::to_string(with).unwrap_or_default());
+    ask(method, at, body).await.map(|_| ())
+}
+
+/// The same, for the routes that open a session: with no token, and nothing to renew.
+pub(crate) async fn open<T: DeserializeOwned>(
+    method: Method,
+    at: &str,
+    with: Option<&impl Serialize>,
+) -> Asked<T> {
+    let body = with.map(|with| serde_json::to_string(with).unwrap_or_default());
+    read(refused(send(&method, at, &body).await?).await?, at).await
+}
+
+/// `path?name=value&…`, without what is not there.
+pub fn with_query(path: &str, query: &[(&str, Option<&str>)]) -> String {
+    let mut at = String::from(path);
+    let mut before = '?';
+    for (name, value) in query {
+        let Some(value) = value else { continue };
+        at.push(before);
+        at.push_str(name);
+        at.push('=');
+        at.push_str(&encoded(value));
+        before = '&';
+    }
+    at
+}
+
+/// What an address can carry as it is stays, and the rest goes byte by byte.
+pub fn encoded(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_carries_what_is_there() {
+        let query = [
+            ("q", Some("é & co")),
+            ("project_slug", None),
+            ("limit", Some("100")),
+        ];
+        let at = with_query("/api/decisions/search", &query);
+        assert_eq!(at, "/api/decisions/search?q=%C3%A9%20%26%20co&limit=100");
+        assert_eq!(with_query("/api/x", &[("a", None)]), "/api/x");
+    }
+
+    #[test]
+    fn a_refusal_is_a_sentence_or_nothing() {
+        assert_eq!(
+            why(r#"{"error":"Decision not found"}"#),
+            "Decision not found"
+        );
+        assert_eq!(why("too late"), "too late");
+        assert_eq!(why("<html><body>502</body></html>"), "");
+    }
+}

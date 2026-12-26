@@ -1,0 +1,85 @@
+//! What a text without a title is called: its first line, without its Markdown.
+
+/// The marks of a heading, of a list, of emphasis and of a link go; the words stay.
+fn plain(line: &str) -> String {
+    let mut line = line.trim();
+    let hashes = line.bytes().take_while(|b| *b == b'#').count();
+    if (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace) {
+        line = line[hashes..].trim_start();
+    }
+    if let Some(rest) = line.strip_prefix(['-', '*', '+', '>'])
+        && rest.starts_with(char::is_whitespace)
+    {
+        line = rest.trim_start();
+    }
+    let said: String = line
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '~'))
+        .collect();
+    without_addresses(&said).trim().to_string()
+}
+
+/// `[the words](address)` → `the words`.
+fn without_addresses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let link = rest[open..].find("](").and_then(|middle| {
+            let middle = open + middle;
+            let end = middle + rest[middle..].find(')')?;
+            let words = &rest[open + 1..middle];
+            (!words.is_empty() && !words.contains(']')).then_some((words, end))
+        });
+        match link {
+            Some((words, end)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(words);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lines(text: &str) -> impl Iterator<Item = String> {
+    let lines = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"));
+    lines.map(plain).filter(|line| !line.is_empty())
+}
+
+/// The first line that says something. None: the text is empty.
+pub fn title(text: &str) -> Option<String> {
+    lines(text).next()
+}
+
+/// The rest, on one line.
+pub fn preview(text: &str) -> String {
+    lines(text).skip(1).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_line_is_the_title_and_the_rest_its_preview() {
+        let text =
+            "\n## Un **index** par domaine\n\n- voir [la note](/n/1)\n```rust\nlet a;\n```\n";
+        assert_eq!(title(text).as_deref(), Some("Un index par domaine"));
+        assert_eq!(preview(text), "voir la note let a;");
+        assert_eq!(title("  \n"), None);
+    }
+
+    #[test]
+    fn what_only_looks_like_markdown_stays() {
+        assert_eq!(title("#42 is fixed").as_deref(), Some("#42 is fixed"));
+        assert_eq!(title("a[0] and b[1](x").as_deref(), Some("a[0] and b[1](x"));
+        assert_eq!(title("-5 degrees").as_deref(), Some("-5 degrees"));
+    }
+}

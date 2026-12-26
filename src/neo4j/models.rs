@@ -12,45 +12,7 @@ use uuid::Uuid;
 // Project Node (multi-project support)
 // ============================================================================
 
-/// What kind of work a project holds.
-///
-/// Drives which parts of the product are relevant, not what is possible: a
-/// `work` project (a marketing plan, a budget, a hiring pipeline) has plans,
-/// tasks, notes and attachments like any other, but no source tree to index.
-/// Stored on the node as a lowercase string; a node with no `profile` property
-/// predates the field and is `software`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectProfile {
-    /// A codebase: has a root path, is synced, parsed and watched.
-    #[default]
-    Software,
-    /// Knowledge work around documents and tasks; no code to analyse.
-    Work,
-}
-
-impl ProjectProfile {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Software => "software",
-            Self::Work => "work",
-        }
-    }
-}
-
-impl std::str::FromStr for ProjectProfile {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "software" => Ok(Self::Software),
-            "work" => Ok(Self::Work),
-            other => Err(format!(
-                "unknown project profile {other:?} (expected \"software\" or \"work\")"
-            )),
-        }
-    }
-}
+pub use po_contract::workspaces::ProjectProfile;
 
 /// Serialize an absent path as `null` rather than `""`.
 fn serialize_root_path<S: serde::Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
@@ -136,20 +98,8 @@ fn default_watch_enabled() -> bool {
 // Workspace Node (multi-project grouping)
 // ============================================================================
 
-/// A workspace that groups related projects together
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkspaceNode {
-    pub id: Uuid,
-    pub name: String,
-    /// URL-safe unique identifier
-    pub slug: String,
-    pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: Option<DateTime<Utc>>,
-    /// Extensible metadata as JSON
-    #[serde(default)]
-    pub metadata: serde_json::Value,
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::workspaces::WorkspaceNode;
 
 // ============================================================================
 // Chat Session Node
@@ -1220,120 +1170,10 @@ impl fmt::Display for StepStatus {
     }
 }
 
-/// Decision status lifecycle: proposed → accepted → deprecated/superseded
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionStatus {
-    /// Newly created, not yet validated
-    Proposed,
-    /// Validated and active
-    Accepted,
-    /// No longer recommended but not replaced
-    Deprecated,
-    /// Replaced by another decision (via SUPERSEDES relation)
-    Superseded,
-}
-
-impl std::fmt::Display for DecisionStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Proposed => write!(f, "proposed"),
-            Self::Accepted => write!(f, "accepted"),
-            Self::Deprecated => write!(f, "deprecated"),
-            Self::Superseded => write!(f, "superseded"),
-        }
-    }
-}
-
-impl std::str::FromStr for DecisionStatus {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "proposed" => Ok(Self::Proposed),
-            "accepted" => Ok(Self::Accepted),
-            "deprecated" => Ok(Self::Deprecated),
-            "superseded" => Ok(Self::Superseded),
-            _ => Err(anyhow::anyhow!("Invalid decision status: {}", s)),
-        }
-    }
-}
-
-/// An architectural decision
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionNode {
-    pub id: Uuid,
-    pub description: String,
-    pub rationale: String,
-    pub alternatives: Vec<String>,
-    pub chosen_option: Option<String>,
-    pub decided_by: String,
-    pub decided_at: DateTime<Utc>,
-    /// Lifecycle status: proposed, accepted, deprecated, superseded
-    #[serde(default = "default_decision_status")]
-    pub status: DecisionStatus,
-    /// Vector embedding (768d, nomic-embed-text) for semantic search.
-    /// Stored via `db.create.setNodeVectorProperty` for HNSW index compatibility.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embedding: Option<Vec<f64>>,
-    /// Name of the embedding model used (for traceability on re-embed).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embedding_model: Option<String>,
-    /// Scar intensity from negative reasoning feedback (0.0 = no scar, 1.0 = max).
-    /// Biomimicry: Elun HypersphereIdentity.Scar — penalizes decisions in search scoring.
-    #[serde(default)]
-    pub scar_intensity: f64,
-    /// Consent to share this decision beyond its project. `NotSet` for every
-    /// node written before this field existed (absent property); the project
-    /// policy decides for cross-project reads, see `sharing::consent_gate::may_read`.
-    #[serde(default)]
-    pub sharing_consent: crate::episodes::distill_models::SharingConsent,
-}
-
-fn default_decision_status() -> DecisionStatus {
-    DecisionStatus::Proposed
-}
-
-/// An AFFECTS relation from a Decision to an entity
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AffectsRelation {
-    /// Type of the affected entity (File, Function, Struct, Trait, etc.)
-    pub entity_type: String,
-    /// Identifier of the affected entity (path for File, id for others)
-    pub entity_id: String,
-    /// Human-readable name of the entity
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entity_name: Option<String>,
-    /// Optional description of how the decision impacts this entity
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub impact_description: Option<String>,
-}
-
-/// A decision as listed by status (cockpit "to decide" lane), with the
-/// task that recorded it and the project that task belongs to so the caller
-/// can attach it to a workspace lane without a second round trip.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionListItem {
-    #[serde(flatten)]
-    pub decision: DecisionNode,
-    /// Task that recorded the decision (INFORMED_BY), if still linked.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub task_id: Option<Uuid>,
-    /// Project owning that task's plan, if any.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub project_id: Option<Uuid>,
-}
-
-/// A decision in a timeline view, with its supersession chain
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionTimelineEntry {
-    pub decision: DecisionNode,
-    /// IDs of decisions this one supersedes (chain from newest to oldest)
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub supersedes_chain: Vec<Uuid>,
-    /// ID of the decision that supersedes this one (if any)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<Uuid>,
-}
+// The decisions are shared with the screens: `crates/po-contract`.
+pub use po_contract::decisions::{
+    AffectsRelation, DecisionListItem, DecisionNode, DecisionStatus, DecisionTimelineEntry,
+};
 
 /// A constraint on a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
