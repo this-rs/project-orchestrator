@@ -405,6 +405,8 @@ impl ConstraintNode {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
