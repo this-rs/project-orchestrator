@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use axum::routing::{get, put};
 use axum::Router;
+use po_contract::plans::{LinkPlanToProjectRequest, UpdatePlanFullRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -26,13 +27,13 @@ use super::{
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams, PriorityFilter, SearchFilter, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::neo4j::models::{PlanNode, PlanStatus, TaskNode, TaskStatus};
+use crate::neo4j::models::{PlanNode, TaskNode, TaskStatus};
 use crate::neo4j::plan::{
     compute_file_conflicts, FileConflict, StepSummary, TaskDiscussedFile, TaskEnrichmentData,
     WaveComputationResult,
 };
 use crate::neo4j::GraphStore;
-use crate::plan::models::{CreatePlanRequest, PlanDetails, UpdatePlanRequest};
+use crate::plan::models::{CreatePlanRequest, PlanDetails};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -164,14 +165,6 @@ impl Read for Plans {
     }
 }
 
-/// Request to update a plan: its words, its priority, where it stands
-#[derive(Deserialize)]
-struct UpdatePlanFullRequest {
-    #[serde(flatten)]
-    fields: UpdatePlanRequest,
-    status: Option<PlanStatus>,
-}
-
 impl Change for Plans {
     type Request = UpdatePlanFullRequest;
 
@@ -217,12 +210,6 @@ impl Resource for ItsProject {
     /// A plan.
     type Parent = Uuid;
     type Id = Uuid;
-}
-
-/// Request to say what project a plan is for
-#[derive(Deserialize)]
-struct LinkPlanToProjectRequest {
-    project_id: Uuid,
 }
 
 impl Add for ItsProject {

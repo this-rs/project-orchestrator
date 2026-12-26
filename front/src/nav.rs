@@ -90,7 +90,10 @@ impl Group {
 impl Concept {
     /// The screens that came here. The others open in the React front end.
     pub const fn is_here(self) -> bool {
-        matches!(self, Decisions | Notes | Proposals | Documents | Tasks)
+        matches!(
+            self,
+            Decisions | Notes | Proposals | Documents | Tasks | Plans
+        )
     }
 
     pub const fn segment(self) -> &'static str {
@@ -226,12 +229,12 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         "note" => return Some(Notes.one_at(workspace, id)),
         "rfc" => return Some(Proposals.one_at(workspace, id)),
         "task" => return Some(Tasks.one_at(workspace, id)),
+        "plan" => return Some(Plans.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
             return Some(in_workspace(false, workspace, &file));
         }
-        "plan" => "plans",
         "milestone" => "project-milestones",
         "workspace_milestone" => "milestones",
         "skill" => "skills",
@@ -251,7 +254,7 @@ mod tests {
     #[test]
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
-        assert_eq!(Plans.at("atelier"), "/workspace/atelier/plans");
+        assert_eq!(Projects.at("atelier"), "/workspace/atelier/projects");
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"
@@ -289,7 +292,7 @@ mod tests {
             of("Task", "t").as_deref(),
             Some("/next/workspace/w/tasks/t")
         );
-        assert_eq!(of("Plan", "p").as_deref(), Some("/workspace/w/plans/p"));
+        assert_eq!(of("Skill", "s").as_deref(), Some("/workspace/w/skills/s"));
         assert_eq!(of("Function", "main"), None);
     }
 

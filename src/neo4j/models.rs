@@ -922,28 +922,8 @@ pub struct PlanNode {
     pub persona: Option<String>,
 }
 
-/// Status of a plan
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanStatus {
-    Draft,
-    Approved,
-    InProgress,
-    Completed,
-    Cancelled,
-}
-
-impl fmt::Display for PlanStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Draft => "draft",
-            Self::Approved => "approved",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::plans::{ConstraintType, PlanStatus};
 
 /// A task within a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1135,31 +1115,6 @@ pub struct ConstraintNode {
     pub constraint_type: ConstraintType,
     pub description: String,
     pub enforced_by: Option<String>,
-}
-
-/// Type of constraint
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConstraintType {
-    Performance,
-    Compatibility,
-    Security,
-    Style,
-    Testing,
-    Other,
-}
-
-impl fmt::Display for ConstraintType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Performance => "performance",
-            Self::Compatibility => "compatibility",
-            Self::Security => "security",
-            Self::Style => "style",
-            Self::Testing => "testing",
-            Self::Other => "other",
-        })
-    }
 }
 
 /// An agent that executes tasks

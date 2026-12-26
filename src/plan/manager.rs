@@ -827,7 +827,7 @@ mod tests {
         let types: Vec<ConstraintType> = details
             .constraints
             .iter()
-            .map(|c| c.constraint_type.clone())
+            .map(|c| c.constraint_type)
             .collect();
         assert!(types.contains(&ConstraintType::Performance));
         assert!(types.contains(&ConstraintType::Security));

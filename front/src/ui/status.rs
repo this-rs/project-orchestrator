@@ -3,6 +3,7 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
+use po_contract::plans::PlanStatus;
 use po_contract::rfcs::RfcStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
 
@@ -172,6 +173,32 @@ impl Status for RfcStatus {
             Self::Rejected => tr!("ui.status.rejected"),
             Self::Superseded => tr!("ui.status.superseded"),
             Self::Other(name) => spelled(name),
+        }
+    }
+}
+
+impl Status for PlanStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Draft => Tone::Neutral,
+            Self::Approved => Tone::Info,
+            Self::InProgress => Tone::Progress,
+            Self::Completed => Tone::Success,
+            Self::Cancelled => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Draft => tr!("ui.status.draft"),
+            Self::Approved => tr!("ui.status.approved"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Completed => tr!("ui.status.completed"),
+            Self::Cancelled => tr!("ui.status.cancelled"),
         }
     }
 }

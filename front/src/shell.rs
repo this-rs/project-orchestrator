@@ -7,12 +7,13 @@ use leptos_router::hooks::{use_location, use_params_map};
 use po_contract::events::EntityType;
 use po_contract::workspaces::{ProjectSeen, WorkspaceNode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::api::{self, encoded};
+use crate::api::{self, encoded, with_query};
 use crate::live::{self, Line};
 use crate::nav::{self, BASE, Concept, GROUPS, Group};
-use crate::reading::{Answer, Reading, reading};
+use crate::reading::{Answer, Known, Paged, Pages, Reading, paged, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
 use crate::tr;
@@ -73,6 +74,35 @@ pub struct PageOf<T> {
     pub items: Vec<T>,
     #[serde(default)]
     pub total: usize,
+}
+
+/// A list of what the workspace has, page by page, read again when one of `what` changes. A filter that is empty keeps
+/// everything.
+pub fn listed<T>(
+    at: &'static str,
+    at_once: usize,
+    what: EntityType,
+    kept: impl Fn() -> Vec<(&'static str, String)> + 'static,
+) -> Paged<T>
+where
+    T: Known + DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
+{
+    let (here, live) = (Here::using(), live::using());
+    paged(at_once, move || {
+        live.follow(what.clone());
+        let mut query = vec![("workspace_slug", here.slug.get())];
+        query.extend(kept().into_iter().filter(|(_, value)| !value.is_empty()));
+        move |offset: usize, limit: usize| {
+            let (offset, limit) = (offset.to_string(), limit.to_string());
+            let query = query.iter().map(|(name, value)| (*name, Some(&**value)));
+            let page = [("offset", Some(&*offset)), ("limit", Some(&*limit))];
+            let at = with_query(at, &query.chain(page).collect::<Vec<_>>());
+            async move {
+                let PageOf { items, total } = api::get(&at).await?;
+                Ok(Pages { items, total })
+            }
+        }
+    })
 }
 
 pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
