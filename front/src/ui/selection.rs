@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 
+use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use uuid::Uuid;
 
-use super::icon;
-use crate::tr;
+use super::{Sheet, icon, use_notices};
+use crate::{api, tr};
 
 /// The things of a list that one has ticked. `Copy`, as every handle of a page.
 #[derive(Clone, Copy)]
@@ -98,6 +99,65 @@ pub fn TickedBar(
                 </button>
             </div>
         </Show>
+    }
+}
+
+/// Removes those that are ticked, one after the other. What stops it is said, and what is left stays ticked.
+#[component]
+pub fn RemoveAll(
+    ids: RwSignal<Vec<Uuid>>,
+    /// Where one of them is, on the server.
+    at: fn(Uuid) -> String,
+    /// What is asked first, what happens to them, and what is said once so many are gone.
+    title: fn(usize) -> String,
+    says: fn(usize) -> String,
+    gone: fn(usize) -> String,
+    on_done: Callback<()>,
+) -> impl IntoView {
+    let notices = use_notices();
+    let all = ids.get_untracked();
+    let count = all.len();
+    let done = RwSignal::new(None::<usize>);
+    let close = Callback::new(move |()| {
+        if done.get_untracked().is_none() {
+            ids.set(Vec::new());
+        }
+    });
+    let sure = move |_| {
+        let all = all.clone();
+        done.set(Some(0));
+        leptos::task::spawn_local(async move {
+            for (n, id) in all.into_iter().enumerate() {
+                match api::change(Method::DELETE, &at(id), None::<&()>).await {
+                    // Somebody else removed it meanwhile.
+                    Err(why) if !why.is_not_found() => {
+                        notices.failed(why.said());
+                        break;
+                    }
+                    _ => done.try_set(Some(n + 1)),
+                };
+            }
+            let n = done.try_get_untracked().flatten().unwrap_or(count);
+            if n != 0 {
+                notices.done(gone(n));
+            }
+            on_done.try_run(());
+            ids.try_set(Vec::new());
+        });
+    };
+    let busy = move || done.get().is_some();
+    let label = move || match done.get() {
+        Some(n) => format!("{} {n}/{count}", tr!("ui.bulk.deleting")),
+        None => tr!("ui.delete"),
+    };
+    view! {
+        <Sheet title=title(count) on_close=close
+            actions=move || view! {
+                <button type="button" class="vw-bouton vw-bouton--fantome" disabled=busy on:click=move |_| close.run(())>{tr!("ui.cancel")}</button>
+                <button type="button" class="vw-bouton vw-bouton--danger" disabled=busy on:click=sure>{label}</button>
+            }>
+            <p class="po-sheet-text">{says(count)}</p>
+        </Sheet>
     }
 }
 

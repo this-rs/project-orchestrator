@@ -21,8 +21,9 @@ use crate::reading::{Answer, Known, Paged, Pages, Reading, Shape, paged, reading
 use crate::shell::{Here, PageOf};
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, Field, FilterBar, Form, More, Notices, Page,
-    RelativeTime, Row, RowMenu, Rows, RowsToCome, Select, Selection, Sheet, Status, StatusChoice,
-    TextArea, Tick, TickedBar, Tone, TryAgain, icon, percent, shown, use_notices, words,
+    RelativeTime, RemoveAll, Row, RowMenu, Rows, RowsToCome, Select, Selection, Status,
+    StatusChoice, TextArea, Tick, TickedBar, Tone, TryAgain, icon, percent, shown, use_notices,
+    words,
 };
 use crate::{tr, trn};
 
@@ -434,7 +435,11 @@ pub fn Notes() -> impl IntoView {
             }) />
         })}
         <Show when=move || !removes.read().is_empty()>
-            <RemoveAll ids=removes on_done=Callback::new(move |()| { ticked.clear(); notes.again(); }) />
+            <RemoveAll ids=removes at=at
+                title=|n| trn!("siteKnowledge.notes.bulkDeleteTitle.one", "siteKnowledge.notes.bulkDeleteTitle.other", n)
+                says=|n| trn!("siteKnowledge.notes.bulkDeleteDescription.one", "siteKnowledge.notes.bulkDeleteDescription.other", n)
+                gone=|n| trn!("siteKnowledge.notes.deleted.one", "siteKnowledge.notes.deleted.other", n)
+                on_done=Callback::new(move |()| { ticked.clear(); notes.again(); }) />
         </Show>
     }
 }
@@ -597,7 +602,7 @@ pub fn Tags(mut tags: Vec<String>) -> impl IntoView {
 // Writing one
 // ============================================================================
 
-fn tags_in(typed: &str) -> Vec<String> {
+pub fn tags_in(typed: &str) -> Vec<String> {
     let tags = typed
         .split(',')
         .map(|tag| tag.trim().trim_start_matches('#').to_string());
@@ -775,62 +780,6 @@ pub fn Invalidate(id: Uuid, on_close: Callback<()>, on_done: Callback<()>) -> im
             <TextArea label=tr!("forms.field.reason") hint=tr!("forms.placeholder.invalidateReason") value=reason error=wrong
                 autofocus=true />
         </Form>
-    }
-}
-
-/// Removes those that are ticked, one after the other. What stops it is said, and what is left stays ticked.
-#[component]
-fn RemoveAll(ids: RwSignal<Vec<Uuid>>, on_done: Callback<()>) -> impl IntoView {
-    let notices = use_notices();
-    let all = ids.get_untracked();
-    let count = all.len();
-    let done = RwSignal::new(None::<usize>);
-    let close = Callback::new(move |()| {
-        if done.get_untracked().is_none() {
-            ids.set(Vec::new());
-        }
-    });
-    let sure = move |_| {
-        let all = all.clone();
-        done.set(Some(0));
-        leptos::task::spawn_local(async move {
-            for (n, id) in all.into_iter().enumerate() {
-                match api::change(Method::DELETE, &at(id), None::<&()>).await {
-                    // Somebody else removed it meanwhile.
-                    Err(why) if !why.is_not_found() => {
-                        notices.failed(why.said());
-                        break;
-                    }
-                    _ => done.try_set(Some(n + 1)),
-                };
-            }
-            let n = done.try_get_untracked().flatten().unwrap_or(count);
-            if n != 0 {
-                notices.done(trn!(
-                    "siteKnowledge.notes.deleted.one",
-                    "siteKnowledge.notes.deleted.other",
-                    n
-                ));
-            }
-            on_done.try_run(());
-            ids.try_set(Vec::new());
-        });
-    };
-    let busy = move || done.get().is_some();
-    let label = move || match done.get() {
-        Some(n) => format!("{} {n}/{count}", tr!("ui.bulk.deleting")),
-        None => tr!("ui.delete"),
-    };
-    view! {
-        <Sheet title=trn!("siteKnowledge.notes.bulkDeleteTitle.one", "siteKnowledge.notes.bulkDeleteTitle.other", count) on_close=close
-            actions=move || view! {
-                <button type="button" class="vw-bouton vw-bouton--fantome" disabled=busy on:click=move |_| close.run(())>{tr!("ui.cancel")}</button>
-                <button type="button" class="vw-bouton vw-bouton--danger" disabled=busy on:click=sure>{label}</button>
-            }>
-            <p class="po-sheet-text">
-                {trn!("siteKnowledge.notes.bulkDeleteDescription.one", "siteKnowledge.notes.bulkDeleteDescription.other", count)}
-            </p>
-        </Sheet>
     }
 }
 

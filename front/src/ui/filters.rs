@@ -85,8 +85,10 @@ pub fn Select(
 /// What a list is looked at through: words, and the filters, behind a button that says how many are on.
 #[component]
 pub fn FilterBar(
-    words: RwSignal<String>,
-    #[prop(into)] hint: String,
+    /// The words that are looked for. Without them, there are only the filters.
+    #[prop(optional)]
+    words: Option<RwSignal<String>>,
+    #[prop(optional, into)] hint: String,
     /// What each filter that is on keeps.
     #[prop(into)]
     on: Signal<Vec<String>>,
@@ -107,7 +109,7 @@ pub fn FilterBar(
     view! {
         <div class="po-filters">
             <div class="po-filters-line">
-                <Search words=words hint=hint />
+                {words.map(|words| view! { <Search words=words hint=hint /> })}
                 {beside.run()}
                 <button type="button" class="po-icon-button" class:po-icon-button--on=move || count() != 0
                     aria-expanded=move || is_open.get().to_string() aria-controls=id aria-label=label title=label

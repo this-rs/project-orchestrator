@@ -1623,7 +1623,10 @@ async fn the_tasks() {
 
     // Its plan, what it waits for and what waits for it.
     let of = |task: &Value, what: &str| format!("{}/{what}", one(task));
-    let its_plan = json!({"task_id": second["id"], "plan_id": plan.id});
+    let of_project = json!({"id": project.id, "name": project.name, "slug": project.slug});
+    let its_plan = json!({
+        "task_id": second["id"], "plan_id": plan.id, "plan_title": plan.title, "project": of_project,
+    });
     assert_eq!(api.get(&of(&second, "plan")).await, (200, its_plan));
     assert_eq!(
         api.get(&of(&second, "blockers")).await,
@@ -1654,7 +1657,7 @@ async fn the_tasks() {
         (200, json!([first]))
     );
 
-    // It waits for nothing that is not there, nor for itself.
+    // It waits for nothing that is not there, nor for itself, nor for one that waits for it.
     let nobody = Uuid::new_v4();
     let no_task = format!("Task {nobody} not found");
     let itself = second["id"].as_str().unwrap();
@@ -1670,6 +1673,16 @@ async fn the_tasks() {
         let more = of(&second, "dependencies");
         assert_eq!(api.ask("POST", &more, Some(asked)).await, refused);
     }
+    let (one_id, two_id) = (
+        first["id"].as_str().unwrap(),
+        second["id"].as_str().unwrap(),
+    );
+    let never = format!("Task {two_id} already waits for task {one_id}: neither could ever begin");
+    let asked = json!({"depends_on": [two_id]});
+    let refused = api
+        .ask("POST", &of(&first, "dependencies"), Some(asked))
+        .await;
+    assert_eq!(refused, error(StatusCode::BAD_REQUEST, &never));
     let waits = json!({"description": "d", "depends_on": [nobody]});
     let refused = api.ask("POST", &of_plan, Some(waits)).await;
     assert_eq!(refused, error(StatusCode::NOT_FOUND, &no_task));

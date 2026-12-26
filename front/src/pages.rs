@@ -11,6 +11,8 @@ mod one;
 mod proposal;
 mod proposals;
 mod sign_in;
+mod task;
+mod tasks;
 mod workspaces;
 
 pub use decision::Decision;
@@ -22,4 +24,6 @@ pub use notes::Notes;
 pub use proposal::Proposal;
 pub use proposals::Proposals;
 pub use sign_in::SignIn;
+pub use task::Task;
+pub use tasks::Tasks;
 pub use workspaces::Workspaces;

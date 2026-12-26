@@ -174,18 +174,41 @@ pub fn choose(language: Language) {
     let _ = window.location().reload();
 }
 
-/// Whether there is such a text. Asked when the screens are compiled.
-pub const fn is_a_name(name: &str) -> bool {
+/// What goes in the text of this name, when there is one. Asked when the screens are compiled.
+const fn holes(name: &str) -> Option<&'static [&'static str]> {
     let (mut low, mut high) = (0, NAMES.len());
     while low < high {
         let middle = low + (high - low) / 2;
-        match compare(NAMES[middle].as_bytes(), name.as_bytes()) {
-            0 => return true,
+        match compare(NAMES[middle].0.as_bytes(), name.as_bytes()) {
+            0 => return Some(NAMES[middle].1),
             -1 => low = middle + 1,
             _ => high = middle,
         }
     }
-    false
+    None
+}
+
+pub const fn is_a_name(name: &str) -> bool {
+    holes(name).is_some()
+}
+
+/// Whether all that goes in the text of this name is given.
+pub const fn is_filled(name: &str, given: &[&str]) -> bool {
+    let Some(holes) = holes(name) else {
+        return false;
+    };
+    let mut hole = 0;
+    while hole < holes.len() {
+        let mut at = 0;
+        while at < given.len() && compare(given[at].as_bytes(), holes[hole].as_bytes()) != 0 {
+            at += 1;
+        }
+        if at == given.len() {
+            return false;
+        }
+        hole += 1;
+    }
+    true
 }
 
 const fn compare(one: &[u8], other: &[u8]) -> i8 {
@@ -205,25 +228,26 @@ const fn compare(one: &[u8], other: &[u8]) -> i8 {
     }
 }
 
-/// A text by its name, with what goes in it: `tr!("ui.time.minutes", n = 3)`. A name that is not in `texts/en.json` does
-/// not compile.
+/// A text by its name, with what goes in it: `tr!("ui.time.minutes", n = 3)`. A name that is not in `texts/en.json`, or a
+/// text that lacks what goes in it, does not compile.
 #[macro_export]
 macro_rules! tr {
     ($name:literal $(, $with:ident = $value:expr)* $(,)?) => {{
         const _: () = assert!($crate::texts::is_a_name($name), "there is no such text in texts/en.json");
+        const _: () = assert!($crate::texts::is_filled($name, &[$(stringify!($with)),*]), "what goes in this text is not given");
         $crate::texts::current().say($name, &[$((stringify!($with), $value.to_string())),*])
     }};
 }
 
-/// One, or several: `trn!("….one", "….other", 3)`, with `{n}` in it.
+/// One, or several: `trn!("….one", "….other", 3)`, with `{n}` or `{count}` in it.
 #[macro_export]
 macro_rules! trn {
     ($one:literal, $other:literal, $n:expr) => {{
         let n = $n;
         if n == 1 {
-            $crate::tr!($one, n = n)
+            $crate::tr!($one, n = n, count = n)
         } else {
-            $crate::tr!($other, n = n)
+            $crate::tr!($other, n = n, count = n)
         }
     }};
 }
@@ -254,6 +278,8 @@ mod tests {
         assert!(is_a_name("ui.time.now"));
         assert!(!is_a_name("ui.time.nowhere"));
         assert!(!is_a_name(""));
+        assert!(is_filled("ui.time.minutes", &["n"]));
+        assert!(!is_filled("ui.time.minutes", &["count"]));
     }
 
     #[test]

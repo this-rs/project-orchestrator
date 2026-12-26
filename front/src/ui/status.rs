@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
 use po_contract::rfcs::RfcStatus;
+use po_contract::tasks::{StepStatus, TaskStatus};
 
 use super::icon;
 use super::menu::{Menu, MenuItem};
@@ -173,6 +174,72 @@ impl Status for RfcStatus {
             Self::Other(name) => spelled(name),
         }
     }
+}
+
+impl Status for TaskStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Pending => Tone::Neutral,
+            Self::InProgress => Tone::Progress,
+            Self::Blocked | Self::Interrupted => Tone::Warning,
+            Self::Completed => Tone::Success,
+            Self::Failed => Tone::Danger,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Pending => tr!("ui.status.pending"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Blocked => tr!("ui.status.blocked"),
+            Self::Completed => tr!("ui.status.completed"),
+            Self::Failed => tr!("ui.status.failed"),
+            Self::Interrupted => tr!("ui.status.interrupted"),
+        }
+    }
+}
+
+impl Status for StepStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Pending => Tone::Neutral,
+            Self::InProgress => Tone::Progress,
+            Self::Completed => Tone::Success,
+            Self::Skipped => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Pending => tr!("ui.status.pending"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Completed => tr!("ui.status.completed"),
+            Self::Skipped => tr!("ui.status.skipped"),
+        }
+    }
+}
+
+/// How much something matters, from 1 to 10: `P8`. Nothing when nobody said it.
+#[component]
+pub fn Priority(of: Option<i32>) -> impl IntoView {
+    let of = of.filter(|n| *n > 0)?;
+    let (tone, says) = match of {
+        9.. => (Tone::Danger, tr!("ui.priority.critical", n = of)),
+        7.. => (Tone::Warning, tr!("ui.priority.high", n = of)),
+        4.. => (Tone::Neutral, tr!("ui.priority.normal", n = of)),
+        _ => (Tone::Muted, tr!("ui.priority.low", n = of)),
+    };
+    Some(
+        view! { <span class=format!("po-priority {}", tone.class()) title=says.clone() aria-label=says>"P"{of}</span> },
+    )
 }
 
 /// A status that is only said.

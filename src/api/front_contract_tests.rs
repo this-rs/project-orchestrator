@@ -18,6 +18,11 @@ use po_contract::notes::{
     NoteWritten, NotesAround,
 };
 use po_contract::rfcs::{RfcGoes, RfcSeen, RfcStatus};
+use po_contract::tasks::{
+    AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, LinkCommitRequest,
+    ModelAlias, StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
+    UpdateStepRequest, UpdateTaskRequest, WorkedOn,
+};
 use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -30,6 +35,11 @@ use crate::neo4j::traits::*;
 use crate::test_helpers::{
     router_with_auth, test_bearer_token, test_chat_session, test_project_named, test_workspace,
 };
+
+/// What a screen sends.
+fn sent(with: &impl serde::Serialize) -> Option<Value> {
+    Some(serde_json::to_value(with).unwrap())
+}
 
 struct Screens(axum::Router);
 
@@ -334,4 +344,115 @@ async fn the_proposals_and_the_documents_are_read_as_the_screens_do() {
     assert_eq!((page.total, page.items), (1, vec![document.clone()]));
     let other = format!("/api/documents?{of}&search=plan");
     assert_eq!(screens.reads::<Counted<Document>>(&other).await.total, 0);
+}
+
+#[tokio::test]
+async fn the_tasks_are_read_and_changed_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project) = (test_workspace(), test_project_named("Atelier"));
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let its = graph.add_project_to_workspace(workspace.id, project.id);
+    its.await.unwrap();
+    let screens = Screens(router_with_auth(graph.clone()).await);
+    let plan = json!({"title": "Locks", "description": "one writer", "project_id": project.id});
+    let plan: Value = screens.writes("/api/plans", plan).await;
+    let plan: uuid::Uuid = plan["id"].as_str().unwrap().parse().unwrap();
+    let new =
+        |title: &str| json!({"title": title, "description": "one", "priority": 8, "tags": ["io"]});
+    let tasks = format!("/api/plans/{plan}/tasks");
+    let (first, task): (TaskSeen, TaskSeen) = (
+        screens.writes(&tasks, new("first")).await,
+        screens.writes(&tasks, new("then")).await,
+    );
+    let one = format!("/api/tasks/{}", task.id);
+
+    // The list, and the columns of the board.
+    let of = format!("workspace_slug={}&offset=0&limit=50", workspace.slug);
+    for (more, found) in [
+        (String::new(), 2),
+        ("&status=pending".into(), 2),
+        ("&status=blocked".into(), 0),
+        (format!("&project_id={}", project.id), 2),
+        (format!("&plan_id={plan}"), 2),
+    ] {
+        let list = format!("/api/tasks?{of}{more}");
+        let page: Counted<TaskListed> = screens.reads(&list).await;
+        assert_eq!((page.items.len(), page.total), (found, found), "{more}");
+        assert!(page.items.iter().all(|it| it.plan_title == "Locks"));
+    }
+
+    // Where it is, and what it waits for.
+    let place: TaskPlace = screens.reads(&format!("{one}/plan")).await;
+    assert_eq!((place.plan_id, &*place.plan_title), (plan, "Locks"));
+    assert_eq!(place.project.unwrap().slug, project.slug);
+    let waits = AddDependenciesRequest {
+        depends_on: vec![first.id],
+    };
+    screens
+        .changes("POST", &format!("{one}/dependencies"), sent(&waits))
+        .await;
+    let waits: Vec<TaskSeen> = screens.reads(&format!("{one}/blockers")).await;
+    assert_eq!(waits[0].id, first.id);
+    let blocking = format!("/api/tasks/{}/blocking", first.id);
+    let waited: Vec<TaskSeen> = screens.reads(&blocking).await;
+    assert_eq!(waited[0].id, task.id);
+
+    // Its steps, its decisions, its commits.
+    let step = AddStepRequest {
+        description: "take it".into(),
+        verification: None,
+    };
+    let step: StepSeen = screens.writes(&format!("{one}/steps"), step).await;
+    let done = UpdateStepRequest {
+        status: Some(StepStatus::Completed),
+        ..Default::default()
+    };
+    let at = format!("/api/steps/{}", step.id);
+    screens.changes("PATCH", &at, sent(&done)).await;
+    let decided = CreateDecisionRequest {
+        description: "One lock".into(),
+        rationale: "two would wait for each other".into(),
+        alternatives: Some(vec!["two".into()]),
+        chosen_option: Some("one".into()),
+        run_id: None,
+    };
+    screens
+        .changes("POST", &format!("{one}/decisions"), sent(&decided))
+        .await;
+    let hash = "a".repeat(40);
+    let commit = json!({"hash": hash, "message": "one lock", "author": "me", "timestamp": chrono::Utc::now()});
+    screens.changes("POST", "/api/commits", Some(commit)).await;
+    let link = LinkCommitRequest {
+        commit_hash: hash.clone(),
+    };
+    screens
+        .changes("POST", &format!("{one}/commits"), sent(&link))
+        .await;
+    let commits: Vec<CommitSeen> = screens.reads(&format!("{one}/commits")).await;
+    assert_eq!(commits[0].hash, hash);
+    screens
+        .reads::<Vec<WorkedOn>>(&format!("{one}/sessions"))
+        .await;
+    screens
+        .reads::<Vec<ModelAlias>>("/api/chat/model-aliases")
+        .await;
+
+    let change = UpdateTaskRequest {
+        status: Some(TaskStatus::InProgress),
+        tags: Some(Vec::new()),
+        ..Default::default()
+    };
+    screens.changes("PATCH", &one, sent(&change)).await;
+    let whole: TaskWhole = screens.reads(&one).await;
+    assert_eq!(whole.task.status, TaskStatus::InProgress);
+    assert_eq!((whole.task.title, whole.task.tags), (task.title, vec![]));
+    assert_eq!(whole.steps[0].status, StepStatus::Completed);
+    assert_eq!(whole.decisions[0].description, "One lock");
+    assert_eq!(whole.depends_on, [first.id]);
+    screens.changes("DELETE", &one, None).await;
+    assert_eq!(
+        screens.ask("GET", &one, None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }

@@ -598,6 +598,11 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("p")?;
+            // Neo4j finds a plan by its status, then reads it: one that was deleted in between comes bare, and the others
+            // are still there.
+            if node.keys().is_empty() {
+                continue;
+            }
             plans.push(self.node_to_plan(&node)?);
         }
 

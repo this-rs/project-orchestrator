@@ -211,13 +211,13 @@ cleanup closes it: the thread stays, the next message resumes it).
 
 ### POST /api/chat/sessions -- Protected
 
-Create a new chat session.
+Create a new chat session, with its first message.
 
 ```bash
 curl -X POST http://localhost:8080/api/chat/sessions \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"project_slug": "my-project"}'
+  -d '{"message": "Where is the authentication?", "project_slug": "my-project"}'
 ```
 
 ### GET /api/chat/sessions/{id} -- Protected
@@ -1226,11 +1226,11 @@ curl -X POST http://localhost:8080/api/resources/{resource_id}/projects \
   -H "Content-Type: application/json" \
   -d '{
     "project_id": "uuid",
-    "relationship": "implements"
+    "relation": "implements"
   }'
 ```
 
-**Relationship Values:** `implements` (provider), `uses` (consumer)
+**Relation Values:** `implements` (provider), `uses` (consumer)
 
 ---
 
@@ -1583,8 +1583,9 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ### GET /api/tasks/{task_id}/plan -- Protected
 
-The plan a task belongs to: `{ "task_id", "plan_id" }`. `404` when the task
-is unknown or belongs to no plan. The MCP `task(action: "enrich")` uses it to
+The plan a task belongs to, and its project: `{ "task_id", "plan_id",
+"plan_title", "project": { "id", "name", "slug" } }`, without `project` when
+the plan has none. `404` when the task is unknown or belongs to no plan. The MCP `task(action: "enrich")` uses it to
 default its `plan_id`.
 
 ```bash
@@ -1623,13 +1624,15 @@ Response fields: `steps_deleted`, `detached_decision_ids` (the decisions that su
 
 ### POST /api/tasks/{task_id}/dependencies -- Protected
 
-Add dependencies to a task.
+Add dependencies to a task: the tasks it will wait for. `404` when one of them
+is unknown, `400` when the task would wait for itself, or for one that already
+waits for it.
 
 ```bash
 curl -X POST http://localhost:8080/api/tasks/{task_id}/dependencies \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
-  -d '{"dependency_ids": ["uuid1", "uuid2"]}'
+  -d '{"depends_on": ["uuid1", "uuid2"]}'
 ```
 
 ### DELETE /api/tasks/{task_id}/dependencies/{dep_id} -- Protected
@@ -2133,7 +2136,7 @@ curl -X POST http://localhost:8080/api/commits \
   -H "Authorization: Bearer <JWT>" \
   -H "Content-Type: application/json" \
   -d '{
-    "sha": "abc123def456",
+    "hash": "abc123def456",
     "message": "feat: add authentication",
     "author": "Developer",
     "files_changed": ["src/auth.rs", "src/lib.rs"]

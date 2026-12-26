@@ -33,7 +33,7 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
-    "AbortSignal", "Blob", "Clipboard", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
+    "AbortSignal", "Blob", "Clipboard", "DataTransfer", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
     "HtmlElement", "HtmlInputElement", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "KeyboardEvent",
     "Location", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "Response", "Storage", "SubmitEvent", "Url", "WebSocket",
     "Window",

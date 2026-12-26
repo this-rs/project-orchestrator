@@ -90,7 +90,7 @@ impl Group {
 impl Concept {
     /// The screens that came here. The others open in the React front end.
     pub const fn is_here(self) -> bool {
-        matches!(self, Decisions | Notes | Proposals | Documents)
+        matches!(self, Decisions | Notes | Proposals | Documents | Tasks)
     }
 
     pub const fn segment(self) -> &'static str {
@@ -225,12 +225,12 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         "decision" => return Some(Decisions.one_at(workspace, id)),
         "note" => return Some(Notes.one_at(workspace, id)),
         "rfc" => return Some(Proposals.one_at(workspace, id)),
+        "task" => return Some(Tasks.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
             return Some(in_workspace(false, workspace, &file));
         }
-        "task" => "tasks",
         "plan" => "plans",
         "milestone" => "project-milestones",
         "workspace_milestone" => "milestones",
@@ -285,7 +285,11 @@ mod tests {
             of("File", "src/a.rs").as_deref(),
             Some("/workspace/w/code?file=src%2Fa.rs")
         );
-        assert_eq!(of("Task", "t").as_deref(), Some("/workspace/w/tasks/t"));
+        assert_eq!(
+            of("Task", "t").as_deref(),
+            Some("/next/workspace/w/tasks/t")
+        );
+        assert_eq!(of("Plan", "p").as_deref(), Some("/workspace/w/plans/p"));
         assert_eq!(of("Function", "main"), None);
     }
 
