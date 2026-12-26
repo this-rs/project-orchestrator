@@ -34,7 +34,7 @@ pub use page::{
 };
 pub use prose::Prose;
 pub use row::{Each, Row, Rows};
-pub use selection::{Selection, Tick, TickedBar};
+pub use selection::{RemoveAll, Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};
 pub use size::size;
-pub use status::{Status, StatusChoice, Tone, shown};
+pub use status::{Priority, Status, StatusChoice, Tone, shown};

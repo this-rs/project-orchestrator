@@ -998,34 +998,8 @@ pub struct TaskNode {
     pub prompt_cache: Option<String>,
 }
 
-/// Status of a task
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Pending,
-    InProgress,
-    Blocked,
-    Completed,
-    Failed,
-    /// Work that was under way when whatever was driving it disappeared (the server stopped, a
-    /// session ended). Neither `Pending` (the information that something was started would be
-    /// lost) nor `Failed` (nothing failed). Never picked up by the scheduler on its own and never
-    /// counted as done for the tasks that depend on it: it waits for somebody to resume it.
-    Interrupted,
-}
-
-impl fmt::Display for TaskStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Blocked => "blocked",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Interrupted => "interrupted",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::tasks::{StepStatus, TaskStatus};
 
 /// Task counters for one entity (plan, project or milestone).
 ///
@@ -1147,27 +1121,6 @@ pub struct TaskDeletion {
     /// Decisions that were the task's and now belong to no task.
     #[serde(default)]
     pub detached_decision_ids: Vec<Uuid>,
-}
-
-/// Status of a step
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StepStatus {
-    Pending,
-    InProgress,
-    Completed,
-    Skipped,
-}
-
-impl fmt::Display for StepStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Skipped => "skipped",
-        })
-    }
 }
 
 // The decisions are shared with the screens: `crates/po-contract`.

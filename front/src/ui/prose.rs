@@ -5,12 +5,16 @@ use this_ui::views::{markdown::markdown, markdown_click};
 use crate::tr;
 
 /// The one word that `this-ui` writes in a text, in French whatever the language. What somebody wrote is escaped: it can
-/// hold no such mark.
+/// hold no such mark, and no tag.
 const COPY: &str = r#"aria-label="Copier le bloc de code">Copier</button>"#;
 
 fn drawn(text: &str) -> String {
     let copy = tr!("siteChat.providerState.copy");
-    markdown(text).replace(COPY, &format!(">{copy}</button>"))
+    let drawn = markdown(text).replace(COPY, &format!(">{copy}</button>"));
+    // A list goes the way of its own words, with its marks.
+    drawn
+        .replace("<ul>", r#"<ul dir="auto">"#)
+        .replace("<ol", r#"<ol dir="auto""#)
 }
 
 /// A text that somebody wrote, with its Markdown: that of `this-ui`, where no HTML of the text is ever alive. A long one is

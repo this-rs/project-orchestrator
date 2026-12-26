@@ -15,4 +15,5 @@ pub mod documents;
 pub mod events;
 pub mod notes;
 pub mod rfcs;
+pub mod tasks;
 pub mod workspaces;

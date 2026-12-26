@@ -335,7 +335,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-notices > * > span:first-child { display: grid; }
 
 /* 6. ------------------------------------------------------------------------------------------- */
-.po-thing > div:first-of-type { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 6px; }
+.po-thing > div:has(> h1) { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-top: 6px; }
 .po-thing h1 { min-width: 0; font-size: 24px; line-height: 32px; letter-spacing: -.018em; overflow-wrap: anywhere; }
 .po-thing .po-row-menu { margin: 0; }
 .po-thing-does { flex: none; display: flex; align-items: center; gap: 4px; }
@@ -394,6 +394,26 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-jumps > a:hover { color: var(--po-ink); text-decoration: underline; text-underline-offset: 3px; }
 /* Said to whoever does not see. */
 .po-unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.po-priority { font-variant-numeric: tabular-nums; }
+.po-number { display: inline-block; min-width: 18px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; text-align: end; }
+.po-parents { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.po-list { display: grid; gap: 6px; padding-inline-start: 34px; list-style: disc; color: var(--po-ink-2); }
+.po-list > li { overflow-wrap: anywhere; }
+.po-level--wide { width: 100%; margin: 0 0 10px; }
+/* A fact that leads somewhere stays above the link of its row. */
+.po-fact--leads { position: relative; z-index: 1; }
+.po-fact--leads:hover { color: var(--po-ink); text-decoration: underline; text-underline-offset: 3px; }
+.po-model { margin-top: 14px; max-width: 320px; }
+/* The board: a column for each status, side by side, as many as fit. */
+.po-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(264px, 1fr); gap: 12px; align-items: start; overflow-x: auto; padding-bottom: 12px; }
+.po-column { min-width: 0; min-height: 160px; padding: 10px; border: 1px solid var(--po-line); border-radius: var(--po-radius); background: rgba(255, 255, 255, .018); }
+.po-column--over { border-color: var(--po-accent); background: var(--po-accent-soft); }
+.po-column > h2 { display: flex; align-items: center; gap: 7px; margin: 0 2px 10px; font-size: 12px; line-height: 16px; }
+.po-column > h2 > span:last-child { color: var(--po-ink-3); font-weight: 400; font-variant-numeric: tabular-nums; }
+.po-column > ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.po-board-card { position: relative; padding: 10px 12px; border: 1px solid var(--po-line); border-radius: 9px; background: var(--po-card); cursor: grab; }
+.po-board-card:hover { border-color: var(--po-line-strong); }
+.po-board-card .po-row-facts { margin-top: 6px; }
 .po-facts { display: grid; gap: 6px; }
 .po-facts > div { display: grid; grid-template-columns: minmax(110px, 160px) minmax(0, 1fr); gap: 12px; }
 .po-facts dt { color: var(--po-ink-3); }

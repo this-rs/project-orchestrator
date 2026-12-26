@@ -17,10 +17,12 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use po_contract::tasks::{AddDependenciesRequest, ProjectNamed, TaskPlace};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -379,12 +381,26 @@ impl Resource for ItsPlan {
 
 impl Read for ItsPlan {
     type Filter = NoFilter;
-    type Answer = Value;
+    type Answer = TaskPlace;
 
-    async fn read(&self, task: Uuid, _: NoFilter) -> Result<Value> {
+    async fn read(&self, task: Uuid, _: NoFilter) -> Result<TaskPlace> {
         let none = || AppError::NotFound(format!("Task {task} belongs to no plan"));
         let plan = self.0.get_plan_id_for_task(task).await?.ok_or_else(none)?;
-        Ok(json!({ "task_id": task, "plan_id": plan }))
+        let plan = self.0.get_plan(plan).await?.ok_or_else(none)?;
+        let project = match plan.project_id {
+            Some(project) => self.0.get_project(project).await?,
+            None => None,
+        };
+        Ok(TaskPlace {
+            task_id: task,
+            plan_id: plan.id,
+            plan_title: plan.title,
+            project: project.map(|it| ProjectNamed {
+                id: it.id,
+                name: it.name,
+                slug: it.slug,
+            }),
+        })
     }
 }
 
@@ -401,12 +417,6 @@ impl Resource for Dependencies {
     type Id = (Uuid, Uuid);
 }
 
-/// Request to add dependencies to a task
-#[derive(Deserialize)]
-struct AddDependenciesRequest {
-    depends_on: Vec<Uuid>,
-}
-
 impl Add for Dependencies {
     type Request = AddDependenciesRequest;
 
@@ -417,6 +427,11 @@ impl Add for Dependencies {
         if req.depends_on.contains(&task) {
             let never = format!("Task {task} would wait for itself");
             return Err(AppError::BadRequest(never));
+        }
+        if let Some(waited) = waits_already(&*self.0, &req.depends_on, task).await? {
+            return Err(AppError::BadRequest(format!(
+                "Task {waited} already waits for task {task}: neither could ever begin"
+            )));
         }
         let mut events = Vec::with_capacity(req.depends_on.len());
         for waited in req.depends_on {
@@ -432,6 +447,24 @@ impl Delete for Dependencies {
         self.0.remove_task_dependency(task, waited).await?;
         Ok(told(CrudAction::Unlinked, task, waited))
     }
+}
+
+/// The one of these that waits for `task` already, by itself or through others.
+async fn waits_already(store: &dyn GraphStore, these: &[Uuid], task: Uuid) -> Result<Option<Uuid>> {
+    let mut seen = HashSet::new();
+    for &one in these {
+        let mut next = vec![one];
+        while let Some(id) = next.pop() {
+            if id == task {
+                return Ok(Some(one));
+            }
+            if seen.insert(id) {
+                let waited = store.get_task_dependencies(id).await?;
+                next.extend(waited.iter().map(|it| it.id));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn told(what: CrudAction, task: Uuid, waited: Uuid) -> CrudEvent {

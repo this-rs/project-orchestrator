@@ -74,57 +74,10 @@ pub struct UpdatePlanRequest {
     pub priority: Option<i32>,
 }
 
-/// Request to update a task
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UpdateTaskRequest {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub status: Option<TaskStatus>,
-    #[serde(default)]
-    pub assigned_to: Option<String>,
-    #[serde(default)]
-    pub priority: Option<i32>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub acceptance_criteria: Option<Vec<String>>,
-    #[serde(default)]
-    pub affected_files: Option<Vec<String>>,
-    #[serde(default)]
-    pub actual_complexity: Option<u32>,
-    #[serde(default)]
-    pub estimated_complexity: Option<u32>,
-    #[serde(default)]
-    pub due_date: Option<NaiveDate>,
-    #[serde(default)]
-    pub estimated_minutes: Option<u32>,
-    /// Optional session_id for auto-linking: when status changes to in_progress,
-    /// creates ASSOCIATED_WITH between this session and the task + its parent plan.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// Model alias of the task (A16 level "task"); empty clears it. Kept in the
-    /// provider settings store, not on the task node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_alias: Option<String>,
-}
-
-/// Request to add a step to a task
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AddStepRequest {
-    pub description: String,
-    pub verification: Option<String>,
-}
-
-/// Request to update a step
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateStepRequest {
-    pub description: Option<String>,
-    pub status: Option<StepStatus>,
-    pub verification: Option<String>,
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::tasks::{
+    AddStepRequest, CreateDecisionRequest, UpdateStepRequest, UpdateTaskRequest,
+};
 
 /// Request to add a constraint to a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,18 +85,6 @@ pub struct AddConstraintRequest {
     pub constraint_type: ConstraintType,
     pub description: String,
     pub enforced_by: Option<String>,
-}
-
-/// Request to record a decision
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateDecisionRequest {
-    pub description: String,
-    pub rationale: String,
-    pub alternatives: Option<Vec<String>>,
-    pub chosen_option: Option<String>,
-    /// Optional protocol run ID for PRODUCED_DURING relation
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<Uuid>,
 }
 
 /// Request to record a decision that belongs to no task.

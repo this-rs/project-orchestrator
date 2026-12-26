@@ -16,6 +16,7 @@ use std::sync::Arc;
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::{DateTime, Utc};
+use po_contract::tasks::LinkCommitRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -266,12 +267,6 @@ impl List for Files {
 // ============================================================================
 // The commits of a task, those of a plan
 // ============================================================================
-
-/// Request to link a commit to a task, or to a plan
-#[derive(Deserialize)]
-struct LinkCommitRequest {
-    commit_hash: String,
-}
 
 /// A commit is linked once it is known here, by its whole hash.
 pub(super) async fn registered(store: &dyn GraphStore, hash: &str) -> Result<()> {
