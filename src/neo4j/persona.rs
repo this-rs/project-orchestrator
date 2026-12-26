@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use crate::analytics::distribution::{adaptive_threshold, detect_outliers};
 use crate::neo4j::models::{
     PersonaNode, PersonaStatus, PersonaSubgraph, PersonaSubgraphStats, PersonaWeightedRelation,
@@ -384,7 +384,9 @@ impl Neo4jClient {
         let mut personas = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("p")?;
-            personas.push(Self::node_to_persona(&node)?);
+            if still_there(&node) {
+                personas.push(Self::node_to_persona(&node)?);
+            }
         }
         Ok(personas)
     }

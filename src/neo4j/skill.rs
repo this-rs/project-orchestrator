@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use super::models::DecisionNode;
 use crate::analytics::distribution::adaptive_threshold;
 use crate::neurons::activation::{ActivatedNote, ActivationSource};
@@ -433,7 +433,9 @@ impl Neo4jClient {
         let mut skills = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("s")?;
-            skills.push(Self::node_to_skill(&node)?);
+            if still_there(&node) {
+                skills.push(Self::node_to_skill(&node)?);
+            }
         }
 
         Ok((skills, total))
