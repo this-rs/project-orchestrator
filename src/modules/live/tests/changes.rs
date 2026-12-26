@@ -128,3 +128,20 @@ async fn a_server_that_stops_says_so_to_who_listens() {
     ended.expect("the server stops").unwrap().unwrap();
     frame_that(&mut gone, |frame| frame.is_close()).await;
 }
+
+/// What it shows may be wrong from then on, and nothing else would ever tell it.
+#[tokio::test]
+async fn a_client_that_missed_writes_is_told() {
+    let rig = rig().await;
+    let mut ws = rig.connect("/ws/events").await;
+    // Nothing lets the server send meanwhile: it is one thread, and this does not wait.
+    for n in 0..1_500 {
+        rig.emit(EntityType::Note, &n.to_string(), json!({}), None);
+    }
+    let told = kind(&mut ws, "missed").await;
+    assert!(told["count"].as_u64().unwrap() > 0, "{told}");
+    // And it goes on.
+    rig.emit(EntityType::Plan, "after", json!({}), None);
+    let after = frame_where(&mut ws, |it| it["entity_id"] == "after").await;
+    assert_eq!(after["entity_type"], "plan");
+}

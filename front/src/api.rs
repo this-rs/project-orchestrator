@@ -24,6 +24,17 @@ impl Failure {
         matches!(self, Self::Refused { status: 404, .. })
     }
 
+    /// It is not there, or what the address says of it is no name of a thing.
+    pub fn is_not_there(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused {
+                status: 400 | 404 | 422,
+                ..
+            }
+        )
+    }
+
     /// The sentence for whoever looks.
     pub fn said(&self) -> String {
         match self {
@@ -122,6 +133,16 @@ pub async fn get<T: DeserializeOwned>(at: &str) -> Asked<T> {
 pub async fn change(method: Method, at: &str, with: Option<&impl Serialize>) -> Asked<()> {
     let body = with.map(|with| serde_json::to_string(with).unwrap_or_default());
     ask(method, at, body).await.map(|_| ())
+}
+
+/// Writes something, and reads what came of it.
+pub async fn write<T: DeserializeOwned>(
+    method: Method,
+    at: &str,
+    with: &impl Serialize,
+) -> Asked<T> {
+    let body = serde_json::to_string(with).unwrap_or_default();
+    read(ask(method, at, Some(body)).await?, at).await
 }
 
 /// The same, for the routes that open a session: with no token, and nothing to renew.

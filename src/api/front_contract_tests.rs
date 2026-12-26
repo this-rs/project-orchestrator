@@ -12,6 +12,10 @@ use po_contract::conversations::AnchoredPage;
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
+use po_contract::notes::{
+    NoteChanged, NoteFound, NoteImportance, NoteInvalidated, NoteSeen, NoteStatus, NoteType,
+    NoteWritten, NotesAround,
+};
 use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -44,6 +48,14 @@ impl Screens {
         let (status, body) = self.ask("GET", at, None).await;
         let said = String::from_utf8_lossy(&body);
         assert_eq!(status, StatusCode::OK, "{at}: {said}");
+        serde_json::from_slice(&body).unwrap_or_else(|why| panic!("{at}: {why}: {said}"))
+    }
+
+    async fn writes<T: DeserializeOwned>(&self, at: &str, with: impl serde::Serialize) -> T {
+        let with = serde_json::to_value(with).unwrap();
+        let (status, body) = self.ask("POST", at, Some(with)).await;
+        let said = String::from_utf8_lossy(&body);
+        assert!(status.is_success(), "{at}: {status} {said}");
         serde_json::from_slice(&body).unwrap_or_else(|why| panic!("{at}: {why}: {said}"))
     }
 
@@ -151,6 +163,120 @@ async fn the_screens_read_what_the_server_answers() {
     assert_eq!(about.items[0].session.id, talk.id);
     assert_eq!((about.items.len(), about.next_cursor), (1, None));
 
+    screens.changes("DELETE", &one, None).await;
+    assert_eq!(
+        screens.ask("GET", &one, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[derive(Deserialize)]
+struct Counted<T> {
+    items: Vec<T>,
+    total: usize,
+}
+
+#[tokio::test]
+async fn the_notes_are_read_and_written_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project) = (test_workspace(), test_project_named("alpha"));
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let joined = graph.add_project_to_workspace(workspace.id, project.id);
+    joined.await.unwrap();
+    let screens = Screens(router_with_auth(graph).await);
+
+    let written = |content: &str| NoteWritten {
+        project_id: Some(project.id),
+        note_type: NoteType::Gotcha,
+        content: content.to_string(),
+        importance: None,
+        tags: Some(vec!["graph".into()]),
+    };
+    let note: NoteSeen = screens
+        .writes("/api/notes", written("the lock is held"))
+        .await;
+    assert_eq!(
+        (note.importance, note.status),
+        (NoteImportance::Medium, NoteStatus::Active)
+    );
+    assert_eq!(note.changes[0].change_type, "created");
+    let one = format!("/api/notes/{}", note.id);
+
+    // The list, whole and through its filters.
+    let list = format!(
+        "/api/notes?workspace_slug={}&offset=0&limit=50",
+        workspace.slug
+    );
+    for (more, found) in [
+        ("", 1),
+        ("&note_type=gotcha&status=active", 1),
+        ("&note_type=tip", 0),
+    ] {
+        let page: Counted<NoteSeen> = screens.reads(&format!("{list}{more}")).await;
+        assert_eq!((page.items.len(), page.total), (found, found), "{more}");
+    }
+    let alike = format!(
+        "/api/notes/search-semantic?query=lock&workspace_slug={}&limit=20",
+        workspace.slug
+    );
+    screens.reads::<Vec<NoteFound>>(&alike).await;
+
+    // What becomes of one.
+    let change = NoteChanged {
+        importance: Some(NoteImportance::Critical),
+        status: Some(NoteStatus::NeedsReview),
+        ..Default::default()
+    };
+    screens
+        .changes("PATCH", &one, Some(serde_json::to_value(change).unwrap()))
+        .await;
+    let changed: NoteSeen = screens.reads(&one).await;
+    assert_eq!(
+        (changed.importance, changed.status),
+        (NoteImportance::Critical, NoteStatus::NeedsReview)
+    );
+    assert_eq!(changed.content, note.content);
+    screens
+        .changes("POST", &format!("{one}/confirm"), None)
+        .await;
+    assert_eq!(
+        screens.reads::<NoteSeen>(&one).await.status,
+        NoteStatus::Active
+    );
+
+    let link = json!({"entity_type": "project", "entity_id": project.id});
+    screens
+        .changes("POST", &format!("{one}/links"), Some(link))
+        .await;
+    let around = format!(
+        "/api/notes/context?entity_type=project&entity_id={}&max_depth=2",
+        project.id
+    );
+    let around: NotesAround = screens.reads(&around).await;
+    assert!(around.direct_notes.iter().any(|it| it.id == note.id));
+    screens
+        .changes(
+            "DELETE",
+            &format!("{one}/links/project/{}", project.id),
+            None,
+        )
+        .await;
+
+    let better: NoteSeen = screens
+        .writes(&format!("{one}/supersede"), written("one writer"))
+        .await;
+    assert_eq!(better.supersedes, Some(note.id));
+    assert_eq!(
+        screens.reads::<NoteSeen>(&one).await.superseded_by,
+        Some(better.id)
+    );
+    let one = format!("/api/notes/{}", better.id);
+    let reason = NoteInvalidated {
+        reason: "the lock is gone".into(),
+    };
+    let gone: NoteSeen = screens.writes(&format!("{one}/invalidate"), reason).await;
+    assert_eq!(gone.status, NoteStatus::Obsolete);
     screens.changes("DELETE", &one, None).await;
     assert_eq!(
         screens.ask("GET", &one, None).await.0,

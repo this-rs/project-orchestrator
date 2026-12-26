@@ -13019,8 +13019,11 @@ impl NoteStore for MockGraphStore {
         let mut notes = self.notes.write().await;
         if let Some(n) = notes.get_mut(&note_id) {
             n.confirm(confirmed_by);
-            // Energy boost: +0.3, capped at 1.0
-            n.energy = (n.energy + 0.3).min(1.0);
+            // As the real stores: it holds again, unless a newer one took its place.
+            if n.superseded_by.is_none() {
+                n.status = NoteStatus::Active;
+                n.energy = (n.energy + 0.3).min(1.0);
+            }
             n.last_activated = Some(chrono::Utc::now());
             Ok(Some(n.clone()))
         } else {

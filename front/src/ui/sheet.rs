@@ -122,3 +122,31 @@ pub fn TextArea(
         </div>
     }
 }
+
+/// A sheet that one fills, and saves or leaves.
+#[component]
+pub fn Form(
+    #[prop(into)] title: String,
+    #[prop(into)] save: String,
+    open: RwSignal<bool>,
+    busy: RwSignal<bool>,
+    on_save: impl Fn() + Send + 'static,
+    children: Children,
+) -> impl IntoView {
+    let close = Callback::new(move |()| open.set(false));
+    let submit = move |event: web_sys::SubmitEvent| {
+        event.prevent_default();
+        if !busy.get_untracked() {
+            on_save();
+        }
+    };
+    const FORM: &str = "po-form";
+    view! {
+        <Sheet title=title on_close=close actions=move || view! {
+            <button type="button" class="vw-bouton vw-bouton--fantome" on:click=move |_| close.run(())>{tr!("ui.cancel")}</button>
+            <button type="submit" form=FORM class="vw-bouton vw-bouton--primaire" disabled=busy>{save}</button>
+        }>
+            <form id=FORM class="po-form" on:submit=submit>{children()}</form>
+        </Sheet>
+    }
+}

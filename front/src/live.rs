@@ -1,7 +1,8 @@
 //! What changes on the server while somebody looks.
 //!
 //! One socket (`/ws/events`) for the page. A screen says what it shows ([`Live::follow`]) and is read again when that
-//! changes; everything is read again after a cut, because what changed meanwhile was told to nobody.
+//! changes; everything is read again after a cut, because what changed meanwhile was told to nobody, and when the server
+//! says that this page was too slow to hear it all.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use std::rc::Rc;
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use po_contract::events::{CrudEvent, EntityType};
+use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 use web_sys::{MessageEvent, WebSocket};
 
@@ -170,6 +172,13 @@ fn address(ticket: Option<&str>) -> Option<String> {
     Some(crate::api::with_query(&at, &[("ticket", ticket)]))
 }
 
+/// What is not a change: `{"type": "auth_ok"}`, `{"kind": "missed"}`.
+#[derive(Deserialize)]
+struct Frame {
+    r#type: Option<String>,
+    kind: Option<String>,
+}
+
 fn heard(live: Live, wire: &Shared, said: &str) {
     let mut held = wire.borrow_mut();
     if let Ok(event) = serde_json::from_str::<CrudEvent>(said) {
@@ -193,7 +202,16 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         }
         return;
     }
-    if said.contains("\"auth_ok\"") {
+    let Ok(frame) = serde_json::from_str::<Frame>(said) else {
+        return;
+    };
+    // Too much came at once, and some of it was not told.
+    if frame.kind.as_deref() == Some("missed") {
+        drop(held);
+        live.all.notify();
+        return;
+    }
+    if frame.r#type.as_deref() == Some("auth_ok") {
         held.wait_ms = FIRST_WAIT_MS;
         let back = std::mem::replace(&mut held.was_open, true);
         drop(held);

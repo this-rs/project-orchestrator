@@ -21,6 +21,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use po_contract::notes::{NoteChanged, NoteInvalidated};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -40,8 +41,7 @@ use crate::neo4j::GraphStore;
 use crate::notes::{
     AssertionRule, ContextKnowledge, CreateAnchorRequest, CreateNoteRequest, EntityType,
     LinkNoteRequest, Note, NoteAuthorKind, NoteContextResponse, NoteFilters, NoteImportance,
-    NoteManager, NoteScope, NoteSearchHit, NoteStatus, NoteType, PropagatedKnowledge,
-    PropagatedNote, UpdateNoteRequest,
+    NoteManager, NoteScope, NoteSearchHit, NoteType, PropagatedKnowledge, PropagatedNote,
 };
 use crate::skills::activation::extract_file_paths_from_content;
 
@@ -456,26 +456,11 @@ async fn alike(
 // Changing one, and what becomes of it
 // ============================================================================
 
-/// Request to update a note
-#[derive(Deserialize)]
-struct UpdateNoteBody {
-    content: Option<String>,
-    importance: Option<NoteImportance>,
-    status: Option<NoteStatus>,
-    tags: Option<Vec<String>>,
-}
-
 impl Update for Notes {
-    type Request = UpdateNoteBody;
+    type Request = NoteChanged;
     type Answer = Note;
 
-    async fn update(&self, id: Uuid, body: UpdateNoteBody) -> Result<Written<Note>> {
-        let change = UpdateNoteRequest {
-            content: body.content,
-            importance: body.importance,
-            status: body.status,
-            tags: body.tags,
-        };
+    async fn update(&self, id: Uuid, change: NoteChanged) -> Result<Written<Note>> {
         let updated = manager(&self.0).update_note(id, change).await?;
         updated.map(Written::quietly).ok_or_else(|| lost(id))
     }
@@ -521,17 +506,11 @@ impl Resource for Invalid {
     type Id = Uuid;
 }
 
-/// Request to say that a note does not hold any more
-#[derive(Deserialize)]
-struct InvalidateNoteBody {
-    reason: String,
-}
-
 impl Sign for Invalid {
-    type Request = InvalidateNoteBody;
+    type Request = NoteInvalidated;
     type Answer = Note;
 
-    async fn sign(&self, id: Uuid, body: InvalidateNoteBody, by: Caller) -> Result<Written<Note>> {
+    async fn sign(&self, id: Uuid, body: NoteInvalidated, by: Caller) -> Result<Written<Note>> {
         let author = by.author(&self.0, "api").await;
         let gone = manager(&self.0).invalidate_note(id, &body.reason, &author);
         gone.await?.map(Written::quietly).ok_or_else(|| lost(id))

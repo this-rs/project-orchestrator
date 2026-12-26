@@ -63,6 +63,20 @@ pub fn preview(text: &str) -> String {
     lines(text).skip(1).collect::<Vec<_>>().join(" ")
 }
 
+/// What is left to show under the title: all of it, without what is the title already, as a heading or alone.
+pub fn body(text: &str) -> &str {
+    let text = text.trim();
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let is_the_title = title(first).is_some() && title(first) == title(text);
+    let after = first.trim_start_matches('#');
+    let is_a_heading = after.len() < first.len() && after.starts_with(char::is_whitespace);
+    if is_the_title && (is_a_heading || rest.is_empty()) {
+        rest.trim()
+    } else {
+        text
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +88,18 @@ mod tests {
         assert_eq!(title(text).as_deref(), Some("Un index par domaine"));
         assert_eq!(preview(text), "voir la note let a;");
         assert_eq!(title("  \n"), None);
+    }
+
+    #[test]
+    fn the_heading_that_is_the_title_is_not_said_twice() {
+        assert_eq!(
+            body("\n# An index\n\nfor each\ndomain\n"),
+            "for each\ndomain"
+        );
+        assert_eq!(body("# An index"), "");
+        assert_eq!(body(" An **index** "), "");
+        assert_eq!(body("An index\nfor each"), "An index\nfor each");
+        assert_eq!(body("#42 is fixed\nat last"), "#42 is fixed\nat last");
     }
 
     #[test]

@@ -460,6 +460,15 @@ starts and after it stops.
 {"kind": "chat", "session_id": "uuid-a", "event": {"type": "tool_use", "id": "tu_1", "tool": "Read", "input": {}}}
 ```
 
+### Missed Writes
+
+A client that is slower than what happens (1,024 writes behind) is not told all of it. It is told that: what it shows is to be
+read again. The writes that come next are told as usual.
+
+```json
+{"kind": "missed", "count": 212}
+```
+
 ---
 
 ## Activity WebSocket (`/ws/activity`)

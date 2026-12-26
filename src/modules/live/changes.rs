@@ -5,6 +5,7 @@
 //!   second. The reading of a repository moves thousands of nodes.
 //! - What the conversations named in `sessions` say, at once (`{kind: "chat", session_id, event}`): a screen that follows
 //!   twenty agents needs one socket, and one ticket.
+//! - That it was too slow to be told every write (`{kind: "missed", count}`): what it shows is to be read again.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -143,6 +144,7 @@ impl Source for Changes {
                     Ok(write) if self.wants(&write) => return Some(frame(&write)),
                     Err(RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "a client of /ws/events is too slow");
+                        return Some(frame(&json!({"kind": "missed", "count": missed})));
                     }
                     Err(RecvError::Closed) => return None,
                     Ok(_) => {}

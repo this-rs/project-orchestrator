@@ -9,7 +9,7 @@ the screens where they are.
 
 | Here | Still in React |
 |---|---|
-| signing in with a password, the list of workspaces, decisions (list and page) | everything else |
+| signing in with a password, the list of workspaces, decisions and notes (lists and pages) | everything else, and the graph of the notes |
 
 ## Work on it
 
@@ -44,6 +44,11 @@ cargo test                  # the texts, the dates, the addresses: no browser
 3. Its texts go in `texts/*.json`. `tr!("…")` does not compile with a name that is not in `en.json`; the tests refuse a
    language that lacks one, and a text that no screen says.
 4. `src/api/front_contract_tests.rs` asks the server for what it reads.
+
+## What it weighs
+
+One file for all the screens, kept by the browser until it changes. Compressed: 600 KB of base, then about 50 KB for a kind
+of thing (its list and its page). CI writes what each build weighs in its summary.
 
 ## Rules
 

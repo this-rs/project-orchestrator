@@ -7,6 +7,7 @@
 //! - What every this-rs application draws comes from `this-ui`.
 //! - Every text is in `texts/`, in thirteen languages. [`tr!`] does not compile with a name that is not there.
 
+pub mod address;
 pub mod api;
 pub mod app;
 pub mod live;

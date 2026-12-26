@@ -7,10 +7,11 @@ use leptos_router::hooks::{use_location, use_params_map};
 use po_contract::events::EntityType;
 use po_contract::workspaces::{ProjectSeen, WorkspaceNode};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::api::{self, encoded};
 use crate::live::{self, Line};
-use crate::nav::{self, BASE, GROUPS, Group};
+use crate::nav::{self, BASE, Concept, GROUPS, Group};
 use crate::reading::{Reading, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
@@ -32,6 +33,18 @@ impl Here {
         expect_context()
     }
 
+    /// Where one of them is, from the workspace that is looked at.
+    pub fn one(&self, of: Concept, id: Uuid) -> Signal<String> {
+        let slug = self.slug;
+        Signal::derive(move || of.one_at(&slug.read(), &id.to_string()))
+    }
+
+    /// Where a thing is, by its kind on the wire. None: it has no screen.
+    pub fn leads_to(&self, kind: &str, id: &str) -> Signal<Option<String>> {
+        let (slug, kind, id) = (self.slug, kind.to_string(), id.to_string());
+        Signal::derive(move || nav::of_entity(&slug.read(), &kind, &id))
+    }
+
     /// What it is called: by its address, until the workspaces are read.
     fn name(&self) -> String {
         let slug = self.slug.get();
@@ -44,9 +57,11 @@ impl Here {
 }
 
 /// A page of a list of the server.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct PageOf<T> {
     pub items: Vec<T>,
+    #[serde(default)]
+    pub total: usize,
 }
 
 pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
