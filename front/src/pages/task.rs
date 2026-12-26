@@ -279,7 +279,9 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                     view! { <LinkCommit task=id open=open on_done=done /> }.into_any()
                 }
                 Doing::ADependency => {
-                    let known = it.get_untracked().map(|it| it.depends_on).unwrap_or_default();
+                    // Neither those that it waits for already, nor those that wait for it.
+                    let mut known = it.get_untracked().map(|it| it.depends_on).unwrap_or_default();
+                    known.extend(waited.ready().unwrap_or_default().iter().map(|other| other.id));
                     let plan = place.ready().map(|it| it.plan_id);
                     let done = Callback::new(move |()| { waits.again(); task.again(); });
                     view! { <WaitFor task=id plan=plan known=known open=open on_done=done /> }.into_any()
@@ -626,7 +628,7 @@ fn Others(
 fn WaitFor(
     task: Uuid,
     plan: Option<Uuid>,
-    /// Those that it waits for already.
+    /// Those that cannot be chosen.
     known: Vec<Uuid>,
     open: RwSignal<bool>,
     on_done: Callback<()>,
