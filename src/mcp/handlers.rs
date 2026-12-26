@@ -8627,7 +8627,9 @@ mod tests {
     async fn real_router_with_plan_task() -> (ToolHandler, String, uuid::Uuid, uuid::Uuid) {
         use crate::neo4j::traits::*;
         let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
-        let plan_id = uuid::Uuid::new_v4();
+        let plan = crate::test_helpers::test_plan();
+        let plan_id = plan.id;
+        graph.create_plan(&plan).await.unwrap();
         let task = crate::test_helpers::test_task();
         graph.create_task(plan_id, &task).await.unwrap();
         let base_url = spawn_real_router(graph).await;
