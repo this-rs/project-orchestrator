@@ -100,11 +100,11 @@ pub mod conformance {
         ComponentNode, ComponentType, ComponentUpdate, ConstraintNode, ConstraintType, DateChange,
         DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite,
         EnvironmentKind, EnvironmentNode, FileNode, FileShapeNode, FunctionPlaceNode,
-        LinkedSessionInfo, MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode,
-        ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind,
-        SessionLinkRow, SessionWithLinks, StepNode, StepStatus, SymbolReferenceNode, TaskDeletion,
-        TaskNode, TaskStatus, TraitNode, TransitiveCoChanger, WorkspaceMilestoneNode,
-        WorkspaceNode,
+        LinkedSessionInfo, MilestoneNode, MilestoneRef, MilestoneStatus, PlanNode, PlanStatus,
+        ProjectNode, ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode, ResourceType,
+        SessionLinkKind, SessionLinkRow, SessionWithLinks, StepNode, StepStatus,
+        SymbolReferenceNode, TaskDeletion, TaskNode, TaskStatus, TraitNode, TransitiveCoChanger,
+        WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
         AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
@@ -5455,6 +5455,7 @@ pub mod conformance {
                 Some("sooner".into()),
                 None,
                 Some(MilestoneStatus::InProgress),
+                DateChange::Left,
                 DateChange::Left
             )
             .await
@@ -5468,17 +5469,39 @@ pub mod conformance {
         assert_eq!(read.status, MilestoneStatus::InProgress);
         assert!(read.target_date.is_some(), "target_date untouched");
         assert!(store
-            .update_workspace_milestone(soon.id, None, None, None, DateChange::Taken)
+            .update_workspace_milestone(
+                soon.id,
+                None,
+                None,
+                None,
+                DateChange::Taken,
+                DateChange::To(at(900))
+            )
             .await
             .unwrap());
         let read = store.get_workspace_milestone(soon.id).await.unwrap();
-        assert_eq!(read.expect("updated").target_date, None);
+        let read = read.expect("updated");
+        assert_eq!((read.target_date, read.closed_at), (None, Some(at(900))));
+        assert!(store
+            .update_workspace_milestone(
+                soon.id,
+                None,
+                None,
+                None,
+                DateChange::Left,
+                DateChange::Taken
+            )
+            .await
+            .unwrap());
+        let read = store.get_workspace_milestone(soon.id).await.unwrap();
+        assert_eq!(read.expect("updated").closed_at, None);
         assert!(!store
             .update_workspace_milestone(
                 Uuid::new_v4(),
                 Some("x".into()),
                 None,
                 None,
+                DateChange::Left,
                 DateChange::Left
             )
             .await
@@ -10371,6 +10394,8 @@ pub mod conformance {
         };
         let p = a_project("progress-batch");
         store.create_project(&p).await.unwrap();
+        let w = a_workspace("progress-batch");
+        store.create_workspace(&w).await.unwrap();
         let plan = a_plan(p.id, "one task per status", 1, at(0));
         store.create_plan(&plan).await.unwrap();
         for status in [
@@ -10402,6 +10427,22 @@ pub mod conformance {
             .link_plan_to_milestone(plan.id, milestone.id)
             .await
             .unwrap();
+        let shared = WorkspaceMilestoneNode {
+            id: Uuid::new_v4(),
+            workspace_id: w.id,
+            title: "of the batch too".to_string(),
+            description: None,
+            status: MilestoneStatus::Open,
+            target_date: None,
+            closed_at: None,
+            created_at: at(0),
+            tags: vec![],
+        };
+        store.create_workspace_milestone(&shared).await.unwrap();
+        store
+            .link_plan_to_workspace_milestone(plan.id, shared.id)
+            .await
+            .unwrap();
         let one_each = TaskCounts {
             total: 6,
             completed: 1,
@@ -10416,6 +10457,7 @@ pub mod conformance {
             (ProgressKind::Plan, plan.id),
             (ProgressKind::Project, p.id),
             (ProgressKind::Milestone, milestone.id),
+            (ProgressKind::WorkspaceMilestone, shared.id),
         ] {
             let counts = store
                 .get_progress_batch(kind, &[id, unknown])
@@ -10424,6 +10466,7 @@ pub mod conformance {
             assert_eq!(counts[&id], one_each, "{kind:?}");
             assert_eq!(counts[&unknown], TaskCounts::default(), "{kind:?}");
         }
+        store.delete_workspace(w.id).await.unwrap();
         store.delete_project(p.id, &p.name).await.ok();
     }
 
@@ -10681,9 +10724,32 @@ pub mod conformance {
             .unwrap();
         let all = vec![of_plan.id, kept.id, gone.id];
         assert_eq!(held(store, own.id, shared.id).await, [all.clone(), all]);
+        // The plans themselves, the latest first: one without a task is linked too. And what each is linked to.
+        let both = [
+            MilestoneRef::OfProject(own.id),
+            MilestoneRef::OfWorkspace(shared.id),
+        ];
+        let plans = |of: MilestoneRef| async move {
+            let plans = store.list_plans_of_milestone(of).await.unwrap();
+            ids(&plans, |p| p.id)
+        };
+        let goals = |of: Uuid| async move { store.list_milestones_of_plan(of).await.unwrap() };
+        for of in both {
+            assert_eq!(plans(of).await, [empty.id, plan.id], "{of:?}");
+        }
+        assert_eq!(goals(plan.id).await, both);
+        assert_eq!(goals(empty.id).await, both);
+        for nothing in [other.id, unknown] {
+            assert!(goals(nothing).await.is_empty(), "{nothing}");
+            let nowhere = MilestoneRef::OfProject(nothing);
+            assert!(plans(nowhere).await.is_empty(), "{nothing}");
+        }
 
         store.delete_task(gone.id).await.unwrap();
         store.delete_plan(empty.id).await.unwrap();
+        for of in both {
+            assert_eq!(plans(of).await, [plan.id], "{of:?}");
+        }
         let rest = vec![of_plan.id, kept.id];
         assert_eq!(
             held(store, own.id, shared.id).await,
@@ -10699,6 +10765,8 @@ pub mod conformance {
         );
 
         store.delete_milestone(own.id).await.unwrap();
+        assert_eq!(goals(plan.id).await, both[1..]);
+        assert!(plans(both[0]).await.is_empty());
         assert!(store.get_milestone_details(own.id).await.unwrap().is_none());
         assert_eq!(
             store.get_milestone_progress(own.id).await.unwrap(),

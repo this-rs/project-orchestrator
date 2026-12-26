@@ -249,6 +249,10 @@ pub trait GraphStore:
                 ProgressKind::Plan => self.get_plan_tasks(*id).await?,
                 ProgressKind::Project => self.get_project_tasks(*id).await?,
                 ProgressKind::Milestone => self.get_milestone_tasks(*id).await?,
+                ProgressKind::WorkspaceMilestone => {
+                    let tasks = self.get_workspace_milestone_tasks(*id).await?;
+                    tasks.into_iter().map(|it| it.task).collect()
+                }
             };
             out.insert(*id, TaskCounts::from_tasks(&tasks));
         }
@@ -424,6 +428,7 @@ pub trait WorkspaceStore: Send + Sync {
         description: Option<String>,
         status: Option<MilestoneStatus>,
         target_date: DateChange,
+        closed_at: DateChange,
     ) -> Result<bool>;
 
     /// Delete a workspace milestone
@@ -1816,6 +1821,12 @@ pub trait ReleaseStore: Send + Sync {
 
     /// Unlink a plan from a project milestone
     async fn unlink_plan_from_milestone(&self, plan_id: Uuid, milestone_id: Uuid) -> Result<()>;
+
+    /// The plans that are linked to a milestone, whether they have tasks or not: the latest first, then by id
+    async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>>;
+
+    /// The milestones that a plan is linked to: those of its project first, then by id
+    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>>;
 
     /// Get milestone details with tasks
     async fn get_milestone_details(

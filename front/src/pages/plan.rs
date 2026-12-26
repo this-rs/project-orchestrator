@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
+use po_contract::objectives::ObjectiveSeen;
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreateTaskRequest, PlanSeen, PlanStatus,
     PlanWhole, TasksDone,
@@ -13,6 +14,7 @@ use uuid::Uuid;
 
 use super::conversations::Conversations;
 use super::notes::tags_in;
+use super::objectives::kind_of;
 use super::one::{One, Without, named_here};
 use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
 use super::plans::{Done, Write, at, delete, stands};
@@ -143,11 +145,24 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         let all = here.projects.ready()?;
         all.into_iter().find(|it| it.id == for_it)
     });
+    let toward = reading(move || {
+        live.follow(EntityType::Milestone);
+        live.follow(EntityType::WorkspaceMilestone);
+        async move { api::get::<Vec<ObjectiveSeen>>(&format!("{}/objectives", at(id))).await }
+    });
     let parents = move || {
-        project.get().map(|it| {
+        let project = project.get().map(|it| {
             let at = page_of(&here.slug.read(), &it.slug);
             view! { <a class="po-parent" href=at>{icon(Concept::Projects.icon())}<bdi>{it.name}</bdi></a> }
-        })
+        });
+        let toward = toward.ready().unwrap_or_default().into_iter();
+        let toward = toward.map(|it| {
+            let href = here.leads_to(kind_of(&it), &it.id.to_string());
+            view! {
+                <a class="po-parent" href=move || href.get()>{icon(Concept::Objectives.icon())}<bdi>{it.title}</bdi></a>
+            }
+        });
+        (project, toward.collect_view())
     };
     // What launches it, and follows it, is still in React.
     let runs = move || {

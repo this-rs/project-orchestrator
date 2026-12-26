@@ -6928,6 +6928,7 @@ impl WorkspaceStore for MockGraphStore {
         description: Option<String>,
         status: Option<MilestoneStatus>,
         target_date: DateChange,
+        closed_at: DateChange,
     ) -> Result<bool> {
         let mut milestones = self.workspace_milestones.write().await;
         let Some(m) = milestones.get_mut(&id) else {
@@ -6943,6 +6944,7 @@ impl WorkspaceStore for MockGraphStore {
             m.status = s;
         }
         target_date.apply(&mut m.target_date);
+        closed_at.apply(&mut m.closed_at);
         Ok(true)
     }
 
@@ -11494,6 +11496,54 @@ impl ReleaseStore for MockGraphStore {
             plans.retain(|p| *p != plan_id);
         }
         Ok(())
+    }
+
+    async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>> {
+        let (links, id, is_there) = match milestone {
+            MilestoneRef::OfProject(id) => {
+                let known = self.milestones.read().await.contains_key(&id);
+                (&self.milestone_plans, id, known)
+            }
+            MilestoneRef::OfWorkspace(id) => {
+                let known = self.workspace_milestones.read().await.contains_key(&id);
+                (&self.ws_milestone_plans, id, known)
+            }
+        };
+        // An end that is not there links nothing, as the `MATCH` of Neo4j.
+        if !is_there {
+            return Ok(Vec::new());
+        }
+        let ids = links.read().await.get(&id).cloned().unwrap_or_default();
+        let plans = self.plans.read().await;
+        let mut found: Vec<PlanNode> = ids.iter().filter_map(|id| plans.get(id).cloned()).collect();
+        found.sort_by(|a, b| (b.created_at, a.id).cmp(&(a.created_at, b.id)));
+        Ok(found)
+    }
+
+    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
+        let linked = |links: &HashMap<Uuid, Vec<Uuid>>, is_there: &dyn Fn(&Uuid) -> bool| {
+            let to_it = links.iter().filter(|(_, plans)| plans.contains(&plan_id));
+            let ids = to_it.map(|(milestone, _)| *milestone);
+            let mut ids: Vec<Uuid> = ids.filter(is_there).collect();
+            ids.sort();
+            ids
+        };
+        if !self.plans.read().await.contains_key(&plan_id) {
+            return Ok(Vec::new());
+        }
+        // An end that is not there links nothing, as the `MATCH` of Neo4j.
+        let known = self.milestones.read().await;
+        let of_project = linked(&*self.milestone_plans.read().await, &|id| {
+            known.contains_key(id)
+        });
+        let known = self.workspace_milestones.read().await;
+        let of_workspace = linked(&*self.ws_milestone_plans.read().await, &|id| {
+            known.contains_key(id)
+        });
+        let of_project = of_project.into_iter().map(MilestoneRef::OfProject);
+        Ok(of_project
+            .chain(of_workspace.into_iter().map(MilestoneRef::OfWorkspace))
+            .collect())
     }
 
     async fn get_milestone_details(

@@ -87,22 +87,60 @@ pub fn listed<T>(
 where
     T: Known + DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
 {
-    let (here, live) = (Here::using(), live::using());
-    paged(at_once, move || {
-        live.follow(what.clone());
+    let here = Here::using();
+    listed_at(at_once, vec![what], move || {
         let mut query = vec![("workspace_slug", here.slug.get())];
-        query.extend(kept().into_iter().filter(|(_, value)| !value.is_empty()));
+        query.extend(kept());
+        (at.to_string(), query)
+    })
+}
+
+/// [`listed`], at an address and with a query that `asked` gives.
+pub fn listed_at<T>(
+    at_once: usize,
+    what: Vec<EntityType>,
+    asked: impl Fn() -> (String, Vec<(&'static str, String)>) + 'static,
+) -> Paged<T>
+where
+    T: Known + DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
+{
+    let live = live::using();
+    paged(at_once, move || {
+        for what in &what {
+            live.follow(what.clone());
+        }
+        let (at, mut query) = asked();
+        query.retain(|(_, value)| !value.is_empty());
         move |offset: usize, limit: usize| {
             let (offset, limit) = (offset.to_string(), limit.to_string());
             let query = query.iter().map(|(name, value)| (*name, Some(&**value)));
             let page = [("offset", Some(&*offset)), ("limit", Some(&*limit))];
-            let at = with_query(at, &query.chain(page).collect::<Vec<_>>());
+            let at = with_query(&at, &query.chain(page).collect::<Vec<_>>());
             async move {
                 let PageOf { items, total } = api::get(&at).await?;
                 Ok(Pages { items, total })
             }
         }
     })
+}
+
+/// All those of a list, one page after the other: to choose among them.
+pub async fn all_of<T: DeserializeOwned>(
+    at: &str,
+    query: &[(&str, Option<&str>)],
+) -> api::Asked<Vec<T>> {
+    let mut all = Vec::new();
+    loop {
+        let after = all.len().to_string();
+        let page = [("offset", Some(&*after)), ("limit", Some("100"))];
+        let at = with_query(at, &[query, &page].concat());
+        let page: PageOf<T> = api::get(&at).await?;
+        let is_last = page.items.is_empty() || all.len() + page.items.len() >= page.total;
+        all.extend(page.items);
+        if is_last {
+            return Ok(all);
+        }
+    }
 }
 
 pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
@@ -206,17 +244,7 @@ fn LineState(line: RwSignal<Line>) -> impl IntoView {
 fn WhereOneIs() -> impl IntoView {
     let here = Here::using();
     let path = use_location().pathname;
-    let steps = move || {
-        let path = path.get();
-        let (_, rest) = path.split_once("/workspace/").unwrap_or_default();
-        let mut parts = rest.split('/').filter(|part| !part.is_empty()).skip(1);
-        let list = parts.next().unwrap_or("decisions");
-        let concept = GROUPS
-            .iter()
-            .flat_map(|group| group.items)
-            .find(|it| it.segment() == list);
-        (concept.copied(), parts.next().is_some())
-    };
+    let steps = move || nav::shown_at(&path.read());
     view! {
         <nav class="po-where">
             <a href=move || nav::in_workspace(false, &here.slug.read(), "today")>{move || here.name()}</a>
@@ -290,15 +318,7 @@ fn NavGroup(group: &'static Group) -> impl IntoView {
     let store = || window().local_storage().ok().flatten();
     let was_open = store().and_then(|kept| kept.get_item(&kept_at).ok()?);
     let opened = RwSignal::new(was_open.as_deref() == Some("1"));
-    let is_on = move |concept: nav::Concept| {
-        let path = path.read();
-        let at = concept.at(&here.slug.read());
-        let home = concept.is_here() && path.trim_end_matches('/').ends_with(&*here.slug.read());
-        home || *path == at
-            || path
-                .strip_prefix(&at)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
+    let is_on = move |concept: nav::Concept| nav::shown_at(&path.read()).0 == Some(concept);
     let items = move || {
         let profiles = here.projects.ready();
         let profiles = profiles.map(|all| all.into_iter().map(|it| it.profile).collect::<Vec<_>>());

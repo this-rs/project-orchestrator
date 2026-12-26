@@ -1303,6 +1303,7 @@ impl WorkspaceStore for ObrainGraphStore {
         description: Option<String>,
         status: Option<MilestoneStatus>,
         target_date: DateChange,
+        closed_at: DateChange,
     ) -> Result<bool> {
         self.ecrire(
             || (),
@@ -1324,7 +1325,11 @@ impl WorkspaceStore for ObrainGraphStore {
                 if let Some(s) = status {
                     w.poser(noeud, "status", Value::from(s.to_string()));
                 }
-                if let Some((cle, date)) = date_changee("target_date", target_date) {
+                let dates = [
+                    date_changee("target_date", target_date),
+                    date_changee("closed_at", closed_at),
+                ];
+                for (cle, date) in dates.into_iter().flatten() {
                     w.poser_ou_oter(noeud, cle, date);
                 }
                 let (nid, valeur) = w.apres_ecriture(relire(db, noeud, decoder_jalon))?;

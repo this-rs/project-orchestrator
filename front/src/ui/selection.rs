@@ -107,7 +107,7 @@ pub fn TickedBar(
 pub fn RemoveAll(
     ids: RwSignal<Vec<Uuid>>,
     /// Where one of them is, on the server.
-    at: fn(Uuid) -> String,
+    at: impl Fn(Uuid) -> String + Copy + Send + Sync + 'static,
     /// What is asked first, what happens to them, and what is said once so many are gone.
     title: fn(usize) -> String,
     says: fn(usize) -> String,

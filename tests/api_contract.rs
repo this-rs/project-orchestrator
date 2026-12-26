@@ -9,6 +9,7 @@ use project_orchestrator::*;
 #[path = "../src/test_helpers.rs"]
 mod test_helpers;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -562,7 +563,7 @@ async fn the_milestones_of_a_project() {
         "priority": 5, "tags": ["test"], "created_at": task.created_at.to_rfc3339(), "completed_at": null,
         "steps": [step],
     }]);
-    let plans = json!([{"id": plan.id, "title": "Test Plan", "status": "draft", "tasks": tasks}]);
+    let plans = json!([{"id": plan.id, "title": "Test Plan", "status": "draft", "linked": true, "tasks": tasks}]);
     let held = api.get(&one).await.1;
     assert_eq!(held["plans"], plans);
     assert_eq!(held["progress"], progress(1));
@@ -597,6 +598,98 @@ async fn the_milestones_of_a_project() {
     made["plans"] = plans;
     made["progress"] = progress(1);
     assert_eq!(api.get(&one).await, (200, made));
+}
+
+#[tokio::test]
+async fn the_objectives_of_a_workspace_are_its_own_and_those_of_its_projects() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (project, elsewhere) = (test_project(), test_project_named("elsewhere"));
+    let (plan, empty) = (test_plan(), test_plan());
+    for it in [&project, &elsewhere] {
+        graph.create_project(it).await.unwrap();
+    }
+    for it in [&plan, &empty] {
+        graph.create_plan(it).await.unwrap();
+    }
+    let api = Api::new(graph).await;
+    let named = Some(json!({"name": "Team"}));
+    api.ask("POST", "/api/workspaces", named).await;
+    let joins = Some(json!({"project_id": project.id}));
+    api.ask("POST", "/api/workspaces/team/projects", joins)
+        .await;
+
+    let of_team = "/api/workspaces/team/milestones".to_string();
+    let of_project = |id: Uuid| format!("/api/projects/{id}/milestones");
+    let mut ids = HashMap::new();
+    for (at, title, due) in [
+        (&of_team, "Launch", Some("2027-03-01")),
+        (&of_project(project.id), "Beta", Some("2027-01-31")),
+        (&of_project(project.id), "Some day", None),
+        (&of_project(project.id), "Done", None),
+        (&of_project(elsewhere.id), "Not here", None),
+    ] {
+        let asked = json!({"title": title, "target_date": due, "tags": ["Spring"]});
+        let made = api.ask("POST", at, Some(asked)).await.1;
+        ids.insert(title, made["id"].as_str().unwrap().to_string());
+    }
+    let done = Some(json!({"status": "completed"}));
+    let at = format!("/api/milestones/{}", ids["Done"]);
+    api.ask("PATCH", &at, done).await;
+
+    // What goes on by its date, what has none, what is over.
+    let all = "/api/workspaces/team/objectives";
+    for (asked, titles, total) in [
+        ("", &["Beta", "Launch", "Some day", "Done"][..], 4),
+        ("?limit=2&offset=1", &["Launch", "Some day"], 4),
+        ("?status=completed,closed", &["Done"], 1),
+        ("?search=%20LAUN", &["Launch"], 1),
+        ("?search=spring", &["Launch"], 1),
+        ("?of=workspace", &["Launch"], 1),
+        ("?of=projects&status=open", &["Beta", "Some day"], 2),
+    ] {
+        let (status, page) = api.get(&format!("{all}{asked}")).await;
+        assert_eq!((status, &page["total"]), (200, &json!(total)), "{asked}");
+        let items = page["items"].as_array().unwrap();
+        let shown: Vec<_> = items.iter().map(|it| it["title"].clone()).collect();
+        assert_eq!(shown, titles, "{asked}");
+    }
+    let of_this = |id: Uuid| format!("{all}?project_id={id}");
+    let page = api.get(&of_this(project.id)).await.1;
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["items"][0]["project_id"], json!(project.id));
+    let page = api.get(&of_this(elsewhere.id)).await.1;
+    assert_eq!(page["total"], 0, "of no project of this workspace");
+    let none = error(StatusCode::NOT_FOUND, "Workspace 'nowhere' not found");
+    let nowhere = api.get("/api/workspaces/nowhere/objectives").await;
+    assert_eq!(nowhere, none);
+
+    // A plan that is linked is there before it has a task, and says what it goes toward.
+    let (beta, launch) = (&ids["Beta"], &ids["Launch"]);
+    let link = Some(json!({"plan_id": empty.id}));
+    for one in [
+        format!("/api/milestones/{beta}"),
+        format!("/api/workspace-milestones/{launch}"),
+    ] {
+        api.ask("POST", &format!("{one}/plans"), link.clone()).await;
+        let plans = api.get(&one).await.1["plans"].clone();
+        let expected = json!({"id": empty.id, "title": "Test Plan", "status": "draft", "linked": true, "tasks": []});
+        assert_eq!(plans, json!([expected]), "{one}");
+    }
+    let toward = |plan: Uuid| format!("/api/plans/{plan}/objectives");
+    let (_, goals) = api.get(&toward(empty.id)).await;
+    assert_eq!(
+        (&goals[0]["id"], &goals[1]["id"]),
+        (&json!(beta), &json!(launch))
+    );
+    assert_eq!(api.get(&toward(plan.id)).await, (200, json!([])));
+    assert_eq!(api.get(&toward(Uuid::new_v4())).await.0, 404);
+    let kinds = [("milestone", beta), ("workspace_milestone", launch)];
+    for (kind, id) in kinds {
+        let counted = api
+            .get(&format!("/api/progress?kind={kind}&ids={id}"))
+            .await;
+        assert_eq!((counted.0, &counted.1[id]["total"]), (200, &json!(0)));
+    }
 }
 
 #[tokio::test]
@@ -664,6 +757,13 @@ async fn the_milestones_of_a_workspace() {
     ] {
         let (_, now) = api.ask("PATCH", &one, Some(change)).await;
         assert_eq!(now["target_date"], date);
+        api.told(kind, "updated", &id, Value::Null, None);
+    }
+    // It ends, then goes on again.
+    for (status, ended) in [("completed", true), ("open", false)] {
+        let change = Some(json!({ "status": status }));
+        let (_, now) = api.ask("PATCH", &one, change).await;
+        assert_eq!(now["closed_at"].is_string(), ended, "{now}");
         api.told(kind, "updated", &id, Value::Null, None);
     }
     let done = api
