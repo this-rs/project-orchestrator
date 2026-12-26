@@ -59,7 +59,7 @@ impl std::str::FromStr for ProjectProfile {
     }
 }
 
-/// A project, as the menu and the filters of the screens read it: a part of what `/api/workspaces/{slug}/projects`
+/// A project, as the screens read it: a part of what `/api/workspaces/{slug}/projects`
 /// answers. The server checks that it can be read from the whole (`src/api/front_contract_tests.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSeen {
@@ -68,4 +68,13 @@ pub struct ProjectSeen {
     pub slug: String,
     #[serde(default)]
     pub profile: ProjectProfile,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Where its code is: none, or nothing, without code.
+    #[serde(default)]
+    pub root_path: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// When its code was read last.
+    #[serde(default)]
+    pub last_synced: Option<DateTime<Utc>>,
 }

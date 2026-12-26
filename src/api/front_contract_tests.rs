@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use po_contract::accounts::{Account, SignInWays, SocketTicket};
 use po_contract::conversations::AnchoredPage;
+use po_contract::dates::DateChange;
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
@@ -23,6 +24,11 @@ use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreatePlanRequest, CreateTaskRequest,
     LinkPlanToProjectRequest, PlanSeen, PlanStatus, PlanWhole, TasksDone, UpdatePlanFullRequest,
     UpdatePlanRequest,
+};
+use po_contract::projects::{
+    AddProjectRequest, CreateMilestoneRequest, CreateProjectRequest, CreateReleaseRequest,
+    KnownOfIt, MilestoneSeen, MilestoneStatus, ProjectWhole, ReleaseSeen, ReleaseStatus, Synced,
+    UpdateMilestoneRequest, UpdateProjectRequest, UpdateReleaseRequest, WatchStatus,
 };
 use po_contract::rfcs::{RfcGoes, RfcSeen, RfcStatus};
 use po_contract::tasks::{
@@ -568,5 +574,117 @@ async fn the_plans_are_read_and_changed_as_the_screens_do() {
     screens.changes("DELETE", &at, None).await;
     screens.changes("DELETE", &one, None).await;
     let (gone, _) = screens.ask("GET", &one, None).await;
+    assert_eq!(gone, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_projects_are_read_and_changed_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let workspace = test_workspace();
+    graph.create_workspace(&workspace).await.unwrap();
+    let screens = Screens(router_with_auth(graph.clone()).await);
+
+    // Created, then put in the workspace that one looks at.
+    let new = CreateProjectRequest {
+        name: "Summer party".into(),
+        slug: Some("summer-party".into()),
+        root_path: None,
+        description: Some("eighty people".into()),
+        profile: Some(ProjectProfile::Work),
+    };
+    let project: ProjectSeen = screens.writes("/api/projects", new).await;
+    assert_eq!(project.profile, ProjectProfile::Work);
+    let of_workspace = format!("/api/workspaces/{}/projects", workspace.slug);
+    let put = AddProjectRequest {
+        project_id: project.id.to_string(),
+    };
+    screens.changes("POST", &of_workspace, sent(&put)).await;
+    let all: Vec<ProjectSeen> = screens.reads(&of_workspace).await;
+    assert_eq!(all[0].name, "Summer party");
+    assert_eq!(all[0].description.as_deref(), Some("eighty people"));
+
+    // Its page, and what is said of it.
+    let one = "/api/projects/summer-party";
+    let changed = UpdateProjectRequest {
+        name: Some("Party".into()),
+        description: Some(None),
+        root_path: Some(String::new()),
+        profile: Some(ProjectProfile::Work),
+    };
+    screens.changes("PATCH", one, sent(&changed)).await;
+    let whole: ProjectWhole = screens.reads(one).await;
+    assert_eq!((whole.file_count, whole.plan_count), (0, 0));
+    assert_eq!(&*whole.project.name, "Party");
+    assert_eq!(whole.project.description, None);
+    let counted = format!("/api/progress?kind=project&ids={}", project.id);
+    screens
+        .reads::<HashMap<uuid::Uuid, TasksDone>>(&counted)
+        .await;
+    let known = format!("{one}/intelligence/summary");
+    let known: KnownOfIt = screens.reads(&known).await;
+    assert_eq!(known.code.files, 0);
+
+    // Its code: this one has none. Whether it is watched.
+    let read: Synced = screens.writes(&format!("{one}/sync"), ()).await;
+    assert!(matches!(read, Synced::Read(read) if read.skipped_reason.is_some()));
+    let watched: WatchStatus = screens.reads("/api/watch").await;
+    assert_eq!(watched.watched_projects, []);
+
+    // What it goes toward. One that ends is dated.
+    let of_project = format!("/api/projects/{}/milestones", project.id);
+    let due = "2027-06-21T00:00:00Z".parse().ok();
+    let new = CreateMilestoneRequest {
+        title: "Everybody is invited".into(),
+        description: None,
+        target_date: due,
+    };
+    let objective: MilestoneSeen = screens.writes(&of_project, new).await;
+    assert_eq!(objective.target_date, due);
+    let at = format!("/api/milestones/{}", objective.id);
+    let all = format!("{of_project}?limit=100");
+    let is_now = |status: MilestoneStatus| UpdateMilestoneRequest {
+        status: Some(status),
+        ..Default::default()
+    };
+    let ends = is_now(MilestoneStatus::Completed);
+    screens.changes("PATCH", &at, sent(&ends)).await;
+    let page: Counted<MilestoneSeen> = screens.reads(&all).await;
+    assert!(page.items[0].closed_at.is_some());
+    // It goes on again, and nobody waits for a day any more.
+    let goes_on = UpdateMilestoneRequest {
+        target_date: DateChange::Taken,
+        ..is_now(MilestoneStatus::Open)
+    };
+    screens.changes("PATCH", &at, sent(&goes_on)).await;
+    let page: Counted<MilestoneSeen> = screens.reads(&all).await;
+    let it = &page.items[0];
+    assert_eq!((it.closed_at, it.target_date), (None, None));
+    let counted = format!("/api/progress?kind=milestone&ids={}", objective.id);
+    screens
+        .reads::<HashMap<uuid::Uuid, TasksDone>>(&counted)
+        .await;
+    screens.changes("DELETE", &at, None).await;
+
+    // Its releases. One that comes out is dated.
+    let of_project = format!("/api/projects/{}/releases", project.id);
+    let new = CreateReleaseRequest {
+        version: "1".into(),
+        target_date: due,
+        ..Default::default()
+    };
+    let release: ReleaseSeen = screens.writes(&of_project, new).await;
+    assert_eq!(release.status, ReleaseStatus::Planned);
+    let out = UpdateReleaseRequest {
+        status: Some(ReleaseStatus::Released),
+        ..Default::default()
+    };
+    let at = format!("/api/releases/{}", release.id);
+    screens.changes("PATCH", &at, sent(&out)).await;
+    let page: Counted<ReleaseSeen> = screens.reads(&format!("{of_project}?limit=100")).await;
+    assert!(page.items[0].released_at.is_some());
+    screens.changes("DELETE", &at, None).await;
+
+    screens.changes("DELETE", one, None).await;
+    let (gone, _) = screens.ask("GET", one, None).await;
     assert_eq!(gone, StatusCode::NOT_FOUND);
 }

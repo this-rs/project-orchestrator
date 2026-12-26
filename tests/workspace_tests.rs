@@ -340,7 +340,7 @@ async fn test_workspace_milestone_crud() {
             Some("Updated Milestone".to_string()),
             None,
             Some(MilestoneStatus::Closed),
-            None,
+            DateChange::Left,
         )
         .await
         .unwrap();

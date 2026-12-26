@@ -28,20 +28,51 @@ pub mod embedded_frontend;
 #[cfg(test)]
 mod front_contract_tests;
 
+use chrono::{DateTime, Utc};
+use po_contract::dates::DateChange;
+
 pub use po_contract::dates::a_date;
+pub use po_contract::double_option;
 pub use query::*;
 pub use routes::create_router;
 
-/// Distinguishes "field absent" from "field set to null".
+/// When something ended, after a change that says it or not. `before`: whether it was over, and since when.
 ///
-/// `Option<T>` alone conflates the two: `{}` and `{"project_id": null}` both
-/// give `None`. Re-scoping needs them apart — absent means "leave the scope
-/// alone", null means "make it transverse". Declared as `Option<Option<T>>`
-/// with `#[serde(default, deserialize_with = "double_option")]`.
-pub fn double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    serde::Deserialize::deserialize(deserializer).map(Some)
+/// What ends does so now, and what goes on again has not ended any more, unless the change says better.
+pub(crate) fn end_of(
+    said: DateChange,
+    before: (bool, Option<DateTime<Utc>>),
+    is_over: bool,
+) -> DateChange {
+    match (before, is_over) {
+        _ if !said.is_left() => said,
+        ((false, None), true) => DateChange::To(Utc::now()),
+        ((true, _), false) => DateChange::Taken,
+        _ => DateChange::Left,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_ends_is_dated_and_what_goes_on_again_is_not() {
+        let then: DateTime<Utc> = "2026-01-02T00:00:00Z".parse().unwrap();
+        let left = |before, is_over| end_of(DateChange::Left, before, is_over);
+        assert!(left((false, None), true).new_date().is_some());
+        assert_eq!(left((true, Some(then)), false), DateChange::Taken);
+        // It was already over, or somebody said when before saying that it is: that stays.
+        for (before, is_over) in [
+            ((true, Some(then)), true),
+            ((true, None), true),
+            ((false, Some(then)), true),
+            ((false, None), false),
+        ] {
+            assert_eq!(left(before, is_over), DateChange::Left);
+        }
+        for said in [DateChange::To(then), DateChange::Taken] {
+            assert_eq!(end_of(said, (false, None), true), said);
+        }
+    }
 }

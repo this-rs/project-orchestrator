@@ -423,7 +423,7 @@ pub trait WorkspaceStore: Send + Sync {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> Result<bool>;
 
     /// Delete a workspace milestone
@@ -1705,8 +1705,8 @@ pub trait ReleaseStore: Send + Sync {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()>;
@@ -1802,8 +1802,8 @@ pub trait ReleaseStore: Send + Sync {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()>;

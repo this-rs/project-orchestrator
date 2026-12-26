@@ -115,6 +115,12 @@ pub(crate) fn pascal_to_snake_case(s: &str) -> String {
     result
 }
 
+/// A date in a `SET`: none takes the property away.
+pub(crate) fn date_param(date: Option<chrono::DateTime<chrono::Utc>>) -> neo4rs::BoltType {
+    date.map(|date| date.to_rfc3339().into())
+        .unwrap_or(neo4rs::BoltType::Null(neo4rs::BoltNull))
+}
+
 /// Both on-disk spellings of a status, snake_case first (canonical) then
 /// PascalCase (legacy rows written with `{:?}`). Characters other than
 /// `[A-Za-z0-9_]` are dropped so the result is safe to embed in Cypher text.

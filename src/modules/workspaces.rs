@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
+use po_contract::projects::AddProjectRequest;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -375,12 +376,6 @@ impl List for Projects {
         let id = workspace(&*self.0, &slug).await?.id;
         Ok(self.0.list_workspace_projects(id).await?)
     }
-}
-
-/// Request to add a project to a workspace
-#[derive(Deserialize)]
-struct AddProjectRequest {
-    project_id: String,
 }
 
 impl Add for Projects {

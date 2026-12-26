@@ -783,7 +783,9 @@ curl -X PATCH http://localhost:8080/api/projects/my-project \
 
 ### DELETE /api/projects/{slug} -- Protected
 
-Delete a project and all associated data.
+Delete a project with its plans, their tasks, its milestones, its releases and
+what was read of its code. Its notes and decisions are archived. Its folder is
+not touched.
 
 ```bash
 curl -X DELETE -H "Authorization: Bearer <JWT>" \
@@ -1114,6 +1116,8 @@ curl -X PATCH http://localhost:8080/api/workspace-milestones/{milestone_id} \
   -H "Content-Type: application/json" \
   -d '{"status": "closed"}'
 ```
+
+An empty text takes the date away (`"target_date": ""`); `null`, or nothing, leaves it.
 
 ### DELETE /api/workspace-milestones/{milestone_id} -- Protected
 
@@ -2017,7 +2021,10 @@ curl -X PATCH http://localhost:8080/api/releases/{release_id} \
   -d '{"status": "released", "released_at": "2024-03-01T12:00:00Z"}'
 ```
 
-**Status Values:** `planned`, `in_progress`, `released`, `cancelled`
+**Status Values:** `planned`, `in_progress`, `released`, `cancelled`. One that is
+released is dated (`released_at`): now, unless a date is said. One that is not
+released any more has no such date. An empty text takes a date away
+(`"target_date": ""`); `null`, or nothing, leaves it.
 
 ### DELETE /api/releases/{release_id} -- Protected
 
@@ -2101,7 +2108,10 @@ curl -X PATCH http://localhost:8080/api/milestones/{milestone_id} \
   -d '{"status": "closed"}'
 ```
 
-**Status Values:** `open`, `closed`
+**Status Values:** `planned`, `open`, `in_progress`, `completed`, `closed`. One
+that is completed or closed is dated (`closed_at`): now, unless a date is said.
+One that goes on again has no such date. An empty text takes a date away
+(`"target_date": ""`); `null`, or nothing, leaves it.
 
 ### DELETE /api/milestones/{milestone_id} -- Protected
 

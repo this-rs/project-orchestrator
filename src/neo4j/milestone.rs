@@ -3,7 +3,7 @@ use super::unsigned::unsigned;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{pascal_to_snake_case, Neo4jClient, WhereBuilder};
+use super::client::{date_param, pascal_to_snake_case, Neo4jClient, WhereBuilder};
 use super::models::*;
 use anyhow::Result;
 use neo4rs::query;
@@ -153,8 +153,8 @@ impl Neo4jClient {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -163,10 +163,10 @@ impl Neo4jClient {
         if status.is_some() {
             set_clauses.push("m.status = $status");
         }
-        if target_date.is_some() {
+        if !target_date.is_left() {
             set_clauses.push("m.target_date = $target_date");
         }
-        if closed_at.is_some() {
+        if !closed_at.is_left() {
             set_clauses.push("m.closed_at = $closed_at");
         }
         if title.is_some() {
@@ -197,11 +197,11 @@ impl Neo4jClient {
                     .to_string(),
             );
         }
-        if let Some(d) = target_date {
-            q = q.param("target_date", d.to_rfc3339());
+        if !target_date.is_left() {
+            q = q.param("target_date", date_param(target_date.new_date()));
         }
-        if let Some(d) = closed_at {
-            q = q.param("closed_at", d.to_rfc3339());
+        if !closed_at.is_left() {
+            q = q.param("closed_at", date_param(closed_at.new_date()));
         }
         if let Some(ref t) = title {
             q = q.param("title", t.clone());

@@ -3,7 +3,7 @@ use super::unsigned::unsigned;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{pascal_to_snake_case, status_variants, Neo4jClient};
+use super::client::{date_param, pascal_to_snake_case, status_variants, Neo4jClient};
 
 use super::models::*;
 use anyhow::Result;
@@ -683,7 +683,7 @@ impl Neo4jClient {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> Result<bool> {
         let mut set_clauses = Vec::new();
 
@@ -696,7 +696,7 @@ impl Neo4jClient {
         if status.is_some() {
             set_clauses.push("wm.status = $status".to_string());
         }
-        if target_date.is_some() {
+        if !target_date.is_left() {
             set_clauses.push("wm.target_date = $target_date".to_string());
         }
 
@@ -723,8 +723,8 @@ impl Neo4jClient {
                     .to_string(),
             );
         }
-        if let Some(td) = target_date {
-            q = q.param("target_date", td.to_rfc3339());
+        if !target_date.is_left() {
+            q = q.param("target_date", date_param(target_date.new_date()));
         }
 
         self.run_matched(q).await

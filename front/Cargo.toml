@@ -20,6 +20,8 @@ this-ui = { git = "https://github.com/this-rs/this.git", rev = "cc91dd8d06434490
 this-app = { git = "https://github.com/this-rs/this.git", rev = "cc91dd8d06434490f6912966967b6d3f3091daae" }
 leptos = { version = "0.8.23", features = ["csr"] }
 leptos_router = "0.8.17"
+# The dates of the contract: without a clock, which only the browser has.
+chrono = { version = "0.4", default-features = false }
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
 gloo-timers = "0.3"
 icondata_core = "0.1"

@@ -1,16 +1,19 @@
-//! What the pages of a task and of a plan have in common.
+//! What the pages of a task, of a plan and of a project have in common.
 
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
+use po_contract::dates::DateChange;
 use po_contract::tasks::{CommitSeen, LinkCommitRequest};
 use serde::Serialize;
 
 use crate::api;
+use crate::moment::{self, Moment};
 use crate::reading::Reading;
 use crate::tr;
 use crate::ui::{
-    Action, Fact, Field, Form, RelativeTime, Row, RowMenu, Rows, Section, copied, icon,
+    Action, Fact, Field, Form, RelativeTime, Row, RowMenu, Rows, Section, Tone, copied, icon,
     use_notices, words,
 };
 
@@ -128,5 +131,51 @@ pub fn LinkCommit(
             <Field label=tr!("tasks.rows.commitSha") value=hash error=wrong autofocus=true />
             <p class="po-hint">{tr!("front.tasks.wholeHash")}</p>
         </Form>
+    }
+}
+
+/// The day of a date that somebody gave, as a field of days has it. It is the same day wherever one looks from.
+pub fn day_of(at: &DateTime<Utc>) -> String {
+    at.date_naive().to_string()
+}
+
+/// What a field of days gives: when that day begins. None when it is empty.
+pub fn a_day(typed: &str) -> Option<DateTime<Utc>> {
+    let day = typed.parse::<NaiveDate>().ok()?;
+    Some(day.and_time(NaiveTime::MIN).and_utc())
+}
+
+/// What a field of days does to the date that is kept: another one, or none any more when it is emptied.
+pub fn the_day_said(typed: &str) -> DateChange {
+    a_day(typed).map_or(DateChange::Taken, DateChange::To)
+}
+
+/// When it is due, and that this day is over when it is.
+#[component]
+pub fn Due(at: DateTime<Utc>, over: bool) -> impl IntoView {
+    let day = moment::the_day(at.year(), at.month(), at.day());
+    let ended = (at.timestamp_millis() + A_DAY_MS) as f64;
+    let late = !over && ended < Moment::now().ms;
+    let (says, class) = match late {
+        true => (tr!("milestones.overdue", date = day), Tone::Warning.class()),
+        false => (tr!("milestones.due", date = day), ""),
+    };
+    view! { <span class=format!("po-fact {class}")>{icon(lu::LuCalendar)}<bdi>{says}</bdi></span> }
+}
+
+const A_DAY_MS: i64 = 86_400_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_day_is_given_back_as_it_was_typed() {
+        let day = a_day("2027-01-31").unwrap();
+        assert_eq!(day.to_rfc3339(), "2027-01-31T00:00:00+00:00");
+        assert_eq!(day_of(&day), "2027-01-31");
+        assert_eq!(a_day(""), None);
+        assert_eq!(the_day_said("2027-01-31"), DateChange::To(day));
+        assert_eq!(the_day_said(""), DateChange::Taken);
     }
 }

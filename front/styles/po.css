@@ -442,3 +442,16 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-section-does { display: flex; align-items: center; gap: 2px; }
 .po-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; padding-block: 10px; }
 .po-verdict > p { flex: 1 1 180px; color: var(--po-ink-2); }
+.po-all { display: inline-block; margin: 8px 4px 0; }
+/* What is known of a project: its numbers, then what one is to look at. */
+.po-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 0; }
+.po-tiles > div { display: grid; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: var(--po-radius); background: rgba(255, 255, 255, .018); }
+.po-tiles dt { color: var(--po-ink-3); font-size: 12px; line-height: 16px; }
+.po-tiles dd { margin: 4px 0 2px; font-size: 22px; line-height: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.po-tiles p { color: var(--po-ink-3); font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.po-calls { display: grid; gap: 6px; margin: 12px 0 0; padding: 0; list-style: none; }
+.po-calls:empty { display: none; }
+.po-calls > li { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; }
+.po-calls > li > span { color: var(--po-ink-2); }
+.po-switch[aria-checked="true"] > .po-icon { color: var(--po-success); }
+.po-facts .po-icon-button { margin-block: -8px; vertical-align: middle; }

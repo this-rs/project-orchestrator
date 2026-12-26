@@ -32,6 +32,7 @@ use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
+use po_contract::dates::DateChange;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -259,8 +260,9 @@ pub struct UpdateWorkspaceMilestoneRequest {
     pub title: Option<String>,
     pub description: Option<String>,
     pub status: Option<String>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
+    /// An empty text takes it away.
+    #[serde(default)]
+    pub target_date: DateChange,
 }
 
 impl Update for Milestones {

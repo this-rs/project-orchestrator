@@ -16,11 +16,12 @@ use super::conversations::Conversations;
 use super::notes::with_all;
 use super::one::{One, Without, named_here};
 use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
+use super::projects::page_of;
 use super::tasks::{Assigned, Edit, at, change, title_of, to_status};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept, in_workspace};
+use crate::nav::{self, Concept};
 use crate::reading::{Answer, Known, Reading, reading};
 use crate::shell::{Here, PageOf};
 use crate::tr;
@@ -164,8 +165,8 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
         } = place.ready()?;
         let slug = here.slug.get();
         let project = project.map(|it| {
-            let at = in_workspace(false, &slug, &format!("projects/{}", encoded(&it.slug)));
-            view! { <a class="po-parent" href=at rel="external">{icon(Concept::Projects.icon())}<bdi>{it.name}</bdi></a> }
+            let at = page_of(&slug, &it.slug);
+            view! { <a class="po-parent" href=at>{icon(Concept::Projects.icon())}<bdi>{it.name}</bdi></a> }
         });
         let plan = Concept::Plans.one_at(&slug, &plan_id.to_string());
         Some(view! {

@@ -16,6 +16,7 @@ use super::notes::tags_in;
 use super::one::{One, Without, named_here};
 use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
 use super::plans::{Done, Write, at, delete, stands};
+use super::projects::page_of;
 use super::tasks::{Edit, TaskBoard, TaskRow, from_one_to_ten, title_of};
 use crate::address::keep;
 use crate::api::{self, encoded};
@@ -144,9 +145,8 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
     });
     let parents = move || {
         project.get().map(|it| {
-            let at = format!("projects/{}", encoded(&it.slug));
-            let at = in_workspace(false, &here.slug.read(), &at);
-            view! { <a class="po-parent" href=at rel="external">{icon(Concept::Projects.icon())}<bdi>{it.name}</bdi></a> }
+            let at = page_of(&here.slug.read(), &it.slug);
+            view! { <a class="po-parent" href=at>{icon(Concept::Projects.icon())}<bdi>{it.name}</bdi></a> }
         })
     };
     // What launches it, and follows it, is still in React.

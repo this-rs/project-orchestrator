@@ -92,7 +92,7 @@ impl Concept {
     pub const fn is_here(self) -> bool {
         matches!(
             self,
-            Decisions | Notes | Proposals | Documents | Tasks | Plans
+            Decisions | Notes | Proposals | Documents | Tasks | Plans | Projects
         )
     }
 
@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
-        assert_eq!(Projects.at("atelier"), "/workspace/atelier/projects");
+        assert_eq!(Skills.at("atelier"), "/workspace/atelier/skills");
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"

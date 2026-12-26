@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::Router;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+pub use po_contract::projects::{CreateReleaseRequest, UpdateReleaseRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -23,7 +24,7 @@ use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{CommitNode, ReleaseNode, ReleaseStatus, TaskNode};
 use crate::neo4j::GraphStore;
@@ -138,16 +139,6 @@ fn not_found() -> AppError {
     AppError::NotFound("Release not found".into())
 }
 
-/// Request to create a release
-#[derive(Deserialize)]
-pub struct CreateReleaseRequest {
-    pub version: String,
-    pub title: Option<String>,
-    pub description: Option<String>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-}
-
 impl Create for Releases {
     type Request = CreateReleaseRequest;
     type Answer = ReleaseNode;
@@ -178,23 +169,15 @@ impl Create for Releases {
     }
 }
 
-/// Request to update a release
-#[derive(Deserialize)]
-pub struct UpdateReleaseRequest {
-    pub status: Option<ReleaseStatus>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub released_at: Option<DateTime<Utc>>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
-
 impl Change for Releases {
     type Request = UpdateReleaseRequest;
 
     async fn change(&self, id: Uuid, req: UpdateReleaseRequest) -> Result<Vec<CrudEvent>> {
         let before = self.0.get_release(id).await?.ok_or_else(not_found)?;
+        let is_out = |status: &ReleaseStatus| *status == ReleaseStatus::Released;
+        let came_out = (is_out(&before.status), before.released_at);
+        let comes_out = is_out(req.status.as_ref().unwrap_or(&before.status));
+        let released_at = end_of(req.released_at, came_out, comes_out);
         let told = match &req.status {
             Some(new) => event(id, CrudAction::StatusChanged).with_payload(json!({
                 "old_status": before.status.to_string(), "new_status": new.to_string(),
@@ -207,7 +190,7 @@ impl Change for Releases {
                 id,
                 req.status,
                 req.target_date,
-                req.released_at,
+                released_at,
                 req.title,
                 req.description,
             )

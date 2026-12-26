@@ -5,13 +5,13 @@ use crate::neo4j::traits::*;
 use crate::chat::provider::policy::SessionAccess;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use uuid::Uuid;
 
 // ============================================================================
 // Project Node (multi-project support)
 // ============================================================================
 
+pub use po_contract::dates::DateChange;
 pub use po_contract::workspaces::ProjectProfile;
 
 /// Serialize an absent path as `null` rather than `""`.
@@ -1316,26 +1316,8 @@ pub struct ReleaseNode {
     pub project_id: Uuid,
 }
 
-/// Status of a release
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ReleaseStatus {
-    Planned,
-    InProgress,
-    Released,
-    Cancelled,
-}
-
-impl fmt::Display for ReleaseStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Planned => "planned",
-            Self::InProgress => "in_progress",
-            Self::Released => "released",
-            Self::Cancelled => "cancelled",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::projects::ReleaseStatus;
 
 // ============================================================================
 // Environments & deployments
@@ -1498,28 +1480,8 @@ pub struct MilestoneNode {
     pub project_id: Uuid,
 }
 
-/// Status of a milestone
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MilestoneStatus {
-    Planned,
-    Open,
-    InProgress,
-    Completed,
-    Closed,
-}
-
-impl fmt::Display for MilestoneStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Planned => "planned",
-            Self::Open => "open",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Closed => "closed",
-        })
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::projects::MilestoneStatus;
 
 // ============================================================================
 // Workspace Milestone Node (cross-project coordination)

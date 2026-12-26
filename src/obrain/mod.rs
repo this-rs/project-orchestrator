@@ -183,7 +183,7 @@ use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use crate::neo4j::models::{ProgressKind, TaskCounts};
+use crate::neo4j::models::{DateChange, ProgressKind, TaskCounts};
 use crate::neo4j::traits::{GraphStore, StoreCapabilities, Unavailable};
 
 // The refusals: one generated `impl` per trait no file of this module
@@ -884,6 +884,18 @@ impl Ecriture<'_> {
         self.apres_pose(octets, hors);
     }
 
+    /// [`Ecriture::poser`], or takes the property away when the value is [`Value::Null`].
+    fn poser_ou_oter(&mut self, noeud: NodeId, cle: &str, valeur: Value) {
+        match valeur {
+            // Nothing is written after a value that was refused.
+            Value::Null if self.echec_d_une_pose.is_some() => {}
+            Value::Null => {
+                self.db.remove_node_property(noeud, cle);
+            }
+            valeur => self.poser(noeud, cle, valeur),
+        }
+    }
+
     /// [`Ecriture::poser`] for an edge property.
     fn poser_arete(&mut self, arete: EdgeId, cle: &str, valeur: Value) {
         if self.echec_d_une_pose.is_some() {
@@ -1042,6 +1054,12 @@ impl Durees {
         let parts = &self.parts;
         tracing::info!(chemin = %chemin.display(), ?total, ?parts, "the obrain base is open");
     }
+}
+
+/// What the change of a date writes, for [`Ecriture::poser_ou_oter`]: nothing when the date is left as it is.
+fn date_changee(cle: &'static str, date: DateChange) -> Option<(&'static str, Value)> {
+    let nouvelle = date.new_date().map(|date| Value::from(date.to_rfc3339()));
+    (!date.is_left()).then(|| (cle, nouvelle.unwrap_or(Value::Null)))
 }
 
 impl ObrainGraphStore {
