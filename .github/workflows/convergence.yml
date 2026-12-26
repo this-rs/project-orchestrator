@@ -1,0 +1,72 @@
+name: Notes convergence
+
+on:
+  pull_request:
+    branches: ["consolidation/**", main]
+    paths:
+      - .github/workflows/convergence.yml
+      - e2e/convergence.*
+      - e2e/launch.py
+      - src/modules/live/**
+      - src/modules/notes.rs
+      - src/obrain/note.rs
+      - front/src/live.rs
+      - front/src/reading.rs
+      - front/src/pages/notes.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notes-convergence-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    name: Leptos and React on native Obrain
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      PO_TEST_SEMANTIC: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: this-rs/project-orchestrator-frontend
+          ref: 30274928845fbe0d3cab290b511335d0fdefb23d
+          path: react
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/trunk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            front
+          save-if: false
+      - name: Build both clients
+        run: |
+          (cd react && npm ci && npm run build)
+          (cd front && trunk build --locked --release)
+      - name: Build the native server without a model download
+        run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - name: Compare both DOMs with stable authenticated reads after loss
+        run: |
+          npm install --prefix "$RUNNER_TEMP/runner" --no-save playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps chromium
+          python3 e2e/launch.py --react react/dist node e2e/convergence.cjs > "$RUNNER_TEMP/convergence.json"
+          python3 -c 'import json,sys; assert not json.load(open(sys.argv[1]))["skipped"]' "$RUNNER_TEMP/convergence.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notes-convergence
+          path: ${{ runner.temp }}/convergence.json
+          if-no-files-found: error

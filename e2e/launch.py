@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Run the browser suite against a fresh native PO + Obrain, with both SPAs.
+
+python3 e2e/launch.py node e2e/convergence.cjs
+"""
+import argparse
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+import time
+from urllib.request import urlopen
+
+
+HERE = Path(__file__).resolve().parent
+HOST = "127.0.0.1"
+SLUG = "convergence"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--po", type=Path, default=HERE.parent,
+                        help="PO checkout including tests/parite")
+    parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
+    parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
+    parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    args.po = args.po.resolve()
+    args.react = args.react or args.po.parent / "project-orchestrator-frontend/dist"
+    args.next = args.next or args.po / "dist/next"
+    args.binary = (args.binary or args.po / "target/debug/orchestrator").resolve()
+    if not args.command:
+        parser.error("missing browser test command")
+    for path in (args.binary, args.po / "tests/parite/serveur_po.py",
+                 args.react / "index.html", args.next / "index.html"):
+        if not path.is_file():
+            parser.error(f"missing {path}")
+    return args
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+
+
+def restart_request():
+    # The test invokes $PO_TEST_RESTART without arguments. Only the fixture
+    # acknowledges this request, after a successful read on the reopened base.
+    marker = HERE / "restart.pending"
+    marker.touch(exist_ok=False)
+    deadline = time.monotonic() + 180
+    while marker.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("PO failed to restart")
+        time.sleep(.1)
+
+
+@contextmanager
+def embeddings():
+    if os.getenv("PO_TEST_SEMANTIC") != "1":
+        yield {"EMBEDDING_PROVIDER": "disabled"}
+        return
+    # Same deterministic test vectors as parite.sh. The index and queries
+    # still run in native Obrain. No model or external service is needed.
+    from vecteurs_d_essai import Serveur, Service
+    with Serveur((HOST, 0), Service) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield {"EMBEDDING_PROVIDER": "http",
+                   "EMBEDDING_URL": f"http://{HOST}:{server.server_port}/v1/embeddings"}
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def run(args, work, embedding_env):
+    # Use the same REST client, account shape and config as tests/parite/parite.sh.
+    import serveur_po as po
+    po.COMPTE["password"] = secrets.token_hex(16)
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    url = f"http://{HOST}:{port}"
+    home, project, dist = work / "home", work / "project", work / "dist"
+    for folder in (home, project, dist):
+        folder.mkdir()
+    for asset in args.react.resolve().iterdir():
+        if asset.name != "next":
+            (dist / asset.name).symlink_to(asset)
+    (dist / "next").symlink_to(args.next.resolve())
+    (work / ".env").touch()  # do not import a developer's .env
+    (work / "config.yaml").write_text(f"""
+setup_completed: true
+server:
+  bind_addr: "{HOST}"
+  port: {port}
+  serve_frontend: true
+  frontend_path: "./dist"
+auth:
+  jwt_secret: "{secrets.token_hex(32)}"
+  root_account:
+    email: "{po.COMPTE['email']}"
+    name: Banc
+    password_hash: "{po.COMPTE['password']}"
+""")
+    # Only the temporary server sees this HOME and base. Do not inherit auth,
+    # storage, migration, or binding overrides from a developer's environment.
+    server_env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(work),
+        "STORAGE_BACKEND": "obrain", "STORAGE_OBRAIN_PATH": str(work / "base"),
+        "PO_UPDATE_CHECK": "off", "RUST_LOG": "info", **embedding_env,
+    }
+    log = work / "po.log"
+
+    def request(method, path, body=None):
+        code, result, _ = po.demander(method, url + path, body, delai=30)
+        if not 200 <= code < 300:
+            raise RuntimeError(f"{method} {path}: {code} {str(result)[:300]}")
+        return result
+
+    def start(create):
+        with log.open("wb") as out:
+            server = subprocess.Popen(
+                [args.binary, "serve", "--port", str(port)], cwd=work, stdout=out,
+                stderr=subprocess.STDOUT, start_new_session=True,
+                env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
+        try:
+            deadline = time.monotonic() + 120
+            while server.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urlopen(url + "/health", timeout=1):
+                        break
+                except OSError:
+                    time.sleep(.15)
+            else:
+                raise RuntimeError(f"PO startup failed or timed out ({server.poll()})")
+            if "storage backend: obrain" not in log.read_text(errors="replace"):
+                raise RuntimeError("no native Obrain startup evidence")
+            for entry in ("po-obrain-base", "substrate.meta"):
+                if not (work / "base" / entry).is_file():
+                    raise RuntimeError(f"missing Obrain base file {entry}")
+            if not request("GET", "/auth/providers")["auth_required"]:
+                raise RuntimeError("expected authenticated API")
+            for prefix in ("", "next/"):
+                route = f"/{prefix}workspace/{SLUG}/notes"
+                with urlopen(url + route, timeout=5) as response:
+                    if response.read() != (dist / prefix / "index.html").read_bytes():
+                        raise RuntimeError(f"wrong frontend at {route}")
+            print(f"PO pid={server.pid} {url} backend=obrain create={create} "
+                  "auth=on React=/ Leptos=/next/", file=sys.stderr, flush=True)
+            return server
+        except BaseException:
+            stop(server)
+            raise
+
+    def check_project():
+        items = request("GET", f"/api/workspaces/{SLUG}/projects")
+        if [item["id"] for item in items] != [project_id]:
+            raise RuntimeError("wrong project after workspace read")
+
+    # Keep the executable and its one-at-a-time handshake in the private
+    # temporary directory, even when launch.py itself has no executable bit.
+    restart = work / "restart"
+    shutil.copyfile(__file__, restart)
+    restart.chmod(0o700)
+    marker = work / "restart.pending"
+    server = start(True)
+    try:
+        project_id = request("POST", "/api/projects", {
+            "name": "Ws Proof", "slug": "ws-proof", "root_path": str(project)})["id"]
+        request("POST", "/api/workspaces", {"name": "Convergence", "slug": SLUG})
+        request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": project_id})
+        check_project()
+        env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
+                   PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
+                   PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
+                   PO_TEST_RESTART=str(restart), TMPDIR=str(work))
+        suite = subprocess.Popen(args.command, env=env)
+        try:
+            while suite.poll() is None:
+                if server.poll() is not None:
+                    raise RuntimeError(f"PO exited unexpectedly ({server.returncode})")
+                time.sleep(.1)
+                if marker.exists():
+                    stop(server)
+                    if server.returncode not in (0, -signal.SIGTERM):
+                        raise RuntimeError(f"unexpected stop ({server.returncode})")
+                    server = start(False)
+                    check_project()
+                    marker.unlink()
+            return suite.returncode
+        finally:
+            stop(suite)
+    finally:
+        stop(server)
+
+
+def main():
+    if len(sys.argv) == 1 and os.getenv("PO_TEST_RESTART") == __file__:
+        return restart_request()
+    args = parse_args()
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(args.po / "tests/parite"))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    with tempfile.TemporaryDirectory(prefix="po-ws-") as directory, embeddings() as embedding_env:
+        work = Path(directory).resolve()
+        result = 1
+        try:
+            result = run(args, work, embedding_env)
+            return result
+        finally:
+            log = work / "po.log"
+            if result and log.is_file():
+                for line in log.read_text(errors="replace").splitlines()[-25:]:
+                    print(line[:500], file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
