@@ -288,6 +288,29 @@ def les_plans(m):
         corps |= cherche if n == 0 else {}
         m.taches.append(m.creer("tache", f"/api/plans/{m.plans[n % 20]}/tasks", corps))
     m.ids |= {"plan": m.plans[0], "tache": m.taches[0], "tache_suivante": m.taches[20]}
+    # Un plan distinct, couvrant les deux projets, et une tâche qui ne travaille
+    # PAS dans le projet principal. Les propriétés traversent les deux copies.
+    multi = m.creer("plan_multi", "/api/plans", {
+        "title": m.dit("Plan interprojets"), "description": "deux dépôts",
+        "project_id": m.projet,
+    })
+    m.ecrire("PUT", f"/api/plans/{multi}/project", {"project_id": m.ids["voisin"]})
+    cible = m.creer("tache_execution", f"/api/plans/{multi}/tasks", {
+        "description": "la tâche reste dans son dépôt explicite",
+    })
+    adresse = f"/api/tasks/{cible}/execution-project"
+    m.ecrire("PUT", adresse, {"project_id": m.projet})
+    m.ecrire("DELETE", adresse)
+    code, lu, _ = demander("GET", m.url + adresse)
+    if code != 200 or lu.get("project_id") is not None or lu.get("effective_project_id") != m.ids["voisin"]:
+        m.refuser(f"l'héritage du projet principal ne revient pas : {code}, {lu}")
+    m.ecrire("PUT", adresse, {"project_id": m.projet})
+    code, lu, _ = demander("GET", m.url + adresse)
+    if code != 200 or lu.get("project_id") != m.projet or lu.get("effective_project_id") != m.projet:
+        m.refuser(f"le projet d'exécution n'est pas celui écrit : {code}, {lu}")
+    if {p["id"] for p in lu.get("projects", [])} != {m.projet, m.ids["voisin"]}:
+        m.refuser(f"les projets du plan interprojets ne sont pas exacts : {lu}")
+
     m.ids["etape"] = m.lire(f"/api/tasks/{m.taches[0]}/steps", "steps")[0].get("id")
     m.ecrire("PATCH", f"/api/steps/{m.ids['etape']}", {"status": "completed"})
     for n, tache in enumerate(m.taches[:60]):

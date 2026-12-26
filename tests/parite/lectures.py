@@ -55,6 +55,8 @@ def parametres(monde):
     # Les routes qui parlent d'une autre tâche, ou d'un autre skill, que les autres.
     suivante = {
         "/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]},
+        "/api/plans/{plan_id}/project": {"plan_id": ids["plan_multi"]},
+        "/api/tasks/{task_id}/execution-project": {"task_id": ids["tache_execution"]},
         "/api/skills/{skill_id}/health": {"skill_id": ids["skill_recu"]},
     }
 
