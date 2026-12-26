@@ -1,7 +1,6 @@
-//! The projects: what each is, its objectives, its releases, and its code.
+//! The projects: what each is, its releases, and its code.
 
 use std::fmt;
-use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -145,89 +144,8 @@ pub struct SkillsKept {
 }
 
 // ============================================================================
-// What it goes toward
+// Its releases
 // ============================================================================
-
-/// Status of a milestone
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MilestoneStatus {
-    Planned,
-    Open,
-    InProgress,
-    Completed,
-    Closed,
-}
-
-impl MilestoneStatus {
-    pub const ALL: [Self; 5] = [
-        Self::Planned,
-        Self::Open,
-        Self::InProgress,
-        Self::Completed,
-        Self::Closed,
-    ];
-
-    /// Nobody has to come back to it.
-    pub fn is_over(&self) -> bool {
-        matches!(self, Self::Completed | Self::Closed)
-    }
-}
-
-impl fmt::Display for MilestoneStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Planned => "planned",
-            Self::Open => "open",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Closed => "closed",
-        })
-    }
-}
-
-impl FromStr for MilestoneStatus {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        let known = Self::ALL.into_iter().find(|it| it.to_string() == name);
-        known.ok_or_else(|| format!("unknown milestone status {name:?}"))
-    }
-}
-
-/// An objective of a project, as the screens show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MilestoneSeen {
-    pub id: Uuid,
-    pub title: String,
-    pub description: Option<String>,
-    pub status: MilestoneStatus,
-    pub target_date: Option<DateTime<Utc>>,
-    pub closed_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub project_id: Uuid,
-}
-
-/// Request to create a milestone
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreateMilestoneRequest {
-    pub title: String,
-    pub description: Option<String>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-}
-
-/// Request to update a milestone
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UpdateMilestoneRequest {
-    pub status: Option<MilestoneStatus>,
-    #[serde(default, skip_serializing_if = "DateChange::is_left")]
-    pub target_date: DateChange,
-    #[serde(default, skip_serializing_if = "DateChange::is_left")]
-    pub closed_at: DateChange,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
 
 /// Status of a release
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -305,11 +223,6 @@ mod tests {
 
     #[test]
     fn a_status_is_written_as_it_is_said() {
-        for status in MilestoneStatus::ALL {
-            assert_eq!(status.to_string().parse(), Ok(status.clone()));
-            let wire = serde_json::to_string(&status).unwrap();
-            assert_eq!(wire, format!("\"{status}\""));
-        }
         for status in ReleaseStatus::ALL {
             let wire = serde_json::to_string(&status).unwrap();
             assert_eq!(wire, format!("\"{status}\""));

@@ -20,15 +20,18 @@ use po_contract::notes::{
     NoteChanged, NoteFound, NoteImportance, NoteInvalidated, NoteSeen, NoteStatus, NoteType,
     NoteWritten, NotesAround,
 };
+use po_contract::objectives::{
+    AddPlanRequest, CreateMilestoneRequest, CreateWorkspaceMilestoneRequest, MilestoneStatus,
+    ObjectiveOfProject, ObjectiveOfWorkspace, ObjectiveSeen, UpdateMilestoneRequest,
+};
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreatePlanRequest, CreateTaskRequest,
     LinkPlanToProjectRequest, PlanSeen, PlanStatus, PlanWhole, TasksDone, UpdatePlanFullRequest,
     UpdatePlanRequest,
 };
 use po_contract::projects::{
-    AddProjectRequest, CreateMilestoneRequest, CreateProjectRequest, CreateReleaseRequest,
-    KnownOfIt, MilestoneSeen, MilestoneStatus, ProjectWhole, ReleaseSeen, ReleaseStatus, Synced,
-    UpdateMilestoneRequest, UpdateProjectRequest, UpdateReleaseRequest, WatchStatus,
+    AddProjectRequest, CreateProjectRequest, CreateReleaseRequest, KnownOfIt, ProjectWhole,
+    ReleaseSeen, ReleaseStatus, Synced, UpdateProjectRequest, UpdateReleaseRequest, WatchStatus,
 };
 use po_contract::rfcs::{RfcGoes, RfcSeen, RfcStatus};
 use po_contract::tasks::{
@@ -46,7 +49,8 @@ use crate::neo4j::mock::MockGraphStore;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 use crate::test_helpers::{
-    router_with_auth, test_bearer_token, test_chat_session, test_project_named, test_workspace,
+    router_with_auth, test_bearer_token, test_chat_session, test_plan, test_project,
+    test_project_named, test_task, test_workspace,
 };
 
 /// What a screen sends.
@@ -630,42 +634,8 @@ async fn the_projects_are_read_and_changed_as_the_screens_do() {
     let watched: WatchStatus = screens.reads("/api/watch").await;
     assert_eq!(watched.watched_projects, []);
 
-    // What it goes toward. One that ends is dated.
-    let of_project = format!("/api/projects/{}/milestones", project.id);
-    let due = "2027-06-21T00:00:00Z".parse().ok();
-    let new = CreateMilestoneRequest {
-        title: "Everybody is invited".into(),
-        description: None,
-        target_date: due,
-    };
-    let objective: MilestoneSeen = screens.writes(&of_project, new).await;
-    assert_eq!(objective.target_date, due);
-    let at = format!("/api/milestones/{}", objective.id);
-    let all = format!("{of_project}?limit=100");
-    let is_now = |status: MilestoneStatus| UpdateMilestoneRequest {
-        status: Some(status),
-        ..Default::default()
-    };
-    let ends = is_now(MilestoneStatus::Completed);
-    screens.changes("PATCH", &at, sent(&ends)).await;
-    let page: Counted<MilestoneSeen> = screens.reads(&all).await;
-    assert!(page.items[0].closed_at.is_some());
-    // It goes on again, and nobody waits for a day any more.
-    let goes_on = UpdateMilestoneRequest {
-        target_date: DateChange::Taken,
-        ..is_now(MilestoneStatus::Open)
-    };
-    screens.changes("PATCH", &at, sent(&goes_on)).await;
-    let page: Counted<MilestoneSeen> = screens.reads(&all).await;
-    let it = &page.items[0];
-    assert_eq!((it.closed_at, it.target_date), (None, None));
-    let counted = format!("/api/progress?kind=milestone&ids={}", objective.id);
-    screens
-        .reads::<HashMap<uuid::Uuid, TasksDone>>(&counted)
-        .await;
-    screens.changes("DELETE", &at, None).await;
-
     // Its releases. One that comes out is dated.
+    let due = "2027-06-21T00:00:00Z".parse().ok();
     let of_project = format!("/api/projects/{}/releases", project.id);
     let new = CreateReleaseRequest {
         version: "1".into(),
@@ -687,4 +657,105 @@ async fn the_projects_are_read_and_changed_as_the_screens_do() {
     screens.changes("DELETE", one, None).await;
     let (gone, _) = screens.ask("GET", one, None).await;
     assert_eq!(gone, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_objectives_are_read_and_changed_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project, plan) = (test_workspace(), test_project(), test_plan());
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    graph
+        .add_project_to_workspace(workspace.id, project.id)
+        .await
+        .unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    graph.create_task(plan.id, &test_task()).await.unwrap();
+    let screens = Screens(router_with_auth(graph.clone()).await);
+
+    // One for the whole workspace, one for a project.
+    let due = "2027-06-21T00:00:00Z".parse().ok();
+    let new = CreateWorkspaceMilestoneRequest {
+        title: "Launch".into(),
+        description: Some("everybody".into()),
+        target_date: due,
+        tags: vec!["spring".into()],
+    };
+    let of_workspace = format!("/api/workspaces/{}/milestones", workspace.slug);
+    let shared: ObjectiveSeen = screens.writes(&of_workspace, new).await;
+    assert_eq!((shared.project_id, shared.target_date), (None, due));
+    assert_eq!(shared.tags, ["spring"]);
+    let new = CreateMilestoneRequest {
+        title: "Beta".into(),
+        ..Default::default()
+    };
+    let of_project = format!("/api/projects/{}/milestones", project.id);
+    let own: ObjectiveSeen = screens.writes(&of_project, new).await;
+    assert_eq!(own.project_id, Some(project.id));
+
+    // The list, by whose they are, and how far they are.
+    let all = format!("/api/workspaces/{}/objectives", workspace.slug);
+    let page: Counted<ObjectiveSeen> = screens.reads(&format!("{all}?limit=50")).await;
+    assert_eq!((page.total, page.items[0].id), (2, shared.id));
+    for (whose, id) in [
+        ("of=workspace".to_string(), shared.id),
+        (format!("project_id={}", project.id), own.id),
+    ] {
+        let page: Counted<ObjectiveSeen> = screens.reads(&format!("{all}?{whose}")).await;
+        assert_eq!((page.total, page.items[0].id), (1, id));
+    }
+    for (kind, id) in [("milestone", own.id), ("workspace_milestone", shared.id)] {
+        let at = format!("/api/progress?kind={kind}&ids={id}");
+        screens.reads::<HashMap<uuid::Uuid, TasksDone>>(&at).await;
+    }
+
+    // The page of each: its plans, that one links and unlinks, and what the plan says of it.
+    let link = AddPlanRequest {
+        plan_id: plan.id.to_string(),
+    };
+    let at_own = format!("/api/milestones/{}", own.id);
+    let at_shared = format!("/api/workspace-milestones/{}", shared.id);
+    for at in [&at_own, &at_shared] {
+        let to = format!("{at}/plans");
+        screens.changes("POST", &to, sent(&link)).await;
+    }
+    let whole = format!("{at_own}?include_tasks=false");
+    let whole: ObjectiveOfProject = screens.reads(&whole).await;
+    assert_eq!((whole.milestone.id, whole.progress.total), (own.id, 1));
+    let page: ObjectiveOfWorkspace = screens.reads(&at_shared).await;
+    assert_eq!((page.milestone.id, &page.plans), (shared.id, &whole.plans));
+    assert!(page.plans[0].linked);
+    assert_eq!((page.plans[0].id, page.plans[0].tasks.len()), (plan.id, 1));
+    let toward = format!("/api/plans/{}/objectives", plan.id);
+    assert_eq!(screens.reads::<Vec<ObjectiveSeen>>(&toward).await.len(), 2);
+    let unlink = format!("{at_shared}/plans/{}", plan.id);
+    screens.changes("DELETE", &unlink, None).await;
+    let page: ObjectiveOfWorkspace = screens.reads(&at_shared).await;
+    assert_eq!(page.plans, []);
+
+    // One that ends is dated. It goes on again, and nobody waits for a day any more.
+    for (id, at) in [(own.id, &at_own), (shared.id, &at_shared)] {
+        let is_now = |status: MilestoneStatus| UpdateMilestoneRequest {
+            status: Some(status),
+            ..Default::default()
+        };
+        let ends = is_now(MilestoneStatus::Completed);
+        screens.changes("PATCH", at, sent(&ends)).await;
+        let page: Counted<ObjectiveSeen> = screens.reads(&all).await;
+        let last = page.items.last().unwrap();
+        assert_eq!((last.id, last.closed_at.is_some()), (id, true));
+        let goes_on = UpdateMilestoneRequest {
+            target_date: DateChange::Taken,
+            title: Some("Again".into()),
+            ..is_now(MilestoneStatus::InProgress)
+        };
+        screens.changes("PATCH", at, sent(&goes_on)).await;
+        let page: Counted<ObjectiveSeen> = screens.reads(&all).await;
+        let it = page.items.iter().find(|it| it.id == id).unwrap();
+        assert_eq!((it.closed_at, it.target_date), (None, None));
+        assert_eq!(it.title, "Again");
+        screens.changes("DELETE", at, None).await;
+    }
+    let page: Counted<ObjectiveSeen> = screens.reads(&all).await;
+    assert_eq!(page.total, 0);
 }

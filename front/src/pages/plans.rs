@@ -58,8 +58,8 @@ impl OnBoard for PlanSeen {
     type Change = UpdatePlanFullRequest;
     const CARRIED: &'static str = "application/x-po-plan";
 
-    fn at(id: Uuid) -> String {
-        at(id)
+    fn at(&self) -> String {
+        at(self.id())
     }
 
     fn to(status: PlanStatus) -> UpdatePlanFullRequest {
@@ -88,11 +88,11 @@ pub fn delete(run: impl Fn() + Send + Sync + 'static) -> Action {
     )
 }
 
-/// How far each of these is, by its tasks. `kind`: `plan`, `project` or `milestone`.
-pub fn how_far(
-    kind: &'static str,
-    ids: impl Fn() -> Vec<Uuid> + 'static,
-) -> Reading<HashMap<Uuid, TasksDone>> {
+/// How far several things are, by their tasks.
+pub type Counted = Reading<HashMap<Uuid, TasksDone>>;
+
+/// How far each of these is. `kind`: `plan`, `project`, `milestone` or `workspace_milestone`.
+pub fn how_far(kind: &'static str, ids: impl Fn() -> Vec<Uuid> + 'static) -> Counted {
     /// The most that the server counts at once.
     const MOST: usize = 200;
     let live = live::using();
@@ -114,7 +114,7 @@ pub fn how_far(
 }
 
 /// How far this one is, among those.
-pub fn of_it(all: Reading<HashMap<Uuid, TasksDone>>, id: Uuid) -> Signal<Option<TasksDone>> {
+pub fn of_it(all: Counted, id: Uuid) -> Signal<Option<TasksDone>> {
     Signal::derive(move || {
         all.state.with(|all| match all {
             Answer::Ready(all) => all.get(&id).copied(),
@@ -402,7 +402,7 @@ pub fn PlansOf(project: Uuid) -> impl IntoView {
 fn PlanRow(
     plan: PlanSeen,
     plans: Paged<PlanSeen>,
-    done: Reading<HashMap<Uuid, TasksDone>>,
+    done: Counted,
     edits: RwSignal<Option<PlanSeen>>,
     #[prop(optional, into)] leading: ViewFnOnce,
     /// What is known of it in this list, after how far it is.

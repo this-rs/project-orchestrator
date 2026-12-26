@@ -684,6 +684,7 @@ impl Neo4jClient {
         description: Option<String>,
         status: Option<MilestoneStatus>,
         target_date: DateChange,
+        closed_at: DateChange,
     ) -> Result<bool> {
         let mut set_clauses = Vec::new();
 
@@ -698,6 +699,9 @@ impl Neo4jClient {
         }
         if !target_date.is_left() {
             set_clauses.push("wm.target_date = $target_date".to_string());
+        }
+        if !closed_at.is_left() {
+            set_clauses.push("wm.closed_at = $closed_at".to_string());
         }
 
         let cypher = format!(
@@ -725,6 +729,9 @@ impl Neo4jClient {
         }
         if !target_date.is_left() {
             q = q.param("target_date", date_param(target_date.new_date()));
+        }
+        if !closed_at.is_left() {
+            q = q.param("closed_at", date_param(closed_at.new_date()));
         }
 
         self.run_matched(q).await

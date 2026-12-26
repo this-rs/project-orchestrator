@@ -289,6 +289,14 @@ impl IndexLiens {
     /// The project milestones that `plan` targets; `Err` when it targets one that could not be
     /// read.
     pub(super) fn jalons_du_plan(&self, plan: Uuid) -> Result<impl Iterator<Item = Uuid> + '_> {
+        Ok(self.vises_par(plan)?.filter_map(|p| match p {
+            Porteur::Jalon(id) => Some(id),
+            _ => None,
+        }))
+    }
+
+    /// The milestones that `plan` targets, of a project or of a workspace.
+    fn vises_par(&self, plan: Uuid) -> Result<impl Iterator<Item = Porteur> + '_> {
         if let Some(raisons) = self.plans_incomplets.get(&plan) {
             bail!(
                 "plan {plan} : la base porte des liens que l'index n'a pas pu lire ({}) ; la \
@@ -297,10 +305,7 @@ impl IndexLiens {
             );
         }
         let vises = self.porteurs.get(&Lie::Plan(plan)).into_iter().flatten();
-        Ok(vises.filter_map(|p| match p {
-            Porteur::Jalon(id) => Some(*id),
-            _ => None,
-        }))
+        Ok(vises.copied())
     }
 }
 
@@ -837,6 +842,48 @@ impl ObrainGraphStore {
         })
     }
 
+    /// The plans that target a milestone, the latest first. One the base does not hold has none.
+    pub(super) fn plans_du_porteur(&self, porteur: Porteur) -> Result<Vec<PlanNode>> {
+        self.lire(|db, etat| {
+            if porteur.noeud(db, etat)?.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut plans = Vec::new();
+            for lie in etat.liens.lies(porteur)? {
+                if let Lie::Plan(id) = lie {
+                    plans.extend(etat.plans.plan(*id)?.map(|e| e.plan.clone()));
+                }
+            }
+            plans.sort_by(|a, b| (b.created_at, a.id).cmp(&(a.created_at, b.id)));
+            Ok(plans)
+        })
+    }
+
+    /// The milestones that a plan targets: those of a project first, then by id.
+    pub(super) fn jalons_vises(&self, plan: Uuid) -> Result<Vec<MilestoneRef>> {
+        self.lire(|_, etat| {
+            // One that opening quarantined refuses, by name.
+            if etat.plans.plan(plan)?.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut vises: Vec<(bool, Uuid)> = etat
+                .liens
+                .vises_par(plan)?
+                .filter_map(|porteur| match porteur {
+                    Porteur::Jalon(id) => Some((false, id)),
+                    Porteur::JalonEspace(id) => Some((true, id)),
+                    Porteur::Release(_) => None,
+                })
+                .collect();
+            vises.sort_unstable();
+            let dit = |(espace, id)| match espace {
+                true => MilestoneRef::OfWorkspace(id),
+                false => MilestoneRef::OfProject(id),
+            };
+            Ok(vises.into_iter().map(dit).collect())
+        })
+    }
+
     /// The counters of many entities at once. An id the base does not hold counts nothing.
     pub(super) fn progres_par_lot(
         &self,
@@ -845,17 +892,16 @@ impl ObrainGraphStore {
     ) -> Result<HashMap<Uuid, TaskCounts>> {
         self.lire(|db, etat| {
             let mut comptes = HashMap::with_capacity(ids.len());
+            let du_porteur = |porteur: Porteur| match porteur.noeud(db, etat)? {
+                Some(_) => taches_du_porteur(etat, porteur),
+                None => Ok(Vec::new()),
+            };
             for id in ids {
                 let taches = match genre {
                     ProgressKind::Plan => Portee::Plan(*id).taches(db, etat)?,
                     ProgressKind::Project => Portee::Projet(*id).taches(db, etat)?,
-                    ProgressKind::Milestone => {
-                        let porteur = Porteur::Jalon(*id);
-                        match porteur.noeud(db, etat)? {
-                            Some(_) => taches_du_porteur(etat, porteur)?,
-                            None => Vec::new(),
-                        }
-                    }
+                    ProgressKind::Milestone => du_porteur(Porteur::Jalon(*id))?,
+                    ProgressKind::WorkspaceMilestone => du_porteur(Porteur::JalonEspace(*id))?,
                 };
                 let taches: Vec<TaskNode> = taches.into_iter().map(|e| e.tache.clone()).collect();
                 comptes.insert(*id, TaskCounts::from_tasks(&taches));

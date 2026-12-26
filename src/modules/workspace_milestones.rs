@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -28,11 +28,12 @@ use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
-use crate::neo4j::models::{MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
+use crate::neo4j::models::{MilestoneRef, MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
 use po_contract::dates::DateChange;
+use po_contract::objectives::{AddPlanRequest, CreateWorkspaceMilestoneRequest};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -205,23 +206,15 @@ impl Read for Milestones {
         Ok(WorkspaceMilestoneDetailsResponse {
             milestone: milestone.into(),
             plans: by_plan(
+                self.0
+                    .list_plans_of_milestone(MilestoneRef::OfWorkspace(id))
+                    .await?,
                 self.0.get_workspace_milestone_tasks(id).await?,
                 self.0.get_workspace_milestone_steps(id).await?,
             ),
             progress: self.0.get_workspace_milestone_progress(id).await?.into(),
         })
     }
-}
-
-/// Request to create a milestone
-#[derive(Deserialize)]
-pub struct CreateWorkspaceMilestoneRequest {
-    pub title: String,
-    pub description: Option<String>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub tags: Vec<String>,
 }
 
 impl Create for Milestones {
@@ -263,6 +256,8 @@ pub struct UpdateWorkspaceMilestoneRequest {
     /// An empty text takes it away.
     #[serde(default)]
     pub target_date: DateChange,
+    #[serde(default)]
+    pub closed_at: DateChange,
 }
 
 impl Update for Milestones {
@@ -276,12 +271,17 @@ impl Update for Milestones {
     ) -> Result<Written<WorkspaceMilestoneResponse>> {
         let id = read_id(&id, "milestone")?;
         let status = req.status.as_deref().map(read_status).transpose()?;
-        self.0
-            .update_workspace_milestone(id, req.title, req.description, status, req.target_date)
-            .await?;
-        // Nothing to read is nothing changed, or gone since: 404 in both cases.
-        let now = self.0.get_workspace_milestone(id).await?;
         let gone = || AppError::NotFound(format!("Workspace milestone {id} not found"));
+        let before = self.0.get_workspace_milestone(id).await?.ok_or_else(gone)?;
+        let is_over = status.as_ref().unwrap_or(&before.status).is_over();
+        let ended = (before.status.is_over(), before.closed_at);
+        let closed_at = end_of(req.closed_at, ended, is_over);
+        let (title, description, target_date) = (req.title, req.description, req.target_date);
+        self.0
+            .update_workspace_milestone(id, title, description, status, target_date, closed_at)
+            .await?;
+        // Nothing to read is gone since.
+        let now = self.0.get_workspace_milestone(id).await?;
         Ok(Written {
             answer: now.ok_or_else(gone)?.into(),
             events: vec![event(id, CrudAction::Updated)],
@@ -431,12 +431,6 @@ impl Resource for Plans {
     type Parent = String;
     /// A milestone, and a plan.
     type Id = (String, String);
-}
-
-/// Request to link a plan to a milestone
-#[derive(Deserialize)]
-pub struct AddPlanRequest {
-    pub plan_id: String,
 }
 
 impl Add for Plans {

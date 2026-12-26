@@ -223,8 +223,9 @@ impl WorkspaceStore for Neo4jClient {
         description: Option<String>,
         status: Option<MilestoneStatus>,
         target_date: DateChange,
+        closed_at: DateChange,
     ) -> anyhow::Result<bool> {
-        self.update_workspace_milestone(id, title, description, status, target_date)
+        self.update_workspace_milestone(id, title, description, status, target_date, closed_at)
             .await
     }
 
@@ -1799,6 +1800,17 @@ impl ReleaseStore for Neo4jClient {
         milestone_id: Uuid,
     ) -> anyhow::Result<()> {
         self.unlink_plan_from_milestone(plan_id, milestone_id).await
+    }
+
+    async fn list_plans_of_milestone(
+        &self,
+        milestone: MilestoneRef,
+    ) -> anyhow::Result<Vec<PlanNode>> {
+        self.list_plans_of_milestone(milestone).await
+    }
+
+    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> anyhow::Result<Vec<MilestoneRef>> {
+        self.list_milestones_of_plan(plan_id).await
     }
 
     async fn get_milestone_details(

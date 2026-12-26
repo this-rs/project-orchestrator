@@ -42,7 +42,8 @@ pub trait OnBoard: Known + Serialize + Clone + PartialEq + Send + Sync + 'static
     type Change: Serialize;
     /// What is carried by the mouse: this, and nothing else that one could drop here.
     const CARRIED: &'static str;
-    fn at(id: Uuid) -> String;
+    /// Where it is, on the server.
+    fn at(&self) -> String;
     fn to(status: Self::Status) -> Self::Change;
 }
 
@@ -73,8 +74,12 @@ where
     let notices = use_notices();
     let goes = Callback::new(move |(id, to): (Uuid, T::Status)| {
         let everywhere = everywhere.clone();
+        // It left the board meanwhile: there is nothing to move.
+        let Some(it) = everywhere.iter().find_map(|items| items.one(id)) else {
+            return;
+        };
         leptos::task::spawn_local(async move {
-            match api::change(Method::PATCH, &T::at(id), Some(&T::to(to))).await {
+            match api::change(Method::PATCH, &it.at(), Some(&T::to(to))).await {
                 Ok(()) => notices.done(tr!("tasks.toast.statusUpdated")),
                 Err(why) => notices.failed(why.said()),
             }

@@ -16,6 +16,7 @@ pub mod documents;
 pub mod events;
 pub mod feedback;
 pub mod notes;
+pub mod objectives;
 pub mod plans;
 pub mod projects;
 pub mod rfcs;

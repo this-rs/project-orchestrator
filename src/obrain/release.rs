@@ -1529,6 +1529,17 @@ impl ReleaseStore for ObrainGraphStore {
             .await
     }
 
+    async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>> {
+        self.plans_du_porteur(match milestone {
+            MilestoneRef::OfProject(id) => Porteur::Jalon(id),
+            MilestoneRef::OfWorkspace(id) => Porteur::JalonEspace(id),
+        })
+    }
+
+    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
+        self.jalons_vises(plan_id)
+    }
+
     async fn get_milestone_details(
         &self,
         milestone_id: Uuid,

@@ -3,8 +3,9 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
+use po_contract::objectives::MilestoneStatus;
 use po_contract::plans::PlanStatus;
-use po_contract::projects::{MilestoneStatus, ReleaseStatus};
+use po_contract::projects::ReleaseStatus;
 use po_contract::rfcs::RfcStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
 

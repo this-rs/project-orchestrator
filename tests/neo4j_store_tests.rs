@@ -964,6 +964,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
             None,
             Some(MilestoneStatus::InProgress),
             DateChange::Left,
+            DateChange::Left,
         )
         .await
         .unwrap();
@@ -985,6 +986,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
             None,
             None,
             DateChange::Left,
+            DateChange::Left,
         )
         .await
         .expect("an unknown id is a normal answer, not an error");
@@ -1003,7 +1005,14 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
 
     // --- empty update: nothing to SET, but existence is still reported ---
     let matched = store
-        .update_workspace_milestone(milestone.id, None, None, None, DateChange::Left)
+        .update_workspace_milestone(
+            milestone.id,
+            None,
+            None,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+        )
         .await
         .unwrap();
     assert!(
@@ -1011,7 +1020,14 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
         "an empty update on an existing milestone still reports true"
     );
     let matched = store
-        .update_workspace_milestone(Uuid::new_v4(), None, None, None, DateChange::Left)
+        .update_workspace_milestone(
+            Uuid::new_v4(),
+            None,
+            None,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+        )
         .await
         .unwrap();
     assert!(

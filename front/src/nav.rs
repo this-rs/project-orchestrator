@@ -92,7 +92,7 @@ impl Concept {
     pub const fn is_here(self) -> bool {
         matches!(
             self,
-            Decisions | Notes | Proposals | Documents | Tasks | Plans | Projects
+            Decisions | Notes | Proposals | Documents | Tasks | Plans | Projects | Objectives
         )
     }
 
@@ -222,6 +222,23 @@ pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept>
     items.filter(|it| code || !it.is_about_code()).collect()
 }
 
+/// The objectives of the projects have an address of their own, as in React.
+pub const OF_A_PROJECT: &str = "project-milestones";
+
+/// What an address of a workspace shows, and whether it shows one of them. A workspace opens on its decisions.
+pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
+    let (_, rest) = path.split_once("/workspace/").unwrap_or_default();
+    let mut parts = rest.split('/').filter(|part| !part.is_empty()).skip(1);
+    let list = match parts.next() {
+        Some(OF_A_PROJECT) => Objectives.segment(),
+        Some(list) => list,
+        None => Decisions.segment(),
+    };
+    let mut all = GROUPS.iter().flat_map(|group| group.items);
+    let concept = all.find(|it| it.segment() == list);
+    (concept.copied(), parts.next().is_some())
+}
+
 /// Where a thing is shown, by what it is called on the wire. None: it has no screen (a function, a trait).
 pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
     let segment = match kind.to_ascii_lowercase().as_str() {
@@ -230,13 +247,16 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         "rfc" => return Some(Proposals.one_at(workspace, id)),
         "task" => return Some(Tasks.one_at(workspace, id)),
         "plan" => return Some(Plans.one_at(workspace, id)),
+        "workspace_milestone" => return Some(Objectives.one_at(workspace, id)),
+        "milestone" => {
+            let one = format!("{OF_A_PROJECT}/{}", crate::api::encoded(id));
+            return Some(in_workspace(Objectives.is_here(), workspace, &one));
+        }
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
             return Some(in_workspace(false, workspace, &file));
         }
-        "milestone" => "project-milestones",
-        "workspace_milestone" => "milestones",
         "skill" => "skills",
         "protocol" => "protocols",
         "feature_graph" => "feature-graphs",
@@ -259,6 +279,17 @@ mod tests {
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"
         );
+    }
+
+    #[test]
+    fn an_address_says_what_one_looks_at() {
+        let at = |rest: &str| shown_at(&format!("/next/workspace/atelier{rest}"));
+        assert_eq!(at(""), (Some(Decisions), false));
+        assert_eq!(at("/milestones"), (Some(Objectives), false));
+        let one = of_entity("atelier", "milestone", "x").unwrap();
+        assert_eq!(one, "/next/workspace/atelier/project-milestones/x");
+        assert_eq!(shown_at(&one), (Some(Objectives), true));
+        assert_eq!(at("/nowhere"), (None, false));
     }
 
     #[test]

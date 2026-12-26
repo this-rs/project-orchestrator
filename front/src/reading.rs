@@ -163,6 +163,14 @@ impl<T: Known + Clone + Send + Sync + 'static> Paged<T> {
         })
     }
 
+    /// One of those that are shown.
+    pub fn one(&self, id: Uuid) -> Option<T> {
+        self.state.with_untracked(|state| match state {
+            Answer::Ready(pages) => pages.items.iter().find(|it| it.id() == id).cloned(),
+            _ => None,
+        })
+    }
+
     pub fn total(&self) -> Option<usize> {
         self.state.with(|state| match state {
             Answer::Ready(pages) => Some(pages.total),

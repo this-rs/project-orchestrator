@@ -150,7 +150,7 @@ impl Resource for Progress {
 /// Query parameters for the progress of several plans, projects or milestones
 #[derive(Deserialize)]
 struct Asked {
-    /// `plan`, `project` or `milestone`
+    /// `plan`, `project`, `milestone` or `workspace_milestone`
     kind: ProgressKind,
     /// Up to [`MOST`], separated by commas
     ids: String,

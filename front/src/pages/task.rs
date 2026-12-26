@@ -18,12 +18,12 @@ use super::one::{One, Without, named_here};
 use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
 use super::projects::page_of;
 use super::tasks::{Assigned, Edit, at, change, title_of, to_status};
-use crate::api::{self, encoded, with_query};
+use crate::api::{self, encoded};
 use crate::live;
 use crate::moment::{Moment, in_full};
 use crate::nav::{self, Concept};
 use crate::reading::{Answer, Known, Reading, reading};
-use crate::shell::{Here, PageOf};
+use crate::shell::{Here, all_of};
 use crate::tr;
 use crate::ui::{
     Action, Choice, Fact, Facts, Field, Form, Priority, Prose, RelativeTime, Row, RowMenu, Rows,
@@ -641,20 +641,7 @@ fn WaitFor(
     let notices = use_notices();
     let others = reading(move || {
         let plan = plan.map(|it| it.to_string());
-        async move {
-            let mut all = Vec::<TaskListed>::new();
-            loop {
-                let after = all.len().to_string();
-                let of = ("plan_id", plan.as_deref());
-                let query = [of, ("offset", Some(&*after)), ("limit", Some("100"))];
-                let page: PageOf<TaskListed> = api::get(&with_query("/api/tasks", &query)).await?;
-                let is_last = page.items.is_empty() || all.len() + page.items.len() >= page.total;
-                all.extend(page.items);
-                if is_last {
-                    return Ok(all);
-                }
-            }
-        }
+        async move { all_of::<TaskListed>("/api/tasks", &[("plan_id", plan.as_deref())]).await }
     });
     let chosen = RwSignal::new(String::new());
     let choices = Signal::derive(move || {

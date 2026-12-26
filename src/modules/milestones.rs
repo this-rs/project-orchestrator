@@ -18,7 +18,7 @@ use std::sync::Arc;
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
-pub use po_contract::projects::{CreateMilestoneRequest, UpdateMilestoneRequest};
+pub use po_contract::objectives::{CreateMilestoneRequest, UpdateMilestoneRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -31,7 +31,8 @@ use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{
-    MilestoneNode, MilestoneStatus, StepNode, StepStatus, TaskNode, TaskStatus, TaskWithPlan,
+    MilestoneNode, MilestoneRef, MilestoneStatus, PlanNode, StepNode, StepStatus, TaskNode,
+    TaskStatus, TaskWithPlan,
 };
 use crate::neo4j::GraphStore;
 
@@ -117,6 +118,8 @@ pub struct MilestonePlan {
     pub id: Uuid,
     pub title: String,
     pub status: Option<String>,
+    /// All its tasks count, those to come too. Otherwise they were put in the milestone one by one.
+    pub linked: bool,
     pub tasks: Vec<MilestoneTask>,
 }
 
@@ -142,8 +145,10 @@ pub struct MilestoneStep {
     pub verification: Option<String>,
 }
 
-/// The tasks of a milestone under the plan of each, in the order they come, with their steps.
+/// The tasks of a milestone under the plan of each, in the order they come, with their steps; then the plans that are
+/// linked to it and have no task yet.
 pub fn by_plan(
+    linked: Vec<PlanNode>,
     tasks: Vec<TaskWithPlan>,
     mut steps: HashMap<Uuid, Vec<StepNode>>,
 ) -> Vec<MilestonePlan> {
@@ -156,6 +161,7 @@ pub fn by_plan(
                 id: of.plan_id,
                 title: of.plan_title,
                 status: of.plan_status,
+                linked: linked.iter().any(|plan| plan.id == of.plan_id),
                 tasks: Vec::new(),
             });
         }
@@ -180,6 +186,16 @@ pub fn by_plan(
             steps: steps.collect(),
         });
     }
+    let empty = linked
+        .into_iter()
+        .filter(|plan| !places.contains_key(&plan.id));
+    plans.extend(empty.map(|plan| MilestonePlan {
+        id: plan.id,
+        title: plan.title,
+        status: Some(plan.status.to_string()),
+        linked: true,
+        tasks: Vec::new(),
+    }));
     plans
 }
 
@@ -261,6 +277,9 @@ impl Read for Milestones {
         Ok(MilestoneDetailsResponse {
             milestone,
             plans: by_plan(
+                self.0
+                    .list_plans_of_milestone(MilestoneRef::OfProject(id))
+                    .await?,
                 self.0.get_milestone_tasks_with_plans(id).await?,
                 self.0.get_milestone_steps_batch(id).await?,
             ),

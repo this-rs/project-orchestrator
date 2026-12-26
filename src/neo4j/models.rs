@@ -1046,6 +1046,7 @@ pub enum ProgressKind {
     Plan,
     Project,
     Milestone,
+    WorkspaceMilestone,
 }
 
 /// A task with its parent plan information (for global task queries)
@@ -1481,11 +1482,18 @@ pub struct MilestoneNode {
 }
 
 // Shared with the screens: `crates/po-contract`.
-pub use po_contract::projects::MilestoneStatus;
+pub use po_contract::objectives::MilestoneStatus;
 
 // ============================================================================
 // Workspace Milestone Node (cross-project coordination)
 // ============================================================================
+
+/// A milestone, of a project or of a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MilestoneRef {
+    OfProject(Uuid),
+    OfWorkspace(Uuid),
+}
 
 /// A milestone that spans multiple projects in a workspace
 #[derive(Debug, Clone, Serialize, Deserialize)]
