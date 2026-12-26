@@ -1,4 +1,5 @@
 {
+ "forms.executionProjectNotSaved": "Le projet d’exécution relu ne correspond pas au choix",
  "forms.executionProject": "Projet d’exécution",
  "forms.inheritExecutionProject": "Hériter du projet principal",
  "forms.invalidExecutionProject": "Aucun projet d’exécution valide",

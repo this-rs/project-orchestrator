@@ -7,8 +7,8 @@ use po_contract::events::EntityType;
 use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
 use po_contract::tasks::{
     AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, ModelAlias,
-    StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
-    UpdateStepRequest, UpdateTaskRequest, WorkedOn, TaskExecutionProject, SetTaskExecutionProjectRequest,
+    SetTaskExecutionProjectRequest, StepSeen, StepStatus, TaskExecutionProject, TaskListed,
+    TaskPlace, TaskSeen, TaskStatus, TaskWhole, UpdateStepRequest, UpdateTaskRequest, WorkedOn,
 };
 use uuid::Uuid;
 
@@ -77,8 +77,11 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
         steps.sort_by_key(|step| step.order);
         steps
     });
-    let place =
-        reading(move || { live.follow(EntityType::Task); live.follow(EntityType::Plan); async move { api::get::<TaskPlace>(&format!("{}/plan", at(id))).await } });
+    let place = reading(move || {
+        live.follow(EntityType::Task);
+        live.follow(EntityType::Plan);
+        async move { api::get::<TaskPlace>(&format!("{}/plan", at(id))).await }
+    });
     let waits = reading(move || {
         live.follow(EntityType::Task);
         async move { api::get::<Vec<TaskSeen>>(&format!("{}/blockers", at(id))).await }
@@ -858,7 +861,6 @@ fn Model(id: Uuid, its: Memo<Option<TaskSeen>>) -> impl IntoView {
     }
 }
 
-
 /// Explicit task project choice. Re-read the same contract after a write.
 #[component]
 fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>) -> impl IntoView {
@@ -872,17 +874,33 @@ fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>)
     let busy = RwSignal::new(false);
     Effect::new(move |_| {
         if let Some(value) = state.ready() {
-            chosen.set(value.project_id.map(|id| id.to_string()).unwrap_or_default());
+            chosen.set(
+                value
+                    .project_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+            );
         }
     });
     let choices = Signal::derive(move || {
         let value = state.ready();
         let mut options = Vec::new();
         if let Some(value) = value {
-            if let Some(old) = value.project_id.filter(|id| !value.projects.iter().any(|p| p.id == *id)) {
-                options.push(Choice::new(old.to_string(), tr!("forms.invalidExecutionProject")));
+            if let Some(old) = value
+                .project_id
+                .filter(|id| !value.projects.iter().any(|p| p.id == *id))
+            {
+                options.push(Choice::new(
+                    old.to_string(),
+                    tr!("forms.invalidExecutionProject"),
+                ));
             }
-            options.extend(value.projects.into_iter().map(|p| Choice::new(p.id.to_string(), p.name)));
+            options.extend(
+                value
+                    .projects
+                    .into_iter()
+                    .map(|p| Choice::new(p.id.to_string(), p.name)),
+            );
         }
         with_all(tr!("forms.inheritExecutionProject"), options.into_iter())
     });
@@ -890,9 +908,16 @@ fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>)
         if busy.get_untracked() || status.get_untracked() == TaskStatus::InProgress {
             return;
         }
-        let Some(value) = state.ready() else { return; };
+        let Some(value) = state.ready() else {
+            return;
+        };
         let selected = chosen.get_untracked();
-        if value.project_id.map(|id| id.to_string()).unwrap_or_default() == selected {
+        if value
+            .project_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+            == selected
+        {
             return;
         }
         let path = format!("{}/execution-project", at(id));
@@ -901,13 +926,26 @@ fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>)
             let result = if selected.is_empty() {
                 api::change(Method::DELETE, &path, None::<&()>).await
             } else if let Ok(project_id) = selected.parse::<Uuid>() {
-                api::change(Method::PUT, &path, Some(&SetTaskExecutionProjectRequest { project_id })).await
+                api::change(
+                    Method::PUT,
+                    &path,
+                    Some(&SetTaskExecutionProjectRequest { project_id }),
+                )
+                .await
             } else {
                 busy.set(false);
                 return;
             };
             match result {
-                Ok(()) => { state.again(); on_done.run(()); },
+                Ok(()) => {
+                    let expected = selected.parse::<Uuid>().ok();
+                    match api::get::<TaskExecutionProject>(&path).await {
+                        Ok(current) if current.project_id == expected => on_done.run(()),
+                        Ok(_) => notices.failed(tr!("forms.executionProjectNotSaved")),
+                        Err(why) => notices.failed(why.said()),
+                    }
+                    state.again();
+                }
                 Err(why) => notices.failed(why.said()),
             }
             busy.set(false);

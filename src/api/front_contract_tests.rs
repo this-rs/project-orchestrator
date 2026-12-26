@@ -981,19 +981,51 @@ async fn multi_project_obrain_process_restart() {
         let inherited: TaskExecutionProject = screens.reads(&target).await;
         assert_eq!(inherited.project_id, None);
         assert_eq!(inherited.effective_project_id, Some(ids[3]));
-        // Idempotent task assignment does not alter the plan or other tasks.
-        for _ in 0..2 {
-            screens.changes("PUT", &target, Some(json!({"project_id":ids[1]}))).await;
+
+        // Each project has its own task, and the tasks form ONE dependency chain.
+        let mut task_ids = vec![t.id];
+        for i in 1..4 {
+            let next: TaskSeen = screens
+                .writes(
+                    &format!("/api/plans/{}/tasks", p.id),
+                    json!({
+                        "title": format!("project task {i}"),
+                        "description": "persist cross-project dependencies",
+                        "depends_on": [task_ids[i - 1]]
+                    }),
+                )
+                .await;
+            task_ids.push(next.id);
         }
-        let (status, _) = screens.ask("PUT", &target, Some(json!({"project_id":missing}))).await;
+        let outside = test_project_named("outside");
+        graph.create_project(&outside).await.unwrap();
+        for (task, project) in task_ids.iter().zip(&ids) {
+            let path = format!("/api/tasks/{task}/execution-project");
+            for _ in 0..2 {
+                screens
+                    .changes("PUT", &path, Some(json!({"project_id":project})))
+                    .await;
+            }
+            let (status, _) = screens
+                .ask("PUT", &path, Some(json!({"project_id":outside.id})))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let assigned: TaskExecutionProject = screens.reads(&path).await;
+            assert_eq!(assigned.project_id, Some(*project));
+            assert_eq!(assigned.effective_project_id, Some(*project));
+            assert_eq!(assigned.projects.len(), 4);
+            let place: TaskPlace = screens.reads(&format!("/api/tasks/{task}/plan")).await;
+            assert_eq!(place.project.unwrap().id, *project);
+        }
+        graph.update_task_status(t.id, TaskStatus::InProgress).await.unwrap();
+        let (status, _) = screens.ask("DELETE", &target, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let assigned: TaskExecutionProject = screens.reads(&target).await;
-        assert_eq!(assigned.project_id, Some(ids[1]));
-        assert_eq!(assigned.effective_project_id, Some(ids[1]));
-        assert_eq!(assigned.projects.len(), 4);
-        let place: TaskPlace = screens.reads(&format!("/api/tasks/{}/plan", t.id)).await;
-        assert_eq!(place.project.unwrap().id, ids[1]);
-        let record = json!({"plan":p.id,"constraint":c.id,"task":t.id,"projects":ids,"workspaces":[w.slug,other.slug]});
+        graph.update_task_status(t.id, TaskStatus::Pending).await.unwrap();
+        assert_eq!(screens.reads::<TaskExecutionProject>(&target).await.project_id, Some(ids[0]));
+        let record = json!({
+            "plan":p.id,"constraint":c.id,"task":t.id,"tasks":task_ids,
+            "projects":ids,"workspaces":[w.slug,other.slug]
+        });
         let mut file = fs::File::create(dir.join("ids.json")).unwrap();
         file.write_all(record.to_string().as_bytes()).unwrap();
         file.sync_all().unwrap();
@@ -1004,8 +1036,7 @@ async fn multi_project_obrain_process_restart() {
         let ids: Vec<Uuid> = serde_json::from_value(saved["projects"].clone()).unwrap();
         let at = format!("/api/plans/{plan}/project");
         let p_at = format!("/api/plans/{plan}");
-        let task: Uuid = serde_json::from_value(saved["task"].clone()).unwrap();
-        let target = format!("/api/tasks/{task}/execution-project");
+        let task_ids: Vec<Uuid> = serde_json::from_value(saved["tasks"].clone()).unwrap();
         let whole: PlanWhole = screens.reads(&p_at).await;
         if phase == "read-and-unlink" {
             let members = screens.reads::<Vec<PlanProject>>(&at).await;
@@ -1015,16 +1046,21 @@ async fn multi_project_obrain_process_restart() {
             expected.sort();
             assert_eq!(actual, expected);
             assert_eq!(whole.plan.project_id, ids.last().copied());
-            let assigned: TaskExecutionProject = screens.reads(&target).await;
-            assert_eq!(assigned.project_id, Some(ids[1]));
-            assert_eq!(assigned.effective_project_id, Some(ids[1]));
-            let place: TaskPlace = screens.reads(&format!("/api/tasks/{task}/plan")).await;
-            assert_eq!(place.project.unwrap().id, ids[1]);
-            assert_eq!(graph.get_project_for_task(task).await.unwrap().unwrap().id, ids[1]);
+            for (i, (task, project)) in task_ids.iter().zip(&ids).enumerate() {
+                let target = format!("/api/tasks/{task}/execution-project");
+                let assigned: TaskExecutionProject = screens.reads(&target).await;
+                assert_eq!(assigned.project_id, Some(*project));
+                assert_eq!(assigned.effective_project_id, Some(*project));
+                let place: TaskPlace = screens.reads(&format!("/api/tasks/{task}/plan")).await;
+                assert_eq!(place.project.unwrap().id, *project);
+                assert_eq!(graph.get_project_for_task(*task).await.unwrap().unwrap().id, *project);
+                let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
+                assert_eq!(full.depends_on, if i == 0 { vec![] } else { vec![task_ids[i - 1]] });
+            }
             assert_eq!(whole.constraints.len(), 1);
             assert_eq!(whole.constraints[0].enforced_by, None);
-            assert_eq!(whole.tasks.len(), 1);
-            assert!(whole.tasks[0].task.tags.is_empty());
+            assert_eq!(whole.tasks.len(), 4);
+            assert!(whole.tasks.iter().find(|it| it.task.id == task_ids[0]).unwrap().task.tags.is_empty());
             for id in &ids {
                 let listed: Value = screens
                     .reads(&format!("/api/plans?project_id={id}&limit=1&offset=0"))
@@ -1045,11 +1081,14 @@ async fn multi_project_obrain_process_restart() {
             }
             // Legacy explicit clear is ALL links, never an edit-form blank.
             screens.changes("DELETE", &at, None).await;
-            let dangling: TaskExecutionProject = screens.reads(&target).await;
-            assert_eq!(dangling.project_id, Some(ids[1]));
-            assert_eq!(dangling.effective_project_id, None);
-            assert!(graph.get_project_for_task(task).await.is_err());
-            screens.changes("DELETE", &target, None).await;
+            for (task, project) in task_ids.iter().zip(&ids) {
+                let target = format!("/api/tasks/{task}/execution-project");
+                let dangling: TaskExecutionProject = screens.reads(&target).await;
+                assert_eq!(dangling.project_id, Some(*project));
+                assert_eq!(dangling.effective_project_id, None);
+                assert!(graph.get_project_for_task(*task).await.is_err());
+                screens.changes("DELETE", &target, None).await;
+            }
             screens
                 .changes(
                     "DELETE",
@@ -1060,14 +1099,19 @@ async fn multi_project_obrain_process_restart() {
             assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());
         } else {
             assert_eq!(phase, "read-deleted");
-            let cleared: TaskExecutionProject = screens.reads(&target).await;
-            assert_eq!(cleared.project_id, None);
-            assert_eq!(cleared.effective_project_id, None);
-            assert!(graph.get_project_for_task(task).await.unwrap().is_none());
+            for (i, task) in task_ids.iter().enumerate() {
+                let target = format!("/api/tasks/{task}/execution-project");
+                let cleared: TaskExecutionProject = screens.reads(&target).await;
+                assert_eq!(cleared.project_id, None);
+                assert_eq!(cleared.effective_project_id, None);
+                assert!(graph.get_project_for_task(*task).await.unwrap().is_none());
+                let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
+                assert_eq!(full.depends_on, if i == 0 { vec![] } else { vec![task_ids[i - 1]] });
+            }
             assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());
             assert_eq!(whole.plan.project_id, None);
             assert!(whole.constraints.is_empty());
-            assert_eq!(whole.tasks.len(), 1);
+            assert_eq!(whole.tasks.len(), 4);
             for id in ids {
                 let listed: Value = screens.reads(&format!("/api/plans?project_id={id}")).await;
                 assert_eq!(listed["total"], 0);

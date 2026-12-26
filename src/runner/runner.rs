@@ -1848,20 +1848,12 @@ impl PlanRunner {
             }
         };
 
-        // The current runner owns ONE repository, one git branch and one durable
-        // cwd. Never silently execute an explicitly targeted task elsewhere.
+        // A single-repository run cannot silently route a task in a multi-project
+        // plan to the wrong working tree.
         for task in waves.iter().flat_map(|wave| &wave.tasks) {
-            if task.status == TaskStatus::Completed {
-                continue;
-            }
-            if let Some(target) = self.graph.get_task_execution_project(task.id).await? {
-                let project = self.graph.get_project_for_task(task.id).await?
-                    .ok_or_else(|| anyhow!("Task {} has no execution project", task.id))?;
-                if project.id != target || project.root_path.is_empty()
-                    || std::fs::canonicalize(&project.root_path).ok() != std::fs::canonicalize(&cwd).ok()
-                    || std::fs::canonicalize(&cwd).is_err() {
-                    return Err(anyhow!("Task {} targets project {}; multi-repository run requires project-aware scheduling", task.id, project.slug));
-                }
+            if task.status != TaskStatus::Completed {
+                self.check_task_execution_place(plan_id, task.id, &cwd, project_slug.as_deref())
+                    .await?;
             }
         }
 
@@ -3397,6 +3389,40 @@ impl PlanRunner {
         })
     }
 
+    /// Task targets are domain data. Until the runner can persist a branch and
+    /// working tree per target, refuse any execution it cannot place exactly.
+    async fn check_task_execution_place(
+        &self,
+        plan_id: Uuid,
+        task_id: Uuid,
+        cwd: &str,
+        project_slug: Option<&str>,
+    ) -> Result<()> {
+        let explicit = self.graph.get_task_execution_project(task_id).await?;
+        let members = self.graph.list_plan_project_slugs(plan_id).await?;
+        if explicit.is_none() && members.len() <= 1 {
+            return Ok(());
+        }
+        let project = self
+            .graph
+            .get_project_for_task(task_id)
+            .await?
+            .ok_or_else(|| anyhow!("Task {task_id} has no execution project"))?;
+        let target = std::fs::canonicalize(&project.root_path);
+        let provided = std::fs::canonicalize(cwd);
+        let matches = match (target, provided) {
+            (Ok(target), Ok(provided)) => target == provided && !project.root_path.is_empty(),
+            _ => false,
+        };
+        if !matches || project_slug.is_some_and(|slug| slug != project.slug) {
+            return Err(anyhow!(
+                "Task {task_id} targets {}; multi-repository run requires project-aware scheduling",
+                project.slug
+            ));
+        }
+        Ok(())
+    }
+
     /// Execute a single task by spawning a Claude Code agent.
     #[allow(clippy::too_many_arguments)]
     async fn execute_task(
@@ -3420,6 +3446,9 @@ impl PlanRunner {
             info!("Executing task {}: {}", task_id, task_title);
         }
 
+        self.check_task_execution_place(plan_id, task_id, cwd, project_slug)
+            .await?;
+
         // Update global state — register active agent and persist to Neo4j
         {
             let mut global = RUNNER_STATE.write().await;
@@ -3433,6 +3462,10 @@ impl PlanRunner {
 
         // Mark task as in_progress (with CrudEvent for WebSocket)
         self.update_task_status_with_event(task_id, TaskStatus::InProgress)
+            .await?;
+        // A reassignment could have arrived while the task was still pending.
+        // Setters reject running tasks, so re-check before opening a provider.
+        self.check_task_execution_place(plan_id, task_id, cwd, project_slug)
             .await?;
 
         // Get current wave number
@@ -12117,6 +12150,35 @@ mod tests {
                 .unwrap_err();
             assert!(err.to_string().contains("No directory to run in"), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn task_execution_place_refuses_wrong_repository_before_provider() {
+        use crate::test_helpers::{test_plan_for_project, test_project_named, test_task};
+
+        let (runner, graph) = test_plan_runner_with_graph();
+        let roots = tempfile::tempdir().unwrap();
+        let mut a = test_project_named("this");
+        let mut b = test_project_named("obrain");
+        a.root_path = roots.path().join("this").to_string_lossy().into_owned();
+        b.root_path = roots.path().join("obrain").to_string_lossy().into_owned();
+        std::fs::create_dir(&a.root_path).unwrap();
+        std::fs::create_dir(&b.root_path).unwrap();
+        graph.create_project(&a).await.unwrap();
+        graph.create_project(&b).await.unwrap();
+        let plan = test_plan_for_project(a.id);
+        graph.create_plan(&plan).await.unwrap();
+        graph.link_plan_to_project(plan.id, b.id).await.unwrap();
+        let task = test_task();
+        graph.create_task(plan.id, &task).await.unwrap();
+        graph.set_task_execution_project(task.id, Some(a.id)).await.unwrap();
+        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, Some(&a.slug)).await.is_ok());
+        assert!(runner.check_task_execution_place(plan.id, task.id, &b.root_path, Some(&b.slug)).await.is_err());
+        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, Some(&b.slug)).await.is_err());
+        // A task without explicit assignment follows the plan's current primary.
+        graph.set_task_execution_project(task.id, None).await.unwrap();
+        assert!(runner.check_task_execution_place(plan.id, task.id, &b.root_path, None).await.is_ok());
+        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, None).await.is_err());
     }
 
     // ---------------------------------------------------------------
