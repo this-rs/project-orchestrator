@@ -9,7 +9,7 @@ the screens where they are.
 
 | Here | Still in React |
 |---|---|
-| signing in with a password, the list of workspaces, the plans and their tasks, and what a workspace remembers: decisions, notes, proposals, documents | everything else, what runs a plan and draws it, and the graph of the notes |
+| signing in with a password, the list of workspaces, the projects, their plans and their tasks, and what a workspace remembers: decisions, notes, proposals, documents | everything else, the page of an objective, what runs a plan and draws it, the layers of a project, and the graph of the notes |
 
 ## Work on it
 

@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::Router;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+pub use po_contract::projects::{CreateMilestoneRequest, UpdateMilestoneRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -27,7 +28,7 @@ use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{
     MilestoneNode, MilestoneStatus, StepNode, StepStatus, TaskNode, TaskStatus, TaskWithPlan,
@@ -273,15 +274,6 @@ fn not_found() -> AppError {
     AppError::NotFound("Milestone not found".into())
 }
 
-/// Request to create a milestone
-#[derive(Deserialize)]
-pub struct CreateMilestoneRequest {
-    pub title: String,
-    pub description: Option<String>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-}
-
 impl Create for Milestones {
     type Request = CreateMilestoneRequest;
     type Answer = MilestoneNode;
@@ -312,23 +304,14 @@ impl Create for Milestones {
     }
 }
 
-/// Request to update a milestone
-#[derive(Deserialize)]
-pub struct UpdateMilestoneRequest {
-    pub status: Option<MilestoneStatus>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub target_date: Option<DateTime<Utc>>,
-    #[serde(default, deserialize_with = "a_date")]
-    pub closed_at: Option<DateTime<Utc>>,
-    pub title: Option<String>,
-    pub description: Option<String>,
-}
-
 impl Change for Milestones {
     type Request = UpdateMilestoneRequest;
 
     async fn change(&self, id: Uuid, req: UpdateMilestoneRequest) -> Result<Vec<CrudEvent>> {
         let before = self.0.get_milestone(id).await?.ok_or_else(not_found)?;
+        let is_over = req.status.as_ref().unwrap_or(&before.status).is_over();
+        let ended = (before.status.is_over(), before.closed_at);
+        let closed_at = end_of(req.closed_at, ended, is_over);
         let told = match &req.status {
             Some(new) => event(id, CrudAction::StatusChanged).with_payload(json!({
                 "old_status": before.status.to_string(), "new_status": new.to_string(),
@@ -341,7 +324,7 @@ impl Change for Milestones {
                 id,
                 req.status,
                 req.target_date,
-                req.closed_at,
+                closed_at,
                 req.title,
                 req.description,
             )

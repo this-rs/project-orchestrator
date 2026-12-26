@@ -97,7 +97,7 @@ pub mod conformance {
     use project_orchestrator::neo4j::file_uid::PathPolicy;
     use project_orchestrator::neo4j::models::{
         AlertNode, AlertSeverity, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
-        ComponentNode, ComponentType, ComponentUpdate, ConstraintNode, ConstraintType,
+        ComponentNode, ComponentType, ComponentUpdate, ConstraintNode, ConstraintType, DateChange,
         DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite,
         EnvironmentKind, EnvironmentNode, FileNode, FileShapeNode, FunctionPlaceNode,
         LinkedSessionInfo, MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode,
@@ -4696,8 +4696,8 @@ pub mod conformance {
             .update_release(
                 r.id,
                 Some(ReleaseStatus::InProgress),
-                None,
-                None,
+                DateChange::Left,
+                DateChange::Left,
                 None,
                 Some("notes".to_string()),
             )
@@ -4713,13 +4713,29 @@ pub mod conformance {
         assert_eq!(got.title.as_deref(), Some("first"), "title untouched");
         assert_eq!(got.target_date, Some(at(100)), "target_date untouched");
 
+        // A date is taken away, the other is set.
+        store
+            .update_release(
+                r.id,
+                None,
+                DateChange::Taken,
+                DateChange::To(at(200)),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let got = store.get_release(r.id).await.unwrap().unwrap();
+        assert_eq!((got.target_date, got.released_at), (None, Some(at(200))));
+        assert_eq!(got.status, ReleaseStatus::InProgress, "status untouched");
+
         // Unknown id: nothing is created, nothing fails.
         store
             .update_release(
                 Uuid::new_v4(),
                 Some(ReleaseStatus::Released),
-                None,
-                None,
+                DateChange::Left,
+                DateChange::Left,
                 None,
                 None,
             )
@@ -5099,8 +5115,8 @@ pub mod conformance {
             .update_milestone(
                 later.id,
                 Some(MilestoneStatus::InProgress),
-                None,
-                None,
+                DateChange::Left,
+                DateChange::Left,
                 Some("renamed".to_string()),
                 None,
             )
@@ -5110,6 +5126,24 @@ pub mod conformance {
         assert_eq!(got.status, MilestoneStatus::InProgress);
         assert_eq!(got.title, "renamed");
         assert_eq!(got.target_date, Some(at(900)), "target_date untouched");
+
+        // Its dates are taken away: read back, and in the order of those that have none.
+        for (due, ended) in [
+            (DateChange::Left, DateChange::To(at(950))),
+            (DateChange::Taken, DateChange::Taken),
+        ] {
+            store
+                .update_milestone(later.id, None, due, ended, None, None)
+                .await
+                .unwrap();
+            let got = store.get_milestone(later.id).await.unwrap().unwrap();
+            assert_eq!(got.closed_at, ended.new_date());
+            assert_eq!(got.target_date.is_some(), due.is_left());
+        }
+        let all = store.list_project_milestones(p.id).await.unwrap();
+        let got = all.iter().find(|it| it.id == later.id).unwrap();
+        assert_eq!((got.target_date, got.closed_at), (None, None));
+        assert_eq!(got.title, "renamed");
 
         let (open, total) = store
             .list_milestones_filtered(p.id, Some(vec!["open".to_string()]), 10, 0, None, "desc")
@@ -5421,7 +5455,7 @@ pub mod conformance {
                 Some("sooner".into()),
                 None,
                 Some(MilestoneStatus::InProgress),
-                None
+                DateChange::Left
             )
             .await
             .unwrap());
@@ -5432,8 +5466,21 @@ pub mod conformance {
             .expect("updated");
         assert_eq!(read.title, "sooner");
         assert_eq!(read.status, MilestoneStatus::InProgress);
+        assert!(read.target_date.is_some(), "target_date untouched");
+        assert!(store
+            .update_workspace_milestone(soon.id, None, None, None, DateChange::Taken)
+            .await
+            .unwrap());
+        let read = store.get_workspace_milestone(soon.id).await.unwrap();
+        assert_eq!(read.expect("updated").target_date, None);
         assert!(!store
-            .update_workspace_milestone(Uuid::new_v4(), Some("x".into()), None, None, None)
+            .update_workspace_milestone(
+                Uuid::new_v4(),
+                Some("x".into()),
+                None,
+                None,
+                DateChange::Left
+            )
             .await
             .unwrap());
 

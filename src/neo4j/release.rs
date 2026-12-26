@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{pascal_to_snake_case, Neo4jClient, WhereBuilder};
+use super::client::{date_param, pascal_to_snake_case, Neo4jClient, WhereBuilder};
 use super::models::*;
 use anyhow::Result;
 use neo4rs::query;
@@ -152,8 +152,8 @@ impl Neo4jClient {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -162,10 +162,10 @@ impl Neo4jClient {
         if status.is_some() {
             set_clauses.push("r.status = $status");
         }
-        if target_date.is_some() {
+        if !target_date.is_left() {
             set_clauses.push("r.target_date = $target_date");
         }
-        if released_at.is_some() {
+        if !released_at.is_left() {
             set_clauses.push("r.released_at = $released_at");
         }
         if title.is_some() {
@@ -189,11 +189,11 @@ impl Neo4jClient {
         if let Some(ref s) = status {
             q = q.param("status", release_status_str(s));
         }
-        if let Some(d) = target_date {
-            q = q.param("target_date", d.to_rfc3339());
+        if !target_date.is_left() {
+            q = q.param("target_date", date_param(target_date.new_date()));
         }
-        if let Some(d) = released_at {
-            q = q.param("released_at", d.to_rfc3339());
+        if !released_at.is_left() {
+            q = q.param("released_at", date_param(released_at.new_date()));
         }
         if let Some(ref t) = title {
             q = q.param("title", t.clone());

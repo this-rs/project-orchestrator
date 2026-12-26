@@ -1996,8 +1996,8 @@ async fn test_release_status_round_trips_snake_case_and_filter_is_bound() {
         .update_release(
             rel.id,
             Some(ReleaseStatus::Released),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )

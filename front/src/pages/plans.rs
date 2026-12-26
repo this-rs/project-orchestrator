@@ -12,17 +12,19 @@ use po_contract::plans::{
 use uuid::Uuid;
 
 use super::notes::with_all;
+use super::parts::{AddButton, Nothing};
 use super::proposals::OfProject;
 use crate::address::{keep, settle};
 use crate::api::{self, with_query};
 use crate::live;
 use crate::nav::{self, Concept};
-use crate::reading::{Known, Paged, Reading, reading};
+use crate::reading::{Answer, Known, Paged, Reading, Shape, reading};
 use crate::shell::{Here, listed};
 use crate::ui::{
-    Action, Choice, Empty, Explained, Fact, Field, FilterBar, Form, ListOrBoard, Listing, Notices,
-    OnBoard, Page, Priority, RelativeTime, RemoveAll, Row, RowMenu, Select, Selection, Status,
-    StatusChoice, TextArea, Tick, Tone, board, icon, on_the_board, use_notices, words,
+    Action, Choice, Each, Empty, Explained, Fact, Field, FilterBar, Form, ListOrBoard, Listing,
+    Notices, OnBoard, Page, Priority, RelativeTime, RemoveAll, Row, RowMenu, Rows, RowsToCome,
+    Section, Select, Selection, Status, StatusChoice, TextArea, Tick, Tone, TryAgain, board, icon,
+    on_the_board, use_notices, words,
 };
 use crate::{tr, trn};
 
@@ -86,8 +88,11 @@ pub fn delete(run: impl Fn() + Send + Sync + 'static) -> Action {
     )
 }
 
-/// How far each of these plans is.
-fn how_far(ids: impl Fn() -> Vec<Uuid> + 'static) -> Reading<HashMap<Uuid, TasksDone>> {
+/// How far each of these is, by its tasks. `kind`: `plan`, `project` or `milestone`.
+pub fn how_far(
+    kind: &'static str,
+    ids: impl Fn() -> Vec<Uuid> + 'static,
+) -> Reading<HashMap<Uuid, TasksDone>> {
     /// The most that the server counts at once.
     const MOST: usize = 200;
     let live = live::using();
@@ -98,13 +103,23 @@ fn how_far(ids: impl Fn() -> Vec<Uuid> + 'static) -> Reading<HashMap<Uuid, Tasks
             let mut all = HashMap::new();
             for some in ids.chunks(MOST) {
                 let some: Vec<String> = some.iter().map(Uuid::to_string).collect();
-                let query = [("kind", Some("plan")), ("ids", Some(&*some.join(",")))];
+                let query = [("kind", Some(kind)), ("ids", Some(&*some.join(",")))];
                 let counted: HashMap<Uuid, TasksDone> =
                     api::get(&with_query("/api/progress", &query)).await?;
                 all.extend(counted);
             }
             Ok(all)
         }
+    })
+}
+
+/// How far this one is, among those.
+pub fn of_it(all: Reading<HashMap<Uuid, TasksDone>>, id: Uuid) -> Signal<Option<TasksDone>> {
+    Signal::derive(move || {
+        all.state.with(|all| match all {
+            Answer::Ready(all) => all.get(&id).copied(),
+            _ => None,
+        })
     })
 }
 
@@ -278,7 +293,7 @@ fn List(
     let plans = plans(AT_ONCE, kept);
     Effect::new(move |_| count.set(plans.total()));
     let in_sight = Memo::new(move |_| plans.ids());
-    let done = how_far(move || in_sight.get());
+    let done = how_far("plan", move || in_sight.get());
     let ticked = Selection::default();
     // What one looks at changed: what was ticked before is not in sight.
     Effect::new(move |_| {
@@ -289,7 +304,16 @@ fn List(
         RwSignal::new(Vec::<Uuid>::new()),
         RwSignal::new(None::<PlanSeen>),
     );
-    let row = move |plan: PlanSeen| view! { <PlanRow plan=plan plans=plans ticked=ticked done=done edits=edits /> };
+    let row = move |plan: PlanSeen| {
+        let (id, for_it) = (plan.id, plan.project_id);
+        let of = tr!("plans.selectPlan", title = plan.title);
+        let in_sight = Callback::new(move |()| plans.ids());
+        view! {
+            <PlanRow plan=plan plans=plans done=done edits=edits
+                leading=ViewFnOnce::from(move || view! { <Tick id=id of=of selection=ticked shown=in_sight /> })
+                facts=ViewFnOnce::from(move || view! { <InProject id=for_it /> }) />
+        }
+    };
     let how_many = |shown: usize, total: usize| {
         if shown < total {
             tr!("plans.loaded", loaded = shown, total = total)
@@ -307,11 +331,70 @@ fn List(
                 gone=|n| trn!("plans.toast.deletedMany.one", "plans.toast.deletedMany.other", n)
                 on_done=Callback::new(move |()| { ticked.clear(); plans.again(); }) />
         </Show>
-        {move || edits.get().map(|plan| {
+        <Edits edits=edits plans=plans />
+    }
+}
+
+/// The plan of a list that is written again.
+#[component]
+fn Edits(edits: RwSignal<Option<PlanSeen>>, plans: Paged<PlanSeen>) -> impl IntoView {
+    move || {
+        edits.get().map(|plan| {
             let open = RwSignal::new(true);
-            Effect::new(move |_| if !open.get() { edits.set(None) });
+            Effect::new(move |_| {
+                if !open.get() {
+                    edits.set(None);
+                }
+            });
             view! { <Write plan=plan open=open on_done=Callback::new(move |()| plans.again()) /> }
-        })}
+        })
+    }
+}
+
+/// The plans of a project, on its page: the latest, and where the others are.
+#[component]
+pub fn PlansOf(project: Uuid) -> impl IntoView {
+    const LATEST: usize = 5;
+    let here = Here::using();
+    let latest = plans(LATEST, move || vec![("project_id", project.to_string())]);
+    let ids = Memo::new(move |_| latest.ids());
+    let done = how_far("plan", move || ids.get());
+    let (writes, edits) = (RwSignal::new(false), RwSignal::new(None::<PlanSeen>));
+    let items = Signal::derive(move || match latest.state.get() {
+        Answer::Ready(pages) => pages.items,
+        _ => Vec::new(),
+    });
+    let shape = Memo::new(move |_| {
+        let state = latest.state;
+        state.with(|answer| Shape::of(answer, |pages| pages.items.is_empty()))
+    });
+    let row =
+        move |plan: PlanSeen| view! { <PlanRow plan=plan plans=latest done=done edits=edits /> };
+    let body = move || match shape.get() {
+        Shape::Waiting => view! { <RowsToCome rows=2 /> }.into_any(),
+        Shape::Failed(why) => {
+            let again = Callback::new(move |()| latest.again());
+            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
+        }
+        Shape::Nothing => view! { <Nothing says=tr!("plans.empty.pristineTitle") /> }.into_any(),
+        Shape::Something => {
+            view! { <Rows label=Concept::Plans.name()><Each of=items row=row /></Rows> }.into_any()
+        }
+    };
+    let more = move || latest.total().is_some_and(|total| total > LATEST);
+    let all = move || format!("{}?project={project}", Concept::Plans.at(&here.slug.read()));
+    view! {
+        <Section title=Concept::Plans.name() count=Signal::derive(move || latest.total())
+            action=ViewFnOnce::from(move || view! {
+                <AddButton says=tr!("plans.newPlan") on_press=move || writes.set(true) />
+            })>
+            {body}
+            <Show when=more><a class="po-link po-all" href=all>{tr!("front.projects.allPlans")}</a></Show>
+        </Section>
+        <Show when=move || writes.get()>
+            <Write for_project=project open=writes on_done=Callback::new(|()| {}) />
+        </Show>
+        <Edits edits=edits plans=latest />
     }
 }
 
@@ -319,9 +402,12 @@ fn List(
 fn PlanRow(
     plan: PlanSeen,
     plans: Paged<PlanSeen>,
-    ticked: Selection,
     done: Reading<HashMap<Uuid, TasksDone>>,
     edits: RwSignal<Option<PlanSeen>>,
+    #[prop(optional, into)] leading: ViewFnOnce,
+    /// What is known of it in this list, after how far it is.
+    #[prop(optional, into)]
+    facts: ViewFnOnce,
 ) -> impl IntoView {
     let (here, notices) = (Here::using(), use_notices());
     let id = plan.id;
@@ -347,27 +433,19 @@ fn PlanRow(
         }),
         delete(remove),
     ];
-    let of = tr!("plans.selectPlan", title = plan.title);
-    let in_sight = Callback::new(move |()| plans.ids());
-    let its = Signal::derive(move || {
-        done.state.with(|all| match all {
-            crate::reading::Answer::Ready(all) => all.get(&id).copied(),
-            _ => None,
-        })
-    });
     let menu_of = plan.title.clone();
     let (tone, over) = (plan.status.tone(), plan.status.is_over());
     let when = plan.created_at.timestamp_millis();
     view! {
         <Row title=plan.title href=here.one(Concept::Plans, id) says=words::gist(&plan.description)
             tone=Signal::stored(tone) over=Signal::stored(over)
-            leading=ViewFnOnce::from(move || view! { <Tick id=id of=of selection=ticked shown=in_sight /> })
+            leading=leading
             trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=when /> })
             facts=ViewFnOnce::from(move || view! {
                 <StatusChoice status=Signal::stored(plan.status) on_choice=choose />
                 <Priority of=Some(plan.priority) />
-                <Done of=its />
-                <InProject id=plan.project_id />
+                <Done of=of_it(done, id) />
+                {facts.run()}
             })
             menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=actions /> }) />
     }
@@ -389,6 +467,9 @@ fn InProject(id: Option<Uuid>) -> impl IntoView {
 #[component]
 pub fn Write(
     #[prop(optional)] plan: Option<PlanSeen>,
+    /// The project that a new one is for, until one says another.
+    #[prop(optional)]
+    for_project: Option<Uuid>,
     open: RwSignal<bool>,
     on_done: Callback<()>,
 ) -> impl IntoView {
@@ -397,9 +478,8 @@ pub fn Write(
     let was = plan.as_ref().map(|it| (it.id, it.project_id));
     let priority = plan.as_ref().map_or(IN_THE_MIDDLE, |it| it.priority);
     let priority = RwSignal::new(priority.to_string());
-    let project = was
-        .and_then(|(_, project)| project)
-        .map(|id| id.to_string());
+    let project = was.map_or(for_project, |(_, project)| project);
+    let project = project.map(|id| id.to_string());
     let project = RwSignal::new(project.unwrap_or_default());
     let (title, description) = match plan {
         Some(plan) => (plan.title, plan.description),
@@ -419,13 +499,10 @@ pub fn Write(
     let save = move || {
         let said = |of: RwSignal<String>| of.read_untracked().trim().to_string();
         let (called, says) = (said(title), said(description));
-        if called.is_empty() {
-            untitled.set(Some(tr!("forms.error.title")));
-        }
-        if was.is_none() && says.is_empty() {
-            unsaid.set(Some(tr!("forms.error.description")));
-        }
-        if untitled.read_untracked().is_some() || unsaid.read_untracked().is_some() {
+        let (no_title, says_nothing) = (called.is_empty(), was.is_none() && says.is_empty());
+        untitled.set(no_title.then(|| tr!("forms.error.title")));
+        unsaid.set(says_nothing.then(|| tr!("forms.error.description")));
+        if no_title || says_nothing {
             return;
         }
         busy.set(true);

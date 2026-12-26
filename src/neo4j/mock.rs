@@ -6927,7 +6927,7 @@ impl WorkspaceStore for MockGraphStore {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
     ) -> Result<bool> {
         let mut milestones = self.workspace_milestones.write().await;
         let Some(m) = milestones.get_mut(&id) else {
@@ -6942,9 +6942,7 @@ impl WorkspaceStore for MockGraphStore {
         if let Some(s) = status {
             m.status = s;
         }
-        if let Some(td) = target_date {
-            m.target_date = Some(td);
-        }
+        target_date.apply(&mut m.target_date);
         Ok(true)
     }
 
@@ -11139,8 +11137,8 @@ impl ReleaseStore for MockGraphStore {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        released_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -11148,12 +11146,8 @@ impl ReleaseStore for MockGraphStore {
             if let Some(s) = status {
                 r.status = s;
             }
-            if let Some(td) = target_date {
-                r.target_date = Some(td);
-            }
-            if let Some(ra) = released_at {
-                r.released_at = Some(ra);
-            }
+            target_date.apply(&mut r.target_date);
+            released_at.apply(&mut r.released_at);
             if let Some(t) = title {
                 r.title = Some(t);
             }
@@ -11456,8 +11450,8 @@ impl ReleaseStore for MockGraphStore {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<chrono::DateTime<chrono::Utc>>,
-        closed_at: Option<chrono::DateTime<chrono::Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -11465,12 +11459,8 @@ impl ReleaseStore for MockGraphStore {
             if let Some(s) = status {
                 m.status = s;
             }
-            if let Some(td) = target_date {
-                m.target_date = Some(td);
-            }
-            if let Some(ca) = closed_at {
-                m.closed_at = Some(ca);
-            }
+            target_date.apply(&mut m.target_date);
+            closed_at.apply(&mut m.closed_at);
             if let Some(t) = title {
                 m.title = t;
             }

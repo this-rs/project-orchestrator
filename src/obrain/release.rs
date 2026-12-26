@@ -72,7 +72,7 @@ use uuid::Uuid;
 use super::liens::{self, Filtre, Lie, Page, Portee, Porteur};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
-use super::{etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{date_changee, etiquettes, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::ReleaseStore;
@@ -717,10 +717,10 @@ fn creer_noeud(
     Ok(noeud)
 }
 
-/// Overwrite some properties of an existing node.
+/// Overwrite some properties of an existing node, or take away those that are [`Value::Null`].
 fn ecrire_champs(w: &mut Ecriture<'_>, noeud: NodeId, champs: Vec<(&'static str, Value)>) {
     for (cle, valeur) in champs {
-        w.poser(noeud, cle, valeur);
+        w.poser_ou_oter(noeud, cle, valeur);
     }
 }
 
@@ -898,8 +898,8 @@ impl ReleaseStore for ObrainGraphStore {
         &self,
         id: Uuid,
         status: Option<ReleaseStatus>,
-        target_date: Option<DateTime<Utc>>,
-        released_at: Option<DateTime<Utc>>,
+        target_date: DateChange,
+        released_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -907,12 +907,8 @@ impl ReleaseStore for ObrainGraphStore {
         if let Some(s) = status {
             champs.push(("status", Value::from(texte_serde(&s))));
         }
-        if let Some(d) = target_date {
-            champs.push(("target_date", Value::from(d.to_rfc3339())));
-        }
-        if let Some(d) = released_at {
-            champs.push(("released_at", Value::from(d.to_rfc3339())));
-        }
+        champs.extend(date_changee("target_date", target_date));
+        champs.extend(date_changee("released_at", released_at));
         if let Some(t) = title {
             champs.push(("title", Value::from(t)));
         }
@@ -1433,8 +1429,8 @@ impl ReleaseStore for ObrainGraphStore {
         &self,
         id: Uuid,
         status: Option<MilestoneStatus>,
-        target_date: Option<DateTime<Utc>>,
-        closed_at: Option<DateTime<Utc>>,
+        target_date: DateChange,
+        closed_at: DateChange,
         title: Option<String>,
         description: Option<String>,
     ) -> Result<()> {
@@ -1442,12 +1438,8 @@ impl ReleaseStore for ObrainGraphStore {
         if let Some(s) = status {
             champs.push(("status", Value::from(texte_serde(&s))));
         }
-        if let Some(d) = target_date {
-            champs.push(("target_date", Value::from(d.to_rfc3339())));
-        }
-        if let Some(d) = closed_at {
-            champs.push(("closed_at", Value::from(d.to_rfc3339())));
-        }
+        champs.extend(date_changee("target_date", target_date));
+        champs.extend(date_changee("closed_at", closed_at));
         if let Some(t) = title {
             champs.push(("title", Value::from(t)));
         }
@@ -1757,5 +1749,38 @@ mod tests {
         assert!(s.get_environment(e.id).await.unwrap().is_none());
         assert_eq!(s.rapport_d_ouverture().suppressions_achevees, 1);
         assert_eq!(s.noeuds_de_label_pour_test(ETIQUETTE_DEPLOIEMENT), 0);
+    }
+
+    /// A date that was taken away is not there when the base opens again.
+    #[tokio::test]
+    async fn a_date_taken_away_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let chemin = dir.path().join("base");
+        let p = projet();
+        let j = MilestoneNode {
+            id: Uuid::new_v4(),
+            title: "dated".into(),
+            description: None,
+            status: MilestoneStatus::Closed,
+            target_date: Some(Utc::now()),
+            closed_at: Some(Utc::now()),
+            created_at: Utc::now(),
+            project_id: p.id,
+        };
+        {
+            let s = ObrainGraphStore::open(&chemin, Creation::Permise).unwrap();
+            s.create_project(&p).await.unwrap();
+            s.create_milestone(&j).await.unwrap();
+            let none = DateChange::Taken;
+            let open = Some(MilestoneStatus::Open);
+            s.update_milestone(j.id, open, none, none, None, None)
+                .await
+                .unwrap();
+            s.close().await.unwrap();
+        }
+        let s = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
+        let read = s.get_milestone(j.id).await.unwrap().unwrap();
+        assert_eq!((read.target_date, read.closed_at), (None, None));
+        assert_eq!((read.status, read.title), (MilestoneStatus::Open, j.title));
     }
 }

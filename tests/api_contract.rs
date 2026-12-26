@@ -448,7 +448,19 @@ async fn the_releases_of_a_project() {
     assert_eq!(api.ask("PATCH", &one, Some(out)).await, done);
     let payload = json!({"old_status": "planned", "new_status": "released"});
     api.told("release", "status_changed", &id, payload, None);
-    assert_eq!(api.get(&released).await.1["total"], 1);
+    let shown = api.get(&released).await.1;
+    assert_eq!(shown["total"], 1);
+    // One that comes out is dated.
+    assert!(shown["items"][0]["released_at"].is_string(), "{shown}");
+    // It is withdrawn, then comes out again: it has the date of that day.
+    for (status, is_out) in [("in_progress", false), ("released", true)] {
+        let change = json!({ "status": status });
+        assert_eq!(api.ask("PATCH", &one, Some(change)).await, done);
+        api.since();
+        let now = api.get(&one).await.1["release"].clone();
+        assert_eq!(now["released_at"].is_string(), is_out, "{now}");
+        assert_eq!(now["target_date"], "2027-01-01T00:00:00Z");
+    }
 
     let holds = json!({ "task_id": task.id });
     let tasks = format!("{one}/tasks");
@@ -521,7 +533,19 @@ async fn the_milestones_of_a_project() {
     assert_eq!(api.ask("PATCH", &one, Some(closing)).await, done);
     let payload = json!({"old_status": "open", "new_status": "closed"});
     api.told("milestone", "status_changed", &id, payload, None);
-    assert_eq!(api.get(&closed).await.1["total"], 1);
+    let shown = api.get(&closed).await.1;
+    assert_eq!(shown["total"], 1);
+    // One that ends is dated.
+    assert!(shown["items"][0]["closed_at"].is_string(), "{shown}");
+    // It goes on again: it has not ended, and nobody waits for a day any more. Then it ends again.
+    let again = json!({"status": "open", "target_date": "", "closed_at": null});
+    for (change, ended) in [(again, false), (json!({"status": "closed"}), true)] {
+        assert_eq!(api.ask("PATCH", &one, Some(change)).await, done);
+        api.since();
+        let now = api.get(&one).await.1["milestone"].clone();
+        assert_eq!(now["closed_at"].is_string(), ended, "{now}");
+        assert_eq!(now["target_date"], Value::Null);
+    }
 
     for (kind, other) in [("task", task.id), ("plan", plan.id)] {
         let body = json!({ format!("{kind}_id"): other });
@@ -633,6 +657,15 @@ async fn the_milestones_of_a_workspace() {
     assert_eq!((status, &now["status"]), (200, &json!("in_progress")));
     assert_eq!(now["target_date"], "2027-01-01T00:00:00+00:00");
     api.told(kind, "updated", &id, Value::Null, None);
+    // A date that is not spoken of stays, an empty one takes it away.
+    for (change, date) in [
+        (json!({"target_date": null}), now["target_date"].clone()),
+        (json!({"target_date": ""}), Value::Null),
+    ] {
+        let (_, now) = api.ask("PATCH", &one, Some(change)).await;
+        assert_eq!(now["target_date"], date);
+        api.told(kind, "updated", &id, Value::Null, None);
+    }
     let done = api
         .ask("PATCH", &one, Some(json!({"status": "done"})))
         .await;

@@ -102,10 +102,10 @@ use uuid::Uuid;
 
 use super::liens::{self, Lie, Porteur};
 use super::project::{self, IndexProjets};
-use super::{etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{date_changee, etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::{
-    ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix,
+    ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix, DateChange,
     DerivedComponentWrite, MilestoneStatus, ProjectNode, ProjectWorkspaceRow, ResourceNode,
     ResourceType, StepNode, TaskWithPlan, WorkspaceMilestoneNode, WorkspaceNode,
 };
@@ -1302,7 +1302,7 @@ impl WorkspaceStore for ObrainGraphStore {
         title: Option<String>,
         description: Option<String>,
         status: Option<MilestoneStatus>,
-        target_date: Option<DateTime<Utc>>,
+        target_date: DateChange,
     ) -> Result<bool> {
         self.ecrire(
             || (),
@@ -1324,8 +1324,8 @@ impl WorkspaceStore for ObrainGraphStore {
                 if let Some(s) = status {
                     w.poser(noeud, "status", Value::from(s.to_string()));
                 }
-                if let Some(td) = target_date {
-                    w.poser(noeud, "target_date", Value::from(td.to_rfc3339()));
+                if let Some((cle, date)) = date_changee("target_date", target_date) {
+                    w.poser_ou_oter(noeud, cle, date);
                 }
                 let (nid, valeur) = w.apres_ecriture(relire(db, noeud, decoder_jalon))?;
                 w.rendre_durable()?;

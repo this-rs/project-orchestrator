@@ -17,7 +17,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use po_contract::projects::{SyncResponse, WatchRequest, WatchStatus, WatchedProject};
+use serde::Deserialize;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -95,28 +96,14 @@ fn directory_of(project: &ProjectNode, said: Option<&str>) -> Result<PathBuf> {
 // Reading
 // ============================================================================
 
-#[derive(Serialize)]
-struct SyncResponse {
-    files_synced: usize,
-    files_skipped: usize,
-    files_deleted: usize,
-    symbols_deleted: usize,
-    errors: usize,
-    /// Set when there was nothing to read.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skipped_reason: Option<String>,
-}
-
-impl From<SyncResult> for SyncResponse {
-    fn from(read: SyncResult) -> Self {
-        Self {
-            files_synced: read.files_synced,
-            files_skipped: read.files_skipped,
-            files_deleted: read.files_deleted,
-            symbols_deleted: read.symbols_deleted,
-            errors: read.errors,
-            skipped_reason: None,
-        }
+fn answer(read: SyncResult) -> SyncResponse {
+    SyncResponse {
+        files_synced: read.files_synced,
+        files_skipped: read.files_skipped,
+        files_deleted: read.files_deleted,
+        symbols_deleted: read.symbols_deleted,
+        errors: read.errors,
+        skipped_reason: None,
     }
 }
 
@@ -132,7 +119,7 @@ async fn waited(reading: JoinHandle<anyhow::Result<SyncResult>>) -> Result<Respo
         return Ok((StatusCode::ACCEPTED, goes_on).into_response());
     };
     let read = ended.context("the code stopped being read")??;
-    Ok(Json(SyncResponse::from(read)).into_response())
+    Ok(Json(answer(read)).into_response())
 }
 
 /// Query parameters for reading the code of a project
@@ -154,7 +141,7 @@ async fn read_project(
         let skipped_reason = Some(why);
         let nothing = SyncResponse {
             skipped_reason,
-            ..SyncResult::default().into()
+            ..answer(SyncResult::default())
         };
         Ok(Json(nothing).into_response())
     };
@@ -196,47 +183,28 @@ async fn read_directory(
 // Watching
 // ============================================================================
 
-#[derive(Serialize)]
-struct WatchStatus {
-    running: bool,
-    /// Their real paths.
-    watched_paths: Vec<String>,
-    /// A client knows a project by its id here: the real path of a directory is not the one that the project says when a
-    /// link leads to it.
-    watched_projects: Vec<WatchedProject>,
-}
-
-#[derive(Serialize)]
-struct WatchedProject {
-    project_id: Uuid,
-    slug: String,
-    path: String,
-}
-
-impl WatchStatus {
-    async fn of(watcher: &FileWatcher) -> Self {
-        let text = |path: PathBuf| path.to_string_lossy().into_owned();
-        let paths = watcher.watched_paths().await;
-        let projects = watcher.registered_projects().await.into_iter();
-        let mut watched_projects: Vec<_> = projects
-            .map(|(project_id, slug, path)| WatchedProject {
-                project_id,
-                slug,
-                path: text(path),
-            })
-            .collect();
-        watched_projects.sort_by(|a, b| a.path.cmp(&b.path));
-        Self {
-            running: !paths.is_empty(),
-            watched_paths: paths.into_iter().map(text).collect(),
-            watched_projects,
-        }
+async fn status_of(watcher: &FileWatcher) -> WatchStatus {
+    let text = |path: PathBuf| path.to_string_lossy().into_owned();
+    let paths = watcher.watched_paths().await;
+    let projects = watcher.registered_projects().await.into_iter();
+    let mut watched_projects: Vec<_> = projects
+        .map(|(project_id, slug, path)| WatchedProject {
+            project_id,
+            slug,
+            path: text(path),
+        })
+        .collect();
+    watched_projects.sort_by(|a, b| a.path.cmp(&b.path));
+    WatchStatus {
+        running: !paths.is_empty(),
+        watched_paths: paths.into_iter().map(text).collect(),
+        watched_projects,
     }
 }
 
 async fn watched(State(served): State<Served<OrchestratorState>>) -> Json<WatchStatus> {
     let watcher = served.resource.watcher.read().await;
-    Json(WatchStatus::of(&watcher).await)
+    Json(status_of(&watcher).await)
 }
 
 /// So that it is as it was when the server starts again. The answer says what goes on: it does not fail for that.
@@ -244,15 +212,6 @@ async fn remember(store: &dyn GraphStore, project: Uuid, watched: bool) {
     if let Err(error) = store.set_watch_enabled(project, watched).await {
         tracing::warn!(%project, watched, %error, "whether a project is watched was not kept");
     }
-}
-
-/// Watch request
-#[derive(Deserialize)]
-struct WatchRequest {
-    /// A directory: that of the project when it does not say
-    path: Option<String>,
-    /// The project that it is in: none for code of no project
-    project_id: Option<String>,
 }
 
 async fn watch(
@@ -277,7 +236,7 @@ async fn watch(
         }
     }
     watcher.start().await?;
-    Ok(Json(WatchStatus::of(&watcher).await))
+    Ok(Json(status_of(&watcher).await))
 }
 
 /// Query parameters for stopping the watch
@@ -307,5 +266,5 @@ async fn leave(
             watcher.stop().await;
         }
     }
-    Ok(Json(WatchStatus::of(&watcher).await))
+    Ok(Json(status_of(&watcher).await))
 }

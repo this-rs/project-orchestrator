@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
 use po_contract::plans::PlanStatus;
+use po_contract::projects::{MilestoneStatus, ReleaseStatus};
 use po_contract::rfcs::RfcStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
 
@@ -226,6 +227,56 @@ impl Status for TaskStatus {
             Self::Completed => tr!("ui.status.completed"),
             Self::Failed => tr!("ui.status.failed"),
             Self::Interrupted => tr!("ui.status.interrupted"),
+        }
+    }
+}
+
+impl Status for MilestoneStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Planned => Tone::Neutral,
+            Self::Open => Tone::Info,
+            Self::InProgress => Tone::Progress,
+            Self::Completed => Tone::Success,
+            Self::Closed => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Planned => tr!("ui.status.planned"),
+            Self::Open => tr!("ui.status.open"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Completed => tr!("ui.status.completed"),
+            Self::Closed => tr!("ui.status.closed"),
+        }
+    }
+}
+
+impl Status for ReleaseStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Planned => Tone::Neutral,
+            Self::InProgress => Tone::Progress,
+            Self::Released => Tone::Success,
+            Self::Cancelled => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Planned => tr!("ui.status.planned"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Released => tr!("ui.status.released"),
+            Self::Cancelled => tr!("ui.status.cancelled"),
         }
     }
 }

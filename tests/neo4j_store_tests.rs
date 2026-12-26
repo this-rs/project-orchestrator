@@ -338,8 +338,8 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
         .update_milestone(
             milestone.id,
             Some(MilestoneStatus::InProgress),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             Some("M1 renamed".to_string()),
             None,
         )
@@ -392,8 +392,8 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
         .update_milestone(
             unknown,
             Some(MilestoneStatus::Closed),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )
@@ -406,7 +406,14 @@ async fn test_milestone_lifecycle_progress_and_error_cases() {
 
     // --- error case: empty update ---
     store
-        .update_milestone(milestone.id, None, None, None, None, None)
+        .update_milestone(
+            milestone.id,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+            None,
+            None,
+        )
         .await
         .expect("an update with nothing to set is a no-op");
     let still = store.get_milestone(milestone.id).await.unwrap().unwrap();
@@ -462,8 +469,8 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .update_release(
             release.id,
             Some(ReleaseStatus::Released),
-            None,
-            Some(released_at),
+            DateChange::Left,
+            DateChange::To(released_at),
             None,
             Some("shipped".to_string()),
         )
@@ -553,8 +560,8 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
         .update_release(
             unknown,
             Some(ReleaseStatus::Cancelled),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )
@@ -567,7 +574,14 @@ async fn test_release_lifecycle_commit_links_and_error_cases() {
 
     // --- error case: empty update ---
     store
-        .update_release(release.id, None, None, None, None, None)
+        .update_release(
+            release.id,
+            None,
+            DateChange::Left,
+            DateChange::Left,
+            None,
+            None,
+        )
         .await
         .expect("an update with nothing to set is a no-op");
     assert_eq!(
@@ -949,7 +963,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
             Some("WM1 renamed".to_string()),
             None,
             Some(MilestoneStatus::InProgress),
-            None,
+            DateChange::Left,
         )
         .await
         .unwrap();
@@ -965,7 +979,13 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
     // --- the case that used to lie: unknown id ---
     let unknown = Uuid::new_v4();
     let matched = store
-        .update_workspace_milestone(unknown, Some("ghost".to_string()), None, None, None)
+        .update_workspace_milestone(
+            unknown,
+            Some("ghost".to_string()),
+            None,
+            None,
+            DateChange::Left,
+        )
         .await
         .expect("an unknown id is a normal answer, not an error");
     assert!(
@@ -983,7 +1003,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
 
     // --- empty update: nothing to SET, but existence is still reported ---
     let matched = store
-        .update_workspace_milestone(milestone.id, None, None, None, None)
+        .update_workspace_milestone(milestone.id, None, None, None, DateChange::Left)
         .await
         .unwrap();
     assert!(
@@ -991,7 +1011,7 @@ async fn test_update_workspace_milestone_reports_whether_the_id_matched() {
         "an empty update on an existing milestone still reports true"
     );
     let matched = store
-        .update_workspace_milestone(Uuid::new_v4(), None, None, None, None)
+        .update_workspace_milestone(Uuid::new_v4(), None, None, None, DateChange::Left)
         .await
         .unwrap();
     assert!(

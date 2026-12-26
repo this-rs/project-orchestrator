@@ -20,6 +20,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::Utc;
 use futures::{stream, StreamExt, TryStreamExt};
+use po_contract::projects::{CreateProjectRequest, UpdateProjectRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use uuid::Uuid;
@@ -29,7 +30,7 @@ use super::{
     Change, Create, Domain, Entity, List, NoFilter, Read, Resource, Result, Served, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{double_option, PaginatedResponse, PaginationParams, SearchFilter, StatusFilter};
+use crate::api::{PaginatedResponse, PaginationParams, SearchFilter, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{PlanNode, ProjectNode, ProjectProfile, ScaffoldingLevel};
 use crate::neo4j::GraphStore;
@@ -173,20 +174,6 @@ impl Read for Projects {
     }
 }
 
-/// Request to create a project
-#[derive(Deserialize)]
-struct CreateProjectRequest {
-    name: String,
-    /// That of the name, when nothing is said.
-    slug: Option<String>,
-    /// Where its code is: a `work` project has none.
-    root_path: Option<String>,
-    description: Option<String>,
-    /// `software` when it does not say, or `work`
-    #[serde(default)]
-    profile: Option<ProjectProfile>,
-}
-
 impl Create for Projects {
     type Request = CreateProjectRequest;
     type Answer = ProjectResponse;
@@ -246,18 +233,6 @@ impl Create for Projects {
             answer: ProjectResponse::of(project, 0, 0),
         })
     }
-}
-
-/// Request to update a project: what it does not say stays
-#[derive(Deserialize)]
-struct UpdateProjectRequest {
-    name: Option<String>,
-    /// `null` for none.
-    #[serde(default, deserialize_with = "double_option")]
-    description: Option<Option<String>>,
-    /// Empty for none.
-    root_path: Option<String>,
-    profile: Option<ProjectProfile>,
 }
 
 impl Change for Projects {

@@ -52,17 +52,22 @@ impl Moment {
 }
 
 fn day(at: &Moment, with_year: bool) -> String {
-    let month = texts::month(at.month);
     if with_year {
-        tr!(
-            "ui.time.dayMonthYear",
-            day = at.day,
-            month = month,
-            year = at.year
-        )
-    } else {
-        tr!("ui.time.dayMonth", day = at.day, month = month)
+        return the_day(at.year, at.month.0, at.day);
     }
+    let month = texts::month(at.month);
+    tr!("ui.time.dayMonth", day = at.day, month = month)
+}
+
+/// A day that somebody gave: it is the same wherever one looks from.
+pub fn the_day(year: i32, month: u32, day: u32) -> String {
+    let month = texts::month(Month(month));
+    tr!(
+        "ui.time.dayMonthYear",
+        day = day,
+        month = month,
+        year = year
+    )
 }
 
 /// `now`, `5m`, `3h`, `2d`, then the day, with its year when it is not this one.
