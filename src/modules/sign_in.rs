@@ -95,7 +95,7 @@ async fn ways(State(state): Server) -> Json<SignInWays> {
             id: "oidc".into(),
             native: native.is_some(),
             needs_http: native.is_none(),
-            native_scheme: native.map(|native| native.scheme().into()),
+            native_scheme: native.map(|native| native.scheme()),
             name: oidc.provider_name,
         });
     }
