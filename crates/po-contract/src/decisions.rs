@@ -104,7 +104,7 @@ fn default_decision_status() -> DecisionStatus {
 }
 
 /// An AFFECTS relation from a Decision to an entity
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AffectsRelation {
     /// Type of the affected entity (File, Function, Struct, Trait, etc.)
     pub entity_type: String,
@@ -121,7 +121,7 @@ pub struct AffectsRelation {
 /// A decision as listed by status (cockpit "to decide" lane), with the
 /// task that recorded it and the project that task belongs to so the caller
 /// can attach it to a workspace lane without a second round trip.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionListItem {
     #[serde(flatten)]
     pub decision: DecisionNode,
@@ -134,7 +134,7 @@ pub struct DecisionListItem {
 }
 
 /// A decision in a timeline view, with its supersession chain
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionTimelineEntry {
     pub decision: DecisionNode,
     /// IDs of decisions this one supersedes (chain from newest to oldest)

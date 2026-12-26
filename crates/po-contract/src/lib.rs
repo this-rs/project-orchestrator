@@ -12,4 +12,5 @@ pub mod consent;
 pub mod conversations;
 pub mod decisions;
 pub mod events;
+pub mod notes;
 pub mod workspaces;
