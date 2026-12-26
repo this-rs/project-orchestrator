@@ -3,10 +3,10 @@
 //!
 //! # Not the engine's index
 //!
-//! The engine finds the nodes that hold a value, and declares an index on the property for that. From then on
-//! it keeps in memory a copy of every property that is written, whatever the node, and writes that copy again,
-//! whole, at each full flush (obrain rev 28d68d1, `poser_propriete_noeud`, `persist_properties`): a write costs
-//! what the process has written since it started.
+//! The engine finds the nodes that hold a value, and declares an index on the property for that. Until
+//! obrain#661, it then kept in memory a copy of every property that was written, whatever the node, and wrote
+//! that copy again, whole, at each full flush: a write cost what the process had written since it started. Its
+//! index is open to use since, and on disk; it holds the names of all nodes, not only those of symbols.
 //!
 //! # Rules
 //!
