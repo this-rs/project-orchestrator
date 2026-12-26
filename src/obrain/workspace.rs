@@ -22,15 +22,10 @@
 //! - the link and update of an unknown id are silent no-ops, except the
 //!   partial-update answers (`update_*` returning `bool`).
 //!
-//! Deliberate differences, on the strict side and listed in the PR:
-//! - `create_*` refuses a duplicate `id`; a workspace also refuses a duplicate
-//!   `slug` (Neo4j's schema has no such constraint, so it accepts both);
-//! - a component name is unique inside its workspace: `create_component` and
-//!   `update_component` refuse a second one (Neo4j accepts it, and
-//!   `upsert_derived_component`, whose identity is (workspace, name), could not
-//!   then tell the two apart).
+//! `create_*` refuses a duplicate `id`, and a workspace a duplicate `slug`, as the
+//! constraints of Neo4j do. A component's name is no identity: two may have it.
 //!
-//! Other named differences:
+//! Named differences:
 //! - a milestone status is decoded like Neo4j (`pascal_to_snake_case`, unknown or
 //!   absent → `open`), but `list_workspace_milestones_filtered` filters on the
 //!   DECODED status where Neo4j filters the stored string: a migrated unknown
@@ -95,6 +90,7 @@
 //! `liens.rs`, which its methods call; `delete_workspace_milestone` marks the
 //! milestone too. What couples the projects of a workspace is in `bilans.rs`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, Result};
@@ -152,7 +148,9 @@ pub(super) struct IndexEspaces {
     jalons: HashMap<Uuid, Fiche<WorkspaceMilestoneNode>>,
     ressources: HashMap<Uuid, Fiche<ResourceNode>>,
     composants: HashMap<Uuid, Fiche<ComponentNode>>,
-    par_nom_composant: HashMap<(Uuid, String), Uuid>,
+    /// (workspace, name) → the components of that name. Several, when somebody created several: only
+    /// `upsert_derived_component` looks for one by its name.
+    par_nom_composant: HashMap<(Uuid, String), BTreeSet<Uuid>>,
     /// workspace → its milestones / resources / components.
     jalons_de: HashMap<Uuid, BTreeSet<Uuid>>,
     ressources_de: HashMap<Uuid, BTreeSet<Uuid>>,
@@ -328,17 +326,11 @@ impl IndexEspaces {
             idx.ressources.insert(id, Fiche { noeud, valeur });
         }
         for (noeud, id, valeur) in charger(db, COMPOSANT, rapport, decoder_composant)? {
-            let cle = (valeur.workspace_id, valeur.name.clone());
-            if idx.composants.contains_key(&id) || idx.par_nom_composant.contains_key(&cle) {
-                quarantaine(
-                    rapport,
-                    COMPOSANT,
-                    noeud,
-                    "id ou nom déjà pris dans le workspace",
-                );
+            if idx.composants.contains_key(&id) {
+                quarantaine(rapport, COMPOSANT, noeud, "id déjà pris");
                 continue;
             }
-            idx.par_nom_composant.insert(cle, id);
+            idx.nommer_composant(id, &valeur);
             uuid_de.insert(noeud, id);
             idx.composants.insert(id, Fiche { noeud, valeur });
         }
@@ -433,12 +425,27 @@ impl IndexEspaces {
         lignes
     }
 
+    fn nommer_composant(&mut self, id: Uuid, composant: &ComponentNode) {
+        self.par_nom_composant
+            .entry((composant.workspace_id, composant.name.clone()))
+            .or_default()
+            .insert(id);
+    }
+
+    fn oublier_nom_de_composant(&mut self, id: Uuid, workspace: Uuid, nom: String) {
+        if let Entry::Occupied(mut du_nom) = self.par_nom_composant.entry((workspace, nom)) {
+            du_nom.get_mut().remove(&id);
+            if du_nom.get().is_empty() {
+                du_nom.remove();
+            }
+        }
+    }
+
     /// Forget a component everywhere the index holds it (its own node, its name,
     /// its workspace, its projects, its dependencies in both directions).
     fn oublier_composant(&mut self, cid: Uuid) {
         if let Some(f) = self.composants.remove(&cid) {
-            self.par_nom_composant
-                .remove(&(f.valeur.workspace_id, f.valeur.name.clone()));
+            self.oublier_nom_de_composant(cid, f.valeur.workspace_id, f.valeur.name);
             if let Some(s) = self.composants_de.get_mut(&f.valeur.workspace_id) {
                 s.remove(&cid);
             }
@@ -1611,17 +1618,6 @@ impl WorkspaceStore for ObrainGraphStore {
                             c.id
                         );
                     }
-                    if etat
-                        .espaces
-                        .par_nom_composant
-                        .contains_key(&(c.workspace_id, c.name.clone()))
-                    {
-                        bail!(
-                            "le workspace {} a déjà un composant nommé « {} » (unicité de son nom)",
-                            c.workspace_id,
-                            c.name
-                        );
-                    }
                     // Neo4j's `MATCH` on the workspace: no workspace, nothing is created.
                     match etat.espaces.espaces.get(&c.workspace_id) {
                         Some(f) => f.noeud,
@@ -1659,9 +1655,7 @@ impl WorkspaceStore for ObrainGraphStore {
                     .entry(valeur.workspace_id)
                     .or_default()
                     .insert(id);
-                etat.espaces
-                    .par_nom_composant
-                    .insert((valeur.workspace_id, valeur.name.clone()), id);
+                etat.espaces.nommer_composant(id, &valeur);
                 etat.espaces.composants.insert(id, Fiche { noeud, valeur });
                 Ok(())
             },
@@ -1682,53 +1676,59 @@ impl WorkspaceStore for ObrainGraphStore {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
-                let (wn, existant) = {
+                let (wn, du_nom) = {
                     let etat = w.index()?;
                     let Some(wn) = etat.espaces.espaces.get(&workspace_id).map(|f| f.noeud) else {
                         bail!(
                             "workspace {workspace_id} not found while upserting component '{name}'"
                         );
                     };
-                    let existant = etat
+                    let du_nom = etat
                         .espaces
                         .par_nom_composant
-                        .get(&(workspace_id, name.clone()))
-                        .and_then(|cid| etat.espaces.composants.get(cid))
-                        .map(|f| (f.noeud, f.valeur.clone()));
-                    (wn, existant)
+                        .get(&(workspace_id, name.clone()));
+                    let du_nom: Vec<(NodeId, ComponentNode)> = du_nom
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|cid| etat.espaces.composants.get(cid))
+                        .map(|f| (f.noeud, f.valeur.clone()))
+                        .collect();
+                    (wn, du_nom)
                 };
                 let db = w.db;
-                match existant {
-                    // MERGE matched: the SET rules of the Neo4j query, field by field.
-                    Some((noeud, ancien)) => {
-                        let cid = ancien.id;
-                        w.poser(
-                            noeud,
-                            "component_type",
-                            Value::from(format!("{:?}", component_type)),
-                        );
-                        let runtime = runtime.unwrap_or_default();
-                        if !runtime.is_empty() {
-                            w.poser(noeud, "runtime", Value::from(runtime));
-                        }
-                        w.poser(noeud, "config", Value::from(config.to_string()));
-                        if ancien.description.as_deref().unwrap_or("").is_empty() {
+                match du_nom.first().map(|(_, premier)| premier.id) {
+                    // MERGE matched: the SET rules of the Neo4j query, field by field, on every component of that name.
+                    Some(premier) => {
+                        let mut relus = Vec::with_capacity(du_nom.len());
+                        for (noeud, ancien) in du_nom {
                             w.poser(
                                 noeud,
-                                "description",
-                                Value::from(description.unwrap_or_default()),
+                                "component_type",
+                                Value::from(format!("{:?}", component_type)),
                             );
+                            if let Some(runtime) = runtime.as_ref().filter(|r| !r.is_empty()) {
+                                w.poser(noeud, "runtime", Value::from(runtime.clone()));
+                            }
+                            w.poser(noeud, "config", Value::from(config.to_string()));
+                            if ancien.description.as_deref().unwrap_or("").is_empty() {
+                                w.poser(
+                                    noeud,
+                                    "description",
+                                    Value::from(description.clone().unwrap_or_default()),
+                                );
+                            }
+                            if ancien.tags.is_empty() {
+                                w.poser(noeud, "tags", valeur_liste(&tags));
+                            }
+                            let relu = relire(db, noeud, decoder_composant);
+                            relus.push((noeud, w.apres_ecriture(relu)?));
                         }
-                        if ancien.tags.is_empty() {
-                            w.poser(noeud, "tags", valeur_liste(&tags));
-                        }
-                        let (_, valeur) = w.apres_ecriture(relire(db, noeud, decoder_composant))?;
                         w.rendre_durable()?;
-                        w.index_mut()?
-                            .espaces
-                            .composants
-                            .insert(cid, Fiche { noeud, valeur });
-                        Ok(cid)
+                        let mut etat = w.index_mut()?;
+                        for (noeud, (cid, valeur)) in relus {
+                            etat.espaces.composants.insert(cid, Fiche { noeud, valeur });
+                        }
+                        Ok(premier)
                     }
                     // MERGE created: the ON CREATE values, then the same SET rules.
                     None => {
@@ -1759,9 +1759,7 @@ impl WorkspaceStore for ObrainGraphStore {
                             .entry(workspace_id)
                             .or_default()
                             .insert(id);
-                        etat.espaces
-                            .par_nom_composant
-                            .insert((workspace_id, name), id);
+                        etat.espaces.nommer_composant(id, &valeur);
                         etat.espaces.composants.insert(id, Fiche { noeud, valeur });
                         Ok(id)
                     }
@@ -1804,18 +1802,6 @@ impl WorkspaceStore for ObrainGraphStore {
                 let Some((noeud, ws, ancien_nom)) = trouve else {
                     return Ok(false);
                 };
-                if let Some(nouveau) = &patch.name {
-                    let etat = w.index()?;
-                    if let Some(autre) = etat.espaces.par_nom_composant.get(&(ws, nouveau.clone()))
-                    {
-                        if *autre != id {
-                            bail!(
-                                "le workspace {ws} a déjà un composant nommé « {nouveau} » \
-                                 (unicité de son nom)"
-                            );
-                        }
-                    }
-                }
                 let db = w.db;
                 if let Some(n) = &patch.name {
                     w.poser(noeud, "name", Value::from(n.clone()));
@@ -1839,10 +1825,8 @@ impl WorkspaceStore for ObrainGraphStore {
                 w.rendre_durable()?;
                 let mut etat = w.index_mut()?;
                 if valeur.name != ancien_nom {
-                    etat.espaces.par_nom_composant.remove(&(ws, ancien_nom));
-                    etat.espaces
-                        .par_nom_composant
-                        .insert((ws, valeur.name.clone()), cid);
+                    etat.espaces.oublier_nom_de_composant(cid, ws, ancien_nom);
+                    etat.espaces.nommer_composant(cid, &valeur);
                 }
                 etat.espaces.composants.insert(cid, Fiche { noeud, valeur });
                 Ok(true)
