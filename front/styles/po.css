@@ -436,3 +436,9 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition-duration: 0s !important; }
 }
+/* How far a plan is: on the line of its facts, how full, then `3/7`. */
+.po-done { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.po-done > .po-level { flex: none; width: 48px; margin: 0; }
+.po-section-does { display: flex; align-items: center; gap: 2px; }
+.po-verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; padding-block: 10px; }
+.po-verdict > p { flex: 1 1 180px; color: var(--po-ink-2); }

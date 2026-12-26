@@ -3,6 +3,7 @@
 //! Most types are the same on both sides (`po-contract`): what is left to check is that each address answers with the one
 //! that the screens read there, and that the parts that they read (`ProjectSeen`, `AnchoredPage`) are parts of the whole.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -13,9 +14,15 @@ use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
 use po_contract::documents::{Document, DocumentFormat};
+use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
 use po_contract::notes::{
     NoteChanged, NoteFound, NoteImportance, NoteInvalidated, NoteSeen, NoteStatus, NoteType,
     NoteWritten, NotesAround,
+};
+use po_contract::plans::{
+    AddConstraintRequest, ConstraintSeen, ConstraintType, CreatePlanRequest, CreateTaskRequest,
+    LinkPlanToProjectRequest, PlanSeen, PlanStatus, PlanWhole, TasksDone, UpdatePlanFullRequest,
+    UpdatePlanRequest,
 };
 use po_contract::rfcs::{RfcGoes, RfcSeen, RfcStatus};
 use po_contract::tasks::{
@@ -455,4 +462,111 @@ async fn the_tasks_are_read_and_changed_as_the_screens_do() {
         screens.ask("GET", &one, None).await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn the_plans_are_read_and_changed_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project) = (test_workspace(), test_project_named("Atelier"));
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let its = graph.add_project_to_workspace(workspace.id, project.id);
+    its.await.unwrap();
+    let screens = Screens(router_with_auth(graph.clone()).await);
+
+    let new = CreatePlanRequest {
+        title: "Locks".into(),
+        description: "one writer".into(),
+        priority: Some(8),
+        constraints: None,
+        project_id: Some(project.id),
+    };
+    let plan: PlanSeen = screens.writes("/api/plans", new).await;
+    assert_eq!((plan.status, plan.priority), (PlanStatus::Draft, 8));
+    let one = format!("/api/plans/{}", plan.id);
+
+    // The list, and the columns of the board.
+    let of = format!("workspace_slug={}&offset=0&limit=50", workspace.slug);
+    for (more, found) in [
+        (String::new(), 1),
+        ("&status=draft".into(), 1),
+        ("&status=approved".into(), 0),
+        ("&search=lock".into(), 1),
+        (format!("&project_id={}", project.id), 1),
+    ] {
+        let page: Counted<PlanSeen> = screens.reads(&format!("/api/plans?{of}{more}")).await;
+        assert_eq!((page.items.len(), page.total), (found, found), "{more}");
+    }
+
+    // Its tasks, how far they are, and what they are held to.
+    let task = CreateTaskRequest {
+        description: "take it".into(),
+        tags: Some(vec!["io".into()]),
+        ..Default::default()
+    };
+    let task: TaskSeen = screens.writes(&format!("{one}/tasks"), task).await;
+    let done = UpdateTaskRequest {
+        status: Some(TaskStatus::Completed),
+        ..Default::default()
+    };
+    let at = format!("/api/tasks/{}", task.id);
+    screens.changes("PATCH", &at, sent(&done)).await;
+    let counted = format!("/api/progress?kind=plan&ids={}", plan.id);
+    let counted: HashMap<uuid::Uuid, TasksDone> = screens.reads(&counted).await;
+    let (total, completed) = (1, 1);
+    assert_eq!(counted[&plan.id], TasksDone { total, completed });
+    let opinion = CreateFeedbackRequest {
+        target_type: FeedbackTarget::Task,
+        target_id: task.id,
+        score: 1.0,
+        comment: None,
+        project_id: Some(project.id),
+        session_id: None,
+    };
+    screens
+        .changes("POST", "/api/feedback", sent(&opinion))
+        .await;
+    let held = |to: &str| AddConstraintRequest {
+        constraint_type: ConstraintType::Performance,
+        description: to.into(),
+        enforced_by: Some("the bench".into()),
+    };
+    let at = format!("{one}/constraints");
+    let constraint: ConstraintSeen = screens.writes(&at, held("10 ms")).await;
+    let at = format!("/api/constraints/{}", constraint.id);
+    screens.changes("PATCH", &at, sent(&held("5 ms"))).await;
+    screens
+        .reads::<Vec<CommitSeen>>(&format!("{one}/commits"))
+        .await;
+
+    // Its words, where it stands, and what it is for.
+    let changed = UpdatePlanFullRequest {
+        fields: UpdatePlanRequest {
+            title: Some("One lock".into()),
+            ..Default::default()
+        },
+        status: None,
+    };
+    screens.changes("PATCH", &one, sent(&changed)).await;
+    let approved = UpdatePlanFullRequest {
+        status: Some(PlanStatus::Approved),
+        ..Default::default()
+    };
+    screens.changes("PATCH", &one, sent(&approved)).await;
+    let whole: PlanWhole = screens.reads(&one).await;
+    assert_eq!(whole.plan.title, "One lock");
+    assert_eq!(whole.plan.description, "one writer");
+    assert_eq!(whole.plan.status, PlanStatus::Approved);
+    assert_eq!(whole.tasks[0].task.status, TaskStatus::Completed);
+    assert_eq!(whole.constraints[0].description, "5 ms");
+    let its = format!("{one}/project");
+    screens.changes("DELETE", &its, None).await;
+    let to = LinkPlanToProjectRequest {
+        project_id: project.id,
+    };
+    screens.changes("PUT", &its, sent(&to)).await;
+    screens.changes("DELETE", &at, None).await;
+    screens.changes("DELETE", &one, None).await;
+    let (gone, _) = screens.ask("GET", &one, None).await;
+    assert_eq!(gone, StatusCode::NOT_FOUND);
 }

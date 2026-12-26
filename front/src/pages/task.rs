@@ -4,17 +4,18 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
+use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
 use po_contract::tasks::{
-    AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, LinkCommitRequest,
-    ModelAlias, StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
+    AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, ModelAlias,
+    StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
     UpdateStepRequest, UpdateTaskRequest, WorkedOn,
 };
-use serde::Serialize;
 use uuid::Uuid;
 
 use super::conversations::Conversations;
 use super::notes::with_all;
 use super::one::{One, Without, named_here};
+use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
 use super::tasks::{Assigned, Edit, at, change, title_of, to_status};
 use crate::api::{self, encoded, with_query};
 use crate::live;
@@ -169,7 +170,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
         let plan = Concept::Plans.one_at(&slug, &plan_id.to_string());
         Some(view! {
             {project}
-            <a class="po-parent" href=plan rel="external">{icon(Concept::Plans.icon())}<bdi>{plan_title}</bdi></a>
+            <a class="po-parent" href=plan>{icon(Concept::Plans.icon())}<bdi>{plan_title}</bdi></a>
         })
     };
     let facts = move || {
@@ -234,6 +235,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                 <section class="po-card po-said" aria-label=tr!("forms.field.description")><Prose text=description /></section>
             </Show>
 
+            <Show when=move || status.read() == TaskStatus::Completed><Verdict id=id place=place /></Show>
             <Steps steps=steps task=task doing=doing />
             <Show when=move || !criteria.read().is_empty()>
                 <Section title=tr!("taskDetail.acceptance") count=Signal::derive(move || Some(criteria.read().len()))>
@@ -258,7 +260,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                 }) />
             <Others of=waited title=tr!("taskDetail.dependencies.blocking") nothing=tr!("taskDetail.dependencies.notBlocking") />
             <Decisions decisions=decisions on_add=Callback::new(move |()| doing.set(Some(Doing::ADecision))) />
-            <Commits commits=commits on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
+            <Commits commits=commits nothing=tr!("taskDetail.commits.none") on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
             <Talks id=id />
             <Conversations of="task" id=id />
             <Section title=tr!("taskDetail.details.title")>
@@ -276,7 +278,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                 Doing::ADecision => view! { <WriteDecision task=id open=open on_done=again /> }.into_any(),
                 Doing::ACommit => {
                     let done = Callback::new(move |()| commits.again());
-                    view! { <LinkCommit task=id open=open on_done=done /> }.into_any()
+                    view! { <LinkCommit to=at(id) open=open on_done=done /> }.into_any()
                 }
                 Doing::ADependency => {
                     // Neither those that it waits for already, nor those that wait for it.
@@ -354,23 +356,55 @@ fn details(its: TaskSeen) -> Vec<(String, AnyView)> {
         .collect()
 }
 
-/// At the end of the title of a part: what one adds to it.
+/// Whether it delivered. It is for a person to say: that whoever did it calls it done teaches nothing.
 #[component]
-fn AddButton(
-    #[prop(into)] says: String,
-    on_press: impl Fn() + Send + Sync + 'static,
-) -> impl IntoView {
+fn Verdict(id: Uuid, place: Reading<TaskPlace>) -> impl IntoView {
+    let notices = use_notices();
+    let (busy, said) = (RwSignal::new(false), RwSignal::new(false));
+    let says = move |score: f64| {
+        busy.set(true);
+        let opinion = CreateFeedbackRequest {
+            target_type: FeedbackTarget::Task,
+            target_id: id,
+            score,
+            comment: None,
+            project_id: place.ready().and_then(|it| it.project).map(|it| it.id),
+            session_id: None,
+        };
+        leptos::task::spawn_local(async move {
+            match api::change(Method::POST, "/api/feedback", Some(&opinion)).await {
+                Ok(()) => {
+                    said.try_set(true);
+                }
+                Err(why) => {
+                    leptos::logging::warn!("{}", why.said());
+                    notices.failed(tr!("tasks.verdict.failed"));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+    let button = move |drawing, word: String, score: f64| {
+        view! {
+            <button type="button" class="vw-bouton vw-bouton--petit" disabled=busy on:click=move |_| says(score)>
+                {icon(drawing)}{word}
+            </button>
+        }
+    };
     view! {
-        <button type="button" class="vw-bouton vw-bouton--fantome vw-bouton--petit" on:click=move |_| on_press()>
-            {icon(lu::LuPlus)}{says}
-        </button>
+        <div class="po-card po-verdict" role="group" aria-label=tr!("tasks.verdict.prompt")>
+            {move || if said.get() {
+                view! { <p role="status">{tr!("tasks.verdict.recorded")}</p> }.into_any()
+            } else {
+                view! {
+                    <p>{tr!("tasks.verdict.prompt")}</p>
+                    {button(lu::LuThumbsUp, tr!("tasks.verdict.delivered"), 1.0)}
+                    {button(lu::LuThumbsDown, tr!("tasks.verdict.missed"), -1.0)}
+                }
+                .into_any()
+            }}
+        </div>
     }
-}
-
-/// A line where there is nothing.
-#[component]
-fn Nothing(#[prop(into)] says: String) -> impl IntoView {
-    view! { <p class="po-low">{says}</p> }
 }
 
 // ============================================================================
@@ -470,36 +504,6 @@ fn Steps(
             </Show>
         </Section>
     }
-}
-
-/// Sends a form: what was wrong is said in it, and it closes once it is done.
-fn sends(
-    with: impl Serialize + 'static,
-    method: Method,
-    at: String,
-    open: RwSignal<bool>,
-    busy: RwSignal<bool>,
-    wrong: RwSignal<Option<String>>,
-    done: impl FnOnce() + 'static,
-) {
-    busy.set(true);
-    leptos::task::spawn_local(async move {
-        match api::change(method, &at, Some(&with)).await {
-            Ok(()) => {
-                done();
-                open.try_set(false);
-            }
-            Err(why) => {
-                wrong.try_set(Some(why.said()));
-                busy.try_set(false);
-            }
-        }
-    });
-}
-
-fn filled(value: RwSignal<String>) -> Option<String> {
-    let value = value.read_untracked().trim().to_string();
-    Some(value).filter(|it| !it.is_empty())
 }
 
 /// A step to write, or to write again.
@@ -765,63 +769,6 @@ fn WriteDecision(task: Uuid, open: RwSignal<bool>, on_done: Callback<()>) -> imp
             <TextArea label=tr!("forms.field.rationale") hint=tr!("forms.placeholder.rationale") value=rationale error=unsaid />
             <Field label=tr!("forms.field.alternatives") hint=tr!("forms.placeholder.alternatives") value=aside />
             <Field label=tr!("forms.field.chosenOption") hint=tr!("forms.placeholder.chosenOption") value=chosen />
-        </Form>
-    }
-}
-
-#[component]
-fn Commits(commits: Reading<Vec<CommitSeen>>, on_link: Callback<()>) -> impl IntoView {
-    let notices = use_notices();
-    let row = move |it: CommitSeen| {
-        let short: String = it.hash.chars().take(7).collect();
-        let title = words::title(&it.message).unwrap_or_else(|| short.clone());
-        let (hash, menu_of) = (it.hash, title.clone());
-        let copy = {
-            let short = short.clone();
-            move || copied(notices, hash.clone(), tr!("commits.copied", sha = short))
-        };
-        let copy = Action::new(tr!("commits.copy", sha = short), lu::LuCopy, copy);
-        let when = it.timestamp.timestamp_millis();
-        view! {
-            <Row title=title leading=ViewFnOnce::from(|| icon(lu::LuGitCommitHorizontal))
-                trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=when /> })
-                facts=ViewFnOnce::from(move || view! { <code>{short}</code><Fact says=it.author /> })
-                menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=vec![copy] /> }) />
-        }
-    };
-    let all = move || commits.ready().unwrap_or_default();
-    view! {
-        <Section title=tr!("taskDetail.commits.title") count=Signal::derive(move || commits.ready().map(|all| all.len()))
-            action=ViewFnOnce::from(move || view! {
-                <AddButton says=tr!("taskDetail.commits.link") on_press=move || on_link.run(()) />
-            })>
-            <Show when=move || !all().is_empty() fallback=|| view! { <Nothing says=tr!("taskDetail.commits.none") /> }>
-                <Rows label=tr!("taskDetail.commits.title")>{move || all().into_iter().map(row).collect_view()}</Rows>
-            </Show>
-        </Section>
-    }
-}
-
-#[component]
-fn LinkCommit(task: Uuid, open: RwSignal<bool>, on_done: Callback<()>) -> impl IntoView {
-    let notices = use_notices();
-    let hash = RwSignal::new(String::new());
-    let (wrong, busy) = (RwSignal::new(None), RwSignal::new(false));
-    let save = move || {
-        let Some(commit_hash) = filled(hash) else {
-            return wrong.set(Some(tr!("forms.error.required")));
-        };
-        let at = format!("{}/commits", at(task));
-        let with = LinkCommitRequest { commit_hash };
-        sends(with, Method::POST, at, open, busy, wrong, move || {
-            on_done.try_run(());
-            notices.done(tr!("taskDetail.toast.commitLinked"));
-        });
-    };
-    view! {
-        <Form title=tr!("taskDetail.dialog.linkCommit") save=tr!("taskDetail.dialog.link") open=open busy=busy on_save=save>
-            <Field label=tr!("tasks.rows.commitSha") value=hash error=wrong autofocus=true />
-            <p class="po-hint">{tr!("front.tasks.wholeHash")}</p>
         </Form>
     }
 }
