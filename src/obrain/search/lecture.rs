@@ -178,6 +178,7 @@ fn lire<D: Document>(interne: &Interne) -> Result<Lu> {
             .lock()
             .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
         ferme_ou_indetermine(interne)?;
+        interne.disque.de_la_place(&interne.chemin)?;
         for noeud in brouillons {
             db.delete_node(noeud);
             rapport.brouillons_supprimes += 1;

@@ -130,6 +130,12 @@ impl ObrainGraphStore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How much has to stay free on the disk for a write to go in: a full disk, without filling one.
+    #[doc(hidden)]
+    pub fn garder_libre(&self, octets: u64) {
+        self.interne.disque.garder(octets);
+    }
+
     /// Arm an [`Interruption`]: the next write that reaches that point stops there.
     #[doc(hidden)]
     pub fn interrompre_au_prochain(&self, point: Interruption) {

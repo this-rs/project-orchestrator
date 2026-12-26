@@ -595,11 +595,15 @@ curl http://localhost:8080/health
   "version": "0.1.0",
   "storage_backend": "default",
   "services": { "neo4j": "connected", "meilisearch": "connected", "nats": "disabled" },
-  "storage_capabilities": { "vector_search": true, "...": true }
+  "storage_capabilities": { "vector_search": true, "...": true },
+  "storage_refuses_writes": null
 }
 ```
 
-`degraded`: the search does not answer, or the files that the server holds open are close to the
+`storage_refuses_writes` says why nothing can be written, when it is so: see
+[When the disk is full](../guides/supervision.md#when-the-disk-is-full).
+
+`degraded`: the base is only read, the search does not answer, or the files that the server holds open are close to the
 limit, or cannot be counted (their number is in `GET /api/diagnostics/resources`). `services.neo4j`
 is the base and `services.meilisearch` the search, whatever engine serves them.
 
@@ -3366,3 +3370,5 @@ All errors follow this format:
 | `VALIDATION_ERROR` | 400 | Invalid request data |
 | `CONFLICT` | 409 | Resource already exists |
 | `INTERNAL_ERROR` | 500 | Server error |
+| `storage_full` | 507 | Nothing was written: the disk of the base is full |
+| `storage_stopped` | 503 | The base could not keep a write: PO has to be started again |

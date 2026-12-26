@@ -126,6 +126,7 @@ mod constraint;
 mod conversations;
 mod decision;
 mod discussions;
+mod disque;
 mod document;
 mod enrichissement;
 mod entites;
@@ -183,7 +184,7 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use crate::neo4j::models::{ProgressKind, TaskCounts};
-use crate::neo4j::traits::{GraphStore, StoreCapabilities};
+use crate::neo4j::traits::{GraphStore, StoreCapabilities, Unavailable};
 
 // The refusals: one generated `impl` per trait no file of this module
 // implements, and the lists of what is refused / ported.
@@ -534,10 +535,10 @@ fn ferme_ou_indetermine(interne: &Interne) -> Result<()> {
         );
     }
     if interne.indetermine.load(Ordering::Acquire) {
-        bail!(
-            "la base obrain {} est dans un état indéterminé (échec de durabilité) : redémarrer",
-            interne.chemin.display()
-        );
+        let ou = interne.chemin.display();
+        return Err(anyhow::Error::new(Unavailable::Stopped).context(format!(
+            "la base obrain {ou} est dans un état indéterminé (échec de durabilité) : redémarrer"
+        )));
     }
     Ok(())
 }
@@ -558,6 +559,7 @@ struct Interne {
     ferme: AtomicBool,
     /// The last durability step failed: what is on disk is unknown.
     indetermine: AtomicBool,
+    disque: disque::Disque,
     /// How many writes of the code graph have started or ended: odd while one is under way
     /// ([`ObrainGraphStore::lire_le_graphe`]).
     version_du_code: AtomicU64,
@@ -1011,13 +1013,13 @@ impl Ecriture<'_> {
 
     fn non_durable(&self, cause: impl std::fmt::Display) -> anyhow::Error {
         self.interne.indetermine.store(true, Ordering::Release);
-        anyhow!(
+        anyhow::Error::new(Unavailable::Stopped).context(format!(
             "base obrain {} : la durabilité de la dernière écriture n'est pas assurée ({cause}). \
              L'écriture est appliquée en mémoire ; l'état sur disque est INDÉTERMINÉ. \
              Toute écriture et toute lecture sont refusées jusqu'au redémarrage, qui rejoue \
              le journal",
             self.interne.chemin.display()
-        )
+        ))
     }
 }
 
@@ -1353,6 +1355,7 @@ impl ObrainGraphStore {
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
                 indetermine: AtomicBool::new(false),
+                disque: disque::Disque::default(),
                 version_du_code: AtomicU64::new(0),
                 ecritures: AtomicU64::new(0),
                 octets_depuis_flush: AtomicU64::new(0),
@@ -1623,19 +1626,8 @@ impl ObrainGraphStore {
                 .lock()
                 .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
             // Checked under the writer lock: `close` takes it too.
-            if interne.ferme.load(Ordering::Acquire) {
-                bail!(
-                    "la base obrain {} est fermée : l'opération est refusée",
-                    interne.chemin.display()
-                );
-            }
-            if interne.indetermine.load(Ordering::Acquire) {
-                bail!(
-                    "la base obrain {} est dans un état indéterminé (échec de durabilité) : \
-                     redémarrer",
-                    interne.chemin.display()
-                );
-            }
+            ferme_ou_indetermine(&interne)?;
+            interne.disque.de_la_place(&interne.chemin)?;
             let mut ecriture = Ecriture {
                 db: &interne.db,
                 interne: &interne,
@@ -1668,6 +1660,14 @@ impl GraphStore for ObrainGraphStore {
 
     async fn close(&self) -> Result<()> {
         ObrainGraphStore::close(self).await
+    }
+
+    fn refuses_writes(&self) -> Option<Unavailable> {
+        let interne = &self.interne;
+        if interne.indetermine.load(Ordering::Acquire) {
+            return Some(Unavailable::Stopped);
+        }
+        interne.disque.de_la_place(&interne.chemin).err()
     }
 
     async fn get_progress_batch(
