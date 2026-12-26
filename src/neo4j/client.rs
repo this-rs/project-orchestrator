@@ -115,6 +115,12 @@ pub(crate) fn pascal_to_snake_case(s: &str) -> String {
     result
 }
 
+/// Whether the node of a row of a list is one still. Deleted while the list is read, the server can give it without any
+/// property, and what has no project looks like that: it is gone, and the others are not.
+pub(crate) fn still_there(node: &neo4rs::Node) -> bool {
+    !node.keys().is_empty()
+}
+
 /// A date in a `SET`: none takes the property away.
 pub(crate) fn date_param(date: Option<chrono::DateTime<chrono::Utc>>) -> neo4rs::BoltType {
     date.map(|date| date.to_rfc3339().into())

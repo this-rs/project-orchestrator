@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::{Neo4jClient, WhereBuilder, WhereParam};
+use super::client::{still_there, Neo4jClient, WhereBuilder, WhereParam};
 use super::models::DecisionNode;
 use crate::neurons::forgetting::{DecayPolicy, PassReport};
 use crate::notes::{
@@ -547,7 +547,9 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("n")?;
-            notes.push(self.node_to_note(&node)?);
+            if still_there(&node) {
+                notes.push(self.node_to_note(&node)?);
+            }
         }
 
         Ok((notes, total as usize))
