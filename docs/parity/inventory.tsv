@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=499 module_routes=499 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
+# counts routes=501 module_routes=501 operations=647 mcp_tools=34 mcp_actions=443 naive_route_occurrences=501
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:857	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:848	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:849	internal=audit_gaps
@@ -744,13 +744,13 @@ R	/api/mcp-federation/servers/{id}/reconnect	POST	src/modules/federation.rs:46	t
 R	/api/mcp-federation/servers/{id}/tools	GET	src/modules/federation.rs:44	tier=protected	h=tools
 R	/api/meilisearch/orphans	DELETE	src/modules/upkeep.rs:97	tier=protected	h=drop_orphans
 R	/api/meilisearch/stats	GET	src/modules/upkeep.rs:96	tier=protected	h=count_indexed
-R	/api/milestones/{milestone_id}	DELETE	src/modules/milestones.rs:52	tier=protected	h=delete::<Milestones>
-R	/api/milestones/{milestone_id}	GET	src/modules/milestones.rs:52	tier=protected	h=read::<Milestones>
-R	/api/milestones/{milestone_id}	PATCH	src/modules/milestones.rs:52	tier=protected	h=change::<Milestones>
-R	/api/milestones/{milestone_id}/plans	POST	src/modules/milestones.rs:69	tier=protected	h=add::<Plans>
-R	/api/milestones/{milestone_id}/plans/{plan_id}	DELETE	src/modules/milestones.rs:70	tier=protected	h=delete::<Plans>
-R	/api/milestones/{milestone_id}/progress	GET	src/modules/milestones.rs:60	tier=protected	h=read::<Progress>
-R	/api/milestones/{milestone_id}/tasks	POST	src/modules/milestones.rs:66	tier=protected	h=add::<Tasks>
+R	/api/milestones/{milestone_id}	DELETE	src/modules/milestones.rs:53	tier=protected	h=delete::<Milestones>
+R	/api/milestones/{milestone_id}	GET	src/modules/milestones.rs:53	tier=protected	h=read::<Milestones>
+R	/api/milestones/{milestone_id}	PATCH	src/modules/milestones.rs:53	tier=protected	h=change::<Milestones>
+R	/api/milestones/{milestone_id}/plans	POST	src/modules/milestones.rs:70	tier=protected	h=add::<Plans>
+R	/api/milestones/{milestone_id}/plans/{plan_id}	DELETE	src/modules/milestones.rs:71	tier=protected	h=delete::<Plans>
+R	/api/milestones/{milestone_id}/progress	GET	src/modules/milestones.rs:61	tier=protected	h=read::<Progress>
+R	/api/milestones/{milestone_id}/tasks	POST	src/modules/milestones.rs:67	tier=protected	h=add::<Tasks>
 R	/api/neural-routing/config	GET	src/modules/neural_routing.rs:33	tier=protected	h=config
 R	/api/neural-routing/config	PUT	src/modules/neural_routing.rs:33	tier=protected	h=set
 R	/api/neural-routing/disable	POST	src/modules/neural_routing.rs:35	tier=protected	h=disable
@@ -829,6 +829,7 @@ R	/api/plans/{plan_id}/critical-path	GET	src/modules/plans.rs:66	tier=protected	
 R	/api/plans/{plan_id}/dependency-graph	GET	src/modules/plans.rs:75	tier=protected	h=read::<Dependencies>
 R	/api/plans/{plan_id}/enrich	POST	src/modules/briefs.rs:43	tier=protected	h=prepare_all
 R	/api/plans/{plan_id}/next-task	GET	src/modules/plans.rs:63	tier=protected	h=read::<NextTask>
+R	/api/plans/{plan_id}/objectives	GET	src/modules/objectives.rs:42	tier=protected	h=list::<OfPlan>
 R	/api/plans/{plan_id}/project	DELETE	src/modules/plans.rs:57	tier=protected	h=delete::<ItsProject>
 R	/api/plans/{plan_id}/project	PUT	src/modules/plans.rs:57	tier=protected	h=add::<ItsProject>
 R	/api/plans/{plan_id}/run	POST	src/modules/plan_runs.rs:68	tier=protected	h=sign::<UnderWay>
@@ -858,8 +859,8 @@ R	/api/projects/{project_id}/co-changes	GET	src/modules/commits.rs:70	tier=prote
 R	/api/projects/{project_id}/deployment-matrix	GET	src/modules/environments.rs:58	tier=protected	h=list::<Matrix>
 R	/api/projects/{project_id}/environments	GET	src/modules/environments.rs:46	tier=protected	h=list::<Environments>
 R	/api/projects/{project_id}/environments	POST	src/modules/environments.rs:46	tier=protected	h=create::<Environments>
-R	/api/projects/{project_id}/milestones	GET	src/modules/milestones.rs:48	tier=protected	h=list::<Milestones>
-R	/api/projects/{project_id}/milestones	POST	src/modules/milestones.rs:48	tier=protected	h=create::<Milestones>
+R	/api/projects/{project_id}/milestones	GET	src/modules/milestones.rs:49	tier=protected	h=list::<Milestones>
+R	/api/projects/{project_id}/milestones	POST	src/modules/milestones.rs:49	tier=protected	h=create::<Milestones>
 R	/api/projects/{project_id}/notes	GET	src/modules/notes.rs:75	tier=protected	h=list::<OfProject>
 R	/api/projects/{project_id}/releases	GET	src/modules/releases.rs:42	tier=protected	h=list::<Releases>
 R	/api/projects/{project_id}/releases	POST	src/modules/releases.rs:42	tier=protected	h=create::<Releases>
@@ -1031,15 +1032,15 @@ R	/api/watch	DELETE	src/modules/indexing.rs:47	tier=protected	h=leave
 R	/api/watch	GET	src/modules/indexing.rs:47	tier=protected	h=watched
 R	/api/watch	POST	src/modules/indexing.rs:47	tier=protected	h=watch
 R	/api/webhooks/{trigger_id}	POST	src/modules/triggers.rs:63	tier=protected	h=called
-R	/api/workspace-milestones	GET	src/modules/workspace_milestones.rs:59	tier=protected	h=list::<Everywhere>
-R	/api/workspace-milestones/{id}	DELETE	src/modules/workspace_milestones.rs:51	tier=protected	h=delete::<Milestones>
-R	/api/workspace-milestones/{id}	GET	src/modules/workspace_milestones.rs:51	tier=protected	h=read::<Milestones>
-R	/api/workspace-milestones/{id}	PATCH	src/modules/workspace_milestones.rs:51	tier=protected	h=update::<Milestones>
-R	/api/workspace-milestones/{id}/plans	POST	src/modules/workspace_milestones.rs:74	tier=protected	h=add::<Plans>
-R	/api/workspace-milestones/{id}/plans/{plan_id}	DELETE	src/modules/workspace_milestones.rs:75	tier=protected	h=delete::<Plans>
-R	/api/workspace-milestones/{id}/progress	GET	src/modules/workspace_milestones.rs:62	tier=protected	h=read::<Progress>
-R	/api/workspace-milestones/{id}/tasks	GET	src/modules/workspace_milestones.rs:68	tier=protected	h=list::<Tasks>
-R	/api/workspace-milestones/{id}/tasks	POST	src/modules/workspace_milestones.rs:68	tier=protected	h=add::<Tasks>
+R	/api/workspace-milestones	GET	src/modules/workspace_milestones.rs:60	tier=protected	h=list::<Everywhere>
+R	/api/workspace-milestones/{id}	DELETE	src/modules/workspace_milestones.rs:52	tier=protected	h=delete::<Milestones>
+R	/api/workspace-milestones/{id}	GET	src/modules/workspace_milestones.rs:52	tier=protected	h=read::<Milestones>
+R	/api/workspace-milestones/{id}	PATCH	src/modules/workspace_milestones.rs:52	tier=protected	h=update::<Milestones>
+R	/api/workspace-milestones/{id}/plans	POST	src/modules/workspace_milestones.rs:75	tier=protected	h=add::<Plans>
+R	/api/workspace-milestones/{id}/plans/{plan_id}	DELETE	src/modules/workspace_milestones.rs:76	tier=protected	h=delete::<Plans>
+R	/api/workspace-milestones/{id}/progress	GET	src/modules/workspace_milestones.rs:63	tier=protected	h=read::<Progress>
+R	/api/workspace-milestones/{id}/tasks	GET	src/modules/workspace_milestones.rs:69	tier=protected	h=list::<Tasks>
+R	/api/workspace-milestones/{id}/tasks	POST	src/modules/workspace_milestones.rs:69	tier=protected	h=add::<Tasks>
 R	/api/workspaces	GET	src/modules/workspaces.rs:48	tier=protected	h=list::<Workspaces>
 R	/api/workspaces	POST	src/modules/workspaces.rs:48	tier=protected	h=create::<Workspaces>
 R	/api/workspaces/{slug}	DELETE	src/modules/workspaces.rs:52	tier=protected	h=delete::<Workspaces>
@@ -1050,8 +1051,9 @@ R	/api/workspaces/{slug}/components	POST	src/modules/components.rs:47	tier=prote
 R	/api/workspaces/{slug}/coupling-matrix	GET	src/modules/workspaces.rs:63	tier=protected	h=read::<Coupling>
 R	/api/workspaces/{slug}/graph	GET	src/modules/graphs.rs:57	tier=protected	h=of_a_workspace
 R	/api/workspaces/{slug}/intelligence/summary	GET	src/modules/overviews.rs:55	tier=protected	h=read::<Together>
-R	/api/workspaces/{slug}/milestones	GET	src/modules/workspace_milestones.rs:47	tier=protected	h=list::<Milestones>
-R	/api/workspaces/{slug}/milestones	POST	src/modules/workspace_milestones.rs:47	tier=protected	h=create::<Milestones>
+R	/api/workspaces/{slug}/milestones	GET	src/modules/workspace_milestones.rs:48	tier=protected	h=list::<Milestones>
+R	/api/workspaces/{slug}/milestones	POST	src/modules/workspace_milestones.rs:48	tier=protected	h=create::<Milestones>
+R	/api/workspaces/{slug}/objectives	GET	src/modules/objectives.rs:36	tier=protected	h=list::<OfWorkspace>
 R	/api/workspaces/{slug}/overview	GET	src/modules/workspaces.rs:60	tier=protected	h=read::<Overview>
 R	/api/workspaces/{slug}/projects	GET	src/modules/workspaces.rs:69	tier=protected	h=list::<Projects>
 R	/api/workspaces/{slug}/projects	POST	src/modules/workspaces.rs:69	tier=protected	h=add::<Projects>
