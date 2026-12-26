@@ -3,9 +3,11 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
+use po_contract::rfcs::RfcStatus;
 
 use super::icon;
 use super::menu::{Menu, MenuItem};
+use super::words::spelled;
 use crate::tr;
 
 /// What a status asks of whoever looks. A shape goes with each colour: neither says it alone, the word does.
@@ -137,6 +139,38 @@ impl Status for NoteImportance {
             Self::Medium => tr!("ui.status.medium"),
             Self::High => tr!("ui.status.high"),
             Self::Critical => tr!("ui.status.critical"),
+        }
+    }
+}
+
+impl Status for RfcStatus {
+    fn all() -> Vec<Self> {
+        Self::all().collect()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Draft | Self::Other(_) => Tone::Neutral,
+            Self::Proposed | Self::UnderReview => Tone::Info,
+            Self::Accepted | Self::Implemented => Tone::Success,
+            Self::Planning | Self::InProgress => Tone::Progress,
+            Self::Rejected => Tone::Danger,
+            Self::Superseded => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Draft => tr!("ui.status.draft"),
+            Self::Proposed => tr!("ui.status.proposed"),
+            Self::UnderReview => tr!("ui.status.under_review"),
+            Self::Accepted => tr!("ui.status.accepted"),
+            Self::Planning => tr!("ui.status.planning"),
+            Self::InProgress => tr!("ui.status.in_progress"),
+            Self::Implemented => tr!("ui.status.implemented"),
+            Self::Rejected => tr!("ui.status.rejected"),
+            Self::Superseded => tr!("ui.status.superseded"),
+            Self::Other(name) => spelled(name),
         }
     }
 }

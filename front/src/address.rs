@@ -6,6 +6,7 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::encoded;
+use crate::nav::within;
 
 /// The words are looked for once one stops typing.
 const TYPING_MS: u32 = 300;
@@ -37,8 +38,7 @@ pub fn keep<const N: usize>(what: [(&'static str, RwSignal<String>); N]) {
             return;
         }
         let path = path.get_untracked();
-        let path = path.strip_prefix(crate::nav::BASE).unwrap_or(&path);
-        let at = format!("{path}?{}", query.join("&"));
+        let at = format!("{}?{}", within(&path), query.join("&"));
         let options = NavigateOptions {
             replace: true,
             scroll: false,

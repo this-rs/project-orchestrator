@@ -3,6 +3,7 @@
 //! Buttons, fields, sheets and notices are those of `this-ui` (`.vw-…`), with the colours of PO (`styles/po.css`). What is
 //! here is what a list of PO needs besides (`.po-…`).
 
+mod copy;
 mod dates;
 mod filters;
 mod gauge;
@@ -15,10 +16,12 @@ mod prose;
 mod row;
 mod selection;
 mod sheet;
+mod size;
 mod status;
 pub mod things;
 pub mod words;
 
+pub use copy::copied;
 pub use dates::{RelativeTime, provide_time};
 pub use filters::{Choice, FilterBar, Search, Select};
 pub use gauge::{Gauge, Gauges, percent};
@@ -33,4 +36,5 @@ pub use prose::Prose;
 pub use row::{Each, Row, Rows};
 pub use selection::{Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};
+pub use size::size;
 pub use status::{Status, StatusChoice, Tone, shown};

@@ -1,7 +1,7 @@
 //! CRUD event types for WebSocket notifications.
 //!
 //! Defines the core types used by the event system:
-//! - [`EntityType`] — all entity kinds that can emit events (30 variants)
+//! - [`EntityType`] — all entity kinds that can emit events (34 variants)
 //! - [`CrudAction`] — the mutation action performed (8 variants)
 //! - [`CrudEvent`] — the event payload sent over WebSocket/NATS
 //! - [`EventEmitter`] — trait with convenience methods for emitting events
@@ -214,6 +214,7 @@ mod tests {
             EntityType::WorkspaceMilestone,
             EntityType::Resource,
             EntityType::Component,
+            EntityType::Document,
             EntityType::Note,
             EntityType::ChatSession,
             EntityType::ProtocolRun,
@@ -338,9 +339,9 @@ mod tests {
     }
 
     #[test]
-    fn test_entity_type_has_30_variants() {
+    fn test_entity_type_has_34_variants() {
         // Ensure we don't accidentally add/remove variants
-        let all: [EntityType; 33] = [
+        let all: [EntityType; 34] = [
             EntityType::Project,
             EntityType::Plan,
             EntityType::Task,
@@ -357,6 +358,7 @@ mod tests {
             EntityType::WorkspaceMilestone,
             EntityType::Resource,
             EntityType::Component,
+            EntityType::Document,
             EntityType::Note,
             EntityType::ChatSession,
             EntityType::ProtocolRun,
@@ -375,7 +377,7 @@ mod tests {
             EntityType::AttentionChanged,
             EntityType::Ingestion,
         ];
-        assert_eq!(all.len(), 33);
+        assert_eq!(all.len(), 34);
     }
 
     // ================================================================

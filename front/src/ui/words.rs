@@ -63,6 +63,33 @@ pub fn preview(text: &str) -> String {
     lines(text).skip(1).collect::<Vec<_>>().join(" ")
 }
 
+/// What it begins with, on one line: enough to know it by.
+pub fn gist(text: &str) -> String {
+    const ENOUGH: usize = 240;
+    let mut said = String::new();
+    for line in lines(text) {
+        if !said.is_empty() {
+            said.push(' ');
+        }
+        said.push_str(&line);
+        if said.len() >= ENOUGH {
+            break;
+        }
+    }
+    said
+}
+
+/// A name of the wire that has no word here: `in_review` → `In review`.
+pub fn spelled(name: &str) -> String {
+    let said = name.replace('_', " ");
+    let said = said.trim();
+    let mut letters = said.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
 /// What is left to show under the title: all of it, without what is the title already, as a heading or alone.
 pub fn body(text: &str) -> &str {
     let text = text.trim();
@@ -75,6 +102,12 @@ pub fn body(text: &str) -> &str {
     } else {
         text
     }
+}
+
+/// What is left to show under a title that is said already: a text that begins with it does not say it twice.
+pub fn under<'a>(said: &str, text: &'a str) -> &'a str {
+    let is_said = title(text).is_some_and(|title| title.eq_ignore_ascii_case(said.trim()));
+    if is_said { body(text) } else { text }
 }
 
 #[cfg(test)]
@@ -100,6 +133,27 @@ mod tests {
         assert_eq!(body(" An **index** "), "");
         assert_eq!(body("An index\nfor each"), "An index\nfor each");
         assert_eq!(body("#42 is fixed\nat last"), "#42 is fixed\nat last");
+    }
+
+    #[test]
+    fn a_text_does_not_say_again_the_title_that_it_is_under() {
+        assert_eq!(under("The problem", "## The Problem\n\nslow"), "slow");
+        assert_eq!(under("The problem", "## Slow\n\nslow"), "## Slow\n\nslow");
+        assert_eq!(under("Slow", "Slow, very\nslow"), "Slow, very\nslow");
+    }
+
+    #[test]
+    fn a_name_of_the_wire_is_written_out() {
+        assert_eq!(spelled("in_review"), "In review");
+        assert_eq!(spelled("élu"), "Élu");
+        assert_eq!(spelled("_"), "");
+    }
+
+    #[test]
+    fn a_long_text_is_known_by_its_beginning() {
+        assert_eq!(gist("# Why\n\nit is **slow**\n"), "Why it is slow");
+        let long = "a line of the text\n".repeat(100);
+        assert!((240..280).contains(&gist(&long).len()));
     }
 
     #[test]

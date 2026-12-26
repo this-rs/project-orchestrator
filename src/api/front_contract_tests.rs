@@ -12,10 +12,12 @@ use po_contract::conversations::AnchoredPage;
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
+use po_contract::documents::{Document, DocumentFormat};
 use po_contract::notes::{
     NoteChanged, NoteFound, NoteImportance, NoteInvalidated, NoteSeen, NoteStatus, NoteType,
     NoteWritten, NotesAround,
 };
+use po_contract::rfcs::{RfcGoes, RfcSeen, RfcStatus};
 use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -282,4 +284,54 @@ async fn the_notes_are_read_and_written_as_the_screens_do() {
         screens.ask("GET", &one, None).await.0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn the_proposals_and_the_documents_are_read_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project) = (test_workspace(), test_project_named("Atelier"));
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let its = graph.add_project_to_workspace(workspace.id, project.id);
+    its.await.unwrap();
+    let document = Document {
+        id: uuid::Uuid::new_v4(),
+        filename: "budget.xlsx".into(),
+        format: DocumentFormat::Xlsx,
+        sha256: "0".repeat(64),
+        size_bytes: 2048,
+        page_count: 0,
+        chunk_count: 0,
+        warnings: Vec::new(),
+        created_at: chrono::Utc::now(),
+        project_id: Some(project.id),
+        session_id: None,
+        extracted: true,
+        mime_type: None,
+    };
+    graph.create_document(&document, &[]).await.unwrap();
+    let screens = Screens(router_with_auth(graph).await);
+    let of = format!("workspace_slug={}&offset=0&limit=50", workspace.slug);
+
+    // A proposal goes on by what the server says can come next, from a list as from its page.
+    let sections = json!([{"title": "Why", "content": "it is slow"}]);
+    let asked = json!({"title": "A cache", "sections": sections, "project_id": project.id});
+    let rfc: RfcSeen = screens.writes("/api/rfcs", asked).await;
+    let list = format!("/api/rfcs?{of}&transitions=true&status=draft&search=slow");
+    let page: Counted<RfcSeen> = screens.reads(&list).await;
+    assert_eq!((page.total, &page.items), (1, &vec![rfc.clone()]));
+    let ways = rfc.available_transitions.unwrap();
+    assert_eq!(ways[0].trigger, "propose");
+    let goes = RfcGoes {
+        action: ways[0].trigger.clone(),
+    };
+    let one = format!("/api/rfcs/{}", rfc.id);
+    let went: RfcSeen = screens.writes(&format!("{one}/transition"), goes).await;
+    assert_eq!(went.status, RfcStatus::Proposed);
+    assert_eq!(screens.reads::<RfcSeen>(&one).await, went);
+
+    let page: Counted<Document> = screens.reads(&format!("/api/documents?{of}")).await;
+    assert_eq!((page.total, page.items), (1, vec![document.clone()]));
+    let other = format!("/api/documents?{of}&search=plan");
+    assert_eq!(screens.reads::<Counted<Document>>(&other).await.total, 0);
 }

@@ -234,8 +234,12 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 
 /* 4. ------------------------------------------------------------------------------------------- */
 .po-group + .po-group { margin-top: 22px; }
-.po-group > h2 { margin: 0 4px 8px; color: var(--po-ink-3); font-size: 12px; line-height: 16px; font-weight: 500; }
-.po-group > h2 > span { margin-inline-start: 6px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.po-group h2 { margin: 0 4px 8px; color: var(--po-ink-3); font-size: 12px; line-height: 16px; font-weight: 500; }
+.po-group h2 > span { margin-inline-start: 6px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.po-group > summary { min-height: 24px; list-style-position: outside; margin-inline-start: 16px; color: var(--po-ink-3); cursor: pointer; }
+.po-group > summary > h2 { display: inline; margin: 0; }
+.po-group > summary:hover, .po-group > summary:hover > h2 { color: var(--po-ink); }
+.po-group[open] > summary { margin-bottom: 8px; }
 .po-rows { border: 1px solid var(--po-line); border-radius: var(--po-radius); background: rgba(255, 255, 255, .018); }
 .po-row { position: relative; display: flex; align-items: flex-start; gap: 10px; padding: 12px 16px; }
 .po-row:not(:first-child) { border-top: 1px solid var(--po-line); }
@@ -369,6 +373,27 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-gauges p { grid-column: 1 / -1; max-width: 90ch; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
 .po-level { grid-column: 1 / -1; width: min(160px, 100%); height: 4px; margin: 3px 0 4px; overflow: hidden; border-radius: 2px; background: var(--po-line-strong); }
 .po-level > span { display: block; height: 100%; border-radius: 2px; background: currentColor; }
+/* How far a proposal went: a bar of its steps, the sentence, and their names. */
+.po-steps-bar { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; }
+.po-steps-bar > span { height: 6px; background: currentColor; }
+.po-steps-bar > span[class=""], .po-steps-bar > span:not([class]) { background: var(--po-line-strong); }
+.po-steps-bar > span:first-child { border-start-start-radius: 3px; border-end-start-radius: 3px; }
+.po-steps-bar > span:last-child { border-start-end-radius: 3px; border-end-end-radius: 3px; }
+.po-steps-says { margin-top: 10px; color: var(--po-ink-2); }
+.po-steps { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 8px; padding: 0; list-style: none; color: var(--po-ink-3); font-size: 12px; }
+.po-steps > li { display: inline-flex; align-items: center; gap: 4px; }
+.po-steps .po-icon { width: 13px; height: 13px; }
+.po-steps > .po-step--now { color: var(--po-ink); font-weight: 500; }
+.po-card > .po-hint { margin-top: 12px; padding: 0; }
+.po-steps-other { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.po-step-to { font-size: 12px; font-weight: 400; opacity: .8; }
+/* Beside the title, there is no room for where it leads. */
+@media (max-width: 860px) { .po-thing-does .po-step-to { display: none; } }
+.po-jumps { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 28px; }
+.po-jumps > a { color: var(--po-ink-3); font-size: 12px; line-height: 24px; }
+.po-jumps > a:hover { color: var(--po-ink); text-decoration: underline; text-underline-offset: 3px; }
+/* Said to whoever does not see. */
+.po-unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .po-facts { display: grid; gap: 6px; }
 .po-facts > div { display: grid; grid-template-columns: minmax(110px, 160px) minmax(0, 1fr); gap: 12px; }
 .po-facts dt { color: var(--po-ink-3); }

@@ -5967,6 +5967,11 @@ async fn the_rfcs() {
         "id": rfc["id"], "title": "A cache", "status": "draft", "importance": "high", "sections": why,
         "protocol_run_id": null, "current_state": null, "created_at": rfc["created_at"], "updated_at": null,
         "created_by": "api", "tags": ["perf"],
+        // Its life has yet to begin: these are the steps that would begin it.
+        "available_transitions": [
+            {"trigger": "propose", "target_state": "proposed", "guard": null},
+            {"trigger": "supersede", "target_state": "superseded", "guard": null},
+        ],
     });
     assert_eq!((status, &rfc), (201, &whole));
     api.said("note", "created", &rfc["id"], |e| {
@@ -5980,6 +5985,8 @@ async fn the_rfcs() {
         (&bare["importance"], &bare["tags"]),
         (&json!("medium"), &json!([]))
     );
+    let none = Value::Null;
+    assert_eq!(bare["available_transitions"], none, "no project, no life");
     let titles = |page: &Value| {
         let mut titles: Vec<String> = page["items"]
             .as_array()
@@ -5996,6 +6003,12 @@ async fn the_rfcs() {
         ("?status=draft", vec!["A cache", "Bare"]),
         ("?status=accepted", vec![]),
         ("?status=&importance=medium", vec!["Bare"]),
+        ("?search=CACHE", vec!["A cache"]),
+        ("?search=slow", vec!["A cache"]),
+        ("?search=Perf", vec!["A cache"]),
+        ("?search=bar&status=draft", vec!["Bare"]),
+        // The name of a field of the note is not a word of what it says.
+        ("?search=sections", vec![]),
         (&format!("?project_id={}", project.id), vec!["A cache"]),
     ] {
         let (status, page) = api.get(&format!("{all}{asked}")).await;
@@ -6009,12 +6022,29 @@ async fn the_rfcs() {
             "{asked}"
         );
     }
-    let (_, page) = api.get(&format!("{all}?limit=1&offset=1")).await;
-    let said = ["limit", "offset", "total", "has_more"].map(|f| page[f].clone());
+    for looked_for in ["", "&search=a"] {
+        let page = format!("{all}?limit=1&offset=1{looked_for}");
+        let (_, page) = api.get(&page).await;
+        let said = ["limit", "offset", "total", "has_more"].map(|f| page[f].clone());
+        assert_eq!(
+            (json!(said), page["items"].as_array().unwrap().len()),
+            (json!([1, 1, 2, false]), 1)
+        );
+    }
+    // A list says what can come next of each when it is asked for it, and as one alone does.
+    let next = |page: &Value, title: &str| {
+        let rfcs = page["items"].as_array().unwrap();
+        let rfc = rfcs.iter().find(|it| it["title"] == title).unwrap();
+        rfc.get("available_transitions").cloned()
+    };
+    let (_, page) = api.get(&format!("{all}?transitions=true")).await;
+    let expected = Some(whole["available_transitions"].clone());
     assert_eq!(
-        (json!(said), page["items"].as_array().unwrap().len()),
-        (json!([1, 1, 2, false]), 1)
+        (next(&page, "A cache"), next(&page, "Bare")),
+        (expected, None)
     );
+    let (_, page) = api.get(all).await;
+    assert_eq!(next(&page, "A cache"), None);
 
     // What is told changes.
     let how = json!([{"title": "How", "content": "with two"}]);
@@ -6371,6 +6401,12 @@ async fn each_rfc_has_a_life_of_its_own() {
     ] {
         let (_, page) = api.get(&format!("/api/rfcs?status={status}")).await;
         assert_eq!(titles(&page), found, "{status}");
+    }
+    let (_, page) = api.get("/api/rfcs?transitions=true").await;
+    for it in page["items"].as_array().unwrap() {
+        let (_, alone) = api.get(&one(it)).await;
+        assert_eq!(it, &alone);
+        assert!(!next(it).is_empty());
     }
 
     // They wait for someone: they are not at work, as the run of another protocol is.
@@ -13728,6 +13764,17 @@ async fn the_files_that_somebody_attaches() {
     let graph = Arc::new(MockGraphStore::new());
     let project = test_project();
     graph.create_project(&project).await.unwrap();
+    let [ours, theirs] = ["ours", "theirs"].map(|slug| WorkspaceNode {
+        slug: slug.into(),
+        ..test_workspace()
+    });
+    for workspace in [&ours, &theirs] {
+        graph.create_workspace(workspace).await.unwrap();
+    }
+    graph
+        .add_project_to_workspace(ours.id, project.id)
+        .await
+        .unwrap();
     let conversation = test_chat_session(Some(&project.slug));
     graph.create_chat_session(&conversation).await.unwrap();
     let there = tempfile::tempdir().unwrap();
@@ -13735,7 +13782,7 @@ async fn the_files_that_somebody_attaches() {
     let config = Arc::get_mut(&mut state.config).unwrap();
     config.documents_storage_dir = Some(there.path().to_string_lossy().into_owned());
     config.embedding_provider = Some("disabled".into());
-    let api = Api::over(state).await;
+    let mut api = Api::over(state).await;
     let (_, task) = a_task_to_do(&api, project.id).await;
     let [of_project, of_session, of_task] = [
         project.id.to_string(),
@@ -13802,6 +13849,8 @@ async fn the_files_that_somebody_attaches() {
     // Found by what they go with, the last first, page by page.
     let (_, copy) = send(&api, Some(("copy.txt", text)), &places[..1]).await;
     assert_eq!(copy["sha256"], notes["sha256"]);
+    let named = json!({"filename": "copy.txt"});
+    api.told("document", "created", &copy["id"], named, Some(project.id));
     for (query, expected, total) in [
         (format!("project_id={of_project}"), vec![&copy, &notes], 2),
         (format!("project_id={of_project}&limit=1"), vec![&copy], 2),
@@ -13812,6 +13861,15 @@ async fn the_files_that_somebody_attaches() {
             2,
         ),
         (format!("session_id={of_session}"), vec![&notes], 1),
+        ("workspace_slug=ours".into(), vec![&copy, &notes], 2),
+        ("workspace_slug=ours&limit=1".into(), vec![&copy], 2),
+        ("workspace_slug=ours&search=NOTES".into(), vec![&notes], 1),
+        ("workspace_slug=theirs".into(), vec![], 0),
+        (
+            format!("workspace_slug=theirs&project_id={of_project}"),
+            vec![],
+            0,
+        ),
         (
             format!("project_id={of_project}&session_id={of_session}"),
             vec![&notes],
@@ -13833,9 +13891,12 @@ async fn the_files_that_somebody_attaches() {
         let expected: Vec<_> = expected.iter().map(|it| &it["id"]).collect();
         assert_eq!(each(&page["items"], "id"), expected, "{query}");
     }
-    let which = "one of `project_id`, `session_id` or `entity_type` + `entity_id` is required";
+    let which = "one of `project_id`, `workspace_slug`, `session_id` or `entity_type` + `entity_id` is required";
     let refused = error(StatusCode::BAD_REQUEST, which);
     assert_eq!(api.get("/api/documents").await, refused);
+    let unknown = error(StatusCode::NOT_FOUND, "no workspace \"nowhere\"");
+    let nowhere = "/api/documents?workspace_slug=nowhere";
+    assert_eq!(api.get(nowhere).await, unknown);
 
     // What makes no sense, or goes with what is not there, is refused, and nothing is kept of it.
     let nobody = Uuid::new_v4().to_string();
@@ -13885,6 +13946,8 @@ async fn the_files_that_somebody_attaches() {
     for (document, left) in [(&notes, true), (&copy, false)] {
         let gone = api.ask("DELETE", &at(document), None).await;
         assert_eq!((gone, blob.is_file()), ((204, Value::Null), left));
+        let its = Some(project.id);
+        api.told("document", "deleted", &document["id"], Value::Null, its);
         let lost = format!("no document {}", document["id"].as_str().unwrap());
         let lost = error(StatusCode::NOT_FOUND, &lost);
         assert_eq!(api.ask("DELETE", &at(document), None).await, lost);

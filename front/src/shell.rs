@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::api::{self, encoded};
 use crate::live::{self, Line};
 use crate::nav::{self, BASE, Concept, GROUPS, Group};
-use crate::reading::{Reading, reading};
+use crate::reading::{Answer, Reading, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
 use crate::tr;
@@ -43,6 +43,17 @@ impl Here {
     pub fn leads_to(&self, kind: &str, id: &str) -> Signal<Option<String>> {
         let (slug, kind, id) = (self.slug, kind.to_string(), id.to_string());
         Signal::derive(move || nav::of_entity(&slug.read(), &kind, &id))
+    }
+
+    /// What a project of the workspace is called, by its id. None: there is no such project, or one does not know yet.
+    pub fn project_named(&self, id: &str) -> Option<String> {
+        self.projects.state.with(|state| match state {
+            Answer::Ready(all) => {
+                let known = all.iter().find(|it| it.id.to_string() == id);
+                known.map(|it| it.name.clone())
+            }
+            _ => None,
+        })
     }
 
     /// What it is called: by its address, until the workspaces are read.

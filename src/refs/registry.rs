@@ -138,6 +138,7 @@ pub fn classify_events(e: &EventsEntity) -> Classification {
         | EventsEntity::Component
         | EventsEntity::ProtocolRun
         | EventsEntity::Episode
+        | EventsEntity::Document
         | EventsEntity::DayPlan => Excluded(LATER),
         EventsEntity::FeatureGraph | EventsEntity::TopologyRule => Excluded(CODE_INTEL),
         EventsEntity::Runner
@@ -211,7 +212,8 @@ mod tests {
             .collect()
     }
 
-    const EVENTS_ALL: [EventsEntity; 33] = [
+    const EVENTS_ALL: [EventsEntity; 34] = [
+        EventsEntity::Document,
         EventsEntity::Project,
         EventsEntity::Plan,
         EventsEntity::Task,

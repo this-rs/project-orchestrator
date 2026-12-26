@@ -39,39 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ByteInterval;
 
-/// Families of document this module knows how to read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DocumentFormat {
-    /// Plain text, Markdown, source code, JSON, CSV, YAML, TOML — anything whose
-    /// bytes are already the text.
-    PlainText,
-    /// Office Open XML word processing document (`.docx`).
-    Docx,
-    /// Portable Document Format.
-    Pdf,
-    /// Office Open XML spreadsheet (`.xlsx`).
-    Xlsx,
-    /// Office Open XML presentation (`.pptx`).
-    Pptx,
-    /// Anything else, stored as an opaque attachment: no extractor read it, so
-    /// there is no text and no chunks. Never produced by an extractor — only by
-    /// the upload pipeline when nothing recognised the bytes.
-    Binary,
-}
-
-impl DocumentFormat {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PlainText => "plain_text",
-            Self::Docx => "docx",
-            Self::Pdf => "pdf",
-            Self::Xlsx => "xlsx",
-            Self::Pptx => "pptx",
-            Self::Binary => "binary",
-        }
-    }
-}
+pub use po_contract::documents::DocumentFormat;
 
 /// What extraction produced, plus whatever went wrong along the way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

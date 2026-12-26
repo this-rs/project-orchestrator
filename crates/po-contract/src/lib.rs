@@ -11,6 +11,8 @@ pub mod accounts;
 pub mod consent;
 pub mod conversations;
 pub mod decisions;
+pub mod documents;
 pub mod events;
 pub mod notes;
+pub mod rfcs;
 pub mod workspaces;

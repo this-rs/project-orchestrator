@@ -1,17 +1,21 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::{use_navigate, use_params_map};
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::use_navigate;
 use po_contract::events::EntityType;
 use po_contract::notes::{
     AssertedSeen, AssertionSeen, MemoryHorizon, NoteAnchorSeen, NoteAround, NoteChangeSeen,
-    NoteChanged, NoteImportance, NoteScope, NoteSeen, NoteStatus, NotesAround,
+    NoteChanged, NoteImportance, NoteScope, NoteSeen, NoteStatus, NoteType, NotesAround,
 };
 use serde::Serialize;
 use uuid::Uuid;
 
 use super::conversations::Conversations;
-use super::notes::{Invalidate, Kind, Rewrite, Write, at, change, confirm, place_of, title_of};
+use super::notes::{
+    Invalidate, Kind, Rewrite, Write, at, change, confirm, page_of, place_of, title_of,
+};
+use super::one::{One, Without, named_here};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
@@ -20,58 +24,41 @@ use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::things::{LINKED_TO, drawing_of, kind_of, short};
 use crate::ui::{
-    Action, Choice, Confirm, Empty, Fact, Facts, Field, Form, Gauge, Gauges, Page, Prose,
-    RelativeTime, Row, RowMenu, Rows, RowsToCome, Section, Select, Status, StatusChoice, Tone,
-    TryAgain, icon, percent, shown, use_notices, words,
+    Action, Choice, Confirm, Empty, Fact, Facts, Field, Form, Gauge, Gauges, Prose, RelativeTime,
+    Row, RowMenu, Rows, RowsToCome, Section, Select, Status, StatusChoice, Tone, TryAgain, copied,
+    icon, percent, shown, use_notices, words,
 };
 use crate::{tr, trn};
 
 /// One note: what it says, what it is about, and how alive it is.
 #[component]
 pub fn Note() -> impl IntoView {
-    let (here, live) = (Here::using(), live::using());
-    let params = use_params_map();
-    let id = Memo::new(move |_| params.read().get("id").unwrap_or_default());
+    let (here, live, id) = (Here::using(), live::using(), named_here());
     let note = reading(move || {
         live.follow(EntityType::Note);
         let at = format!("/api/notes/{}", encoded(&id.read()));
         async move { api::get::<NoteSeen>(&at).await }
     });
-    Effect::new(move |_| here.thing.set(note.ready().map(|it| title_of(&it))));
-    on_cleanup(move || here.thing.set(None));
-
-    // The page stays while the note is read again: what one is typing is kept.
-    let known = Memo::new(move |_| match note.get() {
-        Answer::Waiting => Known::Waiting,
-        Answer::Ready(it) => Known::There(it.id),
-        Answer::Failed(why) => Known::No(why),
+    // A proposal is a note, and has a page that says where it stands.
+    let go = use_navigate();
+    Effect::new(move |_| {
+        let is_one = |it: &NoteSeen| it.note_type == NoteType::Rfc;
+        if let Some(rfc) = note.ready().filter(is_one) {
+            let page = Concept::Proposals.one_at(&here.slug.read(), &rfc.id.to_string());
+            let options = NavigateOptions {
+                replace: true,
+                ..Default::default()
+            };
+            go(nav::within(&page), options);
+        }
     });
-    let list = move || Concept::Notes.at(&here.slug.read());
-    move || {
-        match known.get() {
-        Known::Waiting => view! { <div class="po-page"><RowsToCome rows=3 /></div> }.into_any(),
-        Known::No(why) if why.is_not_there() => view! {
-            <Page title=tr!("siteKnowledge.note.notFound")>
-                <Empty title=tr!("siteKnowledge.shared.notFoundHint") action=ViewFnOnce::from(move || view! {
-                    <a class="vw-bouton" href=list>{tr!("siteKnowledge.note.backToNotes")}</a>
-                }) />
-            </Page>
-        }
-        .into_any(),
-        Known::No(why) => {
-            let again = Callback::new(move |()| note.again());
-            view! { <TryAgain title=tr!("siteKnowledge.note.loadFailedTitle") why=why again=again /> }.into_any()
-        }
-        Known::There(id) => view! { <Whole id=id note=note /> }.into_any(),
-    }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Known {
-    Waiting,
-    There(Uuid),
-    No(api::Failure),
+    let without = Without {
+        not_there: tr!("siteKnowledge.note.notFound"),
+        back: tr!("siteKnowledge.note.backToNotes"),
+        failed: tr!("siteKnowledge.note.loadFailedTitle"),
+    };
+    let page = move |id, it| view! { <Whole id=id it=it note=note /> };
+    view! { <One of=note among=Concept::Notes title=title_of without=without page=page /> }
 }
 
 /// What is open above the page.
@@ -84,18 +71,9 @@ enum Doing {
 }
 
 #[component]
-fn Whole(id: Uuid, note: Reading<NoteSeen>) -> impl IntoView {
+fn Whole(id: Uuid, it: Memo<Option<NoteSeen>>, note: Reading<NoteSeen>) -> impl IntoView {
     let (here, notices) = (Here::using(), use_notices());
-    let last = StoredValue::new(None::<NoteSeen>);
-    // What is known of it. It is there: this part of the page is only drawn with it.
-    let it = Memo::new(move |_| {
-        if let Some(now) = note.ready() {
-            last.set_value(Some(now));
-        }
-        last.get_value()
-    });
     let title = Signal::derive(move || it.read().as_ref().map(title_of).unwrap_or_default());
-    Effect::new(move |_| crate::ui::named(title.get()));
 
     let status = Signal::derive(move || {
         it.read()
@@ -132,10 +110,7 @@ fn Whole(id: Uuid, note: Reading<NoteSeen>) -> impl IntoView {
     let go = StoredValue::new_local(use_navigate());
     let goes = move |to: String| {
         go.try_with_value(|go| {
-            go(
-                to.strip_prefix(nav::BASE).unwrap_or(&to),
-                Default::default(),
-            )
+            go(nav::within(&to), Default::default());
         });
     };
     let delete = move || {
@@ -150,15 +125,7 @@ fn Whole(id: Uuid, note: Reading<NoteSeen>) -> impl IntoView {
             }
         });
     };
-    let copy = move || {
-        leptos::task::spawn_local(async move {
-            let written = window().navigator().clipboard().write_text(&id.to_string());
-            match wasm_bindgen_futures::JsFuture::from(written).await {
-                Ok(_) => notices.done(tr!("siteKnowledge.note.copied")),
-                Err(_) => notices.failed(tr!("siteKnowledge.note.copyFailed")),
-            }
-        });
-    };
+    let copy = move || copied(notices, id.to_string(), tr!("siteKnowledge.note.copied"));
     let is_replaced = Memo::new(move |_| {
         it.read()
             .as_ref()
@@ -717,7 +684,7 @@ fn Around(id: Uuid, it: Memo<Option<NoteSeen>>) -> impl IntoView {
         let via =
             (distance > 0 && !source_entity.is_empty()).then(|| short("file", &source_entity));
         view! {
-            <Row title=title_of(&note) href=here.one(Concept::Notes, note.id)
+            <Row title=title_of(&note) href=here.one(page_of(&note), note.id)
                 trailing=ViewFnOnce::from(move || view! { <span class="po-when">{how}</span> })
                 facts=ViewFnOnce::from(move || view! {
                     {shown(&note.status)}
