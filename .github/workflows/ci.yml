@@ -540,8 +540,6 @@ jobs:
 
       - uses: ./.github/actions/trunk
 
-      - uses: ./.github/actions/pinned-toolchain-only
-
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
         with:

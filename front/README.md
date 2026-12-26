@@ -14,10 +14,9 @@ the screens where they are.
 ## Work on it
 
 ```bash
-rustup target add wasm32-unknown-unknown
 cargo install trunk --locked
 
-cd front
+cd front                    # rustup installs what rust-toolchain.toml asks for
 trunk serve                 # http://127.0.0.1:6601/next/, in front of a server on port 6600
 trunk build --release       # into ../dist/next, where the server serves it
 cargo test                  # the texts, the dates, the addresses: no browser

@@ -5,11 +5,13 @@ description: >
 runs:
   using: composite
   steps:
-    - name: Install the pinned toolchain, for WebAssembly
-      uses: dtolnay/rust-toolchain@1.95.0
-      with:
-        targets: wasm32-unknown-unknown
-        components: clippy, rustfmt
+    # The one of front/rust-toolchain.toml, with its target: not that of the server.
+    - name: Install the toolchain of front/
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../../front
+      run: |
+        rustup toolchain install
+        rustc --version
     - name: Install Trunk and wasm-bindgen
       uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
       with:
