@@ -45,6 +45,11 @@ cargo test                  # the texts, the dates, the addresses: no browser
    language that lacks one, and a text that no screen says.
 4. `src/api/front_contract_tests.rs` asks the server for what it reads.
 
+## What it weighs
+
+One file for all the screens, kept by the browser until it changes. Compressed: 600 KB of base, then about 50 KB for a kind
+of thing (its list and its page). CI writes what each build weighs in its summary.
+
 ## Rules
 
 - What the server sends is read with `po-contract`, never with a type that is declared here.
