@@ -15491,6 +15491,8 @@ async fn how_the_chat_is_set() {
 struct Browser {
     app: Router,
     cookie: String,
+    /// The cookie of a sign-in that is under way with an account elsewhere.
+    begun: String,
     /// The last cookie, with what the browser is told of it.
     given: String,
     who: String,
@@ -15516,6 +15518,7 @@ impl Browser {
         Self {
             app: api::routes::create_router(state),
             cookie: String::new(),
+            begun: String::new(),
             given: String::new(),
             who: String::new(),
             sent_to: String::new(),
@@ -15529,16 +15532,22 @@ impl Browser {
     }
 
     async fn sends(&mut self, mut request: Request<Body>) -> (u16, Value) {
-        let cookie = self.cookie.parse().unwrap();
-        request.headers_mut().insert("cookie", cookie);
+        let cookies = [&self.cookie, &self.begun].map(String::as_str).join("; ");
+        let cookies = cookies.trim_matches([';', ' ']).parse().unwrap();
+        request.headers_mut().insert("cookie", cookies);
         let answer = self.app.clone().oneshot(request).await.unwrap();
         let told = |name: &str| {
             let told = answer.headers().get(name);
             told.map(|it| it.to_str().unwrap().to_string())
         };
-        if let Some(given) = told("set-cookie") {
-            self.cookie = given.split(';').next().unwrap().to_string();
-            self.given = given;
+        for given in answer.headers().get_all("set-cookie") {
+            let given = given.to_str().unwrap().to_string();
+            let kept = given.split(';').next().unwrap().to_string();
+            if kept.starts_with("sign_in=") {
+                self.begun = kept;
+            } else {
+                (self.cookie, self.given) = (kept, given);
+            }
         }
         self.sent_to = told("location").unwrap_or_default();
         self.session = told("mcp-session-id").unwrap_or(std::mem::take(&mut self.session));
@@ -15946,12 +15955,18 @@ async fn signing_in_with_an_account_elsewhere() {
     provider.says(ada(json!({})));
     let (status, says) = browser.asks("GET", leave, None).await;
     assert_eq!(status, 200, "{says}");
+    // What proves that the code comes back to this browser stays in its cookie: the provider sees its hash.
+    let proof = |browser: &Browser| {
+        let verifier = browser.begun.strip_prefix("sign_in=").unwrap();
+        auth::native_login::s256_challenge(verifier)
+    };
     let (place, asked) = asked_at(&says["auth_url"]);
     assert_eq!(place, format!("{}/authorize", provider.at));
     let home = "https://po.example.com/auth/callback";
     let mut asks = json!({
         "tenant": "us", "client_id": "po", "redirect_uri": home, "response_type": "code",
         "scope": "openid email", "hd": "example.com",
+        "code_challenge_method": "S256", "code_challenge": proof(&browser),
     });
     assert_eq!(json!(asked), asks);
     // From another address of this server, which is where they come back.
@@ -15960,6 +15975,8 @@ async fn signing_in_with_an_account_elsewhere() {
         .asks("GET", &format!("{leave}?origin={here}"), None)
         .await;
     asks["redirect_uri"] = format!("{here}/auth/callback").into();
+    assert_ne!(asks["code_challenge"], proof(&browser));
+    asks["code_challenge"] = proof(&browser).into();
     assert_eq!(json!(asked_at(&says["auth_url"]).1), asks);
     let (status, says) = browser
         .asks("GET", &format!("{leave}?origin=http://evil"), None)
@@ -15970,9 +15987,20 @@ async fn signing_in_with_an_account_elsewhere() {
         "{says}"
     );
 
-    // Whoever comes back with a code. The account that decides for everybody is told so at once.
+    // A code that was given to somebody else, and that a page makes another browser bring: it would work on their account,
+    // believing that it is its own. The provider is not even asked.
     let good = json!({"code": "good", "origin": here});
-    let (status, says) = browser.asks("POST", back, Some(good)).await;
+    let mut another = Browser::on(&graph, Some(provider.settings())).await;
+    let not_begun =
+        "This sign-in did not begin in this browser, or began too long ago: sign in again";
+    let not_begun = error(StatusCode::BAD_REQUEST, not_begun);
+    let brought = another.asks("POST", back, Some(good.clone())).await;
+    assert_eq!((brought, another.cookie.as_str()), (not_begun.clone(), ""));
+    assert!(provider.asked.lock().unwrap().is_null());
+
+    // Whoever comes back with a code. The account that decides for everybody is told so at once.
+    let verifier = browser.begun.replace("sign_in=", "");
+    let (status, says) = browser.asks("POST", back, Some(good.clone())).await;
     assert_eq!(status, 200, "{says}");
     let user = says["user"].clone();
     let known = json!({
@@ -15981,9 +16009,13 @@ async fn signing_in_with_an_account_elsewhere() {
     assert_eq!(user, known);
     let sent = json!({
         "code": "good", "client_id": "po", "client_secret": "secret", "grant_type": "authorization_code",
-        "redirect_uri": format!("{here}/auth/callback"),
+        "redirect_uri": format!("{here}/auth/callback"), "code_verifier": verifier,
     });
     assert_eq!(*provider.asked.lock().unwrap(), sent);
+    // It was good once.
+    assert_eq!(browser.begun, "sign_in=");
+    let again = browser.asks("POST", back, Some(good)).await;
+    assert_eq!(again, not_begun);
     browser.who = format!("Bearer {}", says["token"].as_str().unwrap());
     let me = browser.asks("GET", "/auth/me", None).await;
     assert_eq!(me, (200, known.clone()));
@@ -15991,10 +16023,15 @@ async fn signing_in_with_an_account_elsewhere() {
 
     // They are known by their id there: their address and their name can change.
     let good = Some(json!({"code": "good"}));
+    let signs_in = |mut browser: Browser, code: Option<Value>| async move {
+        browser.asks("GET", leave, None).await;
+        let told = browser.asks("POST", back, code).await;
+        (told, browser)
+    };
     provider.says(ada(
         json!({"email": "lovelace@example.com", "email_verified": true}),
     ));
-    let (_, says) = browser.asks("POST", back, good.clone()).await;
+    let ((_, says), mut browser) = signs_in(browser, good.clone()).await;
     let user = &says["user"];
     assert_eq!(
         [&user["id"], &user["email"], &user["is_root"]],
@@ -16005,15 +16042,18 @@ async fn signing_in_with_an_account_elsewhere() {
     let not_yet = "Okta says that this address is not verified";
     for says in [json!(false), json!("false")] {
         provider.says(ada(json!({"sub": "43", "email_verified": says})));
-        let refused = browser.asks("POST", back, good.clone()).await;
+        let refused;
+        (refused, browser) = signs_in(browser, good.clone()).await;
         assert_eq!(refused, error(StatusCode::FORBIDDEN, not_yet));
     }
     // What the provider says itself is for the logs.
     let failed = error(StatusCode::BAD_REQUEST, "OIDC code exchange failed");
     let used = json!({"code": "used"});
-    assert_eq!(browser.asks("POST", back, Some(used)).await, failed);
+    let (refused, browser) = signs_in(browser, Some(used)).await;
+    assert_eq!(refused, failed);
     provider.says(json!({"sub": "44"}));
-    assert_eq!(browser.asks("POST", back, good.clone()).await, failed);
+    let (refused, mut browser) = signs_in(browser, good.clone()).await;
+    assert_eq!(refused, failed);
 
     // The names that these had first, and a server with no provider.
     let (status, says) = browser.asks("GET", "/auth/google", None).await;

@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use axum::extract::{Query, State};
 use axum::http::header::{AUTHORIZATION, SET_COOKIE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -294,11 +294,25 @@ struct Leaving {
     origin: Option<String>,
 }
 
-async fn elsewhere(State(state): Server, Query(asked): Query<Leaving>) -> Answer<Value> {
+/// The cookie of a sign-in that is under way. It holds the verifier of its code, and is the only place where it is: a code
+/// that somebody else was given, and that a page makes this browser bring, opens no session here.
+const BEGUN: &str = "sign_in";
+/// In seconds: as long as one may take at the provider.
+const TO_COME_BACK: u64 = 600;
+
+fn begun(state: &OrchestratorState, verifier: &str, lasts: u64) -> [(HeaderName, HeaderValue); 1] {
+    let secure = refresh::should_set_secure(state.public_url.as_deref());
+    [(SET_COOKIE, refresh::cookie(BEGUN, verifier, lasts, secure))]
+}
+
+async fn elsewhere(State(state): Server, Query(asked): Query<Leaving>) -> Result<Response> {
     let client = provider(&state)?;
     let back = back(&state, client, asked.origin.as_deref())?;
-    let url = client.sign_in_url(&back).await?;
-    Ok(Json(json!({"auth_url": url})))
+    let verifier = native_login::new_code_verifier();
+    let challenge = native_login::s256_challenge(&verifier);
+    let url = client.sign_in_url(&back, &challenge).await?;
+    let begun = begun(&state, &verifier, TO_COME_BACK);
+    Ok((begun, Json(json!({"auth_url": url}))).into_response())
 }
 
 #[derive(Deserialize)]
@@ -307,12 +321,22 @@ struct Returned {
     origin: Option<String>,
 }
 
-async fn come_back(State(state): Server, Json(asked): Json<Returned>) -> Result<Response> {
+async fn come_back(
+    State(state): Server,
+    headers: HeaderMap,
+    Json(asked): Json<Returned>,
+) -> Result<Response> {
     let auth = session::settings(&state)?;
     let client = provider(&state)?;
     let back = back(&state, client, asked.origin.as_deref())?;
-    let who = client.who(&asked.code, &back, None).await?;
-    known_elsewhere(&state, auth, who).await
+    let why = "This sign-in did not begin in this browser, or began too long ago: sign in again";
+    let verifier = refresh::cookie_named(&headers, BEGUN);
+    let verifier = verifier.ok_or_else(|| AppError::BadRequest(why.to_string()))?;
+    let who = client.who(&asked.code, &back, &verifier).await?;
+    let mut answer = known_elsewhere(&state, auth, who).await?;
+    let over = begun(&state, "", 0).map(|(_, cookie)| cookie);
+    answer.headers_mut().extend(over.map(|it| (SET_COOKIE, it)));
+    Ok(answer)
 }
 
 /// Their account here is known by their id at the provider. Their address and their name follow what it says.

@@ -3,7 +3,7 @@
 //!
 //! The account of `auth.root_account` signs in without being in the base: its id is drawn from its address.
 
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue};
 use chrono::{Duration, Utc};
 use uuid::Uuid;
 
@@ -96,8 +96,7 @@ pub async fn cookie_of(
 
 /// The cookie that comes with a request, as the base knows it.
 pub fn cookie_in(headers: &HeaderMap) -> Option<String> {
-    let sent = headers.get(header::COOKIE)?.to_str().ok()?;
-    let raw = refresh::extract_refresh_token_from_cookie(sent)?;
+    let raw = refresh::cookie_named(headers, refresh::REFRESH_COOKIE_NAME)?;
     Some(refresh::hash_token(&raw))
 }
 
