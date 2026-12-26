@@ -6,7 +6,7 @@ The test launches Chromium on the two applications served by one Project Orchest
 
 - [Project Orchestrator #1610](https://github.com/this-rs/project-orchestrator/pull/1610) carries the server, Leptos application and this suite.
 - [this #605](https://github.com/this-rs/this/pull/605) provides the shared primitives. Both PO manifests pin commit `eb7e21d0cc28105f6d80700b22bf06560368bad7`.
-- [React #510](https://github.com/this-rs/project-orchestrator-frontend/pull/510) supplies the compatibility client at `30274928845fbe0d3cab290b511335d0fdefb23d`.
+- [React #510](https://github.com/this-rs/project-orchestrator-frontend/pull/510) supplies the compatibility client at `b971bbb124e5dbf96ac4453e94afaa2111bcd581`.
 
 ## Run locally
 

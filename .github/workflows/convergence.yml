@@ -31,6 +31,7 @@ jobs:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       PO_TEST_SEMANTIC: 1
+      PO_TEST_DIAGNOSTICS: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,7 +39,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: this-rs/project-orchestrator-frontend
-          ref: 30274928845fbe0d3cab290b511335d0fdefb23d
+          ref: b971bbb124e5dbf96ac4453e94afaa2111bcd581
           path: react
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -46,18 +47,35 @@ jobs:
           node-version: 24
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: ./.github/actions/trunk
-      - uses: Swatinem/rust-cache@v2
+      # Re-run a changed fault scenario without rebuilding unchanged applications.
+      # Exact match only. The pull request cache is scoped to its merge ref.
+      - id: inputs
+        run: |
+          echo "tree=$(git ls-files -s -- . ':!e2e' | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v5
+        id: apps
         with:
-          workspaces: |
-            .
-            front
-          save-if: false
+          path: |
+            target/debug/orchestrator
+            dist/next
+            react/dist
+          key: notes-linux-v1-${{ steps.inputs.outputs.tree }}
       - name: Build both clients
+        if: steps.apps.outputs.cache-hit != 'true'
         run: |
           (cd react && npm ci && npm run build)
           (cd front && trunk build --locked --release)
       - name: Build the native server without a model download
+        if: steps.apps.outputs.cache-hit != 'true'
         run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - uses: actions/cache/save@v5
+        if: steps.apps.outputs.cache-hit != 'true'
+        with:
+          path: |
+            target/debug/orchestrator
+            dist/next
+            react/dist
+          key: ${{ steps.apps.outputs.cache-primary-key }}
       - name: Compare both DOMs with stable authenticated reads after loss
         run: |
           npm install --prefix "$RUNNER_TEMP/runner" --no-save playwright@1.62.1

@@ -276,9 +276,14 @@ async function hold(p, predicate, beforeRequest=false) {
       }finally{clearTimeout(timer)}
     },
     release:async()=>{
+      // Disabling interception can resume a paused Chromium request. Wait
+      // until our original response has been delivered before unregistering.
       release()
-      await p.page.unroute(pattern,handler)
-      if(held){const error=await finished;if(error)throw error}
+      try {
+        if(held){const error=await finished;if(error)throw error}
+      } finally {
+        await p.page.unroute(pattern,handler)
+      }
     }
   }
 }
