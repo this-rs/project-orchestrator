@@ -318,6 +318,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-notice > .po-icon { margin-top: 2px; }
 .po-section { margin-top: 28px; }
 .po-section > header { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.po-section > header > .vw-bouton { flex-shrink: 0; white-space: nowrap; }
 .po-section > header h2 { font-size: 14px; line-height: 20px; }
 .po-section > header h2 > span { margin-inline-start: 7px; color: var(--po-ink-3); font-weight: 400; font-variant-numeric: tabular-nums; }
 .po-section > header p { color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
