@@ -97,13 +97,14 @@ pub mod conformance {
     use project_orchestrator::neo4j::file_uid::PathPolicy;
     use project_orchestrator::neo4j::models::{
         AlertNode, AlertSeverity, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
-        ComponentType, ComponentUpdate, ConstraintNode, ConstraintType, DecisionNode,
-        DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite, EnvironmentKind,
-        EnvironmentNode, FileNode, FileShapeNode, FunctionPlaceNode, LinkedSessionInfo,
-        MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode, ProjectProfile,
-        ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind, SessionLinkRow,
-        SessionWithLinks, StepNode, StepStatus, SymbolReferenceNode, TaskDeletion, TaskNode,
-        TaskStatus, TraitNode, TransitiveCoChanger, WorkspaceMilestoneNode, WorkspaceNode,
+        ComponentNode, ComponentType, ComponentUpdate, ConstraintNode, ConstraintType,
+        DecisionNode, DecisionStatus, DeploymentNode, DeploymentStatus, DerivedComponentWrite,
+        EnvironmentKind, EnvironmentNode, FileNode, FileShapeNode, FunctionPlaceNode,
+        LinkedSessionInfo, MilestoneNode, MilestoneStatus, PlanNode, PlanStatus, ProjectNode,
+        ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode, ResourceType, SessionLinkKind,
+        SessionLinkRow, SessionWithLinks, StepNode, StepStatus, SymbolReferenceNode, TaskDeletion,
+        TaskNode, TaskStatus, TraitNode, TransitiveCoChanger, WorkspaceMilestoneNode,
+        WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
         AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
@@ -5687,6 +5688,31 @@ pub mod conformance {
         assert_ne!(fresh, db, "the old name no longer finds it");
         assert_eq!(store.list_components(ws.id).await.unwrap().len(), 3);
         store.delete_component(fresh).await.unwrap();
+
+        // Nothing keeps a name for one component: a second "api" is another one, by creation or by renaming. A derivation
+        // refreshes both, and what becomes of one leaves the other as it is.
+        let kept = store.get_component(api).await.unwrap().expect("api");
+        let second = ComponentNode {
+            id: Uuid::new_v4(),
+            ..kept.clone()
+        };
+        store.create_component(&second).await.unwrap();
+        let named = |name: &str| ComponentUpdate {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        assert!(store.update_component(db, named("api")).await.unwrap());
+        let all = store.list_components(ws.id).await.unwrap();
+        assert!(all.len() == 3 && all.iter().all(|c| c.name == "api"));
+        let found = store.upsert_derived_component(derived("api")).await;
+        assert!([api, second.id, db].contains(&found.unwrap()));
+        let all = store.list_components(ws.id).await.unwrap();
+        assert_eq!(all.len(), 3, "it creates no fourth");
+        assert!(all.iter().all(|c| c.config == serde_json::json!({})));
+        store.delete_component(second.id).await.unwrap();
+        assert!(store.update_component(db, named("db")).await.unwrap());
+        let found = store.upsert_derived_component(derived("api")).await;
+        assert_eq!(found.unwrap(), api, "the one that still has this name");
 
         store.delete_component(api).await.unwrap();
         assert!(store.get_component(api).await.unwrap().is_none());
@@ -13454,8 +13480,8 @@ project_deletion_checks!(obrain_project_deletion, ObrainFactory);
 mod obrain_workspace_specifique {
     use chrono::Utc;
     use project_orchestrator::neo4j::models::{
-        ComponentType, DerivedComponentWrite, MilestoneStatus, ProjectNode, ProjectProfile,
-        ResourceNode, ResourceType, WorkspaceMilestoneNode, WorkspaceNode,
+        ComponentNode, ComponentType, DerivedComponentWrite, MilestoneStatus, ProjectNode,
+        ProjectProfile, ResourceNode, ResourceType, WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::traits::{ProjectStore, WorkspaceStore};
     use project_orchestrator::obrain::{Creation, Interruption, ObrainGraphStore, ValeurBrute};
@@ -13551,10 +13577,24 @@ mod obrain_workspace_specifique {
             .await
             .unwrap();
         store.map_component_to_project(c_api, p.id).await.unwrap();
+        let api = store.get_component(c_api).await.unwrap().unwrap();
+        let second = ComponentNode {
+            id: Uuid::new_v4(),
+            ..api.clone()
+        };
+        store.create_component(&second).await.unwrap();
         store.close().await.unwrap();
 
         let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
         assert_eq!(store.rapport_d_ouverture().brouillons_supprimes, 0);
+        assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut named_api = store.list_components(ws.id).await.unwrap();
+        named_api.retain(|c| c.name == "api");
+        assert_eq!(
+            named_api.len(),
+            2,
+            "two components of the same name are two"
+        );
         assert_eq!(
             serde_json::to_value(store.get_workspace(ws.id).await.unwrap().unwrap()).unwrap(),
             serde_json::to_value(&ws).unwrap(),
