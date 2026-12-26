@@ -594,8 +594,18 @@ async fn the_milestones_of_a_workspace() {
         json!({"items": items, "total": total, "limit": 50, "offset": 0, "has_more": false})
     };
 
-    // A date that cannot be read is no date.
+    // A malformed date must be rejected, not silently discarded.
+    api.since();
     let asked = json!({"title": "Beta", "target_date": "soon", "tags": ["x"]});
+    let rejected = api.ask("POST", of_team, Some(asked)).await;
+    assert_eq!(
+        rejected,
+        error(StatusCode::BAD_REQUEST, "target_date must be RFC3339 or YYYY-MM-DD")
+    );
+    assert_eq!(api.get(of_team).await, (200, page(json!([]))));
+    assert!(api.since().is_empty());
+
+    let asked = json!({"title": "Beta", "tags": ["x"]});
     let (status, made) = api.ask("POST", of_team, Some(asked)).await;
     let id = made["id"].clone();
     let whole = json!({
@@ -629,6 +639,14 @@ async fn the_milestones_of_a_workspace() {
     assert_eq!((status, &now["status"]), (200, &json!("in_progress")));
     assert_eq!(now["target_date"], "2027-01-01T00:00:00+00:00");
     api.told(kind, "updated", &id, Value::Null, None);
+    let before = api.get(&one).await;
+    let malformed = json!({"title": "must not change", "target_date": "soon"});
+    assert_eq!(
+        api.ask("PATCH", &one, Some(malformed)).await,
+        refused("target_date must be RFC3339 or YYYY-MM-DD")
+    );
+    assert_eq!(api.get(&one).await, before);
+    assert!(api.since().is_empty());
     let done = api
         .ask("PATCH", &one, Some(json!({"status": "done"})))
         .await;
