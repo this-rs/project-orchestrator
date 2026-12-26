@@ -1,6 +1,8 @@
 //! What a screen reads of the server, and reads again when it changes.
 
+use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
+use this_app::convergence::{Generation, Prefix};
 use uuid::Uuid;
 
 use crate::api::{Asked, Failure};
@@ -29,6 +31,45 @@ impl Shape {
             Answer::Failed(why) => Self::Failed(why.clone()),
             Answer::Ready(known) if is_nothing(known) => Self::Nothing,
             Answer::Ready(_) => Self::Something,
+        }
+    }
+}
+
+/// Only the current request may schedule a retry. Timers of closed or replaced
+/// views expire without performing a read.
+#[derive(Clone, Copy, Default)]
+struct Attempt {
+    generation: Generation,
+    retries: u8,
+}
+
+impl Attempt {
+    async fn retry(current: StoredValue<Self>, mine: Generation, again: Trigger, why: &Failure) {
+        if !matches!(
+            why,
+            Failure::Late
+                | Failure::Inconsistent
+                | Failure::Unreachable
+                | Failure::Refused {
+                    status: 408 | 429 | 500..=599,
+                    ..
+                }
+        ) {
+            return;
+        }
+        let Some(delay) = current.try_update_value(|a| {
+            let delay = (500_u32 << a.retries.min(6)).min(30_000);
+            a.retries = a.retries.saturating_add(1);
+            delay
+        }) else {
+            return;
+        };
+        TimeoutFuture::new(delay).await;
+        if current
+            .try_get_value()
+            .is_some_and(|a| a.generation == mine)
+        {
+            again.notify();
         }
     }
 }
@@ -87,23 +128,31 @@ where
 {
     let state = RwSignal::new(Answer::Waiting);
     let again = Trigger::new();
-    let asked = StoredValue::new(0_u64);
+    let asked = StoredValue::new(Attempt::default());
     Effect::new(move |_| {
         again.track();
         let question = what();
-        asked.update_value(|n| *n += 1);
-        let mine = asked.get_value();
+        let Some(mine) = asked.try_update_value(|a| a.generation.renew()) else {
+            return;
+        };
         leptos::task::spawn_local(async move {
             let answer = question.await;
-            // The page may be gone.
-            if asked.try_get_value() != Some(mine) {
+            if asked.try_get_value().is_none_or(|a| a.generation != mine) {
                 return;
             }
-            let had = matches!(state.get_untracked(), Answer::Ready(_));
             match answer {
-                Ok(known) => becomes(state, known),
-                Err(gone) if !had || gone.is_not_found() => state.set(Answer::Failed(gone)),
-                Err(_) => {}
+                Ok(known) => {
+                    asked.update_value(|a| a.retries = 0);
+                    becomes(state, known);
+                }
+                Err(gone) => {
+                    if !state.with_untracked(|s| matches!(s, Answer::Ready(_)))
+                        || gone.is_not_found()
+                    {
+                        state.set(Answer::Failed(gone.clone()));
+                    }
+                    Attempt::retry(asked, mine, again, &gone).await;
+                }
             }
         });
     });
@@ -118,8 +167,10 @@ fn becomes<T: PartialEq + Send + Sync + 'static>(state: RwSignal<Answer<T>>, kno
 }
 
 /// What a list holds, and how much there is of it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Pages<T> {
+    offset: Option<usize>,
+    revision: Option<String>,
     pub items: Vec<T>,
     pub total: usize,
 }
@@ -133,7 +184,8 @@ pub trait Known {
 pub struct Paged<T: Send + Sync + 'static> {
     pub state: RwSignal<Answer<Pages<T>>>,
     again: Trigger,
-    more: Trigger,
+    wanted: RwSignal<usize>,
+    at_once: usize,
     /// The next page comes, or did not.
     pub coming: RwSignal<Option<Result<(), Failure>>>,
 }
@@ -152,7 +204,17 @@ impl<T: Known + Clone + Send + Sync + 'static> Paged<T> {
     }
 
     pub fn more(&self) {
-        self.more.notify();
+        if matches!(self.coming.get_untracked(), Some(Ok(()))) {
+            return;
+        }
+        let shown = self.state.with_untracked(|answer| match answer {
+            Answer::Ready(pages) if pages.items.len() < pages.total => Some(pages.items.len()),
+            _ => None,
+        });
+        if let Some(shown) = shown {
+            self.coming.set(Some(Ok(())));
+            self.wanted.set(shown.saturating_add(self.at_once));
+        }
     }
 
     /// The ids of what is shown, in order.
@@ -204,63 +266,40 @@ where
     let paged = Paged {
         state: RwSignal::new(Answer::Waiting),
         again: Trigger::new(),
-        more: Trigger::new(),
+        wanted: RwSignal::new(at_once),
+        at_once,
         coming: RwSignal::new(None),
     };
-    let (state, coming) = (paged.state, paged.coming);
-    let asked = StoredValue::new(0_u64);
-    let asks = StoredValue::new_local(None::<A>);
-    let shown = move || {
-        state.with_untracked(|state| match state {
-            Answer::Ready(pages) => pages.items.len(),
-            _ => 0,
-        })
-    };
+    let (state, coming, again) = (paged.state, paged.coming, paged.again);
+    let asked = StoredValue::new(Attempt::default());
+    // One writer for both “more” and invalidations. Keep the requested depth
+    // even if the invalidation races a pending extension of the window.
     Effect::new(move |_| {
-        paged.again.track();
+        again.track();
+        let wanted = paged.wanted.get();
         let ask = what();
-        asks.set_value(Some(ask.clone()));
-        asked.update_value(|n| *n += 1);
-        let (mine, wanted) = (asked.get_value(), shown().max(at_once));
-        leptos::task::spawn_local(async move {
-            let read = until(wanted, ask).await;
-            // The page may be gone.
-            if asked.try_get_value() != Some(mine) {
-                return;
-            }
-            coming.set(None);
-            match read {
-                Ok(pages) => becomes(state, pages),
-                Err(gone) if !matches!(state.get_untracked(), Answer::Ready(_)) => {
-                    state.set(Answer::Failed(gone));
-                }
-                Err(_) => {}
-            }
-        });
-    });
-    Effect::new(move |before: Option<()>| {
-        paged.more.track();
-        let comes = matches!(coming.get_untracked(), Some(Ok(())));
-        let Some(ask) = asks.get_value().filter(|_| before.is_some() && !comes) else {
+        let Some(mine) = asked.try_update_value(|a| a.generation.renew()) else {
             return;
         };
-        coming.set(Some(Ok(())));
-        let mine = asked.get_value();
         leptos::task::spawn_local(async move {
-            let read = ask(shown(), at_once).await;
-            if asked.try_get_value() != Some(mine) {
+            let current = move || asked.try_get_value().is_some_and(|a| a.generation == mine);
+            let read = until(wanted, ask, current).await;
+            if !current() {
                 return;
             }
             match read {
-                Ok(next) => {
-                    state.update(|state| {
-                        if let Answer::Ready(pages) = state {
-                            join(pages, next);
-                        }
-                    });
+                Ok(pages) => {
+                    asked.update_value(|a| a.retries = 0);
+                    becomes(state, pages);
                     coming.set(None);
                 }
-                Err(gone) => coming.set(Some(Err(gone))),
+                Err(gone) => {
+                    if !state.with_untracked(|s| matches!(s, Answer::Ready(_))) {
+                        state.set(Answer::Failed(gone.clone()));
+                    }
+                    coming.set(Some(Err(gone.clone())));
+                    Attempt::retry(asked, mine, again, &gone).await;
+                }
             }
         });
     });
@@ -270,25 +309,38 @@ where
 async fn until<T: Known, F: Future<Output = Asked<Pages<T>>>>(
     wanted: usize,
     ask: impl Fn(usize, usize) -> F,
+    current: impl Fn() -> bool,
 ) -> Asked<Pages<T>> {
-    let mut all = ask(0, wanted.min(LARGEST_PAGE)).await?;
-    while all.items.len() < wanted.min(all.total) {
-        let (before, left) = (all.items.len(), wanted - all.items.len());
-        join(&mut all, ask(before, left.min(LARGEST_PAGE)).await?);
-        // It shrank meanwhile.
-        if all.items.len() == before {
-            break;
+    let mut prefix = Prefix::new(wanted);
+    let mut revision = None;
+    while !prefix.complete() {
+        if !current() {
+            return Err(Failure::Late);
         }
+        let before = prefix.offset();
+        let limit = (wanted - before).min(LARGEST_PAGE);
+        let page = ask(before, limit).await?;
+        if page.items.len() > limit {
+            return Err(Failure::Inconsistent);
+        }
+        revision = page.revision;
+        prefix = prefix
+            .append(
+                page.offset.unwrap_or(before),
+                page.items,
+                page.total,
+                revision.clone(),
+                Known::id,
+            )
+            .map_err(|_| Failure::Inconsistent)?;
     }
-    Ok(all)
-}
-
-/// Something was written since the page before: what came down from it comes again, and is not shown twice.
-fn join<T: Known>(pages: &mut Pages<T>, next: Pages<T>) {
-    let new = |it: &T| !pages.items.iter().any(|known| known.id() == it.id());
-    let new: Vec<T> = next.items.into_iter().filter(new).collect();
-    pages.items.extend(new);
-    pages.total = next.total;
+    let (items, total) = prefix.finish().ok_or(Failure::Inconsistent)?;
+    Ok(Pages {
+        items,
+        total,
+        offset: Some(0),
+        revision,
+    })
 }
 
 #[cfg(test)]
@@ -308,11 +360,22 @@ mod tests {
     /// A list of `total`, on which nothing waits.
     fn read(wanted: usize, total: usize) -> (Pages<u128>, Vec<(usize, usize)>) {
         let asked = RefCell::new(Vec::new());
-        let reading = until(wanted, |offset, limit| {
-            asked.borrow_mut().push((offset, limit));
-            let items = (offset..total).take(limit).map(|n| n as u128).collect();
-            async move { Ok(Pages { items, total }) }
-        });
+        let reading = until(
+            wanted,
+            |offset, limit| {
+                asked.borrow_mut().push((offset, limit));
+                let items = (offset..total).take(limit).map(|n| n as u128).collect();
+                async move {
+                    Ok(Pages {
+                        items,
+                        total,
+                        offset: Some(offset),
+                        revision: None,
+                    })
+                }
+            },
+            || true,
+        );
         let read = match pin!(reading).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(read) => read.unwrap(),
             Poll::Pending => panic!("it waits"),
@@ -332,16 +395,20 @@ mod tests {
     }
 
     #[test]
-    fn what_comes_twice_is_shown_once() {
-        let mut pages = Pages {
-            items: vec![1_u128, 2, 3],
-            total: 5,
-        };
-        let next = Pages {
-            items: vec![3, 4, 5],
-            total: 6,
-        };
-        join(&mut pages, next);
-        assert_eq!((pages.items, pages.total), (vec![1, 2, 3, 4, 5], 6));
+    fn rejects_a_torn_read_instead_of_showing_a_partial_result() {
+        let reading = until(
+            150,
+            |offset, limit| async move {
+                Ok(Pages {
+                    items: (offset..offset + limit).map(|id| id as u128).collect(),
+                    total: 150,
+                    offset: Some(offset),
+                    revision: Some(offset.to_string()),
+                })
+            },
+            || true,
+        );
+        let read = pin!(reading).poll(&mut Context::from_waker(Waker::noop()));
+        assert_eq!(read, Poll::Ready(Err(Failure::Inconsistent)));
     }
 }

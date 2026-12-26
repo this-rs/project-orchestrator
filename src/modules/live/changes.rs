@@ -15,8 +15,9 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use futures::StreamExt;
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use this_app::convergence::Sequence;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::{sleep_until, Instant};
 
@@ -31,6 +32,7 @@ use crate::modules::Result;
 
 /// So many conversations on one socket.
 const TALKS: usize = 64;
+const CHECKPOINT: Duration = Duration::from_secs(15);
 
 /// So many moves of the graph in one frame, and how long the first of them waits for the others.
 const GROUP: usize = 10;
@@ -38,6 +40,8 @@ const WAITS: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize)]
 pub(super) struct Asked {
+    /// Version 1 numbers only writes and loss notices, after subscription filters.
+    continuity: Option<u8>,
     /// Kinds of entities and layers of the graph, separated by commas: all of them when they are not said.
     entity_types: Option<String>,
     layers: Option<String>,
@@ -62,7 +66,10 @@ pub(super) async fn open(
         return Err(AppError::BadRequest(why));
     }
     // Before the socket is open, so that nothing is missed of what happens meanwhile.
+    let numbered = asked.continuity == Some(1);
     let mut changes = Changes {
+        sequence: numbered.then(Sequence::default),
+        checkpoint: numbered.then(|| Instant::now() + CHECKPOINT),
         entities: entities.transpose()?,
         layers: layers.transpose()?,
         project: asked.project_id,
@@ -75,7 +82,8 @@ pub(super) async fn open(
     for id in sessions {
         listen(&state, &mut changes.talks, id).await;
     }
-    Ok(opening.opens(None, |line| line.tells(changes)))
+    let features = numbered.then(|| vec!["continuity_v1"]);
+    Ok(opening.opens(features, |line| line.tells(changes)))
 }
 
 fn names(list: &str) -> impl Iterator<Item = String> + '_ {
@@ -91,6 +99,8 @@ fn kinds<T: DeserializeOwned + Eq + Hash>(what: &str, list: &str) -> Result<Hash
 }
 
 struct Changes {
+    sequence: Option<Sequence>,
+    checkpoint: Option<Instant>,
     entities: Option<HashSet<EntityType>>,
     layers: Option<HashSet<GraphLayer>>,
     project: Option<String>,
@@ -103,6 +113,13 @@ struct Changes {
 }
 
 impl Changes {
+    fn change(&mut self, event: &impl Serialize) -> Option<String> {
+        match &mut self.sequence {
+            Some(seq) => Some(frame(&seq.issue(event)?)),
+            None => Some(frame(event)),
+        }
+    }
+
     /// A write that says no project is of all of them.
     fn wants(&self, write: &CrudEvent) -> bool {
         let project = write.project_id.as_ref();
@@ -141,10 +158,10 @@ impl Source for Changes {
         loop {
             tokio::select! {
                 write = self.writes.recv() => match write {
-                    Ok(write) if self.wants(&write) => return Some(frame(&write)),
+                    Ok(write) if self.wants(&write) => return self.change(&write),
                     Err(RecvError::Lagged(missed)) => {
                         tracing::warn!(missed, "a client of /ws/events is too slow");
-                        return Some(frame(&json!({"kind": "missed", "count": missed})));
+                        return self.change(&json!({"kind": "missed", "count": missed}));
                     }
                     Err(RecvError::Closed) => return None,
                     Ok(_) => {}
@@ -163,6 +180,11 @@ impl Source for Changes {
                     Err(RecvError::Closed) => return None,
                     Ok(_) => {}
                 },
+                () = due(self.checkpoint) => {
+                    self.checkpoint = Some(Instant::now() + CHECKPOINT);
+                    let seq = self.sequence.as_ref()?;
+                    return Some(frame(&seq.checkpoint(json!({"kind":"checkpoint"}))));
+                }
                 () = due(self.until) => return Some(self.grouped()),
                 Some((id, said)) = self.talks.next(), if !self.talks.is_empty() => match said {
                     Said::Event(event) => return Some(said_by(&id, &event)),

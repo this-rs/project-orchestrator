@@ -46,6 +46,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -54,6 +55,7 @@ use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_core::graph::lpg::Node;
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::analytics::{achever_la_mise_a_jour, poser_par_marqueur, sans_marqueur, MAJ};
@@ -269,6 +271,9 @@ pub(super) struct EntreeNote {
     doublons: BTreeMap<NodeId, usize>,
     noeud: NodeId,
     note: Note,
+    /// Fingerprint of the list projection. Recomputed lazily on publication
+    /// or reopen. Links and the vector live outside the returned note.
+    empreinte: OnceLock<[u8; 32]>,
     vecteur: vecteur::VecteurNote,
     statut_vecteur_actif: bool,
     type_projection: String,
@@ -401,6 +406,7 @@ fn decoder_note(
         doublons: BTreeMap::new(),
         noeud,
         note,
+        empreinte: OnceLock::new(),
         vecteur: vecteur::VecteurNote::lire(vecteur::BLOC, get).0,
         // Neo4j selects by raw status and gives the visualization its own defaults.
         statut_vecteur_actif: matches!(status_brut.as_str(), "active" | "needs_review"),
@@ -497,7 +503,9 @@ impl IndexNotes {
     }
 
     /// Insert an entry, and its memberships.
-    fn inscrire(&mut self, e: EntreeNote) {
+    fn inscrire(&mut self, mut e: EntreeNote) {
+        // A cloned entry may have been modified before it was published.
+        e.empreinte = OnceLock::new();
         let id = e.note.id;
         match e.note.project_id {
             Some(p) => {
@@ -889,6 +897,88 @@ impl ObrainGraphStore {
     }
 }
 
+/// The regular and witnessed reads must select and order exactly the same rows.
+fn page_de_notes(
+    etat: &Etat,
+    project_id: Option<Uuid>,
+    workspace_slug: Option<&str>,
+    filters: &NoteFilters,
+    witnessed: bool,
+) -> Result<(Vec<Note>, usize, Option<String>)> {
+    let limite = filters.limit.unwrap_or(50);
+    let decalage = filters.offset.unwrap_or(0);
+    if limite < 0 || decalage < 0 {
+        bail!("LIMIT ou SKIP négatif refusé (Neo4j refuse aussi)");
+    }
+    let tri_champ = note_order_field(filters.sort_by.as_deref());
+    let desc = note_ordre_desc(filters.sort_order.as_deref());
+    let candidats: Vec<&EntreeNote> = if filters.global_only == Some(true) {
+        etat.notes
+            .globales
+            .iter()
+            .filter_map(|id| etat.notes.par_id.get(id))
+            .collect()
+    } else {
+        etat.notes.du_perimetre(etat, project_id, workspace_slug)
+    };
+    let mut notes: Vec<&EntreeNote> = candidats
+        .into_iter()
+        .filter(|e| filtre_note(&e.note, filters))
+        .collect();
+    notes.sort_by(|a, b| {
+        let ord = cmp_tri(a, b, tri_champ);
+        if desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+    let total = notes.len();
+    let revision = witnessed
+        .then(|| revision_des_notes(project_id, workspace_slug, filters, &notes))
+        .transpose()?;
+    let page = notes
+        .into_iter()
+        .skip(decalage as usize)
+        .take(limite as usize)
+        .map(|e| e.note.clone())
+        .collect();
+    Ok((page, total, revision))
+}
+
+/// Content identity, derived entirely from durable data. Never use a WAL
+/// length, volatile notification count or query transaction epoch here.
+/// A -> B -> A intentionally restores the same identity when every exposed
+/// field and the order are identical. This is not a log position.
+fn revision_des_notes(
+    project_id: Option<Uuid>,
+    workspace_slug: Option<&str>,
+    filters: &NoteFilters,
+    notes: &[&EntreeNote],
+) -> Result<String> {
+    let mut scope = filters.clone();
+    scope.offset = None;
+    scope.limit = None;
+    let context = serde_json::to_vec(&(project_id, workspace_slug, scope))?;
+    let mut digest = Sha256::new();
+    digest.update(b"po.notes.snapshot.v1\0");
+    digest.update((context.len() as u64).to_be_bytes());
+    digest.update(context);
+    digest.update((notes.len() as u64).to_be_bytes());
+    for entry in notes {
+        // One 32-byte block per ordered row, including those outside this page.
+        // Object keys in the optional history are independent of insertion order.
+        if entry.empreinte.get().is_none() {
+            let mut value = serde_json::to_value(&entry.note)?;
+            value.sort_all_objects();
+            let hash = Sha256::digest(serde_json::to_vec(&value)?);
+            let _ = entry.empreinte.set(hash.into());
+        }
+        digest.update(entry.empreinte.get().expect("note fingerprint set above"));
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
 #[async_trait]
 impl NoteStore for ObrainGraphStore {
     // ------------------------------------------------------------------
@@ -1231,44 +1321,26 @@ impl NoteStore for ObrainGraphStore {
         workspace_slug: Option<&str>,
         filters: &NoteFilters,
     ) -> Result<(Vec<Note>, usize)> {
-        let limite = filters.limit.unwrap_or(50);
-        let decalage = filters.offset.unwrap_or(0);
-        if limite < 0 || decalage < 0 {
-            bail!("LIMIT ou SKIP négatif refusé (Neo4j refuse aussi)");
-        }
-        let tri_champ = note_order_field(filters.sort_by.as_deref());
-        let desc = note_ordre_desc(filters.sort_order.as_deref());
         self.lire(|_, etat| {
-            let candidats: Vec<&EntreeNote> = if filters.global_only == Some(true) {
-                etat.notes
-                    .globales
-                    .iter()
-                    .filter_map(|id| etat.notes.par_id.get(id))
-                    .collect()
-            } else {
-                etat.notes.du_perimetre(etat, project_id, workspace_slug)
-            };
-            let mut notes: Vec<&EntreeNote> = candidats
-                .into_iter()
-                .filter(|e| filtre_note(&e.note, filters))
-                .collect();
-            notes.sort_by(|a, b| {
-                let ord = cmp_tri(a, b, tri_champ);
-                if desc {
-                    ord.reverse()
-                } else {
-                    ord
-                }
-            });
-            let total = notes.len();
-            let page = notes
-                .into_iter()
-                .skip(decalage as usize)
-                .take(limite as usize)
-                .map(|e| e.note.clone())
-                .collect();
+            let (page, total, _) = page_de_notes(etat, project_id, workspace_slug, filters, false)?;
             Ok((page, total))
         })
+    }
+
+    async fn list_notes_snapshot(
+        &self,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        filters: &NoteFilters,
+    ) -> Result<(Vec<Note>, usize, Option<String>)> {
+        let workspace = workspace_slug.map(str::to_owned);
+        let filters = filters.clone();
+        // Wait for the writer's durability point and index publication, check
+        // the health of the store again, then sample the whole projection once.
+        self.lire_instantane(move |_, etat| {
+            page_de_notes(etat, project_id, workspace.as_deref(), &filters, true)
+        })
+        .await
     }
 
     async fn link_note_to_entity(

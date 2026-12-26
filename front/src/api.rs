@@ -19,6 +19,8 @@ pub enum Failure {
     Unreachable,
     /// It went away, and no answer came in time.
     Late,
+    /// A page no longer belongs to the result we started reading.
+    Inconsistent,
     /// Something else than the server answered: a page of a proxy, or the JSON of another version.
     Unreadable { what: String },
 }
@@ -45,7 +47,9 @@ impl Failure {
             Self::Refused { status: 401, .. } => tr!("app.api.sessionExpired"),
             Self::Refused { why, .. } if !why.is_empty() => why.clone(),
             Self::Refused { status, .. } => format!("HTTP {status}"),
-            Self::Unreachable | Self::Late => tr!("auth.bootRefreshFailed.description"),
+            Self::Unreachable | Self::Late | Self::Inconsistent => {
+                tr!("auth.bootRefreshFailed.description")
+            }
             Self::Unreadable { what } => {
                 tr!("app.api.nonJson", request = what, status = "", type = "")
             }
@@ -118,6 +122,13 @@ async fn send(method: &Method, at: &str, body: &Body) -> Asked<Response> {
         asked = asked.header("Authorization", &format!("Bearer {token}"));
     }
     let ready = match body {
+        Body::Nothing if method == Method::GET => {
+            let patience = AbortSignal::timeout_with_u32(60_000);
+            asked
+                .cache(web_sys::RequestCache::NoStore)
+                .abort_signal(Some(&patience))
+                .build()
+        }
         Body::Nothing => asked.build(),
         Body::Json(body) => {
             let asked = asked.header("Content-Type", "application/json");
@@ -151,7 +162,7 @@ async fn read<T: DeserializeOwned>(answer: Response, at: &str) -> Asked<T> {
     let what = || Failure::Unreadable {
         what: at.split('?').next().unwrap_or(at).to_string(),
     };
-    let body = answer.text().await.map_err(|_| what())?;
+    let body = answer.text().await.map_err(|_| Failure::Unreachable)?;
     serde_json::from_str(&body).map_err(|error| {
         leptos::logging::error!("{at}: {error}");
         what()

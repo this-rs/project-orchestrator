@@ -24,6 +24,7 @@ use axum::{Json, Router};
 use po_contract::notes::{NoteChanged, NoteInvalidated};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use this_app::convergence::Snapshot;
 use uuid::Uuid;
 
 use super::{add, create, in_a_project, list, read, run, serve, sign, update};
@@ -249,6 +250,8 @@ async fn teach_personas(store: &dyn GraphStore, note: Uuid, project: Uuid, files
 /// Query parameters for listing notes
 #[derive(Deserialize)]
 struct NotesListQuery {
+    /// Ask for the revision of the entire result if the store can witness it.
+    snapshot: Option<bool>,
     #[serde(flatten)]
     pagination: PaginationParams,
     #[serde(flatten)]
@@ -306,20 +309,36 @@ async fn page(
     project: Option<Uuid>,
     workspace: Option<String>,
     asked: NotesListQuery,
-) -> Result<PaginatedResponse<Note>> {
+) -> Result<Snapshot<PaginatedResponse<Note>>> {
     asked.pagination.validate().map_err(AppError::BadRequest)?;
     let (limit, offset) = (asked.pagination.validated_limit(), asked.pagination.offset);
-    let (notes, total) = manager(state)
-        .list_notes(project, workspace.as_deref(), &asked.filters())
-        .await?;
-    Ok(PaginatedResponse::new(notes, total, limit, offset))
+    let (notes, total, revision) = if asked.snapshot == Some(true) {
+        state
+            .orchestrator
+            .neo4j()
+            .list_notes_snapshot(project, workspace.as_deref(), &asked.filters())
+            .await?
+    } else {
+        let (notes, total) = manager(state)
+            .list_notes(project, workspace.as_deref(), &asked.filters())
+            .await?;
+        (notes, total, None)
+    };
+    Ok(Snapshot {
+        page: PaginatedResponse::new(notes, total, limit, offset),
+        revision,
+    })
 }
 
 impl List for Notes {
     type Filter = NotesListQuery;
-    type Answer = PaginatedResponse<Note>;
+    type Answer = Snapshot<PaginatedResponse<Note>>;
 
-    async fn list(&self, _: (), mut asked: NotesListQuery) -> Result<PaginatedResponse<Note>> {
+    async fn list(
+        &self,
+        _: (),
+        mut asked: NotesListQuery,
+    ) -> Result<Snapshot<PaginatedResponse<Note>>> {
         let (project, workspace) = (asked.project_id, asked.workspace_slug.take());
         page(&self.0, project, workspace, asked).await
     }
@@ -334,9 +353,13 @@ impl Resource for OfProject {
 
 impl List for OfProject {
     type Filter = NotesListQuery;
-    type Answer = PaginatedResponse<Note>;
+    type Answer = Snapshot<PaginatedResponse<Note>>;
 
-    async fn list(&self, project: Uuid, asked: NotesListQuery) -> Result<PaginatedResponse<Note>> {
+    async fn list(
+        &self,
+        project: Uuid,
+        asked: NotesListQuery,
+    ) -> Result<Snapshot<PaginatedResponse<Note>>> {
         page(&self.0, Some(project), None, asked).await
     }
 }
