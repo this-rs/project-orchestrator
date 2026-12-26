@@ -105,7 +105,7 @@ use uuid::Uuid;
 
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::Claims;
-use crate::chat::envelope::{identify_caller, session_header, SpawnCaller};
+use crate::chat::envelope::{identify_caller, session_header, SpawnCaller, THROUGH_TOOLS_HEADER};
 use crate::events::{CrudEvent, EventEmitter, GraphEvent, HybridEmitter};
 use crate::neo4j::models::WorkspaceNode;
 use crate::neo4j::GraphStore;
@@ -414,9 +414,10 @@ impl Caller {
         }
     }
 
-    /// Whether a person asks. One who cannot be placed is none: their word is not a person's.
+    /// Whether a person asks. One who cannot be placed is none: their word is not a person's. Nor is a model that has
+    /// the token of someone.
     fn is_a_person(&self, state: &OrchestratorState) -> bool {
-        matches!(self.identified(state), Some(SpawnCaller::Human))
+        !self.through_the_tools() && matches!(self.identified(state), Some(SpawnCaller::Human))
     }
 
     fn identified(&self, state: &OrchestratorState) -> Option<SpawnCaller> {
@@ -430,10 +431,17 @@ impl Caller {
         self.claims.clone().ok_or_else(nobody)
     }
 
-    /// Whether an agent asks: its token says so, or the conversation that it asks for.
+    /// Whether an agent asks: its token says so, or the conversation that it asks for, or the tools that it goes
+    /// through.
     fn is_an_agent(&self) -> bool {
         let of_an_agent = |claims: &Claims| claims.is_agent_session() || claims.is_mcp_token();
-        self.claims.as_ref().is_some_and(of_an_agent) || self.conversation().is_some()
+        self.claims.as_ref().is_some_and(of_an_agent)
+            || self.conversation().is_some()
+            || self.through_the_tools()
+    }
+
+    fn through_the_tools(&self) -> bool {
+        self.headers.contains_key(THROUGH_TOOLS_HEADER)
     }
 
     /// The conversation that asks: the MCP server names it, nobody else does.

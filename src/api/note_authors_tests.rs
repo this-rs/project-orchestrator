@@ -88,6 +88,39 @@ async fn a_note_written_by_a_chat_session_names_its_agent() {
     assert_eq!(replaced["created_by"], other["created_by"]);
 }
 
+/// A model that writes through the tools has the token of a person, and is not one: nobody vouches for its note.
+#[tokio::test]
+async fn a_note_written_through_the_tools_is_not_a_persons() {
+    use crate::mcp::{McpHttpClient, RouterClient, ToolTransport};
+
+    let app = router_with_auth(Arc::new(MockGraphStore::new())).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = format!("http://{}", listener.local_addr().unwrap());
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let bearer = test_bearer_token();
+    let token = bearer.strip_prefix("Bearer ").map(str::to_string);
+    let tip = serde_json::json!({"note_type": "tip", "content": "a tip"});
+
+    let request = Request::post("/api/notes")
+        .header("authorization", &bearer)
+        .header("content-type", "application/json")
+        .body(Body::from(tip.to_string()));
+    let by_a_person = body_json(app.clone().oneshot(request.unwrap()).await.unwrap()).await;
+    assert_eq!(by_a_person["author_kind"], "human");
+    assert_eq!(by_a_person["human_confirmed_by"], "api");
+
+    let tools: [Box<dyn ToolTransport>; 2] = [
+        Box::new(McpHttpClient::new(here, token.clone())),
+        Box::new(RouterClient::new(app, token)),
+    ];
+    for tools in tools {
+        let written = tools.post("/api/notes", &tip).await.unwrap();
+        assert_eq!(written["author_kind"], "agent", "{written}");
+        assert!(written["human_confirmed_at"].is_null(), "{written}");
+    }
+}
+
 /// Pinning is a person's act: a project's pins are set by a signed-in person, checked
 /// note by note; an agent is refused (it would inject itself into every turn); the
 /// global pins, which reach everyone's chats, need the root account.
