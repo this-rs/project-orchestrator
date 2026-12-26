@@ -9,7 +9,7 @@ the screens where they are.
 
 | Here | Still in React |
 |---|---|
-| signing in with a password, the list of workspaces, decisions and notes (lists and pages) | everything else, and the graph of the notes |
+| signing in with a password, the list of workspaces, and what a workspace remembers: decisions, notes, proposals, documents | everything else, and the graph of the notes |
 
 ## Work on it
 

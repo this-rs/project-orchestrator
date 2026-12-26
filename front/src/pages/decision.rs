@@ -1,7 +1,7 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::{use_navigate, use_params_map};
+use leptos_router::hooks::use_navigate;
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use super::conversations::Conversations;
 use super::decisions::{change_status, title_of};
+use super::one::{One, Without, named_here};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
@@ -19,8 +20,8 @@ use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::things::{drawing_of, kind_of};
 use crate::ui::{
-    Action, Choice, Confirm, Empty, Fact, Facts, Field, Form, Page, Prose, RelativeTime, Row,
-    RowMenu, Rows, RowsToCome, Section, Select, Status, StatusChoice, TextArea, Tone, TryAgain,
+    Action, Choice, Confirm, Empty, Fact, Facts, Field, Form, Prose, RelativeTime, Row, RowMenu,
+    Rows, RowsToCome, Section, Select, Status, StatusChoice, TextArea, Tone, TryAgain, copied,
     icon, use_notices, words,
 };
 use crate::{tr, trn};
@@ -28,63 +29,28 @@ use crate::{tr, trn};
 /// One decision: why, instead of what, what it changes, and what took its place.
 #[component]
 pub fn Decision() -> impl IntoView {
-    let (here, live) = (Here::using(), live::using());
-    let params = use_params_map();
-    let id = Memo::new(move |_| params.read().get("id").unwrap_or_default());
+    let (live, id) = (live::using(), named_here());
     let decision = reading(move || {
         live.follow(EntityType::Decision);
         let at = format!("/api/decisions/{}", encoded(&id.read()));
         async move { api::get::<DecisionNode>(&at).await }
     });
-    // The path says what it is called.
-    Effect::new(move |_| here.thing.set(decision.ready().map(|it| title_of(&it))));
-    on_cleanup(move || here.thing.set(None));
-
-    // The page stays while the decision is read again: what one has unfolded, or is typing, is kept.
-    let known = Memo::new(move |_| match decision.get() {
-        Answer::Waiting => Known::Waiting,
-        Answer::Ready(it) => Known::There(it.id),
-        Answer::Failed(why) => Known::No(why),
-    });
-    let list = move || Concept::Decisions.at(&here.slug.read());
-    move || {
-        match known.get() {
-        Known::Waiting => view! { <div class="po-page"><RowsToCome rows=3 /></div> }.into_any(),
-        Known::No(why) if why.is_not_there() => view! {
-            <Page title=tr!("siteKnowledge.decision.notFound")>
-                <Empty title=tr!("siteKnowledge.shared.notFoundHint") action=ViewFnOnce::from(move || view! {
-                    <a class="vw-bouton" href=list>{tr!("siteKnowledge.decision.backToDecisions")}</a>
-                }) />
-            </Page>
-        }
-        .into_any(),
-        Known::No(why) => {
-            let again = Callback::new(move |()| decision.again());
-            view! { <TryAgain title=tr!("siteKnowledge.decision.loadFailedTitle") why=why again=again /> }.into_any()
-        }
-        Known::There(id) => view! { <Whole id=id decision=decision /> }.into_any(),
-    }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Known {
-    Waiting,
-    There(Uuid),
-    No(api::Failure),
+    let without = Without {
+        not_there: tr!("siteKnowledge.decision.notFound"),
+        back: tr!("siteKnowledge.decision.backToDecisions"),
+        failed: tr!("siteKnowledge.decision.loadFailedTitle"),
+    };
+    let page = move |id, it| view! { <Whole id=id it=it decision=decision /> };
+    view! { <One of=decision among=Concept::Decisions title=title_of without=without page=page /> }
 }
 
 #[component]
-fn Whole(id: Uuid, decision: Reading<DecisionNode>) -> impl IntoView {
+fn Whole(
+    id: Uuid,
+    it: Memo<Option<DecisionNode>>,
+    decision: Reading<DecisionNode>,
+) -> impl IntoView {
     let (here, live, notices) = (Here::using(), live::using(), use_notices());
-    let last = StoredValue::new(None::<DecisionNode>);
-    // What is known of it. It is there: this part of the page is only drawn with it.
-    let it = Memo::new(move |_| {
-        if let Some(now) = decision.ready() {
-            last.set_value(Some(now));
-        }
-        last.get_value()
-    });
     let of = move |what: fn(&DecisionNode) -> String| {
         move || it.read().as_ref().map(what).unwrap_or_default()
     };
@@ -120,13 +86,11 @@ fn Whole(id: Uuid, decision: Reading<DecisionNode>) -> impl IntoView {
     };
     let (edits, adds) = (RwSignal::new(false), RwSignal::new(false));
     let copy = move || {
-        leptos::task::spawn_local(async move {
-            let written = window().navigator().clipboard().write_text(&id.to_string());
-            match wasm_bindgen_futures::JsFuture::from(written).await {
-                Ok(_) => notices.done(tr!("siteKnowledge.decision.copied")),
-                Err(_) => notices.failed(tr!("siteKnowledge.decision.copyFailed")),
-            }
-        });
+        copied(
+            notices,
+            id.to_string(),
+            tr!("siteKnowledge.decision.copied"),
+        )
     };
     let actions = move || {
         let mut delete = Action::new(tr!("siteKnowledge.shared.delete"), lu::LuTrash2, delete);
@@ -178,7 +142,6 @@ fn Whole(id: Uuid, decision: Reading<DecisionNode>) -> impl IntoView {
     };
     let chosen = of(|it| it.chosen_option.clone().unwrap_or_default());
     let list = move || Concept::Decisions.at(&here.slug.read());
-    Effect::new(move |_| crate::ui::named(of(title_of)()));
 
     view! {
         <article class="po-page">

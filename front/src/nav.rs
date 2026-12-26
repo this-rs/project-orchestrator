@@ -90,7 +90,7 @@ impl Group {
 impl Concept {
     /// The screens that came here. The others open in the React front end.
     pub const fn is_here(self) -> bool {
-        matches!(self, Decisions | Notes)
+        matches!(self, Decisions | Notes | Proposals | Documents)
     }
 
     pub const fn segment(self) -> &'static str {
@@ -201,6 +201,11 @@ impl Concept {
     }
 }
 
+/// An address of these screens, as the router takes it.
+pub fn within(at: &str) -> &str {
+    at.strip_prefix(BASE).unwrap_or(at)
+}
+
 pub fn in_workspace(here: bool, workspace: &str, rest: &str) -> String {
     let base = if here { BASE } else { "" };
     format!("{base}/workspace/{}/{rest}", crate::api::encoded(workspace))
@@ -219,6 +224,7 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
     let segment = match kind.to_ascii_lowercase().as_str() {
         "decision" => return Some(Decisions.one_at(workspace, id)),
         "note" => return Some(Notes.one_at(workspace, id)),
+        "rfc" => return Some(Proposals.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));

@@ -800,7 +800,7 @@ fn note_tool() -> ToolDefinition {
                 "content": {"type": "string", "description": "Note content (create/update)"},
                 "importance": {"type": "string", "description": "Importance: critical, high, medium, low"},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags"},
-                "status": {"type": "string", "description": "Status filter (list)"},
+                "status": {"type": "string", "description": "Status filter (list); where an RFC stands (list_rfcs): draft, proposed, under_review, accepted, planning, in_progress, implemented, rejected, superseded"},
                 "query": {"type": "string", "description": "Search query (search/search_semantic)"},
                 "old_note_id": {"type": "string", "description": "UUID of the note being superseded (supersede). The new note is created from note_type/content/importance/tags/... in the same call"},
                 "reason": {"type": "string", "description": "Why the note is invalid (invalidate, required)"},

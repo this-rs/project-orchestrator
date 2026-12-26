@@ -27,6 +27,11 @@ impl Notices {
         self.say(what, Tone::Ok);
     }
 
+    /// It was done, but not all that one may expect of it.
+    pub fn but(&self, what: String) {
+        self.say(what, Tone::Warn);
+    }
+
     pub fn failed(&self, what: String) {
         self.say(what, Tone::Danger);
     }
@@ -61,8 +66,11 @@ pub fn NoticeHost() -> impl IntoView {
             <For each=live key=|live| (live.notice.key.clone(), live.expires_at_ms) let(live)>
                 {
                     let (failed, key) = (live.notice.tone == Tone::Danger, live.notice.key.clone());
-                    let drawing = if failed { lu::LuCircleAlert } else { lu::LuCircleCheck };
-                    let tone = if failed { "po-tone--danger" } else { "po-tone--success" };
+                    let (drawing, tone) = match live.notice.tone {
+                        Tone::Danger => (lu::LuCircleAlert, "po-tone--danger"),
+                        Tone::Warn => (lu::LuTriangleAlert, "po-tone--warning"),
+                        _ => (lu::LuCircleCheck, "po-tone--success"),
+                    };
                     view! {
                         <div class="vw-toast" role=failed.then_some("alert")>
                             <span class=tone>{icon(drawing)}</span>

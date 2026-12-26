@@ -3457,19 +3457,34 @@ impl ToolHandler {
 
             // --- RFC convenience (3) ---
             "list_rfcs" => {
-                // Proxy to list_notes with note_type=rfc
+                // Those of the notes that are RFCs. Where one stands is in its tags: the status of its note says something
+                // else, and an agent that asked for the `draft` ones was told that there are none.
                 let mut query = vec![("note_type".to_string(), "rfc".to_string())];
-                if let Some(v) = args.get("project_id").and_then(|v| v.as_str()) {
-                    query.push(("project_id".to_string(), v.to_string()));
+                if let Some(said) = args.get("status").and_then(|v| v.as_str()) {
+                    let is_of_the_note =
+                        |s: &str| s.trim().parse::<crate::notes::NoteStatus>().is_ok();
+                    if said.split(',').all(is_of_the_note) {
+                        query.push(("status".to_string(), said.to_string()));
+                    } else if said.contains(',') {
+                        // Each stands in one place, and a note is found by all the tags that are asked.
+                        return Err(anyhow!(
+                            "list_rfcs takes one lifecycle status at a time, not {said:?}"
+                        ));
+                    } else {
+                        let stands =
+                            format!("{}{}", crate::notes::manager::RFC_STATUS, said.trim());
+                        query.push(("tags".to_string(), stands));
+                    }
                 }
-                if let Some(v) = args.get("status").and_then(|v| v.as_str()) {
-                    query.push(("status".to_string(), v.to_string()));
+                for name in ["project_id", "search", "workspace_slug"] {
+                    if let Some(v) = args.get(name).and_then(|v| v.as_str()) {
+                        query.push((name.to_string(), v.to_string()));
+                    }
                 }
-                if let Some(v) = args.get("limit").and_then(|v| v.as_i64()) {
-                    query.push(("limit".to_string(), v.to_string()));
-                }
-                if let Some(v) = args.get("offset").and_then(|v| v.as_i64()) {
-                    query.push(("offset".to_string(), v.to_string()));
+                for name in ["limit", "offset"] {
+                    if let Some(v) = args.get(name).and_then(|v| v.as_i64()) {
+                        query.push((name.to_string(), v.to_string()));
+                    }
                 }
                 let result = http.get_with_query("/api/notes", &query).await?;
                 Ok(Some(result))
@@ -7088,6 +7103,53 @@ mod tests {
             .unwrap();
         assert_eq!(response["total"], 0);
         assert_eq!(response["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn the_rfcs_are_listed_by_where_they_stand() {
+        use crate::test_helpers::{router_with_auth, test_bearer_token, test_project};
+        let graph = std::sync::Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let project = test_project();
+        graph.create_project(&project).await.unwrap();
+        let token = test_bearer_token().replace("Bearer ", "");
+        let router = router_with_auth(graph).await;
+        let transport = crate::mcp::router_client::RouterClient::new(router, Some(token));
+        let handler = ToolHandler::new(transport);
+        let mut ids = Vec::new();
+        for content in ["# Locks", "# Cache"] {
+            let rfc = json!({"action": "create", "project_id": project.id, "note_type": "rfc", "content": content});
+            let rfc = handler.handle("note", Some(rfc)).await.unwrap();
+            ids.push(rfc["id"].as_str().unwrap().to_string());
+        }
+        let goes = json!({"action": "advance_rfc", "note_id": ids[1], "trigger": "propose"});
+        handler.handle("note", Some(goes)).await.unwrap();
+        for (status, found) in [
+            ("draft", vec![&ids[0]]),
+            ("proposed", vec![&ids[1]]),
+            ("accepted", vec![]),
+            // Those of the note.
+            ("active", vec![&ids[0], &ids[1]]),
+            ("active,stale", vec![&ids[0], &ids[1]]),
+        ] {
+            let asked = json!({"action": "list_rfcs", "project_id": project.id, "status": status});
+            let page = handler.handle("note", Some(asked)).await.unwrap();
+            let mut listed: Vec<&str> = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|it| it["id"].as_str().unwrap())
+                .collect();
+            let mut found: Vec<&str> = found.iter().map(|it| it.as_str()).collect();
+            listed.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(listed, found, "{status}");
+        }
+        let several = json!({"action": "list_rfcs", "status": "draft,proposed"});
+        let refused = handler.handle("note", Some(several)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("one lifecycle status"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

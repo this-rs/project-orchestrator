@@ -3284,6 +3284,31 @@ published skill, and no other project reads it.
 
 ---
 
+## RFCs -- Protected
+
+A note that is discussed, in sections, and that says where it stands. Each goes through its life in a run of its own of the
+`rfc-lifecycle` protocol of its project.
+
+### GET, POST /api/rfcs -- Protected
+
+The last first: `status` (where it stands), `importance`, `project_id` or `workspace_slug`, `search` (in its title, its sections
+and its tags), `limit` (50, at most 200), `offset`. With `transitions=true`, each says what can come next, as one alone does.
+
+A new one has a `title`, its `sections` (`title`, `content`), and may have an `importance`, `tags` and a `project_id`: without a
+project it is discussed, but goes through no life.
+
+### GET, PATCH, DELETE /api/rfcs/{rfc_id} -- Protected
+
+`available_transitions` says what can come next: a `trigger`, and the `target_state` that it leads to. It is not there when its
+life is over, or when it has none.
+
+### POST /api/rfcs/{rfc_id}/transition -- Protected
+
+`{"action": "propose"}`: one of these triggers. The answer is what the RFC became. `400`, with what it can do, when it cannot go
+that way.
+
+---
+
 ## Documents -- Protected
 
 The files that somebody attaches to a project, a conversation, a task…
@@ -3306,7 +3331,8 @@ The vectors come after the answer.
 
 ### GET /api/documents -- Protected
 
-Those of all that is named (`project_id`, `session_id`, `entity_type` with `entity_id`), the last first: `limit` (50), `offset`.
+Those of all that is named (`project_id`, `workspace_slug`: those of its projects, `session_id`, `entity_type` with
+`entity_id`), the last first: `limit` (50), `offset`. `search` keeps those that have it in their name.
 
 ### GET, DELETE /api/documents/{document_id} -- Protected
 

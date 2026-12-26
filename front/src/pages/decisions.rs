@@ -11,7 +11,7 @@ use crate::api::{self, with_query};
 use crate::live;
 use crate::moment::{Moment, Recency, by_recency};
 use crate::nav::Concept;
-use crate::reading::{Reading, Shape, reading};
+use crate::reading::{Known, Reading, Shape, reading};
 use crate::shell::Here;
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, FilterBar, ListGroup, Notices, Page,
@@ -24,6 +24,12 @@ use crate::{tr, trn};
 const AT_ONCE: usize = 100;
 /// The filter that keeps everything.
 const ALL: &str = "";
+
+impl Known for DecisionNode {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+}
 
 pub fn title_of(decision: &DecisionNode) -> String {
     words::title(&decision.description).unwrap_or_else(|| tr!("nomenclature.decisions.singular"))

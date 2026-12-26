@@ -10,11 +10,14 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::collections::hash_map::{Entry, HashMap};
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Router;
-use serde::{Deserialize, Serialize};
+use po_contract::rfcs::{RfcContent, RfcGoes, RfcSection, RfcSeen, RfcWay};
+use serde::Deserialize;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -31,8 +34,8 @@ use crate::notes::manager::{told, RFC_RUN, RFC_STATUS};
 use crate::notes::{
     CreateNoteRequest, Note, NoteFilters, NoteImportance, NoteManager, NoteType, UpdateNoteRequest,
 };
-use crate::protocol::rfc::{self, status_of};
-use crate::protocol::{engine, ProtocolRun, RunStatus};
+use crate::protocol::rfc::{self, status_of, Life};
+use crate::protocol::{engine, ProtocolRun, ProtocolTransition, RunStatus};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -49,12 +52,12 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
             get(read::<Rfcs>).patch(update::<Rfcs>).delete(forget),
         )
         .with_state(serve(state, Rfcs(state.clone())));
-    let life = Life {
+    let life = Onwards {
         state: state.clone(),
         beginning: Mutex::new(()),
     };
     let life = Router::new()
-        .route("/api/rfcs/{rfc_id}/transition", post(create::<Life>))
+        .route("/api/rfcs/{rfc_id}/transition", post(create::<Onwards>))
         .with_state(serve(state, life));
     vec![Entity::new("rfc", "rfcs", rfcs.merge(life))]
 }
@@ -83,94 +86,26 @@ async fn named(state: &OrchestratorState, id: Uuid) -> Result<Note> {
 // What each says
 // ============================================================================
 
-/// A part of an RFC.
-#[derive(Serialize, Deserialize)]
-struct RfcSection {
-    title: String,
-    content: String,
+fn written(content: &RfcContent) -> Result<String> {
+    serde_json::to_string(content).map_err(|e| AppError::Internal(e.into()))
 }
 
-/// What the note of an RFC holds.
-#[derive(Serialize, Deserialize)]
-struct RfcContent {
-    title: String,
-    sections: Vec<RfcSection>,
-}
-
-impl RfcContent {
-    /// What was written as a note has the title of its first heading, and a single section.
-    fn of(note: &str) -> Self {
-        serde_json::from_str(note).unwrap_or_else(|_| Self {
-            title: heading(note).unwrap_or("Untitled RFC").to_string(),
-            sections: vec![RfcSection {
-                title: "Content".to_string(),
-                content: note.to_string(),
-            }],
-        })
-    }
-
-    fn written(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(|e| AppError::Internal(e.into()))
-    }
-}
-
-/// The first heading of a note, less what says that it is an RFC.
-fn heading(note: &str) -> Option<&str> {
-    note.lines().find_map(|line| {
-        let line = line.trim();
-        let title = line.strip_prefix("## ").or(line.strip_prefix("# "))?;
-        let of_an_rfc = title.strip_prefix("RFC");
-        let marks = [" — ", " - ", ": "];
-        let bare = of_an_rfc.and_then(|rest| marks.iter().find_map(|mark| rest.strip_prefix(mark)));
-        Some(bare.unwrap_or(title).trim()).filter(|title| !title.is_empty())
-    })
-}
-
-/// What can come next.
-#[derive(Serialize)]
-struct AvailableTransition {
-    trigger: String,
-    target_state: String,
-    guard: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Rfc {
-    id: Uuid,
-    title: String,
-    status: String,
-    importance: NoteImportance,
-    sections: Vec<RfcSection>,
-    protocol_run_id: Option<String>,
-    current_state: Option<String>,
-    /// Told of one whose life goes on, not in a list.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    available_transitions: Option<Vec<AvailableTransition>>,
-    created_at: String,
-    /// A note does not say it.
-    updated_at: Option<String>,
-    created_by: String,
-    tags: Vec<String>,
-}
-
-impl Rfc {
-    /// `run`: the one that it goes through its life in.
-    fn of(note: Note, run: Option<&ProtocolRun>) -> Self {
-        let RfcContent { title, sections } = RfcContent::of(&note.content);
-        Self {
-            id: note.id,
-            title,
-            status: stands(&note, run),
-            importance: note.importance,
-            sections,
-            protocol_run_id: told(&note.tags, RFC_RUN).map(str::to_string),
-            current_state: run.and_then(state_of).map(str::to_string),
-            available_transitions: None,
-            created_at: note.created_at.to_rfc3339(),
-            updated_at: None,
-            created_by: note.created_by,
-            tags: of_its_author(note.tags),
-        }
+/// `run`: the one that it goes through its life in.
+fn seen(note: Note, run: Option<&ProtocolRun>) -> RfcSeen {
+    let RfcContent { title, sections } = RfcContent::of(&note.content);
+    RfcSeen {
+        id: note.id,
+        title,
+        status: stands(&note, run).into(),
+        importance: note.importance,
+        sections,
+        protocol_run_id: told(&note.tags, RFC_RUN).map(str::to_string),
+        current_state: run.and_then(state_of).map(str::to_string),
+        available_transitions: None,
+        created_at: note.created_at,
+        updated_at: None,
+        created_by: note.created_by,
+        tags: of_its_author(note.tags),
     }
 }
 
@@ -238,33 +173,59 @@ async fn keep(
 }
 
 /// One RFC, with what can come next.
-async fn whole(state: &OrchestratorState, note: Note) -> Result<Rfc> {
+async fn whole(state: &OrchestratorState, note: Note) -> Result<RfcSeen> {
     let (note, run) = settled(state, note).await;
-    let mut rfc = Rfc::of(note, run.as_ref());
-    if let Some(run) = run.filter(ProtocolRun::is_active) {
-        rfc.available_transitions = Some(next(store(state), &run).await?);
-    }
+    let mut lives = Lives::default();
+    let next = lives.next(store(state), &note, run.as_ref()).await?;
+    let mut rfc = seen(note, run.as_ref());
+    rfc.available_transitions = next;
     Ok(rfc)
 }
 
-/// What can come after the state that a run is in.
-async fn next(store: &dyn GraphStore, run: &ProtocolRun) -> Result<Vec<AvailableTransition>> {
-    let ways = store.get_protocol_transitions(run.protocol_id).await?;
-    let states = store.get_protocol_states(run.protocol_id).await?;
-    let called = |id: Uuid| {
-        let state = states.iter().find(|state| state.id == id);
-        state.map_or_else(|| id.to_string(), |state| state.name.clone())
+/// The lives that the RFCs of an answer go through, by the id of their protocol, or of the project that would begin one:
+/// most often a single one, read once.
+#[derive(Default)]
+struct Lives(HashMap<Uuid, Option<Life>>);
+
+impl Lives {
+    /// What can come after the state that a run is in, or after that where the life of the RFC would begin: a first step
+    /// begins it ([`Life`]). None when it is over, or when no project gives it a life.
+    async fn next(
+        &mut self,
+        store: &dyn GraphStore,
+        note: &Note,
+        run: Option<&ProtocolRun>,
+    ) -> Result<Option<Vec<RfcWay>>> {
+        if let Some(run) = run {
+            if run.status == RunStatus::Completed {
+                return Ok(None);
+            }
+            if let Entry::Vacant(of) = self.0.entry(run.protocol_id) {
+                of.insert(Life::of_a_run(store, run).await?);
+            }
+            if let Some(Some(life)) = self.0.get(&run.protocol_id) {
+                return Ok(Some(ways(life, run.current_state)));
+            }
+        }
+        let Some(project) = note.project_id else {
+            return Ok(None);
+        };
+        if let Entry::Vacant(of) = self.0.entry(project) {
+            of.insert(Some(Life::to_come(store, project).await?));
+        }
+        let life = self.0.get(&project).and_then(Option::as_ref);
+        let begins = life.and_then(|life| Some((life, life.would_begin(&stands(note, run))?)));
+        Ok(begins.map(|(life, from)| ways(life, from)))
+    }
+}
+
+fn ways(life: &Life, from: Uuid) -> Vec<RfcWay> {
+    let way = |(way, target_state): (&ProtocolTransition, String)| RfcWay {
+        trigger: way.trigger.clone(),
+        target_state,
+        guard: way.guard.clone(),
     };
-    let here = ways
-        .into_iter()
-        .filter(|w| w.from_state == run.current_state);
-    Ok(here
-        .map(|way| AvailableTransition {
-            target_state: called(way.to_state),
-            trigger: way.trigger,
-            guard: way.guard,
-        })
-        .collect())
+    life.after(from).map(way).collect()
 }
 
 // ============================================================================
@@ -294,37 +255,72 @@ struct RfcListQuery {
     project_id: Option<Uuid>,
     /// The slug of a workspace: the RFCs of its projects
     workspace_slug: Option<String>,
+    /// Words of its title, of its sections or of its tags
+    search: Option<String>,
+    /// Says what can come next of each
+    #[serde(default)]
+    transitions: bool,
     limit: Option<usize>,
     offset: Option<usize>,
 }
 
 impl List for Rfcs {
     type Filter = RfcListQuery;
-    type Answer = PaginatedResponse<Rfc>;
+    type Answer = PaginatedResponse<RfcSeen>;
 
-    async fn list(&self, _: (), asked: RfcListQuery) -> Result<PaginatedResponse<Rfc>> {
+    async fn list(&self, _: (), asked: RfcListQuery) -> Result<PaginatedResponse<RfcSeen>> {
         let limit = asked.limit.unwrap_or(50).min(200);
         let offset = asked.offset.unwrap_or(0);
         let status = asked.status.filter(|status| !status.is_empty());
         let importance = importance(asked.importance.as_deref())?;
+        let words = asked.search.map(|words| words.trim().to_lowercase());
+        let words = words.filter(|words| !words.is_empty());
+        // The store looks in the note as it is written, where every RFC has a `title` and `sections`: the words are looked
+        // for here, in what it says.
+        let (at_once, from) = match words {
+            Some(_) => (i64::MAX, 0),
+            None => (limit as i64, offset as i64),
+        };
         let filters = NoteFilters {
             note_type: Some(vec![NoteType::Rfc]),
             importance: importance.map(|importance| vec![importance]),
             tags: status.map(|status| vec![format!("{RFC_STATUS}{status}")]),
-            limit: Some(limit as i64),
-            offset: Some(offset as i64),
+            limit: Some(at_once),
+            offset: Some(from),
             ..Default::default()
         };
         let workspace = normalize_slug(asked.workspace_slug.as_deref());
         let listed = notes(&self.0).list_notes(asked.project_id, workspace, &filters);
-        let (notes, total) = listed.await?;
+        let (mut notes, mut total) = listed.await?;
+        if let Some(words) = words {
+            notes.retain(|note| says(note, &words));
+            total = notes.len();
+            notes = notes.into_iter().skip(offset).take(limit).collect();
+        }
+        let mut lives = Lives::default();
         let mut rfcs = Vec::with_capacity(notes.len());
         for note in notes {
             let (note, run) = settled(&self.0, note).await;
-            rfcs.push(Rfc::of(note, run.as_ref()));
+            let next = match asked.transitions {
+                true => lives.next(store(&self.0), &note, run.as_ref()).await?,
+                false => None,
+            };
+            let mut rfc = seen(note, run.as_ref());
+            rfc.available_transitions = next;
+            rfcs.push(rfc);
         }
         Ok(PaginatedResponse::new(rfcs, total, limit, offset))
     }
+}
+
+/// Whether an RFC has these words, in small letters.
+fn says(note: &Note, words: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(words);
+    let RfcContent { title, sections } = RfcContent::of(&note.content);
+    let section = |it: &RfcSection| has(&it.title) || has(&it.content);
+    has(&title)
+        || sections.iter().any(section)
+        || of_its_author(note.tags.clone()).iter().any(|tag| has(tag))
 }
 
 /// Request to write an RFC
@@ -340,10 +336,10 @@ struct CreateRfcBody {
 
 impl Sign for Rfcs {
     type Request = CreateRfcBody;
-    type Answer = Rfc;
+    type Answer = RfcSeen;
     const SIGNED: StatusCode = StatusCode::CREATED;
 
-    async fn sign(&self, _: (), body: CreateRfcBody, by: Caller) -> Result<Written<Rfc>> {
+    async fn sign(&self, _: (), body: CreateRfcBody, by: Caller) -> Result<Written<RfcSeen>> {
         said("title", &body.title)?;
         in_a_project(store(&self.0), body.project_id).await?;
         let content = RfcContent {
@@ -354,7 +350,7 @@ impl Sign for Rfcs {
             sharing_consent: None,
             project_id: body.project_id,
             note_type: NoteType::Rfc,
-            content: content.written()?,
+            content: written(&content)?,
             importance: importance(body.importance.as_deref())?,
             scope: None,
             tags: body.tags.map(of_its_author),
@@ -370,9 +366,9 @@ impl Sign for Rfcs {
 
 impl Read for Rfcs {
     type Filter = NoFilter;
-    type Answer = Rfc;
+    type Answer = RfcSeen;
 
-    async fn read(&self, id: Uuid, _: NoFilter) -> Result<Rfc> {
+    async fn read(&self, id: Uuid, _: NoFilter) -> Result<RfcSeen> {
         whole(&self.0, named(&self.0, id).await?).await
     }
 }
@@ -389,9 +385,9 @@ struct UpdateRfcBody {
 
 impl Update for Rfcs {
     type Request = UpdateRfcBody;
-    type Answer = Rfc;
+    type Answer = RfcSeen;
 
-    async fn update(&self, id: Uuid, body: UpdateRfcBody) -> Result<Written<Rfc>> {
+    async fn update(&self, id: Uuid, body: UpdateRfcBody) -> Result<Written<RfcSeen>> {
         let before = named(&self.0, id).await?;
         if let Some(title) = &body.title {
             said("title", title)?;
@@ -403,7 +399,7 @@ impl Update for Rfcs {
                 title: body.title.unwrap_or(was.title),
                 sections: body.sections.unwrap_or(was.sections),
             };
-            Some(content.written()?)
+            Some(written(&content)?)
         } else {
             None
         };
@@ -439,30 +435,23 @@ async fn forget(State(served): State<Served<Rfcs>>, Path(id): Path<Uuid>) -> Res
 // From a state of its life to the next
 // ============================================================================
 
-struct Life {
+struct Onwards {
     state: OrchestratorState,
     /// One begins at a time: two first steps at once would give an RFC two lives, or a project two protocols for them.
     beginning: Mutex<()>,
 }
 
-impl Resource for Life {
+impl Resource for Onwards {
     /// An RFC.
     type Parent = Uuid;
     type Id = Uuid;
 }
 
-/// Request to make an RFC go on
-#[derive(Deserialize)]
-struct TransitionRfcBody {
-    /// What makes it go: `propose`, `accept`, `reject`... as told by `available_transitions`
-    action: String,
-}
+impl Create for Onwards {
+    type Request = RfcGoes;
+    type Answer = RfcSeen;
 
-impl Create for Life {
-    type Request = TransitionRfcBody;
-    type Answer = Rfc;
-
-    async fn create(&self, id: Uuid, req: TransitionRfcBody) -> Result<Written<Rfc>> {
+    async fn create(&self, id: Uuid, req: RfcGoes) -> Result<Written<RfcSeen>> {
         let store = store(&self.state);
         let note = named(&self.state, id).await?;
         let run = match self.going(&note).await? {
@@ -486,7 +475,7 @@ impl Create for Life {
     }
 }
 
-impl Life {
+impl Onwards {
     /// The run that an RFC names, when it can go on: one that failed or was cancelled does, from where it was, and one
     /// whose protocol is gone leads nowhere.
     async fn going(&self, note: &Note) -> Result<Option<Uuid>> {
@@ -555,24 +544,5 @@ pub(super) async fn follow(state: &OrchestratorState, run: &ProtocolRun) {
             }
         }
         Err(error) => tracing::warn!(run = %run.id, %error, "the RFC of a run could not be found"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::heading;
-
-    #[test]
-    fn the_title_of_a_note_is_its_first_heading() {
-        for (note, title) in [
-            ("intro\n# RFC — Locks", Some("Locks")),
-            ("## RFC - Locks", Some("Locks")),
-            ("# RFC: Locks\n# Other", Some("Locks")),
-            ("# RFCs of the year", Some("RFCs of the year")),
-            ("### Deep\n#\n# ", None),
-            ("", None),
-        ] {
-            assert_eq!(heading(note), title, "{note:?}");
-        }
     }
 }

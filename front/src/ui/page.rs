@@ -80,13 +80,19 @@ pub fn Explained(
 pub fn ListGroup(
     #[prop(into)] title: String,
     #[prop(into)] count: Signal<usize>,
+    /// It folds, and this says when it is open: what is over is there for whoever asks for it.
+    #[prop(optional, into)]
+    open: Option<Signal<bool>>,
     children: Children,
 ) -> impl IntoView {
-    view! {
-        <section class="po-group">
-            <h2>{title.clone()}<span>{count}</span></h2>
-            <Rows label=title>{children()}</Rows>
-        </section>
+    let head = view! { <h2>{title.clone()}<span>{count}</span></h2> };
+    let rows = view! { <Rows label=title>{children()}</Rows> };
+    match open {
+        None => view! { <section class="po-group">{head}{rows}</section> }.into_any(),
+        Some(open) => view! {
+            <details class="po-group" open=open><summary>{head}</summary>{rows}</details>
+        }
+        .into_any(),
     }
 }
 

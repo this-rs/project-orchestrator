@@ -3,7 +3,9 @@
 use gloo_net::http::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use web_sys::RequestCredentials;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{AbortSignal, Blob, FormData, RequestCredentials};
 
 use crate::session;
 use crate::tr;
@@ -15,6 +17,8 @@ pub enum Failure {
     Refused { status: u16, why: String },
     /// Nobody answered.
     Unreachable,
+    /// It went away, and no answer came in time.
+    Late,
     /// Something else than the server answered: a page of a proxy, or the JSON of another version.
     Unreadable { what: String },
 }
@@ -41,7 +45,7 @@ impl Failure {
             Self::Refused { status: 401, .. } => tr!("app.api.sessionExpired"),
             Self::Refused { why, .. } if !why.is_empty() => why.clone(),
             Self::Refused { status, .. } => format!("HTTP {status}"),
-            Self::Unreachable => tr!("auth.bootRefreshFailed.description"),
+            Self::Unreachable | Self::Late => tr!("auth.bootRefreshFailed.description"),
             Self::Unreadable { what } => {
                 tr!("app.api.nonJson", request = what, status = "", type = "")
             }
@@ -50,6 +54,10 @@ impl Failure {
 }
 
 pub type Asked<T> = Result<T, Failure>;
+
+/// How long a file has to be sent, and read by the server. A proxy that takes it and never answers would let one wait for
+/// ever.
+const FILE_MS: u32 = 180_000;
 
 /// How the server says no: `{"error": "…"}`.
 #[derive(Deserialize)]
@@ -68,8 +76,25 @@ fn why(body: &str) -> String {
     body.to_string()
 }
 
+/// What a request carries.
+enum Body {
+    Nothing,
+    Json(String),
+    /// A file, with what says where it goes.
+    Form(FormData),
+}
+
+impl Body {
+    fn of(with: Option<&impl Serialize>) -> Self {
+        match with {
+            Some(with) => Self::Json(serde_json::to_string(with).unwrap_or_default()),
+            None => Self::Nothing,
+        }
+    }
+}
+
 /// One round trip, as whoever is signed in. A token that is past its time is renewed, once.
-async fn ask(method: Method, at: &str, body: Option<String>) -> Asked<Response> {
+async fn ask(method: Method, at: &str, body: Body) -> Asked<Response> {
     let mut answer = send(&method, at, &body).await?;
     if answer.status() == 401 {
         match session::renew().await {
@@ -85,22 +110,30 @@ async fn ask(method: Method, at: &str, body: Option<String>) -> Asked<Response> 
     refused(answer).await
 }
 
-async fn send(method: &Method, at: &str, body: &Option<String>) -> Asked<Response> {
+async fn send(method: &Method, at: &str, body: &Body) -> Asked<Response> {
     let mut asked = RequestBuilder::new(at)
         .method(method.clone())
         .credentials(RequestCredentials::Include);
     if let Some(token) = session::token() {
         asked = asked.header("Authorization", &format!("Bearer {token}"));
     }
-    let sent = match body {
-        None => asked.send().await,
-        Some(body) => {
+    let ready = match body {
+        Body::Nothing => asked.build(),
+        Body::Json(body) => {
             let asked = asked.header("Content-Type", "application/json");
-            let ready = asked.body(body.clone());
-            ready.map_err(|_| Failure::Unreachable)?.send().await
+            asked.body(body.clone())
+        }
+        // The browser says what separates the parts.
+        Body::Form(form) => {
+            let patience = AbortSignal::timeout_with_u32(FILE_MS);
+            asked.abort_signal(Some(&patience)).body(form.clone())
         }
     };
-    sent.map_err(|_| Failure::Unreachable)
+    let sent = ready.map_err(|_| Failure::Unreachable)?.send().await;
+    sent.map_err(|why| match why {
+        gloo_net::Error::JsError(why) if why.name == "TimeoutError" => Failure::Late,
+        _ => Failure::Unreachable,
+    })
 }
 
 async fn refused(answer: Response) -> Asked<Response> {
@@ -126,13 +159,26 @@ async fn read<T: DeserializeOwned>(answer: Response, at: &str) -> Asked<T> {
 }
 
 pub async fn get<T: DeserializeOwned>(at: &str) -> Asked<T> {
-    read(ask(Method::GET, at, None).await?, at).await
+    read(ask(Method::GET, at, Body::Nothing).await?, at).await
+}
+
+/// The bytes of a file. An address alone would not do: a page that the browser opens has no token.
+pub async fn file(at: &str) -> Asked<Blob> {
+    let answer = ask(Method::GET, at, Body::Nothing).await?;
+    let answer: web_sys::Response = answer.into();
+    let blob = async { JsFuture::from(answer.blob().ok()?).await.ok() };
+    let blob = blob.await.and_then(|blob| blob.dyn_into().ok());
+    blob.ok_or(Failure::Unreachable)
+}
+
+/// Sends a file, and reads what became of it.
+pub async fn send_file<T: DeserializeOwned>(at: &str, form: FormData) -> Asked<T> {
+    read(ask(Method::POST, at, Body::Form(form)).await?, at).await
 }
 
 /// Changes something: what the server answers besides "done" is not looked at.
 pub async fn change(method: Method, at: &str, with: Option<&impl Serialize>) -> Asked<()> {
-    let body = with.map(|with| serde_json::to_string(with).unwrap_or_default());
-    ask(method, at, body).await.map(|_| ())
+    ask(method, at, Body::of(with)).await.map(|_| ())
 }
 
 /// Writes something, and reads what came of it.
@@ -141,8 +187,7 @@ pub async fn write<T: DeserializeOwned>(
     at: &str,
     with: &impl Serialize,
 ) -> Asked<T> {
-    let body = serde_json::to_string(with).unwrap_or_default();
-    read(ask(method, at, Some(body)).await?, at).await
+    read(ask(method, at, Body::of(Some(with))).await?, at).await
 }
 
 /// The same, for the routes that open a session: with no token, and nothing to renew.
@@ -151,7 +196,7 @@ pub(crate) async fn open<T: DeserializeOwned>(
     at: &str,
     with: Option<&impl Serialize>,
 ) -> Asked<T> {
-    let body = with.map(|with| serde_json::to_string(with).unwrap_or_default());
+    let body = Body::of(with);
     read(refused(send(&method, at, &body).await?).await?, at).await
 }
 

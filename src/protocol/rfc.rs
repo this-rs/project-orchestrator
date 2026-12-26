@@ -102,40 +102,130 @@ pub async fn lifecycle(store: &dyn GraphStore, project: Uuid) -> Result<Option<P
     Ok(of_all.into_iter().find(|p| p.name == LIFECYCLE))
 }
 
+/// A life, whole: its states, and the ways from one to another.
+#[derive(Debug, Clone)]
+pub struct Life {
+    protocol: Protocol,
+    states: Vec<ProtocolState>,
+    ways: Vec<ProtocolTransition>,
+}
+
+impl Life {
+    /// The one that a project has when it did not write another.
+    fn usual(project: Uuid) -> Result<Self> {
+        let id = Uuid::new_v4();
+        let states = STATES.map(|name| ProtocolState {
+            state_type: match name {
+                "draft" => StateType::Start,
+                end if ENDS.contains(&end) => StateType::Terminal,
+                _ => StateType::Intermediate,
+            },
+            ..ProtocolState::new(id, name)
+        });
+        let named = |name: &str| states.iter().find(|s| s.name == name).map(|s| s.id);
+        let ways = WAYS.iter().map(|(from, to, trigger)| {
+            let ends = named(from).zip(named(to));
+            let (from, to) = ends.context("a way of the RFC lifecycle names no state")?;
+            Ok(ProtocolTransition::new(id, from, to, *trigger))
+        });
+        let ways = ways.collect::<Result<_>>()?;
+        let ends = states.iter().filter(|s| s.is_terminal());
+        let protocol = Protocol {
+            id,
+            description: "RFC lifecycle FSM — auto-bootstrapped. 9 states, 16 transitions.".into(),
+            terminal_states: ends.map(|s| s.id).collect(),
+            ..Protocol::new(Some(project), LIFECYCLE, states[0].id)
+        };
+        Ok(Self {
+            protocol,
+            states: states.to_vec(),
+            ways,
+        })
+    }
+
+    async fn of(store: &dyn GraphStore, protocol: Protocol) -> Result<Self> {
+        let states = store.get_protocol_states(protocol.id).await?;
+        let ways = store.get_protocol_transitions(protocol.id).await?;
+        Ok(Self {
+            protocol,
+            states,
+            ways,
+        })
+    }
+
+    /// The one that a run goes through. None: its protocol is gone.
+    pub async fn of_a_run(store: &dyn GraphStore, run: &ProtocolRun) -> Result<Option<Self>> {
+        match store.get_protocol(run.protocol_id).await? {
+            Some(protocol) => Self::of(store, protocol).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The one that an RFC of a project would begin. Nothing is written.
+    pub async fn to_come(store: &dyn GraphStore, project: Uuid) -> Result<Self> {
+        match lifecycle(store, project).await? {
+            Some(protocol) => Self::of(store, protocol).await,
+            None => Self::usual(project),
+        }
+    }
+
+    /// What can come after a state: what makes it go there, and what that is called.
+    pub fn after(&self, state: Uuid) -> impl Iterator<Item = (&ProtocolTransition, String)> {
+        let called = |id: Uuid| {
+            let state = self.states.iter().find(|state| state.id == id);
+            state.map_or_else(|| id.to_string(), |state| state.name.clone())
+        };
+        let from_there = self.ways.iter().filter(move |way| way.from_state == state);
+        from_there.map(move |way| (way, called(way.to_state)))
+    }
+
+    /// The state where an RFC that stands somewhere would begin. None: it is over, and does not begin again unasked.
+    pub fn would_begin(&self, stands: &str) -> Option<Uuid> {
+        let is_there = |state: &&ProtocolState| status_of(&state.name) == stands;
+        let there = self.states.iter().find(is_there);
+        if there.is_some_and(|state| ends(&self.protocol, state)) {
+            return None;
+        }
+        first(&self.protocol, &self.states, Some(stands)).map(|state| state.id)
+    }
+}
+
 /// [`lifecycle`], which is made when there is none: a new project has no protocol to begin with.
 pub async fn lifecycle_or_new(store: &dyn GraphStore, project: Uuid) -> Result<Protocol> {
     if let Some(there) = lifecycle(store, project).await? {
         return Ok(there);
     }
-    let id = Uuid::new_v4();
-    let states = STATES.map(|name| ProtocolState {
-        state_type: match name {
-            "draft" => StateType::Start,
-            end if ENDS.contains(&end) => StateType::Terminal,
-            _ => StateType::Intermediate,
-        },
-        ..ProtocolState::new(id, name)
-    });
-    let ends = states.iter().filter(|s| s.is_terminal());
-    let protocol = Protocol {
-        id,
-        description: "RFC lifecycle FSM — auto-bootstrapped. 9 states, 16 transitions.".into(),
-        terminal_states: ends.map(|s| s.id).collect(),
-        ..Protocol::new(Some(project), LIFECYCLE, states[0].id)
-    };
+    let Life {
+        protocol,
+        states,
+        ways,
+    } = Life::usual(project)?;
     store.upsert_protocol(&protocol).await?;
     for state in &states {
         store.upsert_protocol_state(state).await?;
     }
-    let named = |name: &str| states.iter().find(|s| s.name == name).map(|s| s.id);
-    for (from, to, trigger) in WAYS {
-        let ends = named(from).zip(named(to));
-        let (from, to) = ends.context("a way of the RFC lifecycle names no state")?;
-        let way = ProtocolTransition::new(id, from, to, trigger);
-        store.upsert_protocol_transition(&way).await?;
+    for way in &ways {
+        store.upsert_protocol_transition(way).await?;
     }
-    tracing::info!(%project, protocol = %id, "the RFC lifecycle of a project was made");
+    tracing::info!(%project, protocol = %protocol.id, "the RFC lifecycle of a project was made");
     Ok(protocol)
+}
+
+fn ends(life: &Protocol, state: &ProtocolState) -> bool {
+    state.is_terminal() || life.terminal_states.contains(&state.id)
+}
+
+/// Where the life of an RFC begins: where it `stands` if that is a state of it that can be left, or at its entry.
+fn first<'a>(
+    life: &Protocol,
+    states: &'a [ProtocolState],
+    stands: Option<&str>,
+) -> Option<&'a ProtocolState> {
+    let there = states.iter().find(|state| {
+        let status = status_of(&state.name);
+        stands == Some(status.as_str()) && !ends(life, state)
+    });
+    there.or_else(|| states.iter().find(|state| state.id == life.entry_state))
 }
 
 /// Begins the life of an RFC, where it `stands` if that is a state of it that can be left. Those of the others go on
@@ -148,19 +238,7 @@ pub async fn begin(
     by: &str,
 ) -> Result<ProtocolRun> {
     let states = store.get_protocol_states(lifecycle.id).await?;
-    let ends = |state: &ProtocolState| {
-        state.is_terminal() || lifecycle.terminal_states.contains(&state.id)
-    };
-    let there = states.iter().find(|state| {
-        let status = status_of(&state.name);
-        stands == Some(status.as_str()) && !ends(state)
-    });
-    let entry = || {
-        states
-            .iter()
-            .find(|state| state.id == lifecycle.entry_state)
-    };
-    let first = there.or_else(entry);
+    let first = first(lifecycle, &states, stands);
     let first = first.context("the RFC lifecycle has no entry state")?;
     let run = ProtocolRun {
         project_id: Some(project),

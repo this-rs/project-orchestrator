@@ -1164,7 +1164,7 @@ pub struct NoteFilters {
     pub note_type: Option<Vec<NoteType>>,
     /// Filter by importance
     pub importance: Option<Vec<NoteImportance>>,
-    /// Filter by tags (any match)
+    /// Filter by tags: those that have them all
     pub tags: Option<Vec<String>>,
     /// Filter by scope type
     pub scope_type: Option<String>,

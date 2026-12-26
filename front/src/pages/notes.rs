@@ -8,8 +8,11 @@ use po_contract::notes::{
     NoteChanged, NoteFound, NoteImportance, NoteInvalidated, NoteScope, NoteSeen, NoteStatus,
     NoteType, NoteWritten,
 };
+use po_contract::rfcs::RfcContent;
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use super::proposals::says_of;
 use crate::address::{keep, settle};
 use crate::api::{self, Asked, with_query};
 use crate::live;
@@ -83,7 +86,26 @@ pub fn Kind(of: NoteType) -> impl IntoView {
 }
 
 pub fn title_of(note: &NoteSeen) -> String {
+    if note.note_type == NoteType::Rfc {
+        return RfcContent::of(&note.content).title;
+    }
     words::title(&note.content).unwrap_or_else(|| tr!("nomenclature.notes.singular"))
+}
+
+/// What it says after its title.
+fn says(note: &NoteSeen) -> String {
+    match note.note_type {
+        NoteType::Rfc => says_of(&RfcContent::of(&note.content).sections),
+        _ => words::preview(&note.content),
+    }
+}
+
+/// Where it is read: a proposal has a page of its own.
+pub fn page_of(note: &NoteSeen) -> Concept {
+    match note.note_type {
+        NoteType::Rfc => Concept::Proposals,
+        _ => Concept::Notes,
+    }
 }
 
 /// Changes a note, and says so. The list and the page of one use it.
@@ -417,13 +439,13 @@ pub fn Notes() -> impl IntoView {
     }
 }
 
-fn with_all(all: String, choices: impl IntoIterator<Item = Choice>) -> Vec<Choice> {
+pub fn with_all(all: String, choices: impl IntoIterator<Item = Choice>) -> Vec<Choice> {
     std::iter::once(Choice::new(ALL, all))
         .chain(choices)
         .collect()
 }
 
-async fn page(at: &str) -> Asked<Pages<NoteSeen>> {
+pub async fn page<T: DeserializeOwned>(at: &str) -> Asked<Pages<T>> {
     let PageOf { items, total } = api::get(at).await?;
     Ok(Pages { items, total })
 }
@@ -525,7 +547,7 @@ fn NoteRow(
     };
     let when = note.created_at.timestamp_millis();
     view! {
-        <Row title=title href=here.one(Concept::Notes, id) says=words::preview(&note.content)
+        <Row title=title href=here.one(page_of(&note), id) says=says(&note)
             tone=Signal::stored(tone) over=Signal::stored(over)
             leading=ViewFnOnce::from(move || score.is_none().then(|| view! {
                 <Tick id=id of=of selection=ticked shown=in_sight />
@@ -546,17 +568,18 @@ fn NoteRow(
                 {(!note.anchors.is_empty()).then(|| view! {
                     <Fact drawing=lu::LuLink2 says=trn!("siteKnowledge.notes.links.one", "siteKnowledge.notes.links.other", note.anchors.len()) />
                 })}
-                {(!note.tags.is_empty()).then(|| view! { <Tags tags=note.tags /> })}
+                <Tags tags=note.tags />
                 {score.map(|_| view! { <RelativeTime ms=when /> })}
             })
             menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=actions /> }) />
     }
 }
 
-/// The first ones, and how many are left.
+/// The first ones, and how many are left. Those that say where a proposal stands are not of its author.
 #[component]
-fn Tags(tags: Vec<String>) -> impl IntoView {
+pub fn Tags(mut tags: Vec<String>) -> impl IntoView {
     const SHOWN: usize = 3;
+    tags.retain(|tag| !tag.starts_with("rfc-run:") && !tag.starts_with("rfc-status:"));
     let said = |tags: &[String]| {
         tags.iter()
             .map(|tag| format!("#{tag}"))
@@ -567,7 +590,7 @@ fn Tags(tags: Vec<String>) -> impl IntoView {
     if tags.len() > SHOWN {
         says.push_str(&format!(" +{}", tags.len() - SHOWN));
     }
-    view! { <Fact drawing=lu::LuTag title=said(&tags) says=says /> }
+    (!tags.is_empty()).then(|| view! { <Fact drawing=lu::LuTag title=said(&tags) says=says /> })
 }
 
 // ============================================================================

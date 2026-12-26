@@ -18,11 +18,12 @@ use uuid::Uuid;
 
 use super::code::Server;
 use super::{Domain, Entity};
-use crate::api::handlers::{OrchestratorState, INTERNAL_ERROR_MESSAGE};
+use crate::api::handlers::{normalize_slug, OrchestratorState, INTERNAL_ERROR_MESSAGE};
 use crate::documents::ingest::{
     self, content_type_for, DocumentError, EntityLink, Ingestor, Place, FALLBACK_FILENAME,
 };
 use crate::documents::{DocumentStore, MAX_BLOB_BYTES};
+use crate::events::{EntityType as Changed, EventEmitter};
 use crate::neo4j::document::{Document, DocumentChunk};
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
@@ -119,6 +120,11 @@ async fn sent(State(state): Server, parts: Multipart) -> Result<Response> {
         .ok_or_else(|| unread("no `file` field in the request"))?;
     let ingestor = Ingestor::of(&state.orchestrator);
     let (document, _) = ingestor.ingest(bytes, &name, place).await?;
+    let says = json!({"filename": document.filename});
+    let (id, project) = (document.id.to_string(), document.project_id);
+    let project = project.map(|project| project.to_string());
+    let bus = &state.event_bus;
+    bus.emit_created(Changed::Document, &id, says, project);
     Ok((StatusCode::CREATED, Json(document)).into_response())
 }
 
@@ -182,6 +188,10 @@ struct Of {
     session_id: Option<Uuid>,
     entity_type: Option<String>,
     entity_id: Option<String>,
+    /// Those of its projects
+    workspace_slug: Option<String>,
+    /// Words of the name of the file
+    search: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -197,25 +207,55 @@ async fn listed(State(state): Server, Query(of): Query<Of>) -> Result<Json<Value
         }
         linked => (of.project_id, linked),
     };
-    let mut documents: Vec<Document> = match (&linked, project, of.session_id) {
-        (Some((kind, id)), _, _) => graph.get_documents_for_entity(kind, id).await?,
-        (None, Some(project), _) => graph.list_project_documents(project).await?,
-        (None, None, Some(session)) => {
+    let its_projects = match normalize_slug(of.workspace_slug.as_deref()) {
+        Some(slug) => Some(projects_of(&state, slug).await?),
+        None => None,
+    };
+    let mut documents: Vec<Document> = match (&linked, project, of.session_id, &its_projects) {
+        (Some((kind, id)), ..) => graph.get_documents_for_entity(kind, id).await?,
+        (None, Some(project), ..) => graph.list_project_documents(project).await?,
+        (None, None, Some(session), _) => {
             let (kind, id) = (EntityType::ChatSession, session.to_string());
             graph.get_documents_for_entity(&kind, &id).await?
         }
-        (None, None, None) => {
-            let nothing =
-                "one of `project_id`, `session_id` or `entity_type` + `entity_id` is required";
+        (None, None, None, Some(projects)) => {
+            let mut all = Vec::new();
+            for project in projects {
+                all.extend(graph.list_project_documents(*project).await?);
+            }
+            all.sort_by(|a, b| (b.created_at, b.id).cmp(&(a.created_at, a.id)));
+            all
+        }
+        (None, None, None, None) => {
+            let nothing = "one of `project_id`, `workspace_slug`, `session_id` or `entity_type` + \
+                           `entity_id` is required";
             return Err(DocumentError::BadRequest(nothing.into()));
         }
     };
     let is = |asked: Option<Uuid>, its: Option<Uuid>| asked.is_none() || asked == its;
-    documents.retain(|it| is(project, it.project_id) && is(of.session_id, it.session_id));
+    let within = |its: Option<Uuid>| {
+        let projects = its_projects.as_ref();
+        projects.is_none_or(|projects| its.is_some_and(|its| projects.contains(&its)))
+    };
+    let words = of.search.unwrap_or_default().trim().to_lowercase();
+    documents.retain(|it| {
+        is(project, it.project_id)
+            && is(of.session_id, it.session_id)
+            && within(it.project_id)
+            && it.filename.to_lowercase().contains(&words)
+    });
     let total = documents.len();
     let page = documents.into_iter().skip(of.offset.unwrap_or(0));
     let page: Vec<Document> = page.take(of.limit.unwrap_or(50)).collect();
     Ok(Json(json!({"items": page, "total": total})))
+}
+
+async fn projects_of(state: &OrchestratorState, workspace: &str) -> Result<Vec<Uuid>> {
+    let graph = state.orchestrator.neo4j();
+    let found = graph.get_workspace_by_slug(workspace).await?;
+    let unknown = || DocumentError::NotFound(format!("no workspace {workspace:?}"));
+    let projects = graph.list_workspace_projects(found.ok_or_else(unknown)?.id);
+    Ok(projects.await?.into_iter().map(|it| it.id).collect())
 }
 
 async fn document(state: &OrchestratorState, id: Uuid) -> Result<Document> {
@@ -285,9 +325,16 @@ fn named(name: &str) -> String {
 
 /// With its pieces, and its bytes when no other document has them.
 async fn delete(State(state): Server, Path(id): Path<Uuid>) -> Result<StatusCode> {
+    let project = document(&state, id).await?.project_id;
     let store = DocumentStore::from_config(state.orchestrator.config());
     match ingest::delete(state.orchestrator.neo4j(), &store, id).await? {
-        true => Ok(StatusCode::NO_CONTENT),
+        true => {
+            let (id, project) = (id.to_string(), project.map(|it| it.to_string()));
+            state
+                .event_bus
+                .emit_deleted(Changed::Document, &id, project);
+            Ok(StatusCode::NO_CONTENT)
+        }
         false => Err(lost(id)),
     }
 }

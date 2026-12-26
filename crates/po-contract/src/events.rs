@@ -41,6 +41,8 @@ pub enum EntityType {
     Resource,
     /// Service/library/database in workspace topology — emitters: modules/components.rs (Created, Updated, Deleted, Linked)
     Component,
+    /// File attached to a project, a conversation, a task… — emitters: modules/documents.rs (Created, Deleted)
+    Document,
     /// Knowledge note (guideline, gotcha, pattern, etc.) — emitters: notes/manager.rs (Created, Updated, Deleted, Linked, Unlinked)
     Note,
     /// Conversation session — emitters: modules/chats/

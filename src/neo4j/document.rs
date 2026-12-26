@@ -42,7 +42,7 @@ use super::client::Neo4jClient;
 use crate::documents::{ByteInterval, DocumentFormat, TextChunk};
 use crate::notes::EntityType;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use neo4rs::query;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -51,52 +51,7 @@ use uuid::Uuid;
 // Models
 // ============================================================================
 
-/// An ingested document, as stored on a `(:Document)` node.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Document {
-    pub id: Uuid,
-    /// Filename as supplied by the uploader. Display only — it is not identity.
-    pub filename: String,
-    pub format: DocumentFormat,
-    /// Hex-encoded SHA-256 of the **original bytes**, before extraction.
-    ///
-    /// This is the identity of the content: re-uploading the same file finds the
-    /// existing document instead of chunking and embedding it a second time.
-    /// It is indexed, not unique — the same bytes may legitimately be attached
-    /// to two projects, or to a project and a conversation.
-    pub sha256: String,
-    pub size_bytes: u64,
-    /// Number of pages the extractor reported. `0` for unpaginated formats —
-    /// that is information, not a gap (see `documents::extract`).
-    pub page_count: usize,
-    pub chunk_count: usize,
-    /// Non-fatal extraction problems, carried over from
-    /// [`crate::documents::ExtractedText::warnings`] so a chunk that reads oddly
-    /// can be explained rather than merely doubted.
-    pub warnings: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<Uuid>,
-    /// Whether any extractor read this file. `false` for an opaque attachment
-    /// (a `.zip`, an image…): the bytes are stored and downloadable, but there
-    /// is no text, no chunks, and nothing for search or an agent to read.
-    ///
-    /// Nodes written before this field existed were all extracted, so a
-    /// missing property reads back as `true`.
-    #[serde(default = "default_extracted")]
-    pub extracted: bool,
-    /// Media type the file is served as, derived server-side from the content
-    /// (never echoed from the client). `None` on nodes that predate the field;
-    /// readers fall back to a type implied by `format`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime_type: Option<String>,
-}
-
-fn default_extracted() -> bool {
-    true
-}
+pub use po_contract::documents::Document;
 
 /// One chunk of a document, as stored on a `(:DocumentChunk)` node.
 ///
