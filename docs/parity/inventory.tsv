@@ -830,6 +830,7 @@ R	/api/plans/{plan_id}/dependency-graph	GET	src/modules/plans.rs:75	tier=protect
 R	/api/plans/{plan_id}/enrich	POST	src/modules/briefs.rs:43	tier=protected	h=prepare_all
 R	/api/plans/{plan_id}/next-task	GET	src/modules/plans.rs:63	tier=protected	h=read::<NextTask>
 R	/api/plans/{plan_id}/project	DELETE	src/modules/plans.rs:57	tier=protected	h=delete::<ItsProject>
+R	/api/plans/{plan_id}/project	GET	src/modules/plans.rs:57	tier=protected	h=read::<ItsProject>
 R	/api/plans/{plan_id}/project	PUT	src/modules/plans.rs:57	tier=protected	h=add::<ItsProject>
 R	/api/plans/{plan_id}/run	POST	src/modules/plan_runs.rs:68	tier=protected	h=sign::<UnderWay>
 R	/api/plans/{plan_id}/run/auto-pr	POST	src/modules/plan_runs.rs:87	tier=protected	h=act::<Done>

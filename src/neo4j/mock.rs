@@ -9351,32 +9351,28 @@ impl PlanStore for MockGraphStore {
         if !self.projects.read().await.contains_key(&project_id) {
             return Ok(());
         }
-        match self.plans.write().await.get_mut(&plan_id) {
-            Some(p) => p.project_id = Some(project_id),
+        let previous = match self.plans.write().await.get_mut(&plan_id) {
+            Some(p) => p.project_id.replace(project_id),
             None => return Ok(()),
-        }
+        };
         let mut project_plans = self.project_plans.write().await;
-        let ids = project_plans.entry(project_id).or_default();
-        if !ids.contains(&plan_id) {
-            ids.push(plan_id);
+        for project in previous.into_iter().chain([project_id]) {
+            let ids = project_plans.entry(project).or_default();
+            if !ids.contains(&plan_id) {
+                ids.push(plan_id);
+            }
         }
         Ok(())
     }
 
     /// Mirrors Neo4j: deletes EVERY HAS_PLAN pointing at the plan (not only
-    /// the one matching `plan.project_id`) and clears `project_id`.
+    /// the one matching `plan.project_id`) and clears even a legacy property-only plan.
     async fn unlink_plan_from_project(&self, plan_id: Uuid) -> Result<()> {
-        let mut linked = false;
         for ids in self.project_plans.write().await.values_mut() {
-            let before = ids.len();
             ids.retain(|id| *id != plan_id);
-            linked |= ids.len() != before;
         }
-        // Neo4j only reaches the SET when at least one HAS_PLAN matched.
-        if linked {
-            if let Some(p) = self.plans.write().await.get_mut(&plan_id) {
-                p.project_id = None;
-            }
+        if let Some(p) = self.plans.write().await.get_mut(&plan_id) {
+            p.project_id = None;
         }
         Ok(())
     }

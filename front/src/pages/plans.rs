@@ -18,7 +18,8 @@ use crate::api::{self, with_query};
 use crate::live;
 use crate::nav::{self, Concept};
 use crate::reading::{Known, Paged, Reading, reading};
-use crate::shell::{Here, listed};
+use crate::shell::{Here, PageOf, listed};
+use po_contract::workspaces::ProjectSeen;
 use crate::ui::{
     Action, Choice, Empty, Explained, Fact, Field, FilterBar, Form, ListOrBoard, Listing, Notices,
     OnBoard, Page, Priority, RelativeTime, RemoveAll, Row, RowMenu, Select, Selection, Status,
@@ -397,10 +398,8 @@ pub fn Write(
     let was = plan.as_ref().map(|it| (it.id, it.project_id));
     let priority = plan.as_ref().map_or(IN_THE_MIDDLE, |it| it.priority);
     let priority = RwSignal::new(priority.to_string());
-    let project = was
-        .and_then(|(_, project)| project)
-        .map(|id| id.to_string());
-    let project = RwSignal::new(project.unwrap_or_default());
+    // Blank on edit means no change; it must never detach all projects.
+    let project = RwSignal::new(String::new());
     let (title, description) = match plan {
         Some(plan) => (plan.title, plan.description),
         None => Default::default(),
@@ -411,10 +410,34 @@ pub fn Write(
         RwSignal::new(None),
         RwSignal::new(false),
     );
+    let live = live::using();
+    let all_projects = reading(move || {
+        live.follow(EntityType::Project);
+        async move {
+            let mut all = Vec::<ProjectSeen>::new();
+            let mut offset = 0;
+            if was.is_some() {
+                loop {
+                    let at = format!("/api/projects?limit=100&offset={offset}&sort_by=name&sort_order=asc");
+                    let PageOf { items, total } = api::get::<PageOf<ProjectSeen>>(&at).await?;
+                    if items.is_empty() && offset < total {
+                        return Err(api::Failure::Unreadable { what: at });
+                    }
+                    offset += items.len();
+                    for project in items {
+                        if !all.iter().any(|it| it.id == project.id) { all.push(project); }
+                    }
+                    if offset >= total { break; }
+                }
+            }
+            Ok(all)
+        }
+    });
     let projects = Signal::derive(move || {
-        let known = here.projects.ready().unwrap_or_default().into_iter();
-        let known = known.map(|it| Choice::new(it.id.to_string(), it.name));
-        with_all(tr!("forms.noProject"), known)
+        let known = if was.is_some() { all_projects.ready() } else { here.projects.ready() };
+        let known = known.unwrap_or_default().into_iter();
+        let known = known.map(|it| Choice::new(it.id.to_string(), format!("{} ({})", it.name, it.slug)));
+        with_all(if was.is_some() { tr!("forms.keepPlanProjects") } else { tr!("forms.noProject") }, known)
     });
     let save = move || {
         let said = |of: RwSignal<String>| of.read_untracked().trim().to_string();
@@ -457,7 +480,7 @@ pub fn Write(
                     };
                     let written = api::change(Method::PATCH, &at(id), Some(&changed)).await;
                     match written {
-                        Ok(()) if was_for != project_id => is_for(id, project_id).await,
+                        Ok(()) if project_id.is_some() && was_for != project_id => is_for(id, project_id).await,
                         written => written,
                     }
                     .map(|()| None)
@@ -487,6 +510,11 @@ pub fn Write(
         Some(_) => (tr!("plans.dialog.edit"), tr!("siteKnowledge.note.save")),
         None => (tr!("plans.dialog.create"), tr!("ui.create")),
     };
+    let project_label = if was.is_some() {
+        tr!("forms.addDefaultProject")
+    } else {
+        tr!("forms.field.project")
+    };
     let priorities: Vec<Choice> = (1..=10)
         .map(|n| Choice::new(n.to_string(), n.to_string()))
         .collect();
@@ -497,13 +525,13 @@ pub fn Write(
                 error=unsaid rows=6 />
             <div class="po-form-pair">
                 <Select label=tr!("forms.field.priority") choices=priorities value=priority titled=true />
-                <Select label=tr!("forms.field.project") choices=projects value=project titled=true />
+                <Select label=project_label choices=projects value=project titled=true />
             </div>
         </Form>
     }
 }
 
-/// Says what project a plan is for, or that it is for none.
+/// Adds a membership and selects its execution default; blank means no change.
 async fn is_for(plan: Uuid, project: Option<Uuid>) -> api::Asked<()> {
     let at = format!("{}/project", at(plan));
     match project {
@@ -511,6 +539,6 @@ async fn is_for(plan: Uuid, project: Option<Uuid>) -> api::Asked<()> {
             let to = LinkPlanToProjectRequest { project_id };
             api::change(Method::PUT, &at, Some(&to)).await
         }
-        None => api::change(Method::DELETE, &at, None::<&()>).await,
+        None => Ok(()),
     }
 }

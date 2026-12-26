@@ -1,4 +1,11 @@
 {
+ "planDetail.details.primaryProject": "Default project",
+ "planDetail.header.unlinkAllWarning": "This will remove every project membership from the plan.",
+ "planDetail.header.unlinkAllTitle": "Unlink all projects?",
+ "planDetail.header.unlinkAllProjects": "Unlink all projects",
+ "planDetail.details.projects": "Projects",
+ "forms.addDefaultProject": "Add / select default project",
+ "forms.keepPlanProjects": "Keep existing memberships",
  "anchors.linked.active": "Running now",
  "anchors.linked.description": "Conversations whose context points at this page, whoever placed the anchor.",
  "anchors.linked.empty": "No conversation is anchored here yet.",

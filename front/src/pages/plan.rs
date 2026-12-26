@@ -6,7 +6,7 @@ use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreateTaskRequest, PlanSeen, PlanStatus,
-    PlanWhole, TasksDone,
+    PlanProject, PlanWhole, TasksDone,
 };
 use po_contract::tasks::{CommitSeen, TaskSeen, TaskStatus, TaskWhole};
 use uuid::Uuid;
@@ -116,6 +116,11 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
     let opens = move |label, drawing, what: Doing| {
         Action::new(label, drawing, move || doing.set(Some(what.clone())))
     };
+    let projects = reading(move || {
+        live.follow(EntityType::Plan);
+        live.follow(EntityType::Project);
+        async move { api::get::<Vec<PlanProject>>(&format!("{}/project", at(id))).await }
+    });
     let actions = vec![
         Action::new(tr!("tasks.actions.edit"), lu::LuPencil, move || {
             doing.set(its.get_untracked().map(Doing::Itself))
@@ -134,13 +139,20 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         Action::new(tr!("siteKnowledge.shared.copyId"), lu::LuHash, move || {
             copied(notices, id.to_string(), tr!("siteKnowledge.note.copied"))
         }),
+        Action::new(tr!("planDetail.header.unlinkAllProjects"), lu::LuUnlink, move || {
+            leptos::task::spawn_local(async move {
+                match api::change(Method::DELETE, &format!("{}/project", at(id)), None::<&()>).await {
+                    Ok(()) => { plan.again(); projects.again(); },
+                    Err(why) => notices.failed(why.said()),
+                }
+            });
+        }).once_sure(tr!("planDetail.header.unlinkAllTitle"), tr!("planDetail.header.unlinkAllWarning")),
         delete(remove),
     ];
 
     let project = Memo::new(move |_| {
         let for_it = its.read().as_ref()?.project_id?;
-        let all = here.projects.ready()?;
-        all.into_iter().find(|it| it.id == for_it)
+        projects.ready()?.into_iter().find(|it| it.id == for_it)
     });
     let parents = move || {
         project.get().map(|it| {
@@ -203,7 +215,7 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         ];
         Some(view! { <Facts items=all.into() /> })
     };
-    let again = Callback::new(move |()| plan.again());
+    let again = Callback::new(move |()| { plan.again(); projects.again(); });
     view! {
         <article class="po-page">
             <header class="po-thing">
@@ -223,6 +235,20 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
             <Commits commits=commits nothing=tr!("planDetail.artefacts.noCommits")
                 on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
             <Conversations of="plan" id=id />
+            <Section title=tr!("planDetail.details.projects")>
+                {move || match projects.get() {
+                    crate::reading::Answer::Ready(all) => {
+                        let primary = its.read().as_ref().and_then(|p| p.project_id);
+                        all.into_iter().map(|p| {
+                            if Some(p.id) == primary {
+                                format!("{} ({})", p.name, tr!("planDetail.details.primaryProject"))
+                            } else { p.name }
+                        }).collect::<Vec<_>>().join(", ")
+                    },
+                    crate::reading::Answer::Failed(why) => why.said(),
+                    crate::reading::Answer::Waiting => String::new(),
+                }}
+            </Section>
             <Section title=tr!("planDetail.details.title")>{details}</Section>
         </article>
         {move || doing.get().map(|what| {

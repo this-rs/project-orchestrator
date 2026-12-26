@@ -1,4 +1,11 @@
 {
+ "planDetail.details.primaryProject": "Projet principal",
+ "planDetail.header.unlinkAllWarning": "Cette action retirera tous les rattachements du plan.",
+ "planDetail.header.unlinkAllTitle": "Délier tous les projets ?",
+ "planDetail.header.unlinkAllProjects": "Délier tous les projets",
+ "planDetail.details.projects": "Projets",
+ "forms.addDefaultProject": "Ajouter / choisir le projet principal",
+ "forms.keepPlanProjects": "Conserver les rattachements",
  "anchors.linked.active": "En cours",
  "anchors.linked.description": "Les conversations dont le contexte pointe vers cette page, quel que soit l’auteur de l’ancre.",
  "anchors.linked.empty": "Aucune conversation n’est encore ancrée ici.",

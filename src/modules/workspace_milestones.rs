@@ -96,10 +96,17 @@ fn event(milestone: Uuid, action: CrudAction) -> CrudEvent {
     )
 }
 
-/// The date of a request: one that cannot be read is no date.
-fn read_date(text: Option<String>) -> Option<DateTime<Utc>> {
-    let date = DateTime::parse_from_rfc3339(&text?).ok()?;
-    Some(date.with_timezone(&Utc))
+/// Accept the calendar day sent by older forms as midnight UTC; malformed
+/// dates are errors, never silently transformed into an omitted date.
+fn read_date(text: Option<String>) -> Result<Option<DateTime<Utc>>> {
+    let Some(text) = text else { return Ok(None); };
+    if let Ok(date) = DateTime::parse_from_rfc3339(&text) {
+        return Ok(Some(date.with_timezone(&Utc)));
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d") {
+        return Ok(Some(date.and_hms_opt(0, 0, 0).unwrap().and_utc()));
+    }
+    Err(AppError::BadRequest("target_date must be RFC3339 or YYYY-MM-DD".into()))
 }
 
 fn read_status(text: &str) -> Result<MilestoneStatus> {
@@ -244,7 +251,7 @@ impl Create for Milestones {
             title: req.title,
             description: req.description,
             status: MilestoneStatus::Open,
-            target_date: read_date(req.target_date),
+            target_date: read_date(req.target_date)?,
             closed_at: None,
             created_at: Utc::now(),
             tags: req.tags,
@@ -278,7 +285,7 @@ impl Update for Milestones {
     ) -> Result<Written<WorkspaceMilestoneResponse>> {
         let id = read_id(&id, "milestone")?;
         let status = req.status.as_deref().map(read_status).transpose()?;
-        let date = read_date(req.target_date);
+        let date = read_date(req.target_date)?;
         self.0
             .update_workspace_milestone(id, req.title, req.description, status, date)
             .await?;
@@ -469,4 +476,15 @@ impl Delete for Plans {
             .await?;
         Ok(event(milestone, CrudAction::Unlinked).with_payload(json!({ "plan_id": plan })))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn form_date_only_is_not_discarded() {
+    let from = read_date(Some("2027-01-27".into())).unwrap();
+    let expected = read_date(Some("2027-01-27T00:00:00Z".into())).unwrap();
+    assert!(from.is_some());
+    assert_eq!(from, expected);
+    assert!(read_date(Some("2027-02-30".into())).is_err());
+    assert_eq!(read_date(None).unwrap(), None);
 }

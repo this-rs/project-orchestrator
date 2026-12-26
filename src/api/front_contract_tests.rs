@@ -559,6 +559,8 @@ async fn the_plans_are_read_and_changed_as_the_screens_do() {
     assert_eq!(whole.plan.status, PlanStatus::Approved);
     assert_eq!(whole.tasks[0].task.status, TaskStatus::Completed);
     assert_eq!(whole.constraints[0].description, "5 ms");
+    assert_eq!(whole.constraints[0].enforced_by.as_deref(), Some("the bench"));
+    assert_eq!(whole.constraints[0].constraint_type, ConstraintType::Performance);
     let its = format!("{one}/project");
     screens.changes("DELETE", &its, None).await;
     let to = LinkPlanToProjectRequest {
@@ -569,4 +571,305 @@ async fn the_plans_are_read_and_changed_as_the_screens_do() {
     screens.changes("DELETE", &one, None).await;
     let (gone, _) = screens.ask("GET", &one, None).await;
     assert_eq!(gone, StatusCode::NOT_FOUND);
+}
+
+/// The same checked-in JSON is consumed by the React service tests. These are
+/// real handler requests; neither a successful decode nor an echo is enough.
+fn form_cases() -> Value {
+    serde_json::from_str(include_str!("../../tests/fixtures/form-contract.json")).unwrap()
+}
+
+#[tokio::test]
+async fn the_form_constraint_contract_rejects_lost_fields() {
+    let graph = Arc::new(MockGraphStore::new());
+    let screens = Screens(router_with_auth(graph).await);
+    let p: PlanSeen = screens.writes("/api/plans", json!({
+        "title":"oracle", "description":"form contracts"
+    })).await;
+    let at = format!("/api/plans/{}/constraints", p.id);
+    let cases = form_cases();
+    let mut stale = cases["constraint"].clone();
+    stale["severity"] = json!("critical");
+    let (status, _) = screens.ask("POST", &at, Some(stale)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(screens.reads::<Vec<ConstraintSeen>>(&at).await.is_empty());
+
+    let react: ConstraintSeen = screens.writes(&at, &cases["constraint"]).await;
+    let leptos: AddConstraintRequest = serde_json::from_value(cases["constraint"].clone()).unwrap();
+    let leptos: ConstraintSeen = screens.writes(&at, leptos).await;
+    assert_eq!(react.constraint_type, leptos.constraint_type);
+    assert_eq!(react.description, leptos.description);
+    assert_eq!(react.enforced_by, leptos.enforced_by);
+    let one = format!("/api/constraints/{}", react.id);
+    let (status, _) = screens.ask("PATCH", &one, Some(json!({"severity":"high"}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(screens.reads::<ConstraintSeen>(&one).await, react);
+
+    screens.changes("PATCH", &one, Some(cases["constraint_clear"].clone())).await;
+    // The persistent backend returns None for the empty-string clear token.
+    // MockGraphStore is not used as a proof of that storage normalization.
+    let one = screens.reads::<ConstraintSeen>(&one).await;
+    assert!(one.enforced_by.as_deref().unwrap_or("").is_empty());
+}
+
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn form_contract_on_obrain_survives_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let cases = form_cases();
+    let (plan, constraint, kept, first, task, note, milestone, release, workspace_milestone);
+    {
+        let graph = Arc::new(ObrainGraphStore::open(&path, Creation::Permise).unwrap());
+        let project = test_project_named("form-oracle");
+        let workspace = test_workspace();
+        graph.create_project(&project).await.unwrap();
+        graph.create_workspace(&workspace).await.unwrap();
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        let p: PlanSeen = screens.writes("/api/plans", json!({
+            "title":"oracle", "description":"form contracts"
+        })).await;
+        plan = p.id;
+
+        let at = format!("/api/plans/{plan}/constraints");
+        let c: ConstraintSeen = screens.writes(&at, &cases["constraint"]).await;
+        constraint = c.id;
+        let l: AddConstraintRequest = serde_json::from_value(cases["constraint"].clone()).unwrap();
+        let c2: ConstraintSeen = screens.writes(&at, l).await;
+        kept = c2.id;
+        assert_eq!(c.enforced_by, c2.enforced_by);
+        let one = format!("/api/constraints/{constraint}");
+        assert_eq!(screens.reads::<ConstraintSeen>(&one).await, c);
+        assert_eq!(graph.get_constraint(constraint).await.unwrap().unwrap().enforced_by, c.enforced_by);
+        screens.changes("PATCH", &one, Some(cases["constraint_clear"].clone())).await;
+        assert_eq!(screens.reads::<ConstraintSeen>(&one).await.enforced_by, None);
+
+        let at = format!("/api/plans/{plan}/tasks");
+        let a: TaskSeen = screens.writes(&at, json!({"description": "first"})).await;
+        first = a.id;
+        let t: TaskSeen = screens.writes(&at, json!({"description":"second", "tags":["old"], "depends_on":[first]})).await;
+        task = t.id;
+        let one = format!("/api/tasks/{task}");
+        let before: TaskWhole = screens.reads(&one).await;
+        assert_eq!(before.depends_on, vec![first]);
+        assert_eq!(before.task.tags, vec!["old".to_string()]);
+        screens.changes("PATCH", &one, Some(cases["task_tags_clear"].clone())).await;
+        // Seed an existing override, exactly at the real settings store used by Task::run_on.
+        graph.put_llm_setting(&format!("task:{task}"), "model_alias", "test-alias").await.unwrap();
+        assert_eq!(screens.reads::<TaskWhole>(&one).await.task.model_alias.as_deref(), Some("test-alias"));
+        screens.changes("PATCH", &one, Some(cases["model_alias_clear"].clone())).await;
+        let updated: TaskWhole = screens.reads(&one).await;
+        assert!(updated.task.tags.is_empty());
+        assert_eq!(updated.task.model_alias, None);
+
+        let saved: Value = screens.writes("/api/notes", &cases["note_global"]).await;
+        note = saved["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+        assert!(saved["project_id"].is_null());
+        let commit: Value = screens.writes("/api/commits", &cases["commit"]).await;
+        assert_eq!(commit["hash"], cases["commit"]["hash"]);
+
+        let m: Value = screens.writes(&format!("/api/projects/{}/milestones", project.id),
+            json!({"title":"milestone", "target_date":"2027-01-27T00:00:00Z"})).await;
+        milestone = m["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+        let r: Value = screens.writes(&format!("/api/projects/{}/releases", project.id),
+            json!({"version":"v1", "target_date":"2027-01-27T00:00:00Z"})).await;
+        release = r["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+        let w: Value = screens.writes(&format!("/api/workspaces/{}/milestones", workspace.slug),
+            json!({"title":"workspace milestone", "target_date":"2027-01-27"})).await;
+        workspace_milestone = w["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+
+        for (at, body) in [
+            (format!("/api/milestones/{milestone}"), json!({"target_date":"2027-01-28T00:00:00Z"})),
+            (format!("/api/releases/{release}"), json!({"target_date":"2027-01-28T00:00:00Z"})),
+            (format!("/api/workspace-milestones/{workspace_milestone}"), json!({"target_date":"2027-01-28T00:00:00Z"})),
+        ] {
+            screens.changes("PATCH", &at, Some(body)).await;
+        }
+
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+    {
+        let graph = Arc::new(ObrainGraphStore::open(&path, Creation::Interdite).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        let whole: PlanWhole = screens.reads(&format!("/api/plans/{plan}")).await;
+        assert_eq!(whole.constraints.len(), 2);
+        let cleared = whole.constraints.iter().find(|c| c.id == constraint).unwrap();
+        assert_eq!(cleared.enforced_by, None);
+        let kept = whole.constraints.iter().find(|c| c.id == kept).unwrap();
+        assert_eq!(kept.enforced_by.as_deref(), cases["constraint"]["enforced_by"].as_str());
+        assert_eq!(kept.description, cases["constraint"]["description"].as_str().unwrap());
+        let whole: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
+        assert_eq!(whole.depends_on, vec![first]);
+        assert!(whole.task.tags.is_empty());
+        assert_eq!(whole.task.model_alias, None);
+        assert_eq!(graph.get_llm_setting(&format!("task:{task}"), "model_alias").await.unwrap(), None);
+        let saved: Value = screens.reads(&format!("/api/notes/{note}")).await;
+        assert!(saved["project_id"].is_null());
+        assert_eq!(saved["content"], cases["note_global"]["content"]);
+        let commit = graph.get_commit(cases["commit"]["hash"].as_str().unwrap()).await.unwrap().unwrap();
+        assert_eq!(commit.message, cases["commit"]["message"].as_str().unwrap());
+        let expected = chrono::DateTime::parse_from_rfc3339("2027-01-28T00:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(graph.get_milestone(milestone).await.unwrap().unwrap().target_date, Some(expected));
+        assert_eq!(graph.get_release(release).await.unwrap().unwrap().target_date, Some(expected));
+        assert_eq!(graph.get_workspace_milestone(workspace_milestone).await.unwrap().unwrap().target_date, Some(expected));
+
+
+        screens.changes("DELETE", &format!("/api/constraints/{constraint}"), None).await;
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+    let graph = ObrainGraphStore::open(&path, Creation::Interdite).unwrap();
+    assert!(graph.get_constraint(constraint).await.unwrap().is_none());
+    assert_eq!(graph.get_plan_constraints(plan).await.unwrap().len(), 1);
+    graph.close().await.unwrap();
+}
+
+/// A child process uses the same real HTTP router and filesystem backend as the
+/// earlier contract test. No mock graph, no reused store, no live installation.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn multi_project_obrain_process_restart() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+    use po_contract::plans::PlanProject;
+    use std::{fs, io::Write, process::Command};
+    use uuid::Uuid;
+
+    let Ok(phase) = std::env::var("PO_FORM_TEST_CHILD_PHASE") else {
+        for mode in ["clean", "abrupt"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::multi_project_obrain_process_restart");
+            for phase in [mode, "read-and-unlink", "read-deleted"] {
+                let output = Command::new(&exe)
+                    .args(["--exact", &name, "--nocapture"])
+                    .env("PO_FORM_TEST_CHILD_PHASE", phase)
+                    .env("PO_FORM_TEST_CHILD_DIR", tmp.path())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{mode}/{phase}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+                assert!(tmp.path().join(format!("{phase}.done")).is_file(),
+                    "child did not execute {mode}/{phase}");
+            }
+        }
+        return;
+    };
+    let dir = std::path::PathBuf::from(std::env::var_os("PO_FORM_TEST_CHILD_DIR").unwrap());
+    assert!(dir.is_dir());
+    let seed = phase == "clean" || phase == "abrupt";
+    let graph = Arc::new(ObrainGraphStore::open(
+        dir.join("base"), if seed { Creation::Permise } else { Creation::Interdite },
+    ).unwrap());
+    assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+    let mut state = mock_app_state();
+    state.neo4j = graph.clone();
+    let screens = Screens(router_over(state).await.0);
+    let cases = form_cases();
+    if seed {
+        let w = test_workspace();
+        let mut other = test_workspace();
+        other.slug = "other-workspace".into();
+        other.name = "Other workspace".into();
+        graph.create_workspace(&w).await.unwrap();
+        graph.create_workspace(&other).await.unwrap();
+        let mut ids = Vec::new();
+        for (i, name) in ["this", "this-harness", "obrain", "llama-obrain"].iter().enumerate() {
+            let mut project = test_project_named(name);
+            project.root_path = dir.join(name).to_string_lossy().into_owned();
+            project.watch_enabled = false;
+            graph.create_project(&project).await.unwrap();
+            graph.add_project_to_workspace(if i < 2 { w.id } else { other.id }, project.id).await.unwrap();
+            ids.push(project.id);
+        }
+        let p: PlanSeen = screens.writes("/api/plans", json!({
+            "title":"oracle cross-project", "description":"one plan, four projects", "project_id":ids[0]
+        })).await;
+        let at = format!("/api/plans/{}/project", p.id);
+        for id in ids.iter().skip(1).chain(ids.last()) {
+            screens.changes("PUT", &at, sent(&LinkPlanToProjectRequest { project_id:*id })).await;
+        }
+        let missing = Uuid::new_v4();
+        let (status, _) = screens.ask("PUT", &at, Some(json!({"project_id":missing}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(screens.reads::<Vec<PlanProject>>(&at).await.len(), 4);
+        let c: ConstraintSeen = screens.writes(&format!("/api/plans/{}/constraints", p.id), &cases["constraint"]).await;
+        let c_at = format!("/api/constraints/{}", c.id);
+        screens.changes("PATCH", &c_at, Some(cases["constraint_clear"].clone())).await;
+        let t: TaskSeen = screens.writes(&format!("/api/plans/{}/tasks", p.id), json!({
+            "description":"persist before restart", "tags":["old"]
+        })).await;
+        screens.changes("PATCH", &format!("/api/tasks/{}", t.id), Some(cases["task_tags_clear"].clone())).await;
+        let record = json!({"plan":p.id,"constraint":c.id,"task":t.id,"projects":ids,"workspaces":[w.slug,other.slug]});
+        let mut file = fs::File::create(dir.join("ids.json")).unwrap();
+        file.write_all(record.to_string().as_bytes()).unwrap();
+        file.sync_all().unwrap();
+    } else {
+        let saved: Value = serde_json::from_slice(&fs::read(dir.join("ids.json")).unwrap()).unwrap();
+        let plan: Uuid = serde_json::from_value(saved["plan"].clone()).unwrap();
+        let ids: Vec<Uuid> = serde_json::from_value(saved["projects"].clone()).unwrap();
+        let at = format!("/api/plans/{plan}/project");
+        let p_at = format!("/api/plans/{plan}");
+        let whole: PlanWhole = screens.reads(&p_at).await;
+        if phase == "read-and-unlink" {
+            let members = screens.reads::<Vec<PlanProject>>(&at).await;
+            let mut actual: Vec<_> = members.iter().map(|p| p.id).collect();
+            actual.sort();
+            let mut expected = ids.clone();
+            expected.sort();
+            assert_eq!(actual, expected);
+            assert_eq!(whole.plan.project_id, ids.last().copied());
+            assert_eq!(whole.constraints.len(), 1);
+            assert_eq!(whole.constraints[0].enforced_by, None);
+            assert_eq!(whole.tasks.len(), 1);
+            assert!(whole.tasks[0].task.tags.is_empty());
+            for id in &ids {
+                let listed: Value = screens.reads(&format!("/api/plans?project_id={id}&limit=1&offset=0")).await;
+                assert_eq!(listed["total"], 1);
+                assert_eq!(listed["items"][0]["id"], json!(plan));
+            }
+            for slug in saved["workspaces"].as_array().unwrap() {
+                let slug = slug.as_str().unwrap();
+                for offset in [0, 1] {
+                    let listed: Value = screens.reads(&format!("/api/plans?workspace_slug={slug}&limit=1&offset={offset}&search=oracle")).await;
+                    assert_eq!(listed["total"], 1);
+                    assert_eq!(listed["items"].as_array().unwrap().len(), if offset == 0 { 1 } else { 0 });
+                }
+            }
+            // Legacy explicit clear is ALL links, never an edit-form blank.
+            screens.changes("DELETE", &at, None).await;
+            screens.changes("DELETE", &format!("/api/constraints/{}", saved["constraint"].as_str().unwrap()), None).await;
+            assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());
+        } else {
+            assert_eq!(phase, "read-deleted");
+            assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());
+            assert_eq!(whole.plan.project_id, None);
+            assert!(whole.constraints.is_empty());
+            assert_eq!(whole.tasks.len(), 1);
+            for id in ids {
+                let listed: Value = screens.reads(&format!("/api/plans?project_id={id}")).await;
+                assert_eq!(listed["total"], 0);
+            }
+        }
+    }
+    if phase != "abrupt" {
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+    let mut receipt = fs::File::create(dir.join(format!("{phase}.done"))).unwrap();
+    receipt.write_all(b"checked\n").unwrap();
+    receipt.sync_all().unwrap();
+    if phase == "abrupt" {
+        // Exit without Rust destructors, without calling close on the graph.
+        std::process::exit(0);
+    }
 }

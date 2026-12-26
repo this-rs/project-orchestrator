@@ -2,7 +2,7 @@
 //!
 //! - `GET/POST          /api/plans`
 //! - `GET/PATCH/DELETE  /api/plans/{plan_id}`
-//! - `PUT/DELETE        /api/plans/{plan_id}/project`
+//! - `GET/PUT/DELETE    /api/plans/{plan_id}/project`
 //! - `GET               /api/plans/{plan_id}/next-task`
 //! - `GET               /api/plans/{plan_id}/critical-path`
 //! - `GET               /api/plans/{plan_id}/waves`
@@ -13,9 +13,9 @@ use crate::neo4j::traits::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axum::routing::{get, put};
+use axum::routing::get;
 use axum::Router;
-use po_contract::plans::{LinkPlanToProjectRequest, UpdatePlanFullRequest};
+use po_contract::plans::{LinkPlanToProjectRequest, PlanProject, UpdatePlanFullRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -56,7 +56,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let project = Router::new()
         .route(
             "/api/plans/{plan_id}/project",
-            put(add::<ItsProject>).delete(delete::<ItsProject>),
+            get(read::<ItsProject>).put(add::<ItsProject>).delete(delete::<ItsProject>),
         )
         .with_state(serve(state, ItsProject(store())));
     let next = Router::new()
@@ -210,6 +210,26 @@ impl Resource for ItsProject {
     /// A plan.
     type Parent = Uuid;
     type Id = Uuid;
+}
+
+impl Read for ItsProject {
+    type Filter = NoFilter;
+    type Answer = Vec<PlanProject>;
+
+    async fn read(&self, plan: Uuid, _: NoFilter) -> Result<Self::Answer> {
+        if self.0.get_plan(plan).await?.is_none() {
+            return Err(AppError::NotFound(format!("Plan {plan} not found")));
+        }
+        let mut projects = Vec::new();
+        for slug in self.0.list_plan_project_slugs(plan).await? {
+            if let Some(project) = self.0.get_project_by_slug(&slug).await? {
+                projects.push(PlanProject { id: project.id, slug: project.slug, name: project.name });
+            }
+        }
+        projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));
+        projects.dedup_by_key(|p| p.id);
+        Ok(projects)
+    }
 }
 
 impl Add for ItsProject {

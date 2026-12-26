@@ -440,3 +440,14 @@ impl Delete for Plans {
         Ok(event(milestone, CrudAction::Unlinked).with_payload(json!({ "plan_id": plan })))
     }
 }
+
+#[cfg(test)]
+#[test]
+fn form_calendar_date_must_be_rfc3339() {
+    let date = "2027-01-27T00:00:00Z";
+    let created: CreateMilestoneRequest = serde_json::from_value(serde_json::json!({"title":"m","target_date":date})).unwrap();
+    let changed: UpdateMilestoneRequest = serde_json::from_value(serde_json::json!({"target_date":date})).unwrap();
+    assert_eq!(created.target_date, changed.target_date);
+    assert!(created.target_date.is_some());
+    assert!(serde_json::from_value::<CreateMilestoneRequest>(serde_json::json!({"title":"m","target_date":"2027-01-27"})).is_err());
+}

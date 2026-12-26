@@ -866,6 +866,45 @@ mod tests {
         assert_eq!(store.get_plan_constraints(p.id).await.unwrap().len(), 1);
     }
 
+    /// Reopen acknowledged form writes without a graceful close. Exercise the
+    /// short/long WAL boundary, clearing, and deletion. This does not simulate
+    /// an interrupted multi-field operation before acknowledgement.
+    #[tokio::test]
+    async fn formulaire_contrainte_acquitte_sans_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let chemin = dir.path().join("base");
+        let p = un_plan(None);
+        let c = contrainte("forme");
+        let long = "é".repeat(257);
+        {
+            let store = ObrainGraphStore::open(&chemin, Creation::Permise).unwrap();
+            store.create_plan(&p).await.unwrap();
+            store.create_constraint(p.id, &c).await.unwrap();
+            store.update_constraint(c.id, Some(long.clone()), None, Some(long.clone()))
+                .await.unwrap();
+        }
+        {
+            let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
+            assert!(store.rapport_d_ouverture().en_quarantaine.is_empty());
+            let got = store.get_constraint(c.id).await.unwrap().unwrap();
+            assert_eq!(got.description, long);
+            assert_eq!(got.enforced_by.as_deref(), Some(long.as_str()));
+            assert_eq!(store.get_plan_constraints(p.id).await.unwrap().len(), 1);
+            store.update_constraint(c.id, None, None, Some(String::new())).await.unwrap();
+        }
+        {
+            let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
+            let got = store.get_constraint(c.id).await.unwrap().unwrap();
+            assert_eq!(got.description, long);
+            assert_eq!(got.enforced_by, None);
+            store.delete_constraint(c.id).await.unwrap();
+        }
+        let store = ObrainGraphStore::open(&chemin, Creation::Interdite).unwrap();
+        assert!(store.get_constraint(c.id).await.unwrap().is_none());
+        assert!(store.get_plan_constraints(p.id).await.unwrap().is_empty());
+        store.close().await.unwrap();
+    }
+
     /// A creation interrupted at each of its engine writes, the store dropped
     /// WITHOUT close: the reopen deletes the draft (nothing half-made is served),
     /// and the creation can be made again.
