@@ -27,7 +27,7 @@ use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{
     MilestoneNode, MilestoneStatus, StepNode, StepStatus, TaskNode, TaskStatus, TaskWithPlan,
@@ -278,6 +278,7 @@ fn not_found() -> AppError {
 pub struct CreateMilestoneRequest {
     pub title: String,
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "a_date")]
     pub target_date: Option<DateTime<Utc>>,
 }
 
@@ -315,7 +316,9 @@ impl Create for Milestones {
 #[derive(Deserialize)]
 pub struct UpdateMilestoneRequest {
     pub status: Option<MilestoneStatus>,
+    #[serde(default, deserialize_with = "a_date")]
     pub target_date: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "a_date")]
     pub closed_at: Option<DateTime<Utc>>,
     pub title: Option<String>,
     pub description: Option<String>,

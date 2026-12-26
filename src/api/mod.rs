@@ -28,6 +28,7 @@ pub mod embedded_frontend;
 #[cfg(test)]
 mod front_contract_tests;
 
+pub use po_contract::dates::a_date;
 pub use query::*;
 pub use routes::create_router;
 

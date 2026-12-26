@@ -23,7 +23,7 @@ use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{PaginatedResponse, PaginationParams, StatusFilter};
+use crate::api::{a_date, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::models::{CommitNode, ReleaseNode, ReleaseStatus, TaskNode};
 use crate::neo4j::GraphStore;
@@ -144,6 +144,7 @@ pub struct CreateReleaseRequest {
     pub version: String,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default, deserialize_with = "a_date")]
     pub target_date: Option<DateTime<Utc>>,
 }
 
@@ -181,7 +182,9 @@ impl Create for Releases {
 #[derive(Deserialize)]
 pub struct UpdateReleaseRequest {
     pub status: Option<ReleaseStatus>,
+    #[serde(default, deserialize_with = "a_date")]
     pub target_date: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "a_date")]
     pub released_at: Option<DateTime<Utc>>,
     pub title: Option<String>,
     pub description: Option<String>,
