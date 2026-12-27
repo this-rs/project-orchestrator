@@ -2131,6 +2131,68 @@ fn une_note_de(projet: Uuid, f: impl FnOnce(&mut Note)) -> Note {
     n
 }
 
+/// A restart with a lifecycle sweep is different from reopening a database.
+/// Only an already consolidated human note is an inert witness for the UI switch.
+#[tokio::test]
+async fn snapshot_revision_distinguishes_reopen_from_promotion() {
+    use project_orchestrator::notes::{NoteAuthorKind, NoteFilters, NoteImportance, NoteScope};
+
+    for importance in [NoteImportance::Medium, NoteImportance::Critical] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("notes");
+        let store = open(&base).await;
+        let project = projet_actif(&store).await;
+        let note = Note::new_full(
+            Some(project.id),
+            NoteType::Tip,
+            importance,
+            NoteScope::Project,
+            "before the switch".into(),
+            vec![],
+            "reader".into(),
+        )
+        .with_author(NoteAuthorKind::Human, "reader");
+        store.create_note(&note).await.unwrap();
+        let query = NoteFilters::default();
+        let snapshot = async |db: &ObrainGraphStore| {
+            let (rows, total, revision) = db
+                .list_notes_snapshot(Some(project.id), None, &query)
+                .await
+                .unwrap();
+            assert_eq!(total, 1);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, note.id);
+            (serde_json::to_value(&rows[0]).unwrap(), revision.unwrap())
+        };
+        let before = snapshot(&store).await;
+        store.close().await.unwrap();
+        drop(store);
+        let store =
+            tokio::task::spawn_blocking(move || ObrainGraphStore::open(base, Creation::Interdite))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(snapshot(&store).await, before);
+        let promoted = note.importance == NoteImportance::Medium;
+        assert_eq!(
+            store.consolidate_memory().await.unwrap(),
+            (if promoted { 1 } else { 0 }, 0)
+        );
+        let after = snapshot(&store).await;
+        assert_eq!(after.0["memory_horizon"], "consolidated");
+        assert_eq!(after.0["content"], before.0["content"]);
+        if promoted {
+            assert_eq!(before.0["memory_horizon"], "operational");
+            assert_ne!(before.1, after.1);
+        } else {
+            assert_eq!(before, after);
+        }
+        assert_eq!(store.consolidate_memory().await.unwrap(), (0, 0));
+        assert_eq!(snapshot(&store).await, after);
+        store.close().await.unwrap();
+    }
+}
+
 /// `consolidate_memory`, case by case (the rules are `NoteLifecycleManager`'s, the usage signal is
 /// `max(activation_count, reactivation_count, synapse count)`): a dead note (no activation, 90+
 /// days), a depleted one (energy < 0.05, 60+ days), an idle ephemeral (48 h), a confirmed ephemeral

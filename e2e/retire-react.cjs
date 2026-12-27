@@ -34,8 +34,21 @@ async function run(browser) {
   const notes = '/api/notes'
   const snapshot = notes + '?workspace_slug=convergence&snapshot=true&offset=0&limit=100'
   assert.equal((await api('GET',snapshot)).total,0)
-  const {id} = await api('POST',notes,{project_id:env.PO_TEST_PROJECT, note_type:'tip', content:content[0]})
+  // An ordinary human note may be promoted on startup. That is a real
+  // history change and must invalidate its snapshot. Start consolidated so
+  // only our explicit edit changes this witness during the UI replacement.
+  const {id} = await api('POST',notes,{project_id:env.PO_TEST_PROJECT, note_type:'tip',
+    importance:'critical', content:content[0]})
   assert.match(id,/^[a-f0-9-]{36}$/)
+  async function observe(text) {
+    const ref = await api('GET',snapshot)
+    assert.match(ref.revision, /^[0-9a-f]{64}$/)
+    assert.equal(ref.total,1)
+    assert.deepEqual(ref.items.map(n => [n.id,n.project_id,n.content,n.importance,n.memory_horizon]),
+      [[id,env.PO_TEST_PROJECT,text,'critical','consolidated']])
+    return ref
+  }
+  let baseline = await observe(content[0])
   const evidence = [], legacy = new Set(), errors = []
   for (const [phase, text] of [content[0], ...content].entries()) {
     if (phase) await restart(env.PO_TEST_RESTART,[],{timeout:190000})
@@ -60,9 +73,9 @@ async function run(browser) {
     assert.equal((await row.innerText()).trim(), text)
     const here = new URL(page.url())
     assert.equal(here.pathname, (phase ? '/next' : '')+list)
-    const ref = await api('GET',snapshot)
-    assert.equal(ref.total,1)
-    assert.deepEqual(ref.items.map(n => [n.id,n.content]), [[id,text]])
+    const ref = await observe(text)
+    assert.deepEqual(ref.items,baseline.items)
+    assert.equal(ref.revision,baseline.revision)
     if (!phase) {
       for (const path of resources) if (path.startsWith('/assets/') && path.endsWith('.js')) legacy.add(path)
       assert(legacy.size>0,'React witness was not loaded')
@@ -80,7 +93,11 @@ async function run(browser) {
     await page.close()
     assert.deepEqual(errors,[])
     evidence.push({client:phase?'leptos':'react',revision:ref.revision,rows:ref.total})
-    if (phase===1) await api('PATCH',notes+'/'+id,{content:content[1]})
+    if (phase===1) {
+      await api('PATCH',notes+'/'+id,{content:content[1]})
+      baseline = await observe(content[1])
+      assert.notEqual(baseline.revision,ref.revision)
+    }
   }
   assert.equal(evidence[0].revision,evidence[1].revision)
   assert.notEqual(evidence[1].revision,evidence[2].revision)
