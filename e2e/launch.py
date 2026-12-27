@@ -32,10 +32,14 @@ def parse_args():
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
     parser.add_argument("--private-log", action="store_true", help="keep server diagnostics inside the temporary profile")
     parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
+    parser.add_argument("--retire-react", action="store_true",
+                        help="replace the temporary mixed mount with Leptos only on the first restart")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
     parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.retire_react and args.leptos_only:
+        parser.error("--retire-react requires an initial mixed mount")
     args.po = args.po.resolve()
     args.react = args.react or args.po.parent / "project-orchestrator-frontend/dist"
     args.next = args.next or args.po / "dist/next"
@@ -238,7 +242,7 @@ auth:
         check_project()
         env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
                    PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
-                   PO_LEPTOS_ONLY=str(int(args.leptos_only)),
+                   PO_LEPTOS_ONLY=str(int(args.leptos_only)), PO_RETIRE_REACT=str(int(args.retire_react)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
         env.update(chat_env)
@@ -252,6 +256,12 @@ auth:
                     stop(server)
                     if server.returncode not in (0, -signal.SIGTERM):
                         raise RuntimeError(f"unexpected stop ({server.returncode})")
+                    if args.retire_react and not args.leptos_only:
+                        # Keep the original links intact. No external checkout is modified.
+                        dist.rename(work / "previous-dist")
+                        dist.mkdir()
+                        (dist / "next").symlink_to(args.next.resolve())
+                        args.leptos_only = True
                     server = start(False)
                     check_project()
                     marker.unlink()
