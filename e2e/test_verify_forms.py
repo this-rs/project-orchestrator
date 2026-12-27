@@ -1,12 +1,24 @@
 """Rejection checks only. These tests never manufacture a successful browser run."""
 import unittest
-from verify_forms import REACT_SHA, PO_SHA, revisions, verify
+from verify_forms import REACT_SHA, PO_SHA, revisions, verify, expected_tasks
 
 
 class ReportChecks(unittest.TestCase):
     def setUp(self):
         self.pair = dict(react_sha="ee93ee0b7d8ca6f81d22524ef2f1634a8782695b",
                          po_sha="e8e96b1681d2e560bf808feb7b090192440b7539")
+
+    def test_only_extended_edits_persist(self):
+        initial = [dict(id=i, title=str(i), tags=["keep"]) for i in range(4)]
+        for position in range(3):
+            self.assertEqual(expected_tasks(initial, position, True), initial)
+        self.assertEqual(expected_tasks(initial, 0, False), initial)
+        changed = expected_tasks(initial, 1, False)
+        self.assertEqual(changed, expected_tasks(initial, 2, False))
+        self.assertEqual(changed[2:], initial[2:])
+        self.assertEqual(changed[0]["tags"], [])
+        self.assertEqual(changed[1]["title"], "1 edited")
+        self.assertEqual(initial[0]["tags"], ["keep"])
 
     def test_pinned_commits(self):
         revisions(self.pair)

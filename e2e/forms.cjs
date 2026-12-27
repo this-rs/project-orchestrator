@@ -14,7 +14,9 @@ assert.equal(env.PO_ISOLATED_OBRAIN, '1')
 assert.equal(env.PO_TEST_WORKSPACE, 'forms-proof')
 assert.match(env.PO_TEST_URL, /^http:\/\/127\.0\.0\.1:\d+$/)
 const url = env.PO_TEST_URL
-const oracleFile = join(env.PO_PROOF_DIR, phase === 'read-deleted' ? 'edited-plan.json' : 'oracle.json')
+const extended = env.PO_CORE_ONLY !== '1'
+// Only the extended suite changes tasks during the second phase.
+const oracleFile = join(env.PO_PROOF_DIR, extended && phase === 'read-deleted' ? 'edited-plan.json' : 'oracle.json')
 const scope = '/workspace/forms-proof'
 const projects = JSON.parse(env.PO_TEST_PROJECTS)
 assert.deepEqual(projects.map(p => p.slug), ['this', 'this-harness', 'obrain', 'llama-obrain'])
@@ -284,7 +286,7 @@ async function main() {
       }
     }
     assert.equal(report.writes.length, { write: 10, 'read-and-clear': 4, 'read-deleted': 0 }[phase])
-    if (env.PO_CORE_ONLY !== '1') await require('./additional.cjs')({
+    if (extended) await require('./additional.cjs')({
       phase, plan, projects, report, read, api, call, screen, clients, button, field, exact,
       directory: env.PO_PROOF_DIR,
     })

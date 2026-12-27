@@ -106,6 +106,16 @@ def revisions(data, react_sha=REACT_SHA, po_sha=PO_SHA):
         require(data.get(key) == wanted, "wrong or missing commit " + key)
 
 
+def expected_tasks(initial, phase_index, core_only):
+    """Only #83 edits the first two tasks. Reconstruct the expected edits independently."""
+    if not phase_index or core_only:
+        return initial
+    return [dict(task, title=task["title"] + " edited",
+                 description="Verify the assigned project", priority=8,
+                 estimated_complexity=6, tags=[]) if index < 2 else task
+            for index, task in enumerate(initial)]
+
+
 def verify(data, core_only=False, react_sha=REACT_SHA, po_sha=PO_SHA):
     require(data["backend"] == "obrain" and data["skipped"] == [], "wrong backend or skipped cases")
     revisions(data, react_sha, po_sha)
@@ -139,11 +149,17 @@ def verify(data, core_only=False, react_sha=REACT_SHA, po_sha=PO_SHA):
         for i, phase in enumerate(run["phases"]):
             current = phase["plan"]
             require(phase["checked_tasks"] == 4 and phase["chromium"], "missing browser proof")
-            require(current["tasks"] == plan["tasks"], "task contents changed")
+            require(current["tasks"] == expected_tasks(plan["tasks"], i, core_only),
+                    "unexpected task changes or lost task edits")
             require(current["id"] == plan["id"] and current["projects"] == plan["projects"],
                     "identity changed")
             require([t["id"] for t in current["tasks"]] == tasks, "tasks changed")
             require(current["constraints"] == plan["constraints"], "constraints changed")
+            for client in CLIENTS:
+                for constraint in plan["constraints"]:
+                    require(dict(client=client, constraint=constraint["id"],
+                                 enforced_by=constraint["enforced_by"]) in phase["dom"],
+                            "constraint missing from the rendered page")
             require(len(phase["writes"]) == counts[i], "incomplete mutation capture")
             require(all(w["status"] in (200, 201, 204) for w in phase["writes"]), "failed submission")
             for j, task in enumerate(tasks):
