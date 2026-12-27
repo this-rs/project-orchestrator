@@ -259,6 +259,15 @@ impl Amend for Task {
     async fn amend(&self, id: Uuid, req: UpdateTaskRequest, by: Caller) -> Result<Vec<CrudEvent>> {
         let before = self.0.get_task(id).await?;
         let before = before.ok_or_else(|| AppError::NotFound(format!("Task not found: {id}")))?;
+        // The automatic human verdict must have the same scope as an explicit
+        // vote. Resolve it before mutating anything, including the model alias.
+        let opinion = match req.status.as_ref().and_then(|status| verdict(status, &by)) {
+            Some(score) => {
+                let project = self.0.get_project_for_task(id).await?.map(|p| p.id);
+                Some((score, project))
+            }
+            None => None,
+        };
         if let Some(alias) = &req.model_alias {
             self.run_on(id, alias).await?;
         }
@@ -268,8 +277,8 @@ impl Amend for Task {
 
         let mut events = vec![self.1.update_task(id, req).await?];
         if let Some(status) = status {
-            if let Some(score) = verdict(&status, &by) {
-                judged(self.0.clone(), id, score).await;
+            if let Some((score, project)) = opinion {
+                judged(self.0.clone(), id, score, project).await;
             }
             if let (TaskStatus::InProgress, Some(conversation)) = (&status, conversation) {
                 tokio::spawn(works_on(self.0.clone(), conversation, id));
@@ -313,9 +322,10 @@ fn verdict(status: &TaskStatus, by: &Caller) -> Option<f64> {
 }
 
 /// The agents learn from it.
-async fn judged(store: Arc<dyn GraphStore>, task: Uuid, score: f64) {
+async fn judged(store: Arc<dyn GraphStore>, task: Uuid, score: f64, project: Option<Uuid>) {
     let verdict = ExplicitFeedback::new(FeedbackTarget::Task, task, score, "human".into());
-    if let Some(verdict) = verdict {
+    if let Some(mut verdict) = verdict {
+        verdict.project_id = project;
         learn(store, verdict).await;
     }
 }
@@ -759,7 +769,7 @@ mod tests {
             learnt.total_explicit_feedback
         };
         let before = learnt().await;
-        judged(Arc::new(MockGraphStore::new()), Uuid::new_v4(), 1.0).await;
+        judged(Arc::new(MockGraphStore::new()), Uuid::new_v4(), 1.0, None).await;
         assert!(learnt().await > before);
     }
 

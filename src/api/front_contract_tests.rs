@@ -626,6 +626,15 @@ async fn verdicts_follow_the_task_even_after_adding_another_default_to_its_plan(
     assert_eq!(accepted["project_id"], json!(execution.id));
     let recorded: Value = screens.reads(&history).await;
     assert_eq!(recorded[0]["project_id"], json!(execution.id));
+    let task_path = format!("/api/tasks/{}", t.id);
+    screens
+        .changes("PATCH", &task_path, Some(json!({"status":"completed"})))
+        .await;
+    let both: Vec<Value> = screens.reads(&history).await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0]["project_id"], json!(execution.id));
+    assert_ne!(both[0]["id"], both[1]["id"]);
+    assert_eq!(both[1], recorded[0]);
 }
 
 /// The same checked-in JSON is consumed by the React service tests. These are

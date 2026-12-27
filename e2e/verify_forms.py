@@ -36,6 +36,11 @@ def verify_extra(first, middle, last):
         record = submitted["immediate"]
         require(submitted["number"] == 34 and submitted["rejected"] == 400
                 and submitted["before"] == [], "feedback validation")
+        completion = submitted["completion"]
+        require(completion["target_type"] == "task" and completion["target_id"] == record["target_id"]
+                and completion["project_id"] == record["project_id"]
+                and completion["score"] == 1 and completion["id"] != record["id"],
+                "completion and explicit feedback must be distinct")
         require(record["project_id"] != submitted["plan_default"]
                 and record["target_type"] == "task"
                 and record["score"] == (1 if client == "react" else -1), "wrong feedback target")

@@ -12935,9 +12935,11 @@ async fn somebody_thinks_something_of_a_result() {
     let expected = [json!(3), json!(0.5), json!(-0.5), json!(1.0)];
     assert_eq!(of(&counted["stats"][0], says), expected);
     let counted = count(&api, &format!("project_id={}", project.id)).await;
-    assert_eq!(counted["total_feedback_count"], 3);
+    // Two explicit votes, the note and the human completion of the task.
+    assert_eq!(counted["total_feedback_count"], 4);
     let ids = each(&counted["stats"], "target_id");
-    assert_eq!(ids, [&json!(note.id), &task], "the last judged first");
+    assert_eq!(ids, [&task, &json!(note.id)], "the last judged first");
+    assert_eq!(of(&counted["stats"][0], says), expected);
     let nobody = json!(Uuid::new_v4());
     let of_nobody = count(&api, &format!("target_id={}", nobody.as_str().unwrap())).await;
     let nothing = json!({"stats": [], "total_feedback_count": 0, "avg_score": 0.0});

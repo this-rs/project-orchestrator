@@ -183,7 +183,8 @@ module.exports = async function additional({
     const before = compare(await read(path), step)
     const values = { description: step.description + ' revised', verification: '' }
     await screen(client, '/tasks/' + task.id + '?view=list', async (page, submit) => {
-      await openMenu(page, step.description)
+      // This fixture has exactly one step. React includes its ordinal in the menu name.
+      await openMenu(page, client === 'react' ? 'Step 1: ' + step.description : step.description)
       const { root, save } = dialog(page, 'Edit step')
       assert.equal(await field(root, 'Verification').inputValue(), step.verification)
       await field(root, 'Description').fill(values.description)
@@ -349,15 +350,20 @@ module.exports = async function additional({
       { title, description: 'Disposable feedback contract fixture' })
     const task = '/api/tasks/' + id
     await call('PUT', task + '/execution-project', { project_id: project.id }, 204)
+    const before = await tracker(id)
+    assert.deepEqual(before, [])
+    // A human PATCH to completed records its own +1 (modules/tasks.rs).
+    // The form must add a separate vote, even when its score is also +1.
     await call('PATCH', task, { status: 'completed' }, 204)
     assert.equal((await read(task)).task.status, 'completed')
     assert.equal((await read(task + '/plan')).project.id, project.id)
     const values = { target_type: 'task', target_id: id, project_id: project.id,
       score: client === 'react' ? 1 : -1 }
-    const before = await tracker(id)
-    assert.deepEqual(before, [])
+    const completed = await tracker(id)
+    assert.equal(completed.length, 1)
+    const completion = identified(completed[0], { target_type: 'task', target_id: id, project_id: project.id, score: 1 })
     await call('POST', '/api/feedback', { ...values, score: 2 }, 400)
-    assert.deepEqual(await tracker(id), before)
+    assert.deepEqual(await tracker(id), completed)
     const route = client === 'react' ? '/plans/' + linked.id + '?view=list' : '/tasks/' + id
     const response = await screen(client, route, async (page, submit) => {
       if (client === 'react') await button(page, 'Show steps of ' + title).click()
@@ -369,9 +375,10 @@ module.exports = async function additional({
       return identified(accepted, values)
     })
     const entries = await tracker(id)
-    assert.equal(entries.length, 1)
+    assert.deepEqual(entries.slice(1), completed, 'expected exactly one new verdict, newest first')
     const immediate = compare(entries[0], response)
-    report.transient.push({ number: 34, client, before, rejected: 400, immediate,
+    assert.notEqual(immediate.id, completion.id)
+    report.transient.push({ number: 34, client, before, completion, rejected: 400, immediate,
       plan_default: linked.project_id, operation: 'src/services/feedback.ts:66' })
     return values
   }
