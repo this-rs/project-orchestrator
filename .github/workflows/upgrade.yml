@@ -54,7 +54,7 @@ jobs:
         with:
           node-version: 24
       - name: Check that the loss oracle rejects stale responses
-        run: node --test e2e/ws-gate.test.cjs
+        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
@@ -140,6 +140,18 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/operations.cjs > "$RUNNER_TEMP/leptos-operations.json"
           cat "$RUNNER_TEMP/leptos-operations.json"
+      - name: Reopen project writes and membership across two restarts
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/projects-upgrade.cjs > "$RUNNER_TEMP/leptos-projects-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-projects-upgrade.json"
+      - name: Attach and detach tasks and plans through repeated socket loss
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/relations.cjs > "$RUNNER_TEMP/leptos-relations.json"
+          cat "$RUNNER_TEMP/leptos-relations.json"
       - name: Exercise scoped catalog editors and reload their records
         if: success() || failure()
         run: |
