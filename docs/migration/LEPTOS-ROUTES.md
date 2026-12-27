@@ -41,7 +41,7 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `trajectory` | Trajectory | Plan progress timeline. #1615 checks rendering. Analytics remain unverified. |
 | `architecture` | Architecture | Language and module counts, orphan detection. |
 | `documents` | Documents | Upload, download and deletion. Available parsers depend on binary features. |
-| `deployments` | Deployments | Project environments and latest deployment. Execution remains unverified. |
+| `deployments` | Deployments | Create and edit project environments and recent deployment records. No execution command. |
 | `plans`, `plans/:planId` | Plans, Plan | #1614 checked a migrated plan description and task link. |
 | `plans/:planId/runner` | Runner | The last 200 runs of the plan, read from the plan itself. Missing: starting, stopping and following one. |
 | `tasks`, `tasks/:taskId` | Tasks, Task | #1614 checked a migrated step and decision link. Board interactions need separate coverage. |
@@ -76,11 +76,21 @@ Leptos also accepts `activity/:id` and `chat` inside a workspace. React's two wi
 
 ## What the stronger migration check requires
 
-An unlinked note can receive a background project anchor. Earlier v0.0.21 runs differed in their count of `LINKED_TO` edges. These totals alone cannot show whether a particular link survived. The [driver](../../tests/parite/upgrade.py) now writes plan and task links explicitly. It compares all 28 target pairs before changes and 29 after changes, including two dual-target notes, by entity type and UUID with multiplicity. The [browser](../../e2e/upgrade.cjs) compares the graph of active notes to this same independent manifest. The note awaiting review belongs in the detail and list checks only.
+The v0.0.20 and v0.0.21 servers create a note before adding its first links.
+The orphan sweep can run between those transactions. In [run 52102443254](https://github.com/this-rs/project-orchestrator/actions/runs/52102443254)
+both sources already had a project link in addition to the requested task link.
+The [fixture](../../tests/parite/upgrade.py) now declares the owning project
+first on every note. The historical Neo4j MERGE converges to the same set
+whether or not the sweep ran. The independent manifest requires 55 links
+before changes and 56 afterwards. It checks the exact type and UUID with
+multiplicity on every detail, including the note awaiting review. Missing,
+foreign or duplicate project links fail. The [drawing](../../e2e/upgrade.cjs)
+covers active notes and edges between vertices. A project that only scopes the
+drawing has no rendered vertex. Its links are still mandatory on the API.
 
 In an isolated directory the driver kills its own candidate while bytes are present in the staging copy, before the completion marker. Opening the unfinished store directly must fail. A configured migration must still serve the original database. The test stops all PO processes, preserves the partial directory under a separate name and retries the copy. The harness must fail if it misses the interruption window. This does not model power failure of the underlying storage.
 
-[Profile continuity](../../e2e/profile.cjs) starts Chromium with a clean temporary profile and signs in on the released server. The browser exits. With the old services disconnected it reopens the bookmarked task on the candidate without another password submission. A second page opens the migrated notes. The [relay](../../e2e/ws-gate.cjs) drops the historical note update and checks that its old text remains until the real server checkpoint. An injected signal, a reload or a reconnect invalidates the run. The updated text must survive the return.
+[Profile continuity](../../e2e/profile.cjs) starts Chromium with a clean temporary profile and signs in on the released server. The browser exits. With the old services disconnected it reopens the bookmarked task on the candidate without another password submission. A second page opens the migrated notes. The [relay](../../e2e/ws-gate.cjs) drops three pairs of updates as described below. An injected signal, a reload or a reconnect invalidates the run. Both final titles must survive the return.
 
 After a return, tests cross the old and new database pairs. The correct Neo4j with an old nonempty search service must fail as well. A new return receipt records index creation times, which can survive a restore of the same generation. It cannot certify every later document. Earlier receipts lack this field and require independent search verification.
 
@@ -91,3 +101,115 @@ After a return, tests cross the old and new database pairs. The correct Neo4j wi
 3. Test interruption during return. Qualify first installation, native upgrades, reverse proxies and additional browser engines independently. Apply [the migration gates](GATES.md) to a representative isolated copy before any rollout.
 
 See the [upgrade workflow](../../.github/workflows/upgrade.yml), [standalone checks](../../e2e/leptos.cjs) and [loss scenarios](../../e2e/convergence.cjs) for reproduction.
+
+## Qualification with the write forms
+
+The standalone package still contains only Leptos. The workspace menu opens
+`manage` for component and resource changes. The catalog and trigger views link
+to `skills/manage`, `personas/manage`, `feature-graphs/manage`, `protocols/manage`
+and `triggers/manage`. These paths precede ID routes. Existing bookmarks keep
+the summary, list or detail view. All paths here are workspace-relative.
+
+The upgrade job uses two independent external checkouts for comparisons.
+[The write fixture](../../e2e/forms.md) uses the historical form client at
+`b7c2480c`. [The loss fixture](../../e2e/convergence.md) uses the client with
+continuity support at `b971bbb1`. The two histories diverged. Both are served
+only in disposable mixed-mode roots. Neither checkout is an application
+dependency or included in the candidate.
+
+The upgrade oracle checks three separate loss windows after the old Chromium
+profile resumes. Each window drops the events for two concurrent patches,
+one on a migrated note and one on a new Obrain note. Before release, both
+rendered titles must still be old. A new server checkpoint must precede the
+snapshot containing both changes. Both DOM rows must converge without
+navigation, a new login or a synthetic missed frame. All six expected writes
+are reflected in the final state checked on return to the original binary.
+The separate objective test combines search, status, scope and pagination
+across a page boundary. It exercises both injected missed frames and a real
+checkpoint. These browser relays drop frames after the server sent them.
+They do not measure server queue capacity.
+
+A prepared test or a route is not proof of a successful run. Check the
+revision, skipped arrays, individual job steps and verified reports before
+considering any change of defaults. No private database, updater or keychain
+is exercised here.
+
+
+## Isolated write scenarios
+
+The upgrade workflow launches each case on a fresh instance. Read the
+individual JSON files in `upgrade-v21-results` alongside the job status.
+Only the migration and profile cases start on a historical release. The
+following editor scenarios start on native Obrain. The environment, persona, feature, protocol, trigger and vault scenarios
+restart the server twice. The note scenario restarts it three times.
+The conversation case checks both directions of the link in one session.
+
+| Historical operation | Browser action | Independent check |
+| --- | --- | --- |
+| [1–2](../../e2e/watch-upgrade.cjs) | Sync and start or stop file watching | Check indexed symbols in the browser after editing a disposable Rust source file. |
+| [9–11 and 43–45](../../e2e/neural-upgrade.cjs) | Recompute note energy, reinforce a pair and decay synapses | The six service calls share three routes. Compare weights and archived links with a control project. |
+| [12](../../e2e/activity.cjs) | Link a task, change focus to mention, unlink | Compare the forward and reverse indexes and four successive conditional writes with a loopback provider. |
+| [27–30](../../e2e/environment-records.cjs) | Add and edit an environment and one history entry | Compare typed request fields, environment, record and project matrix by ID. No execution or rollout. |
+| [32](../../e2e/features-upgrade.cjs) | Build feature graphs from indexed functions | Reject a foreign symbol and compare entity roles after restart. |
+| [35–36](../../e2e/protocols-upgrade.cjs) | Compose a protocol and simulate matching and opposite contexts | Check both state IDs, the transition, the linked skill and activation scores. No protocol execution. |
+| [46–51](../../e2e/personas-upgrade.cjs) | Create manually and from code, import, edit and remove file and function links | Inspect the graph, note copy, untouched links and both project scopes. |
+| [72–73](../../e2e/rfc-upgrade.cjs) | Create and edit proposals, transition status | Read note tags before the RFC endpoint can repair them. Check scope and sections. |
+| [87–88](../../e2e/triggers-upgrade.cjs) | Add and edit a disabled trigger with a project scope | Inspect the persisted configuration and filter by project. No scheduled action. |
+| [89](../../e2e/vault-upgrade.cjs) | Read metadata and lock the disposable local vault | Create, update, grant, revoke and delete via API only. The vault is a local file outside Obrain. This case does not establish parity for the historical write forms. |
+
+The standalone candidate contains only `dist/next`. The external comparison
+clients and the macOS test probe must stay out of distributed packages. A
+green test on the candidate does not qualify the signed release workflow,
+automatic updates, production databases or a user's Keychain.
+
+
+## Independent reads
+
+The [upgrade fixture](../../tests/parite/upgrade.py) fetches the raw notes
+index from each ephemeral Meilisearch service. The normal search API joins
+its hits with the graph and can hide a stale document. The test compares
+all IDs, project IDs, types, tags, contents and statuses in that index. Its
+`observed_sha256` hashes these fields. The different `verified_sha256` in
+other steps fingerprints the reference fixture after the assertions pass.
+
+[The archive check](../../scripts/check_standalone.py) compares the isolated
+candidate against a new local tarball. It verifies the projected Leptos
+files byte by byte over HTTP before and after restart, including old paths
+and missing assets. It rejects a second index, extra loaders and duplicate
+or altered entries. This does not inspect OCI layers or the signed installer.
+The workflow keeps the evidence and never publishes the test archive.
+
+
+## Starting the Linux standalone package
+
+Extract into an empty, versioned directory, keeping the old installation in
+place. The package's `serve-leptos` launcher selects its own absolute
+`dist` directory and leaves the working directory intact for configuration
+and data. A leftover root SPA, a second directory in `dist`, or a symlink
+at the entry point causes startup to fail without deleting anything.
+Run database conversion and recovery separately. The launcher never chooses
+a database, authorizes a cutover or modifies a service definition.
+
+The ordinary `orchestrator serve` command still supports explicit mixed or
+API-only installations. Do not copy the candidate over the contents of a
+legacy installation. The [first boot case](../../e2e/firstboot.cjs)
+starts from an older working directory with conflicting environment and YAML
+settings and checks the byte content served by the packaged launcher.
+
+## Receiver saturation
+
+The [native harness](../../src/modules/live/tests/browser_lag.rs) opens one
+Obrain store for graph and search and serves the same Axum router on two
+loopback listeners. It stops polling only the browser listener. The second
+listener handles six parallel note writes. A witness receiver checks their
+IDs on the native bus. 1,500 unrelated plan notifications displace those
+changes from the 1,024-entry channel before the browser listener resumes.
+
+[Chromium](../../e2e/server-lag.cjs) observes frames on the existing sockets.
+No proxy, synthetic loss frame or production test endpoint is involved.
+Each of three rounds requires a server loss notification in each tab, zero
+note frames, a fresh snapshot after the loss and exact ordered rows at the
+previously requested depth. Test setup uses a temporary account, a fixture
+configuration and the compiled Leptos distribution. This exercises the
+receiver path independently of the release binary tests. Run the named
+ignored test explicitly as in the `persistence` job in `upgrade.yml`.

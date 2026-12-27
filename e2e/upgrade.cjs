@@ -131,12 +131,17 @@ async function verify(browser) {
   // An API response and its rendered projection can agree while both are
   // missing an edge. Compare them to the independent write manifest as well.
   const links = edges.filter(e=>e.type==='LINKED_TO').map(e=>[e.source,e.target])
-  const expectedLinks = notesInGraph.flatMap(id=>state.anchors[id].map(a=>[id,a.entity_id]))
+  // A project is the scope of the drawing. Unlike task and plan nodes,
+  // it need not be a vertex. The API oracle checks all project links too.
+  const projected = id => state.anchors[id]
+    .filter(a => a.entity_type !== 'project' || ids.includes(state.project))
+    .map(a => a.entity_id)
+  const expectedLinks = notesInGraph.flatMap(id=>projected(id).map(target=>[id,target]))
   assert.deepEqual(links.sort(),expectedLinks.sort())
   for (const id of Object.values(state.search)) {
     const incident = await neighbors(id)
     assert.deepEqual(incident.filter(e=>e.type==='LINKED_TO' && e.source===id)
-      .map(e=>e.target).sort(),[state.plan,state.task].sort())
+      .map(e=>e.target).sort(),projected(id).sort())
   }
   const adjacent = await neighbors(state.plan)
   assert(adjacent.some(e=>[e.source,e.target].includes(state.task)))

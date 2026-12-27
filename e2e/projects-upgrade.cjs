@@ -219,7 +219,7 @@ async function qualify(browser) {
     }
     await context.close()
     assert.deepEqual(errors, [])
-    console.log('projects-upgrade', phase, 'OK')
+    console.error('projects-upgrade', phase, 'OK')
   }
   checkWrites(writes, ids)
   console.log(JSON.stringify({ ids, writes, releasedAt, restarts: 2 }))

@@ -42,6 +42,23 @@ Its three synchronous waves of 1,500 events overflow the real broadcast receiver
 
 The default burst is 1,500 real PATCH requests with eight concurrent workers and a GET to confirm each write. Increase it with `PO_TEST_BURST` or set it to `0` for development. `PO_TEST_TIMEOUT_MS` defaults to 45,000 per convergence assertion. `PO_TEST_SEMANTIC=1` starts the repository's deterministic vector fixture and tests the search endpoint and native index. It does not evaluate model quality. Disabled tests are listed under `skipped`. Require exit code 0, the full workload and an empty `skipped` for a complete run.
 
+## Native receiver overflow with two live Chromium tabs
+
+Use the Playwright prefix above. Only the Rust client is needed. From the repository root, with Trunk, Chromium and the WebAssembly target installed, run
+
+```sh
+lab=$(mktemp -d)
+(cd front && trunk build --locked --release --dist "$lab/dist/next")
+PO_LAG_DIST="$lab/dist" PO_LAG_REPORT="$lab/receiver-lag.json" \
+  cargo test --locked --no-default-features --features obrain-backend --lib -- \
+  --ignored chromium_recovers_after_real_receiver_lag --nocapture --test-threads=1
+test -s "$lab/receiver-lag.json"
+```
+
+The test owns a temporary Obrain database and both listeners of one PO router. Chromium uses the first listener. A second listener continues processing writes while the first listener is paused. Each of three rounds creates, changes and deletes one note of each type. A separate native subscriber checks the six IDs before the test publishes 1,500 unrelated plan notifications. These notifications displace the note events in the server queue. The client observes frames through Playwright without rewriting them.
+
+The report needs three rounds with two successful views apiece. Each view must see the server's loss marker, a different revision and the full ordered result of its own filter, with no delivered note events, reconnection or page reload. The unfiltered view must read beyond offset 100. The synthetic plan notifications in this experiment are distinct from the 1,500 persisted note updates in the relay experiment. The pause controls the schedule and measures recovery after release. It does not measure typical server load.
+
 ## Evidence and failure modes
 
 - A separate write ledger checks all IDs, titles, bodies, types, statuses and tags against two complete, identically ordered REST scans. Each page must carry the same nonempty revision. Filter membership is computed from confirmed operations independently of the filtered response.

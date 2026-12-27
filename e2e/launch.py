@@ -32,6 +32,8 @@ def parse_args():
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
     parser.add_argument("--private-log", action="store_true", help="keep server diagnostics inside the temporary profile")
     parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
+    parser.add_argument("--control-project", action="store_true",
+                        help="include an unrelated project in the sharing fixture on every boot")
     parser.add_argument("--retire-react", action="store_true",
                         help="replace the temporary mixed mount with Leptos only on the first restart")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
@@ -64,6 +66,13 @@ def stop(process):
             raise
 
 
+def check_membership(items, primary, control):
+    expected = [primary] if control is None else [primary, control]
+    if (not all(expected) or len(set(expected)) != len(expected)
+            or sorted(item["id"] for item in items) != sorted(expected)):
+        raise RuntimeError("wrong project after workspace read")
+
+
 def restart_request():
     # The test invokes $PO_TEST_RESTART without arguments. Only the fixture
     # acknowledges this request, after a successful read on the reopened base.
@@ -71,6 +80,8 @@ def restart_request():
     marker.touch(exist_ok=False)
     deadline = time.monotonic() + 180
     while marker.exists():
+        if (HERE / "restart.failed").exists():
+            raise RuntimeError("PO rejected the reopened fixture")
         if time.monotonic() >= deadline:
             raise TimeoutError("PO failed to restart")
         time.sleep(.1)
@@ -224,8 +235,7 @@ auth:
 
     def check_project():
         items = request("GET", f"/api/workspaces/{SLUG}/projects")
-        if [item["id"] for item in items] != [project_id]:
-            raise RuntimeError("wrong project after workspace read")
+        check_membership(items, project_id, control_id)
 
     # Keep the executable and its one-at-a-time handshake in the private
     # temporary directory, even when launch.py itself has no executable bit.
@@ -239,9 +249,14 @@ auth:
             "name": "Ws Proof", "slug": "ws-proof", "root_path": str(project)})["id"]
         request("POST", "/api/workspaces", {"name": "Convergence", "slug": SLUG})
         request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": project_id})
+        control_id = None
+        if args.control_project:
+            control_id = request("POST", "/api/projects", {
+                "name": "Control", "slug": "control", "profile": "work"})["id"]
+            request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": control_id})
         check_project()
         env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
-                   PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
+                   PO_TEST_CONTROL_PROJECT=control_id or "", PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
                    PO_LEPTOS_ONLY=str(int(args.leptos_only)), PO_RETIRE_REACT=str(int(args.retire_react)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
@@ -262,8 +277,14 @@ auth:
                         dist.mkdir()
                         (dist / "next").symlink_to(args.next.resolve())
                         args.leptos_only = True
-                    server = start(False)
-                    check_project()
+                    try:
+                        server = start(False)
+                        check_project()
+                    except Exception:
+                        # Release the waiting child without acknowledging a
+                        # successful restart or masking the first error.
+                        (work / "restart.failed").touch()
+                        raise
                     marker.unlink()
             return suite.returncode
         finally:

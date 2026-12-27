@@ -16,8 +16,9 @@ function installGate(page) {
   gate.idle = () => !gate.lose && gate.checkpoints > 0 && pending.size === 0
   // A read already in flight at auth_ok could otherwise deliver the new
   // contents without recovery. Check when the read starts AND what it returns.
-  gate.recover = async (slug, id, content) => {
-    assert(gate.lose && gate.ids.has(id))
+  gate.recover = async (slug, id, content, other = []) => {
+    const expected = [{id, content}, ...other]
+    assert(gate.lose && expected.every(n => gate.ids.has(n.id)), 'write was not dropped')
     assert.equal(gate.connections.size, 1)
     const sequence = [...gate.connections][0].last
     const before = gate.checkpoints
@@ -32,7 +33,8 @@ function installGate(page) {
     assert(response?.ok(), 'missing post-checkpoint snapshot')
     assert.equal(await response.finished(), null)
     const { items, revision } = await response.json()
-    assert(revision && items.some(n => n.id === id && n.content === content),
+    assert(revision && expected.every(wanted =>
+      items.some(n => n.id === wanted.id && n.content === wanted.content)),
       'recovery snapshot did not include the expected change')
     return sequence
   }
