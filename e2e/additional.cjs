@@ -22,6 +22,19 @@ function identified(response, expected) {
   assert.match(response.id, /^[a-f0-9-]{36}$/)
   return compare(response, { id: response.id, ...expected })
 }
+// Opening the dialog and populating its controlled fields can take two renders.
+// Observe the exact value before any edit. Never fill in missing server data.
+async function prefilled(input, expected) {
+  const element = await input.elementHandle()
+  await input.page().waitForFunction(
+    ([node, value]) => node.isConnected && node.value === value,
+    [element, expected],
+    { timeout: 5000 },
+  ).catch(error => {
+    if (error.name !== 'TimeoutError') throw error
+  })
+  assert.equal(await input.inputValue(), expected, 'prefill ' + input.toString())
+}
 async function withField(input, value) {
   if (await input.evaluate(el => el.tagName === 'SELECT')) await input.selectOption(String(value))
   else await input.fill(String(value))
@@ -100,7 +113,7 @@ module.exports = async function additional({
     await screen(client, add ? '/plans/' + current.id : '/plans?view=list', async (page, submit) => {
       await openMenu(page, current.title)
       const { root, save } = dialog(page, 'Edit plan')
-      assert.equal(await field(root, 'Title').inputValue(), current.title)
+      await prefilled(field(root, 'Title'), current.title)
       await field(root, 'Title').fill(fields.title)
       await field(root, 'Description').fill(fields.description)
       await withField(field(root, 'Priority'), fields.priority)
@@ -130,8 +143,8 @@ module.exports = async function additional({
     await screen(client, '/tasks/' + task.id, async (page, submit) => {
       await openMenu(page, task.title)
       const { root, save } = dialog(page, client === 'react' ? 'Edit task' : 'Edit Task')
-      assert.equal(await field(root, 'Title').inputValue(), task.title)
-      assert.equal(await field(root, 'Tags').inputValue(), task.tags.join(', '))
+      await prefilled(field(root, 'Title'), task.title)
+      await prefilled(field(root, 'Tags'), task.tags.join(', '))
       await field(root, 'Title').fill(values.title)
       await field(root, 'Description').fill(values.description)
       await field(root, 'Tags').fill('')
@@ -181,12 +194,16 @@ module.exports = async function additional({
   async function editStep(client, task, step) {
     const path = '/api/steps/' + step.id
     const before = compare(await read(path), step)
+    const listed = await read('/api/tasks/' + task.id + '/steps')
+    assert.equal(listed.length, 1)
+    compare(listed[0], step)
     const values = { description: step.description + ' revised', verification: '' }
     await screen(client, '/tasks/' + task.id + '?view=list', async (page, submit) => {
       // This fixture has exactly one step. React includes its ordinal in the menu name.
       await openMenu(page, client === 'react' ? 'Step 1: ' + step.description : step.description)
       const { root, save } = dialog(page, 'Edit step')
-      assert.equal(await field(root, 'Verification').inputValue(), step.verification)
+      await prefilled(field(root, 'Description'), step.description)
+      await prefilled(field(root, 'Verification'), step.verification)
       await field(root, 'Description').fill(values.description)
       await field(root, 'Verification').fill(values.verification)
       const wire = client === 'react' ? values : { ...values, status: null }
@@ -226,7 +243,7 @@ module.exports = async function additional({
     await screen(client, '/decisions/' + decision.id, async (page, submit) => {
       await openMenu(page, decision.description)
       const { root, save } = dialog(page, 'Edit decision')
-      assert.equal(await field(root, 'Chosen option').inputValue(), decision.chosen_option)
+      await prefilled(field(root, 'Chosen option'), decision.chosen_option)
       await field(root, 'Description').fill(wire.description)
       await field(root, 'Rationale').fill(wire.rationale)
       await field(root, 'Chosen option').fill('')
@@ -262,8 +279,8 @@ module.exports = async function additional({
         await choose(page, root, client, 'Project', project.id, project.name)
         await choose(page, root, client, 'Type', 'tip', 'Tip')
       } else {
-        assert.equal(await area.inputValue(), previous.content)
-        assert.equal(await field(root, 'Tags').inputValue(), previous.tags.join(', '))
+        await prefilled(area, previous.content)
+        await prefilled(field(root, 'Tags'), previous.tags.join(', '))
       }
       if (!replacing) await choose(page, root, client, 'Importance', importance, previous ? 'Medium' : 'High')
       await area.fill(content)

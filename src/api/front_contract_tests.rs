@@ -1225,3 +1225,635 @@ async fn multi_project_obrain_process_restart() {
         std::process::exit(0);
     }
 }
+
+/// Writes 27–30 use the authenticated router. Three different processes create,
+/// edit and read the same Obrain directory. No deployment job is started.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn environments_and_deployments_obrain_process_restart() {
+    use crate::neo4j::models::{
+        DeploymentMatrixEntry, DeploymentNode, DeploymentStatus, EnvironmentKind, EnvironmentNode,
+    };
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+    use chrono::SubsecRound;
+    use std::{fs, path::PathBuf, process::Command};
+
+    async fn check(
+        screens: &Screens,
+        graph: &ObrainGraphStore,
+        env: &EnvironmentNode,
+        deployment: &DeploymentNode,
+    ) {
+        let project = format!("/api/projects/{}", env.project_id);
+        let at = format!("/api/environments/{}", env.id);
+        let list: Vec<EnvironmentNode> = screens.reads(&format!("{project}/environments")).await;
+        assert_eq!(list, std::slice::from_ref(env));
+        assert_eq!(&screens.reads::<EnvironmentNode>(&at).await, env);
+        let history: Counted<DeploymentNode> = screens
+            .reads(&format!("{at}/deployments?offset=0&limit=20"))
+            .await;
+        assert_eq!(history.total, 1);
+        assert_eq!(history.items, std::slice::from_ref(deployment));
+        let matrix: Vec<DeploymentMatrixEntry> =
+            screens.reads(&format!("{project}/deployment-matrix")).await;
+        assert_eq!(matrix.len(), 1);
+        assert_eq!(&matrix[0].environment, env);
+        assert_eq!(matrix[0].latest_deployment.as_ref(), Some(deployment));
+        assert_eq!(matrix[0].recent_statuses, [deployment.status]);
+        assert_eq!(
+            graph.get_environment(env.id).await.unwrap().as_ref(),
+            Some(env)
+        );
+        assert_eq!(
+            graph.get_deployment(deployment.id).await.unwrap().as_ref(),
+            Some(deployment)
+        );
+    }
+
+    let Ok(phase) = std::env::var("PO_ENV_FORM_PHASE") else {
+        let temp = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::environments_and_deployments_obrain_process_restart");
+        for phase in ["create", "edit", "read"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env("PO_ENV_FORM_PHASE", phase)
+                .env("PO_ENV_FORM_DIR", temp.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{phase}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(temp.path().join(phase).is_file(), "child skipped {phase}");
+        }
+        return;
+    };
+
+    let dir = PathBuf::from(std::env::var_os("PO_ENV_FORM_DIR").unwrap());
+    let mode = if phase == "create" {
+        Creation::Permise
+    } else {
+        Creation::Interdite
+    };
+    let graph = Arc::new(ObrainGraphStore::open(dir.join("base"), mode).unwrap());
+    assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+    let mut state = mock_app_state();
+    state.neo4j = graph.clone();
+    let screens = Screens(router_over(state).await.0);
+
+    let (env, deployment) = if phase == "create" {
+        let project = test_project_named("form-environments");
+        graph.create_project(&project).await.unwrap();
+        let at = format!("/api/projects/{}/environments", project.id);
+        let input = json!({
+            "name":"preview", "kind":"staging", "url":"https://preview.example.invalid",
+            "description":"PO", "config":r#"{"port":8080}"#
+        });
+        let invalid = json!({"name":"preview","config":"{"});
+        assert_eq!(
+            screens.ask("POST", &at, Some(invalid)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // #27 and #29. Obrain stores these timestamps at microsecond precision.
+        let mut env: EnvironmentNode = screens.writes(&at, &input).await;
+        assert_eq!(env.project_id, project.id);
+        assert_eq!(env.name, "preview");
+        assert_eq!(env.kind, EnvironmentKind::Staging);
+        assert_eq!(env.url.as_deref(), Some("https://preview.example.invalid"));
+        assert_eq!(env.description.as_deref(), Some("PO"));
+        assert_eq!(env.config.as_deref(), Some(r#"{"port":8080}"#));
+        env.created_at = env.created_at.trunc_subsecs(6);
+        assert_eq!(
+            screens.ask("POST", &at, Some(input)).await.0,
+            StatusCode::CONFLICT
+        );
+        let mut deployment: DeploymentNode = screens.writes(
+            &format!("/api/environments/{}/deployments", env.id),
+            json!({"version":"v1","commit_sha":"abc1234","status":"running","notes":"keep","created_by":"ui"}),
+        ).await;
+        assert_eq!(deployment.environment_id, env.id);
+        assert_eq!(deployment.status, DeploymentStatus::Running);
+        assert_eq!(deployment.version.as_deref(), Some("v1"));
+        assert_eq!(deployment.commit_sha.as_deref(), Some("abc1234"));
+        assert_eq!(deployment.notes.as_deref(), Some("keep"));
+        assert_eq!(deployment.created_by, "ui");
+        assert_eq!(deployment.finished_at, None);
+        deployment.started_at = deployment.started_at.trunc_subsecs(6);
+        (env, deployment)
+    } else {
+        let previous = if phase == "edit" { "create" } else { "edit" };
+        let (mut env, mut deployment): (EnvironmentNode, DeploymentNode) =
+            serde_json::from_slice(&fs::read(dir.join(previous)).unwrap()).unwrap();
+        check(&screens, &graph, &env, &deployment).await;
+        if phase == "edit" {
+            // #28. Editing sends explicit empty strings to clear optional fields.
+            let at = format!("/api/environments/{}", env.id);
+            screens
+                .changes(
+                    "PATCH",
+                    &at,
+                    Some(json!({
+                        "name":"beta","kind":"production","url":"","description":"web","config":""
+                    })),
+                )
+                .await;
+            env.name = "beta".into();
+            env.kind = EnvironmentKind::Production;
+            env.url = None;
+            env.description = Some("web".into());
+            env.config = None;
+
+            // #30. A status-only edit preserves notes. Clearing notes preserves the finish time.
+            let at = format!("/api/deployments/{}", deployment.id);
+            let (code, body) = screens
+                .ask("PATCH", &at, Some(json!({"status":"succeeded"})))
+                .await;
+            assert_eq!(code, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let finished: DeploymentNode = serde_json::from_slice(&body).unwrap();
+            assert!(finished.finished_at.is_some());
+            deployment.status = DeploymentStatus::Succeeded;
+            deployment.finished_at = finished.finished_at;
+            assert_eq!(finished, deployment);
+            screens
+                .changes("PATCH", &at, Some(json!({"notes":""})))
+                .await;
+            deployment.notes = None;
+            let invalid = json!({"status":"not-a-status"});
+            assert_eq!(
+                screens.ask("PATCH", &at, Some(invalid)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        } else {
+            assert_eq!(phase, "read");
+        }
+        (env, deployment)
+    };
+    if phase != "read" {
+        check(&screens, &graph, &env, &deployment).await;
+    }
+    drop(screens);
+    graph.close().await.unwrap();
+    // Expected values flow between test processes, never back into the store.
+    fs::write(
+        dir.join(phase),
+        serde_json::to_vec(&(env, deployment)).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn rfc_form_contract_on_obrain_survives_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+    use std::path::Path;
+    use uuid::Uuid;
+
+    async fn open(path: &Path, mode: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, mode).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn submit(screens: &Screens, id: Option<Uuid>, body: Value) -> RfcSeen {
+        let (method, at, expected) = match id {
+            None => ("POST", "/api/rfcs".to_string(), StatusCode::CREATED),
+            Some(id) => ("PATCH", format!("/api/rfcs/{id}"), StatusCode::OK),
+        };
+        let (status, response) = screens.ask(method, &at, Some(body)).await;
+        assert_eq!(
+            status,
+            expected,
+            "{method} {at}: {}",
+            String::from_utf8_lossy(&response)
+        );
+        let answer: RfcSeen = serde_json::from_slice(&response).unwrap();
+        if let Some(id) = id {
+            assert_eq!(answer.id, id);
+        }
+        answer
+    }
+
+    fn assert_fields(actual: &RfcSeen, expected: &RfcSeen) {
+        assert_eq!(actual.id, expected.id);
+        assert_eq!(actual.title, expected.title);
+        assert_eq!(actual.sections, expected.sections);
+        assert_eq!(actual.importance, expected.importance);
+        assert_eq!(actual.tags, expected.tags);
+        assert_eq!(actual.created_by, expected.created_by);
+        assert_eq!(actual.status, RfcStatus::Draft);
+        assert!(actual.protocol_run_id.is_none());
+    }
+
+    async fn verify(
+        graph: &ObrainGraphStore,
+        screens: &Screens,
+        project_id: Uuid,
+        workspace: &str,
+        local: &RfcSeen,
+        global: &RfcSeen,
+    ) {
+        // Read storage first. A GET of a proposal can repair a missing lifecycle tag.
+        for (rfc, project) in [(local, Some(project_id)), (global, None)] {
+            let note = graph.get_note(rfc.id).await.unwrap().unwrap();
+            assert_eq!(note.project_id, project);
+            assert_eq!(note.importance, rfc.importance);
+            let content: Value = serde_json::from_str(&note.content).unwrap();
+            assert_eq!(
+                content,
+                json!({"title": rfc.title, "sections": rfc.sections})
+            );
+            assert_eq!(
+                note.tags
+                    .iter()
+                    .filter(|tag| *tag == "rfc-status:draft")
+                    .count(),
+                1
+            );
+            let user: Vec<_> = note
+                .tags
+                .into_iter()
+                .filter(|tag| tag != "rfc-status:draft")
+                .collect();
+            assert_eq!(user, rfc.tags);
+            let read: RfcSeen = screens.reads(&format!("/api/rfcs/{}", rfc.id)).await;
+            assert_fields(&read, rfc);
+            if project.is_none() {
+                assert!(read.available_transitions.is_none());
+            }
+        }
+        for scope in [
+            format!("workspace_slug={workspace}"),
+            format!("project_id={project_id}"),
+        ] {
+            let page: Counted<RfcSeen> = screens
+                .reads(&format!("/api/rfcs?{scope}&status=draft"))
+                .await;
+            assert_eq!((page.total, page.items.len()), (1, 1));
+            assert_fields(&page.items[0], local);
+        }
+        let all: Counted<RfcSeen> = screens.reads("/api/rfcs").await;
+        assert_eq!((all.total, all.items.len()), (2, 2));
+        assert!(all.items.iter().any(|rfc| rfc.id == global.id));
+        assert!(all.items.iter().any(|rfc| rfc.id == local.id));
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let project = test_project_named("form-rfc");
+    let workspace = test_workspace();
+    let (graph, screens) = open(&path, Creation::Permise).await;
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    graph
+        .add_project_to_workspace(workspace.id, project.id)
+        .await
+        .unwrap();
+
+    // #72. A global proposal has a direct address but no project lifecycle.
+    let sections = json!([{"title": "Why", "content": "  A\n"}, {"title": "How", "content": "B"}]);
+    let body = json!({"project_id": project.id, "title": "Global plan",
+        "sections": sections, "importance": "high", "tags": ["this", "obrain"]});
+    let mut invalid = body.clone();
+    invalid["project_id"] = json!(Uuid::new_v4());
+    assert_eq!(
+        screens.ask("POST", "/api/rfcs", Some(invalid)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let local = submit(&screens, None, body).await;
+    assert_eq!(local.title, "Global plan");
+    assert_eq!(json!(local.sections), sections);
+    assert_eq!(local.importance, NoteImportance::High);
+    assert_eq!(local.tags, ["this", "obrain"]);
+    let global = submit(
+        &screens,
+        None,
+        json!({
+            "title":"Discussion", "sections":[], "importance":"medium", "tags":[]
+        }),
+    )
+    .await;
+    assert_ne!(local.id, global.id);
+    assert_eq!(global.title, "Discussion");
+    assert_eq!(global.importance, NoteImportance::Medium);
+    assert!(global.sections.is_empty() && global.tags.is_empty());
+    verify(
+        &graph,
+        &screens,
+        project.id,
+        &workspace.slug,
+        &local,
+        &global,
+    )
+    .await;
+    drop(screens);
+    graph.close().await.unwrap();
+
+    // #73. A rename preserves the sections, then clearing lists preserves the title.
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    verify(
+        &graph,
+        &screens,
+        project.id,
+        &workspace.slug,
+        &local,
+        &global,
+    )
+    .await;
+    let at = format!("/api/rfcs/{}", local.id);
+    let invalid = json!({"title":"  ", "tags":[]});
+    assert_eq!(
+        screens.ask("PATCH", &at, Some(invalid)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_fields(&screens.reads::<RfcSeen>(&at).await, &local);
+    let renamed = submit(&screens, Some(local.id), json!({"title":"A new name"})).await;
+    let expected = RfcSeen {
+        title: "A new name".into(),
+        ..local
+    };
+    assert_fields(&renamed, &expected);
+    assert_fields(&screens.reads::<RfcSeen>(&at).await, &expected);
+    let cleared = submit(
+        &screens,
+        Some(renamed.id),
+        json!({
+            "sections":[], "importance":"critical", "tags":[]
+        }),
+    )
+    .await;
+    let expected = RfcSeen {
+        sections: vec![],
+        tags: vec![],
+        importance: NoteImportance::Critical,
+        ..expected
+    };
+    assert_fields(&cleared, &expected);
+    verify(
+        &graph,
+        &screens,
+        project.id,
+        &workspace.slug,
+        &expected,
+        &global,
+    )
+    .await;
+    drop(screens);
+    graph.close().await.unwrap();
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    verify(
+        &graph,
+        &screens,
+        project.id,
+        &workspace.slug,
+        &expected,
+        &global,
+    )
+    .await;
+    drop(screens);
+    graph.close().await.unwrap();
+}
+
+/// Forms 90, 91, 94 and 95, through the HTTP router. Reopen without permission
+/// to recreate the database. Keep the workspace ID across a slug change.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn workspace_asset_forms_on_obrain_survive_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+
+    async fn open(path: &std::path::Path, creation: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, creation).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn write(screens: &Screens, method: &str, path: &str, values: Value) -> Value {
+        let (status, body) = screens.ask(method, path, Some(values)).await;
+        let expected = if method == "POST" {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(
+            status,
+            expected,
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn check_assets(screens: &Screens, at: &str, expected: &[(&str, Value)]) {
+        for kind in ["resources", "components"] {
+            let all = format!("{at}/{kind}");
+            let listed: Vec<Value> = screens.reads(&all).await;
+            let wanted: Vec<_> = expected.iter().filter(|(what, _)| *what == kind).collect();
+            assert_eq!(listed.len(), wanted.len(), "{all}");
+            for (_, row) in wanted {
+                let id = row["id"].as_str().unwrap();
+                let one = format!("/api/{kind}/{id}");
+                assert_eq!(&screens.reads::<Value>(&one).await, row, "{one}");
+                assert_eq!(
+                    listed.iter().filter(|item| *item == row).count(),
+                    1,
+                    "{all}"
+                );
+            }
+            let other = format!("/api/workspaces/other-space/{kind}");
+            assert!(
+                screens.reads::<Vec<Value>>(&other).await.is_empty(),
+                "{other}"
+            );
+        }
+    }
+
+    const SPACES: &str = "/api/workspaces";
+    const OLD: &str = "/api/workspaces/this-team";
+    const NEW: &str = "/api/workspaces/global-team";
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let metadata = json!({"settings":{"languages":["fr","en"],"shared":true},"priority":3});
+    let (graph, screens) = open(&path, Creation::Permise).await;
+    assert!(screens
+        .reads::<PageOf<WorkspaceNode>>(SPACES)
+        .await
+        .items
+        .is_empty());
+
+    // #90: only the name is submitted. The server derives the slug.
+    let created: WorkspaceNode =
+        serde_json::from_value(write(&screens, "POST", SPACES, json!({"name":"This Team"})).await)
+            .unwrap();
+    assert_eq!(created.slug, "this-team");
+    assert_eq!(created.name, "This Team");
+    assert_eq!(created.description, None);
+    assert_eq!(created.metadata, Value::Null);
+    let initial: WorkspaceNode = screens.reads(OLD).await;
+    assert_eq!(initial.id, created.id);
+    assert_eq!(initial.name, created.name);
+    assert_eq!(initial.slug, created.slug);
+    assert_eq!(initial.description.as_deref().unwrap_or_default(), "");
+    assert_eq!(initial.metadata, created.metadata);
+    write(&screens, "POST", SPACES, json!({"name":"Other Space"})).await;
+    check_assets(&screens, OLD, &[]).await;
+
+    // #94 and #95: one full form each, then sparse API inputs with structured
+    // metadata and config. Do not depend on the ordering of either collection.
+    let mut assets = Vec::new();
+    for (kind, type_key, stored_type, request) in [
+        (
+            "resources",
+            "resource_type",
+            "ApiContract",
+            json!({
+                "name":"Public API","resource_type":"api_contract","file_path":"spec/openapi.yml",
+                "url":"https://example.invalid/openapi.yml","format":"yaml","version":"2.1",
+                "description":"Shared by this and this-harness"
+            }),
+        ),
+        (
+            "components",
+            "component_type",
+            "MessageQueue",
+            json!({
+                "name":"Jobs","component_type":"message_queue","description":"Pending jobs",
+                "runtime":"rust","tags":["this","obrain","llama-obrain"]
+            }),
+        ),
+        (
+            "resources",
+            "resource_type",
+            "JsonSchema",
+            json!({
+                "name":"Schema","resource_type":"json_schema","file_path":"schema.json",
+                "metadata":{"patterns":["a","b"],"enabled":true}
+            }),
+        ),
+        (
+            "components",
+            "component_type",
+            "Service",
+            json!({
+                "name":"Inference","component_type":"service","config":{"ports":[8000,8001],"tls":false}
+            }),
+        ),
+    ] {
+        let made = write(&screens, "POST", &format!("{OLD}/{kind}"), request.clone()).await;
+        let id = made["id"].as_str().unwrap().parse::<uuid::Uuid>().unwrap();
+        assert_eq!(made["workspace_id"], json!(initial.id));
+        assert_eq!(made[type_key], stored_type);
+        for (field, value) in request.as_object().unwrap() {
+            if field != type_key {
+                assert_eq!(&made[field], value, "{kind} {field}");
+            }
+        }
+        let mut expected = made;
+        if kind == "resources" {
+            assert_eq!(expected.get("project_id"), Some(&Value::Null));
+            assert_eq!(expected.get("metadata"), Some(&request["metadata"]));
+        } else {
+            assert_eq!(expected.get("config"), Some(&request["config"]));
+            if request.get("tags").is_none() {
+                assert_eq!(expected["tags"], json!([]));
+            }
+        }
+        // Obrain stores absent optional text as an empty string.
+        for field in ["description", "url", "format", "version", "runtime"] {
+            if expected.get(field) == Some(&Value::Null) {
+                expected[field] = json!("");
+            }
+        }
+        assert_eq!(
+            screens.reads::<Value>(&format!("/api/{kind}/{id}")).await,
+            expected
+        );
+        assets.push((kind, expected));
+    }
+    let invalid = json!({"name":"Typo","component_type":"unknown"});
+    assert_eq!(
+        screens
+            .ask("POST", &format!("{OLD}/components"), Some(invalid))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    check_assets(&screens, OLD, &assets).await;
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    assert_eq!(screens.reads::<WorkspaceNode>(OLD).await, initial);
+    check_assets(&screens, OLD, &assets).await;
+    // Seed metadata independently. The edit form has no metadata control.
+    write(&screens, "PATCH", OLD, json!({"metadata":metadata})).await;
+    assert_eq!(screens.reads::<WorkspaceNode>(OLD).await.metadata, metadata);
+    let conflict = json!({"slug":"other-space","name":"Must not be applied"});
+    assert_eq!(
+        screens.ask("PATCH", OLD, Some(conflict)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(screens.reads::<WorkspaceNode>(OLD).await.name, initial.name);
+
+    // #91: changing the slug must not reparent the workspace's contents.
+    let edit = json!({"name":"Global Team","slug":"global-team","description":"All projects"});
+    let renamed: WorkspaceNode =
+        serde_json::from_value(write(&screens, "PATCH", OLD, edit).await).unwrap();
+    assert_eq!(renamed.id, initial.id);
+    assert_eq!(renamed.name, "Global Team");
+    assert_eq!(renamed.slug, "global-team");
+    assert_eq!(renamed.description.as_deref(), Some("All projects"));
+    assert_eq!(renamed.metadata, metadata);
+    assert_eq!(screens.ask("GET", OLD, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(screens.reads::<WorkspaceNode>(NEW).await, renamed);
+    check_assets(&screens, NEW, &assets).await;
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    assert_eq!(screens.reads::<WorkspaceNode>(NEW).await, renamed);
+    assert_eq!(screens.ask("GET", OLD, None).await.0, StatusCode::NOT_FOUND);
+    check_assets(&screens, NEW, &assets).await;
+    // Omission keeps the description. An explicit empty string clears it.
+    write(&screens, "PATCH", NEW, json!({"name":"Global Team"})).await;
+    assert_eq!(
+        screens.reads::<WorkspaceNode>(NEW).await.description,
+        renamed.description
+    );
+    let clear = json!({"name":"Global Team","slug":"global-team","description":""});
+    let cleared: WorkspaceNode =
+        serde_json::from_value(write(&screens, "PATCH", NEW, clear).await).unwrap();
+    assert_eq!(cleared.description.as_deref().unwrap_or_default(), "");
+    assert_eq!(cleared.id, initial.id);
+    assert_eq!(cleared.name, renamed.name);
+    assert_eq!(cleared.slug, renamed.slug);
+    assert_eq!(cleared.metadata, metadata);
+    assert_eq!(screens.reads::<WorkspaceNode>(NEW).await, cleared);
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    assert_eq!(screens.reads::<WorkspaceNode>(NEW).await, cleared);
+    let all: PageOf<WorkspaceNode> = screens.reads(SPACES).await;
+    assert_eq!(all.items.len(), 2);
+    assert!(all.items.contains(&cleared));
+    assert_eq!(screens.ask("GET", OLD, None).await.0, StatusCode::NOT_FOUND);
+    check_assets(&screens, NEW, &assets).await;
+    drop(screens);
+    graph.close().await.unwrap();
+}
