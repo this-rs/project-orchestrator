@@ -66,6 +66,14 @@ fn piece(it: &Piece) -> Option<String> {
                     .join("\n"),
             )
         }
+        // What was done, and not each time that it said so.
+        Piece::Beside(it) => {
+            let said = it.lines.join("\n");
+            let title = it.title(None).map(|it| quoted(&it));
+            let said = (!said.trim().is_empty()).then(|| fenced(&cut(&said, LONGEST_RESULT)));
+            let all: Vec<String> = [title.flatten(), said].into_iter().flatten().collect();
+            (!all.is_empty()).then(|| all.join("\n\n"))
+        }
         Piece::Word(it) => match it {
             Word::Wrong(why) | Word::Gone(why) => quoted(why),
             Word::Effort { effort, .. } => {
@@ -73,7 +81,6 @@ fn piece(it: &Piece) -> Option<String> {
                 quoted(&format!("{} → {level}", tr!("routing.effort.title")))
             }
             Word::Model(model) => quoted(model),
-            Word::Beside { said, .. } => Some(fenced(&cut(said, LONGEST_RESULT))),
             Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } | Word::Begins { .. } => None,
         },
     }

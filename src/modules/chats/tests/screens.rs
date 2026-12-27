@@ -1,8 +1,8 @@
 //! What the screens in Leptos read of a conversation is what it says, and what they say in it is understood.
 
 use po_contract::conversations::{
-    Ask, Consent, HistoryEvent, Permit, Point, QueueChange, Reference, Rename, Reply,
-    StartConversation, Statement, Usage, Waiting,
+    Ask, BesideTask, BesideTool, Consent, HistoryEvent, Permit, Point, QueueChange, Reference,
+    Rename, Reply, StartConversation, Statement, Usage, Waiting,
 };
 
 use po_contract::engines::{self, Engines, Move, Pick, Route, Think};
@@ -263,6 +263,39 @@ fn the_screens_read_each_event_that_they_show() {
                 source: "Monitor".into(),
                 content: "tick".into(),
                 correlation_id: some("t"),
+                tool: None,
+            },
+        ),
+        (
+            json!({"type": "background_output", "source": "tool_result", "content": "", "received_at": "2026-12-27T00:00:00Z", "tool": {"name": "Read", "input": input, "is_error": true, "result_head": "no"}}),
+            Statement::BackgroundOutput {
+                source: "tool_result".into(),
+                content: String::new(),
+                correlation_id: None,
+                tool: Some(BesideTool {
+                    name: "Read".into(),
+                    input: Some(input.clone()),
+                    is_error: true,
+                    result_head: some("no"),
+                }),
+            },
+        ),
+        (
+            json!({"type": "workflow", "subtype": "task_started", "data": {"task_id": "t"}}),
+            Statement::Workflow {
+                subtype: "task_started".into(),
+                data: json!({"task_id": "t"}),
+            },
+        ),
+        (
+            json!({"type": "active_tasks_update", "tasks": [{"id": "t", "kind": "bash_background", "description": "d", "started_at": "2026-12-27T00:00:00Z", "last_seen_at": "2026-12-27T00:00:00Z", "pid": 3}]}),
+            Statement::ActiveTasksUpdate {
+                tasks: vec![BesideTask {
+                    id: "t".into(),
+                    kind: "bash_background".into(),
+                    description: "d".into(),
+                    started_at: "2026-12-27T00:00:00Z".into(),
+                }],
             },
         ),
         // One that they do not show.

@@ -71,6 +71,8 @@ pub struct Capabilities {
     pub set_model_live: Option<bool>,
     /// It takes up a conversation whose program is gone.
     pub resume: Option<bool>,
+    /// The tools of a turn can be stopped without it.
+    pub tool_cancel: Option<bool>,
 }
 
 /// What the next turn can carry, once it is known where it can go.

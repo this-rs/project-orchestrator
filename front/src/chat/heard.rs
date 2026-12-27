@@ -7,13 +7,16 @@ use std::collections::{BTreeSet, HashMap};
 use gloo_timers::callback::Timeout;
 use leptos::html;
 use leptos::prelude::*;
-use po_contract::conversations::{HistoryEvent, HistoryPage, Statement, Waiting};
+use po_contract::conversations::{
+    BesideTask, BesideTasks, HistoryEvent, HistoryPage, Statement, Waiting,
+};
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit};
 
 use super::at;
 use crate::api::{self, Asked, Failure};
+use crate::talk::beside::Under;
 use crate::talk::line::Listens;
 use crate::talk::transcript::{Piece, Question, Standing, Transcript, Turn, Voice, remembers};
 
@@ -138,6 +141,12 @@ pub struct Heard {
     pub asked: RwSignal<Option<Question>>,
     /// What it runs on, as it last said it.
     pub standing: RwSignal<Standing>,
+    /// The commands and the monitors that run now. None: nobody said.
+    pub runs: RwSignal<Option<Vec<BesideTask>>>,
+    /// The agents and the workflows that go on.
+    pub under: RwSignal<Vec<Under>>,
+    /// The call that one wants to see: it is unfolded, and brought on the screen.
+    pub shows: RwSignal<Option<String>>,
     pub earlier: RwSignal<bool>,
     /// What changed and is not drawn yet.
     changed: StoredValue<BTreeSet<usize>>,
@@ -166,6 +175,9 @@ impl Heard {
             waiting: RwSignal::new(Vec::new()),
             asked: RwSignal::new(None),
             standing: RwSignal::new(Standing::default()),
+            runs: RwSignal::new(None),
+            under: RwSignal::new(Vec::new()),
+            shows: RwSignal::new(None),
             changed: StoredValue::new(BTreeSet::new()),
             soon: StoredValue::new_local(None),
             follows: RwSignal::new(true),
@@ -226,11 +238,45 @@ impl Heard {
             if self.standing.with_untracked(|it| *it != said.standing) {
                 self.standing.set(said.standing.clone());
             }
+            // The last word is that of the line, whatever was read before it.
+            if said.runs.is_some() && self.runs.with_untracked(|it| *it != said.runs) {
+                self.runs.set(said.runs.clone());
+            }
+            let under = said.under_way();
+            if self.under.with_untracked(|it| *it != under) {
+                self.under.set(under);
+            }
             let asked = said.asked();
             if self.asked.with_untracked(|it| it.as_ref() != asked) {
                 self.asked.set(asked.cloned());
             }
         });
+    }
+
+    /// Those that run already: the line only says it when it changes.
+    pub async fn asks_what_runs(self) {
+        let read = api::get::<BesideTasks>(&format!("{}/background-tasks", at(self.id))).await;
+        // Nobody follows them on a server that has no engine: it is not said, and nothing is guessed from it.
+        if let Ok(read) = read
+            && self.runs.try_with_untracked(Option::is_none) == Some(true)
+        {
+            self.runs.set(Some(read.tasks));
+        }
+    }
+
+    /// Whether the call is in what is read of the conversation.
+    pub fn has(self, call: &str) -> bool {
+        let turn = self.said.try_with_value(|said| said.turn_of(call));
+        turn.flatten().is_some()
+    }
+
+    /// Brings a call on the screen, wherever one reads.
+    pub fn shows_it(self, call: String) {
+        if self.away.get_untracked() {
+            self.goes_to_the_end();
+        }
+        self.follows.set(false);
+        self.shows.set(Some(call));
     }
 
     fn draws(&self) {

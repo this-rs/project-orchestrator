@@ -117,6 +117,30 @@ impl Tool {
         }
     }
 
+    /// The drawing of a call. One that is only named, because nobody said what it was called with, has that of its name.
+    pub fn drawing(&self, call: &Call) -> Icon {
+        let name: String = call
+            .tool
+            .chars()
+            .filter(|it| it.is_alphanumeric())
+            .collect();
+        let known = match (self, name.to_ascii_lowercase().as_str()) {
+            (Self::Other, _) if !call.input.is_null() => return self.icon(),
+            (Self::Other, "bash" | "shell") => Self::Shell,
+            (Self::Other, "read") => Self::Read,
+            (Self::Other, "write") => Self::Write,
+            (Self::Other, "edit" | "multiedit" | "notebookedit") => Self::Edit,
+            (Self::Other, "glob") => Self::Glob,
+            (Self::Other, "grep") => Self::Grep,
+            (Self::Other, "webfetch") => Self::Fetch,
+            (Self::Other, "websearch") => Self::Web,
+            (Self::Other, "todowrite") => Self::Tasks,
+            (Self::Other, "agent" | "task") => Self::Agent,
+            _ => return self.icon(),
+        };
+        known.icon()
+    }
+
     /// What it is called, where its drawing does not say it all: in a group, for whoever does not see.
     pub fn name(&self, call: &Call) -> String {
         match self {

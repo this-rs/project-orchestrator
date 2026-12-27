@@ -66,7 +66,8 @@ pub fn Shown(turn: RwSignal<Turn>, rank: usize, heard: Heard, mirror: Memo<bool>
         Some(Piece::Permission(_)) => Kind::Permission,
         Some(Piece::Question(_)) => Kind::Question,
         Some(Piece::Word(_)) => Kind::Word,
-        None => Kind::Gone,
+        // It is drawn with those that are next to it.
+        Some(Piece::Beside(_)) | None => Kind::Gone,
     });
     let text = move || match piece.read().as_ref().map(|it| &*it.0) {
         Some(Piece::Text { said, .. } | Piece::Thought(said)) => said.clone(),
@@ -269,6 +270,5 @@ fn said(word: &Word) -> AnyView {
             tr!("front.chat.again", n = attempt, of = of),
             why.clone(),
         ),
-        Word::Beside { source, said } => line(Tone::Neutral, source.clone(), said.clone()),
     }
 }

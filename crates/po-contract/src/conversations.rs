@@ -88,6 +88,8 @@ pub struct AnchorSeen {
 pub struct ConversationSeen {
     #[serde(flatten)]
     pub session: SessionSeen,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     pub workspace_slug: Option<String>,
     pub project_slug: Option<String>,
     pub preview: Option<String>,
@@ -129,6 +131,12 @@ pub struct SpawnedBySeen {
     pub kind: String,
     #[serde(default)]
     pub parent_session_id: Option<Uuid>,
+    /// The plan that a run of the runner is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    /// The call that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
 }
 
 /// The conversations where something was said: `/api/chat/search`.
@@ -414,6 +422,22 @@ pub enum Statement {
         /// The call that started it.
         #[serde(default)]
         correlation_id: Option<String>,
+        /// What it called, or what it was given back, when its engine says it apart.
+        #[serde(default)]
+        tool: Option<BesideTool>,
+    },
+    /// Where a command that was left to itself, a sub-agent or a workflow is, in the words of its engine.
+    Workflow {
+        /// `task_started`, `task_progress`, `task_updated`, `task_notification`: this one is the last.
+        #[serde(default)]
+        subtype: String,
+        #[serde(default)]
+        data: Value,
+    },
+    /// Those that run now, all of them, each time.
+    ActiveTasksUpdate {
+        #[serde(default)]
+        tasks: Vec<BesideTask>,
     },
     /// The socket: who listens was recognised.
     AuthOk,
@@ -424,6 +448,83 @@ pub enum Statement {
     EventsLagged,
     #[serde(other)]
     Other,
+}
+
+/// What a conversation works on: the plans and the tasks that it is about, and that are not over.
+/// `GET /api/chat/sessions/{id}/work`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkSeen {
+    pub plans: Vec<PlanWorked>,
+    pub tasks: Vec<TaskWorked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanWorked {
+    pub id: Uuid,
+    pub title: String,
+    pub status: crate::plans::PlanStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskWorked {
+    pub id: Uuid,
+    pub title: String,
+    pub status: crate::tasks::TaskStatus,
+    /// Its plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<Uuid>,
+    /// Its steps that are over, and all of them.
+    pub done: usize,
+    pub steps: usize,
+    /// The step that is under way, or the first that is not over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+}
+
+/// A call of something that runs beside: its input when it is made, what came back when it is over.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BesideTool {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// Its first lines.
+    #[serde(default)]
+    pub result_head: Option<String>,
+}
+
+/// A monitor, or a command that was left to itself, for as long as it runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BesideTask {
+    /// The call that started it: `cancel-task` takes it.
+    pub id: String,
+    /// `monitor`, `bash_background`.
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    /// RFC 3339.
+    #[serde(default)]
+    pub started_at: String,
+}
+
+/// `GET /api/chat/sessions/{id}/background-tasks`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BesideTasks {
+    #[serde(default)]
+    pub tasks: Vec<BesideTask>,
+}
+
+/// What was told to stop: `POST /api/chat/sessions/{id}/cancel-task/{task}` and `cancel-tools`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Cut {
+    /// The processes that got the signal. They may go on for a while.
+    #[serde(default)]
+    pub killed_pids: Vec<u32>,
+    /// It was asked too many times.
+    #[serde(default)]
+    pub capped: bool,
 }
 
 /// Something that a message points at: `#plan:…` for a thing, `@skill:…` for who does something.

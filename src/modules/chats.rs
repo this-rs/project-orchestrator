@@ -4,7 +4,7 @@
 //!   `permissions/{request_id}`, `interrupt`, `cancel-tools`, `cancel-task/{task_id}`, `background-tasks`, `routing`, `effort`, `switch-provider`;
 //!   `POST /api/chat/subagents`
 //! - `sessions`: `/api/chat/sessions` and `/api/chat/sessions/{id}`, its `children`, its `tree`, its `usage`, what it
-//!   `discussed`; those of a run, of a plan and of a task; `/api/chat/search`, `/api/chat/live-activity`
+//!   `discussed`, `work`; those of a run, of a plan and of a task; `/api/chat/search`, `/api/chat/live-activity`
 //! - `anchors`: `/api/chat/sessions/{id}/anchors`, `/api/chat/anchored-sessions`
 //! - `setup`: `/api/chat/config`, `/api/chat/models`, `/api/chat/permission-rules`, the Claude Code CLI of this server
 //!
@@ -63,6 +63,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .route("/api/chat/sessions/{id}/children", get(sessions::children))
         .route("/api/chat/sessions/{id}/tree", get(sessions::tree))
         .route("/api/chat/sessions/{id}/usage", get(sessions::usage))
+        .route("/api/chat/sessions/{id}/work", get(sessions::work))
         .route(
             "/api/chat/sessions/{id}/discussed",
             get(sessions::discussed).post(sessions::discuss),

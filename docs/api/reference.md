@@ -428,6 +428,12 @@ curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/chat/sessions/{id}/messages?limit=50&offset=0"
 ```
 
+### GET /api/chat/sessions/{id}/work -- Protected
+
+What the conversation works on: `{plans: [{id, title, status}], tasks: [{id, title, status, plan_id, done, steps, step}]}`.
+The tasks that it is linked to and that are `in_progress` or `blocked`, with how many of their steps are over and the one
+that is under way; the plans that are `in_progress`, and those of these tasks. The 50 last links of each kind are looked at.
+
 ### GET /api/chat/sessions/{id}/spilled/{key} -- Protected
 
 All of such a result: `{text, bytes, next}`, 256 KiB at most at once. `next` is the `from` of the rest, and is not there at

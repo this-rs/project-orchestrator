@@ -7,6 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
+use po_contract::conversations::{PlanWorked, TaskWorked, WorkSeen};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -27,8 +28,8 @@ use crate::graph::links::HandLink;
 use crate::modules::code::{Answer, Server};
 use crate::modules::{said, untie, Result};
 use crate::neo4j::models::{
-    ChatSessionNode, DiscussedEntity, LinkedSessionInfo, SessionInfo, SessionTreeNode,
-    SessionWithLinks,
+    ChatSessionNode, DiscussedEntity, LinkedSessionInfo, PlanStatus, SessionInfo, SessionTreeNode,
+    SessionWithLinks, StepNode, StepStatus, TaskStatus,
 };
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
@@ -493,6 +494,64 @@ pub(super) async fn discussed(
     session(store, id).await?;
     let entities = store.get_session_entities(id, asked.project_id).await?;
     Ok(Json(entities))
+}
+
+/// What it works on: the plans and the tasks that it is about and that are not over, the last ones that it was linked to.
+pub(super) async fn work(State(state): Server, Path(id): Path<Uuid>) -> Answer<WorkSeen> {
+    /// One that was linked to more than that is not read whole each time that somebody looks at it.
+    const MOST: usize = 50;
+    let store = state.orchestrator.neo4j();
+    session(store, id).await?;
+    let to = store.get_session_links(id).await?;
+    // The same one is there once for each way that it is linked.
+    let (mut seen, mut tasks) = (HashSet::new(), Vec::new());
+    let last = to.linked_tasks.iter().rev().filter(|it| seen.insert(it.id));
+    for linked in last.take(MOST) {
+        let Some(task) = store.get_task(linked.id).await? else {
+            continue;
+        };
+        if !matches!(task.status, TaskStatus::InProgress | TaskStatus::Blocked) {
+            continue;
+        }
+        let mut steps = store.get_task_steps(task.id).await?;
+        steps.sort_by_key(|step| step.order);
+        let is_over =
+            |it: &StepNode| matches!(it.status, StepStatus::Completed | StepStatus::Skipped);
+        let now = steps.iter().find(|it| it.status == StepStatus::InProgress);
+        let now = now.or_else(|| steps.iter().find(|it| !is_over(it)));
+        tasks.push(TaskWorked {
+            id: task.id,
+            title: task.title.unwrap_or_else(|| linked.title.clone()),
+            status: task.status,
+            plan_id: store.get_plan_id_for_task(task.id).await?,
+            done: steps.iter().filter(|it| is_over(it)).count(),
+            steps: steps.len(),
+            step: now.map(|it| it.description.clone()),
+        });
+    }
+    // The plan of a task that is under way is said even when nobody linked it.
+    let known: HashSet<Uuid> = tasks.iter().filter_map(|it| it.plan_id).collect();
+    let linked = to.linked_plans.iter().rev().take(MOST).map(|it| it.id);
+    let (mut seen, mut plans) = (HashSet::new(), Vec::new());
+    for id in linked
+        .chain(known.iter().copied())
+        .filter(|it| seen.insert(*it))
+    {
+        let Some(plan) = store.get_plan(id).await? else {
+            continue;
+        };
+        if plan.status == PlanStatus::InProgress || known.contains(&id) {
+            plans.push(PlanWorked {
+                id,
+                title: plan.title,
+                status: plan.status,
+            });
+        }
+    }
+    // As they were made.
+    tasks.reverse();
+    plans.reverse();
+    Ok(Json(WorkSeen { plans, tasks }))
 }
 
 #[derive(Deserialize)]

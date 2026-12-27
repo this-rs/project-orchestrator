@@ -78,11 +78,11 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
-| Ce qui tourne, sur une ligne au-dessus du composeur : exécutions, workflows, agents, commandes, moniteurs ; déplié, une ligne chacun, montrer, arrêter celui-là | `ActivityBar`, `runningActivity` | manque |
-| Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | manque |
-| Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | manque |
-| Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | manque |
-| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | manque |
+| Ce qui tourne, sur une ligne au-dessus du composeur : exécutions, workflows, agents, commandes, moniteurs ; déplié, une ligne chacun, montrer, arrêter celui-là | `ActivityBar`, `runningActivity` | fait : « montrer » déplie l'appel où qu'il soit replié. Un agent de PO et sa conversation n'y sont qu'une fois. Ce qui n'a rien dit depuis une heure ne passe plus pour en cours ; dans React, si, à vie |
+| Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | fait : une requête (`/work`), au lieu de deux par tâche liée |
+| Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | fait : dans l'appel qui les a lancées ; les appels d'un agent de fond s'ouvrent comme ceux du tour. Une fin dite entre deux tours est lue ; React la compte comme un avis du fournisseur. Une ligne JSON d'un moniteur reste une ligne ; dans React elle disparaît |
+| Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | fait : une seule demande par clic, jamais rejouée ; ce qui en est advenu reste dit jusqu'à la fin de la chose, sans avoir à le confirmer |
+| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | partiel : celles qui tournent et les finies, leur coût, leur conversation ; sans le détail d'une exécution, le fil d'Ariane ni l'arbre |
 | La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
 | Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | fait ; un fournisseur qui ne garde rien pour la session le dit en refusant, et non avant |
 | Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | manque |

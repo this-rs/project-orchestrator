@@ -3,12 +3,16 @@
 //! Every event says what changed ([`Transcript::hear`]): a page draws that turn again, and not the others. Nothing here
 //! knows a browser.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use po_contract::conversations::{Consent, HistoryEvent, Reference, Statement, Usage, Waiting};
+use po_contract::conversations::{
+    BesideTask, Consent, HistoryEvent, Reference, Statement, Usage, Waiting,
+};
 use po_contract::engines::Capabilities;
 use serde_json::Value;
+
+use super::beside::{Beside, Kind, Told, Under, first};
 
 /// Who speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +56,8 @@ pub enum Piece {
     Call(Call),
     Permission(Permission),
     Question(Question),
+    /// What runs beside the turn, when the call that started it is not here.
+    Beside(Arc<Beside>),
     Word(Word),
 }
 
@@ -82,11 +88,6 @@ pub enum Word {
         of: u32,
         why: String,
     },
-    /// Said by what runs beside the turn.
-    Beside {
-        source: String,
-        said: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,8 +117,8 @@ pub struct Call {
     pub rank: Option<i64>,
     /// What the sub-agent that it started says and does.
     pub inside: Vec<Arc<Piece>>,
-    /// What it says after its result, when it goes on beside the turn.
-    pub lines: Vec<String>,
+    /// What it does after its result, when it goes on beside the turn.
+    pub beside: Option<Arc<Beside>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,9 +174,6 @@ struct Place {
     inside: Option<usize>,
 }
 
-/// So many of the lines that something says beside the turn are kept: the last ones.
-const LINES: usize = 40;
-
 /// What the conversation runs on, as it last said it itself.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Standing {
@@ -194,7 +192,15 @@ pub struct Transcript {
     /// Something is under way.
     pub works: bool,
     pub waiting: Vec<Waiting>,
+    /// The commands and the monitors that run, as the server follows them. None: it did not say.
+    pub runs: Option<Vec<BesideTask>>,
     calls: HashMap<String, Place>,
+    /// Those whose call is not here, by its name: their turn, and their piece.
+    alone: HashMap<String, (usize, usize)>,
+    /// The call that started each of those that an engine names by itself.
+    started: HashMap<String, String>,
+    /// The calls that go on beside the turn.
+    go_on: BTreeSet<String>,
     /// What is kept of the turn under way, and how many times: who joins it is told all of it once more.
     kept: HashMap<String, usize>,
     unnamed: i64,
@@ -271,6 +277,13 @@ fn mark(said: &Statement) -> Option<String> {
         Statement::EffortChanged {
             effort, requested, ..
         } => format!("effort {effort:?} {requested:?}"),
+        Statement::Workflow { subtype, data } => format!("stage {subtype} {data}"),
+        Statement::BackgroundOutput {
+            source,
+            content,
+            correlation_id,
+            ..
+        } => format!("beside {source} {correlation_id:?} {content}"),
         _ => return None,
     })
 }
@@ -305,6 +318,9 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
         }
         Statement::PendingQueue { .. } => {
             told.retain(|it| !matches!(it.event, Statement::PendingQueue { .. }));
+        }
+        Statement::ActiveTasksUpdate { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::ActiveTasksUpdate { .. }));
         }
         Statement::PermissionModeChanged { .. } => {
             told.retain(|it| !matches!(it.event, Statement::PermissionModeChanged { .. }));
@@ -488,7 +504,7 @@ impl Transcript {
                     result: None,
                     rank: None,
                     inside: Vec::new(),
-                    lines: Vec::new(),
+                    beside: None,
                 });
                 Some(self.adds(said, parent_tool_use_id.as_deref(), call))
             }
@@ -703,24 +719,13 @@ impl Transcript {
                     why: error_message.clone(),
                 }),
             )),
-            Statement::BackgroundOutput {
-                source,
-                content,
-                correlation_id,
-            } => {
-                let line = |call: &mut Call| {
-                    call.lines.push(content.clone());
-                    let more = call.lines.len().saturating_sub(LINES);
-                    call.lines.drain(..more);
-                };
-                let known = correlation_id.as_deref().and_then(|id| self.call(id, line));
-                Some(known.unwrap_or_else(|| {
-                    let word = Word::Beside {
-                        source: source.clone(),
-                        said: content.clone(),
-                    };
-                    self.adds(said, None, Piece::Word(word))
-                }))
+            Statement::BackgroundOutput { .. } | Statement::Workflow { .. } => {
+                let told = Told::of(&said.event, at)?;
+                Some(self.goes_on_beside(said, told))
+            }
+            Statement::ActiveTasksUpdate { tasks } => {
+                self.runs = Some(tasks.clone());
+                None
             }
             Statement::AuthOk
             | Statement::AuthError
@@ -728,6 +733,124 @@ impl Transcript {
             | Statement::EventsLagged
             | Statement::Other => None,
         }
+    }
+
+    /// What runs beside is with the call that started it. Without it, all that is said of one thing is together, where it was
+    /// said first.
+    fn goes_on_beside(&mut self, said: &HistoryEvent, told: Told) -> usize {
+        if let (Some(id), Some(task)) = (&told.id, &told.task) {
+            self.started.insert(task.clone(), id.clone());
+        }
+        let started = || self.started.get(told.task.as_ref()?).cloned();
+        let id = told.id.clone().or_else(started).or(told.task.clone());
+        if let Some(id) = &id
+            && self.calls.contains_key(id)
+        {
+            self.go_on.insert(id.clone());
+            let turn = self.call(id, |call| {
+                let new = || Arc::new(Beside::new(Some(id.clone())));
+                Arc::make_mut(call.beside.get_or_insert_with(new)).takes(told);
+            });
+            // A question is in the place of its call.
+            return turn.unwrap_or_else(|| self.calls[id].turn);
+        }
+        let last = self.turns.last();
+        let last = last.filter(|it| it.voice == Voice::Assistant);
+        let is_theirs = last.is_some();
+        let place = match &id {
+            Some(id) => self.alone.get(id).copied(),
+            None => last.and_then(|turn| {
+                let is_it = |it: &Arc<Piece>| match &**it {
+                    Piece::Beside(it) => told.goes_with(it),
+                    _ => false,
+                };
+                let piece = turn.pieces.iter().rposition(is_it)?;
+                Some((self.turns.len() - 1, piece))
+            }),
+        };
+        let (turn, piece) = place.unwrap_or_else(|| {
+            // It is said after the end of the turn, most of the time: it does not begin another one.
+            let turn = match is_theirs {
+                true => self.turns.len() - 1,
+                false => self.speaks(said),
+            };
+            let pieces = &mut self.turns[turn].pieces;
+            pieces.push(Arc::new(Piece::Beside(Arc::new(Beside::new(id.clone())))));
+            let place = (turn, pieces.len() - 1);
+            if let Some(id) = id {
+                self.alone.insert(id, place);
+            }
+            place
+        });
+        if let Piece::Beside(it) = Arc::make_mut(&mut self.turns[turn].pieces[piece]) {
+            Arc::make_mut(it).takes(told);
+        }
+        turn
+    }
+
+    fn called(&self, id: &str) -> Option<&Call> {
+        let Place {
+            turn,
+            piece,
+            inside,
+        } = *self.calls.get(id)?;
+        let Piece::Call(it) = &**self.turns.get(turn)?.pieces.get(piece)? else {
+            return None;
+        };
+        match inside {
+            None => Some(it),
+            Some(rank) => match &**it.inside.get(rank)? {
+                Piece::Call(it) => Some(it),
+                _ => None,
+            },
+        }
+    }
+
+    /// The turn where it is.
+    pub fn turn_of(&self, id: &str) -> Option<i64> {
+        let place = self.calls.get(id).map(|it| it.turn);
+        let turn = place.or_else(|| Some(self.alone.get(id)?.0))?;
+        Some(self.turns.get(turn)?.key)
+    }
+
+    /// The agents and the workflows that go on, as far as what was said tells it.
+    pub fn under_way(&self) -> Vec<Under> {
+        let beside = self.go_on.iter().filter_map(|id| {
+            let call = self.called(id)?;
+            Under::of(id, Some(call), call.beside.as_ref()?)
+        });
+        let alone = self.alone.iter().filter_map(|(id, (turn, piece))| {
+            match &**self.turns.get(*turn)?.pieces.get(*piece)? {
+                Piece::Beside(it) => Under::of(id, None, it),
+                _ => None,
+            }
+        });
+        // One that the turn waits for says nothing before its end.
+        let last = self.turns.last().filter(|_| self.works);
+        let waited = last.into_iter().flat_map(|it| &it.pieces).filter_map(|it| {
+            let Piece::Call(call) = &**it else {
+                return None;
+            };
+            let is_one = ["task", "agent"]
+                .iter()
+                .any(|it| call.tool.eq_ignore_ascii_case(it));
+            if !is_one || call.went != Went::Runs || call.beside.is_some() {
+                return None;
+            }
+            let said = |name: &str| call.input.get(name)?.as_str().map(first);
+            let title = said("description").or_else(|| said("subagent_type"));
+            Some(Under {
+                id: call.id.clone(),
+                kind: Kind::Agent,
+                title: title.or_else(|| said("prompt")).map(str::to_string),
+                began: call.began,
+                far: None,
+                until: None,
+            })
+        });
+        let mut all: Vec<Under> = beside.chain(alone).chain(waited).collect();
+        all.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
+        all
     }
 
     fn name(&mut self, seq: i64) -> i64 {
@@ -937,6 +1060,7 @@ mod tests {
             Piece::Call(it) => format!("{} {:?} {}", it.tool, it.went, it.inside.len()),
             Piece::Permission(it) => format!("{:?}", it.stands),
             Piece::Question(it) => format!("? {:?} {}", it.answer, it.expired),
+            Piece::Beside(it) => format!("beside {}", it.many),
             Piece::Word(it) => format!("{it:?}"),
         };
         let turn = |it: &Turn| it.pieces.iter().map(text).collect();
@@ -1109,6 +1233,13 @@ mod tests {
         ]));
         assert_eq!(texts(&it)[1][0], "Bash Runs 3");
         assert_eq!(it.turns[1].pieces.len(), 2);
+        // All that is said of one thing is in one place, whatever is said between.
+        let alone = json!({"type": "background_output", "source": "Monitor", "content": "again"});
+        let _ = it.hear(&told(alone));
+        let Piece::Beside(monitor) = &*it.turns[1].pieces[1] else {
+            panic!()
+        };
+        assert_eq!(monitor.lines, ["alone", "again"]);
         let _ = it.hear(&told(end()));
         let Piece::Call(agent) = &*it.turns[1].pieces[0] else {
             panic!()
@@ -1118,7 +1249,87 @@ mod tests {
             _ => None,
         });
         assert_eq!(went.collect::<Vec<_>>(), [Went::Well, Went::Cut]);
-        assert_eq!(agent.lines, ["tick"]);
+        assert_eq!(agent.beside.as_ref().unwrap().lines, ["tick"]);
+    }
+
+    #[test]
+    fn what_goes_on_after_the_turn_stays_with_what_started_it() {
+        let stage = |subtype: &str, data: Value| json!({"type": "workflow", "subtype": subtype, "data": data});
+        let mut it = Transcript::of(&kept(&[
+            user("go"),
+            call("bash"),
+            result("bash"),
+            stage(
+                "task_started",
+                json!({"task_id": "t", "tool_use_id": "bash", "task_type": "local_bash"}),
+            ),
+            end(),
+        ]));
+        // Its engine has another name for it.
+        let over = stage(
+            "task_updated",
+            json!({"task_id": "t", "patch": {"status": "killed"}}),
+        );
+        assert_eq!(it.hear(&told(over)).collect::<Vec<_>>(), [1]);
+        let Piece::Call(bash) = &*it.turns[1].pieces[0] else {
+            panic!()
+        };
+        assert_eq!(bash.beside.as_ref().unwrap().data["status"], "killed");
+        // Of those that nobody started here, each has its place, and none begins a turn.
+        for id in ["a", "b", "a"] {
+            let _ = it.hear(&told(stage("task_progress", json!({"task_id": id}))));
+        }
+        let alone = it.turns[1].pieces[1..].iter().map(|it| match &**it {
+            Piece::Beside(it) => (it.id.as_deref(), it.many),
+            _ => panic!(),
+        });
+        let alone: Vec<_> = alone.collect();
+        assert_eq!(alone, [(Some("a"), 2), (Some("b"), 1)]);
+        assert_eq!((it.turns.len(), it.runs.as_ref()), (2, None));
+        let task =
+            json!({"id": "a", "kind": "monitor", "started_at": "2026-12-27T10:00:00Z", "pid": 3});
+        let _ = it.hear(&told(
+            json!({"type": "active_tasks_update", "tasks": [task]}),
+        ));
+        assert_eq!(it.runs.as_ref().unwrap()[0].kind, "monitor");
+        assert_eq!((it.turn_of("a"), it.turn_of("none")), (Some(2), None));
+    }
+
+    #[test]
+    fn who_works_is_known_until_its_end() {
+        let agent = |id: &str| json!({"type": "tool_use", "id": id, "tool": "Agent", "input": {"description": "Look\nwell"}});
+        let mut it = Transcript::of(&kept(&[user("go"), agent("a"), agent("b")]));
+        let who = |it: &Transcript| {
+            let all = it.under_way().into_iter();
+            all.map(|it| (it.id, it.title.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let named = |all: &[&str]| {
+            all.iter()
+                .map(|it| (it.to_string(), "Look".to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(who(&it), [], "nothing works");
+        let _ = it.hear(&told(
+            json!({"type": "streaming_status", "is_streaming": true}),
+        ));
+        assert_eq!(who(&it), named(&["a", "b"]));
+        let _ = it.hear(&told(result("a")));
+        assert_eq!(who(&it), named(&["b"]));
+        // It gave a receipt, and goes on after the turn.
+        let goes = json!({"type": "background_output", "source": "assistant", "content": "I look.", "correlation_id": "a"});
+        for said in [
+            goes,
+            result("b"),
+            end(),
+            json!({"type": "streaming_status", "is_streaming": false}),
+        ] {
+            let _ = it.hear(&told(said));
+        }
+        assert_eq!(who(&it), named(&["a"]));
+        let over = json!({"type": "workflow", "subtype": "task_notification", "data": {"tool_use_id": "a"}});
+        let _ = it.hear(&told(over));
+        assert_eq!(who(&it), []);
     }
 
     #[test]

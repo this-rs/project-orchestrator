@@ -5,7 +5,9 @@
 //! of the React screens, so that one passes from the ones to the others with the same conversation.
 
 mod address;
+mod around;
 mod asks;
+mod beside;
 mod call;
 mod called;
 mod cited;
@@ -26,6 +28,7 @@ mod rename;
 mod row;
 mod said;
 mod scope;
+mod stops;
 mod tool;
 mod welcome;
 

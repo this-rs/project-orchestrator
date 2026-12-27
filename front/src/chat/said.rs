@@ -15,7 +15,7 @@ use super::head::{Head, NewHead, Open};
 use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
-use super::{Chat, at, called, composer, draft, export, piece, tool};
+use super::{Chat, around, at, beside, called, composer, draft, export, piece, stops, tool};
 use crate::api;
 use crate::live::{self, Line};
 use crate::reading::{Answer, Reading, reading};
@@ -222,6 +222,12 @@ fn Said(
         open.try_set(None);
     });
     provide_context(tool::whole::Of(id));
+    provide_context(beside::Followed {
+        runs: heard.runs,
+        shows: heard.shows,
+    });
+    leptos::task::spawn_local(heard.asks_what_runs());
+    let stops = stops::Stops::new(id, heard, session);
     watches(heard);
     heard.to_the_end();
     let notices = use_notices();
@@ -293,7 +299,11 @@ fn Said(
                     <button class="vw-bouton po-more" type="button" disabled=reads on:click=move |_| more(true)>{tr!("front.chat.later")}</button>
                 </Show>
                 <Show when=move || heard.works.get() && !heard.away.get()>
-                    <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span></p>
+                    <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span>
+                        <Show when=move || stops.can.get()>
+                            <button type="button" class="po-link" on:click=move |_| stops.chooses.set(true)>{tr!("front.chat.stopTools")}</button>
+                        </Show>
+                    </p>
                 </Show>
                 <div node_ref=heard.end class="po-talk-end"></div>
             </div>
@@ -315,6 +325,7 @@ fn Said(
                         <button type="button" class="po-link" on:click=move |_| chat.opens(parent)>{tr!("chatA-messages.panel.openParent")}</button>
                     </p>
                 })}
+                <around::Around id=id heard=heard seen=session stops=stops />
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
                 // What one was writing, and its files, wait there.
@@ -325,7 +336,7 @@ fn Said(
 }
 
 /// `820`, `12.4k`, `1.2M`.
-fn few(n: u64) -> String {
+pub fn few(n: u64) -> String {
     let short = |n: f64, unit: &str| {
         let said = if n < 100.0 {
             format!("{n:.1}")
@@ -397,12 +408,15 @@ fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -
     };
     let block = move |(it, _): (Block, usize)| match it {
         Block::One(rank) => one(rank).into_any(),
-        Block::Many(first) => {
+        Block::Many(first) | Block::Beside(first) => {
             let many = Memo::new(move |_| {
                 let blocks = blocks.read();
                 let known = blocks.iter().find(|known| known.0 == it);
                 known.map_or(0, |it| it.1)
             });
+            if matches!(it, Block::Beside(_)) {
+                return view! { <beside::Several turn=turn first=first many=many /> }.into_any();
+            }
             view! {
                 <called::Group turn=turn first=first many=many>
                     <For each=move || first..first + many.get() key=|rank| *rank let(rank)>{one(rank)}</For>
