@@ -16670,6 +16670,20 @@ impl ChatStore for MockGraphStore {
         Ok((page, total))
     }
 
+    async fn count_session_children(&self, parents: &[Uuid]) -> Result<HashMap<Uuid, usize>> {
+        let sessions = self.chat_sessions.read().await;
+        let of = |parent: &Uuid| {
+            let named = parent.to_string();
+            let said = sessions.values().filter_map(|it| it.spawned_by.as_ref());
+            said.filter(|said| said.contains(&named)).count()
+        };
+        let there = parents.iter().filter(|it| sessions.contains_key(it));
+        Ok(there
+            .map(|it| (*it, of(it)))
+            .filter(|it| it.1 > 0)
+            .collect())
+    }
+
     async fn get_session_children(&self, parent_id: Uuid) -> Result<Vec<ChatSessionNode>> {
         let sessions = self.chat_sessions.read().await;
         let parent_str = parent_id.to_string();

@@ -29,7 +29,7 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 icondata_core = "0.1"
 icondata_lu = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 uuid = { version = "1.11", default-features = false, features = ["serde"] }
 js-sys = "0.3"
 # Exactly the one that Trunk runs on what is compiled: Atelier has the same.
@@ -37,9 +37,9 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
-    "AbortSignal", "Blob", "Clipboard", "DataTransfer", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
+    "AbortSignal", "Blob", "Clipboard", "DataTransfer", "DomRectList", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
     "History", "HtmlElement", "HtmlInputElement", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "KeyboardEvent",
-    "Location", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "Response", "Storage", "SubmitEvent", "Url", "UrlSearchParams", "WebSocket",
+    "Location", "MessageEvent", "MediaQueryList", "MediaQueryListEvent", "MouseEvent", "Navigator", "Node", "NodeList", "PointerEvent", "ResizeObserver", "Response", "Storage", "SubmitEvent", "Url", "UrlSearchParams", "VisualViewport", "WebSocket",
     "Window",
 ] }
 

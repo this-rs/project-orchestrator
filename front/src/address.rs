@@ -6,6 +6,7 @@ use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
 
 use crate::api::encoded;
+use crate::chat;
 use crate::nav::within;
 
 /// The words are looked for once one stops typing.
@@ -27,7 +28,8 @@ pub fn settle(typed: RwSignal<String>, looked_for: RwSignal<String>) {
 
 /// Writes what is not empty in the address, in the place of what was there.
 pub fn keep<const N: usize>(what: [(&'static str, RwSignal<String>); N]) {
-    let (go, path) = (use_navigate(), use_location().pathname);
+    let (go, here) = (use_navigate(), use_location());
+    let (path, search) = (here.pathname, here.search);
     Effect::new(move |before: Option<()>| {
         let query: Vec<String> = what
             .iter()
@@ -38,12 +40,15 @@ pub fn keep<const N: usize>(what: [(&'static str, RwSignal<String>); N]) {
             return;
         }
         let path = path.get_untracked();
-        let at = format!("{}?{}", within(&path), query.join("&"));
+        // What the chat says there is not ours.
+        let (id, view) = chat::asked(&search.get_untracked());
+        let query = chat::with(&query.join("&"), id, view);
+        let at = format!("{}{query}", within(&path));
         let options = NavigateOptions {
             replace: true,
             scroll: false,
             ..Default::default()
         };
-        go(at.trim_end_matches('?'), options);
+        go(&at, options);
     });
 }

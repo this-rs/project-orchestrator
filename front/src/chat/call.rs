@@ -31,7 +31,7 @@ fn first_line(said: &str) -> String {
 }
 
 /// A command is a text, or its words.
-fn command(input: &Value) -> Option<String> {
+pub fn command(input: &Value) -> Option<String> {
     let said = input.get("command").or_else(|| input.get("cmd"))?;
     match said {
         Value::String(said) => Some(said.clone()),

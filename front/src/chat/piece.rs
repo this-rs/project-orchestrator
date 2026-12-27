@@ -8,7 +8,8 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::conversations::{Ask, Permit, Reply};
 
-use super::{Heard, at, call as named};
+use super::heard::Heard;
+use super::{at, call as named};
 use crate::api::{self, encoded};
 use crate::shell::Here;
 use crate::talk::line::Talk;

@@ -849,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             details_of(Some(json!({"old_path": "a.rs", "n": 3, "x": {}}))),
-            "n: 3 · old path: a.rs"
+            "old path: a.rs · n: 3"
         );
         assert_eq!(details_of(Some(json!("by hand"))), "by hand");
         assert_eq!(details_of(None), "");

@@ -3562,6 +3562,13 @@ impl ChatStore for Neo4jClient {
         self.get_session_children(parent_id).await
     }
 
+    async fn count_session_children(
+        &self,
+        parents: &[Uuid],
+    ) -> anyhow::Result<std::collections::HashMap<Uuid, usize>> {
+        self.count_session_children(parents).await
+    }
+
     async fn create_spawned_by_relation(
         &self,
         child_session_id: &str,

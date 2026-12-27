@@ -1,5 +1,7 @@
 //! Those that there are, on a server that runs some of them.
 
+use std::collections::HashMap;
+
 use super::*;
 use crate::auth::jwt::ANONYMOUS_USER_ID;
 use crate::chat::segment_state::{Reason, Rule, SessionState};
@@ -50,6 +52,25 @@ async fn one_that_runs_says_so() {
         let tree = read(format!("/api/chat/sessions/{id}/tree")).await;
         assert_eq!(tree[0]["status"], status, "{tree}");
     }
+}
+
+/// A list says how many each opened, in one read: a screen no longer asks for those of each.
+#[tokio::test]
+async fn a_list_says_how_many_each_opened() {
+    let h = action_harness(None).await;
+    let parent = seed_session(&h).await;
+    let mut child = test_chat_session(None);
+    let says = json!({"type": "conversation", "parent_session_id": parent});
+    child.spawned_by = Some(says.to_string());
+    h.graph.create_chat_session(&child).await.unwrap();
+    let all = auth_get("/api/chat/sessions?include_detached=true");
+    let (_, page) = call(&h.app, all).await;
+    let many = page["items"].as_array().unwrap().iter();
+    let many = many.map(|it| (it["id"].clone(), it.get("children").cloned()));
+    let many: HashMap<_, _> = many.map(|(id, many)| (id.to_string(), many)).collect();
+    assert_eq!(many[&json!(parent).to_string()], Some(json!(1)));
+    // One that opened none says nothing of it, as before.
+    assert_eq!(many[&json!(child.id).to_string()], None);
 }
 
 /// An agent, and the cockpit, see that a conversation belongs to nobody before they are refused: 1 306 of 3 571 did on
