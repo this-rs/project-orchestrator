@@ -258,6 +258,7 @@ fn lire_run(get: Lecteur) -> Result<RunnerState> {
         lifecycle_run_id: uuid_facultatif(get, "lifecycle_run_id", quoi)?,
         cwd: None,
         repositories: None,
+        limits: None,
     })
 }
 

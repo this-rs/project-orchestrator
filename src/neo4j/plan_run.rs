@@ -347,6 +347,7 @@ impl Neo4jClient {
             // fields predates it, so the run cannot be resumed in a known directory.
             cwd: None,
             repositories: None,
+            limits: None,
         })
     }
 }

@@ -445,7 +445,11 @@ impl RepositoryRun {
     }
 }
 
-#[cfg(all(test, feature = "obrain-backend", target_os = "linux"))]
+#[cfg(all(
+    test,
+    feature = "obrain-backend",
+    any(target_os = "linux", target_os = "macos")
+))]
 mod obrain_restart;
 
 #[cfg(test)]

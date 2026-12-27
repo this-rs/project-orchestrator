@@ -343,7 +343,17 @@ impl Update for UnderWay {
             return Err(AppError::BadRequest(why.into()));
         }
         let run = going(plan).await?;
-        PlanRunner::update_budget(run, usd).await.map_err(over)?;
+        // A disconnected client must not cancel the in-memory publication
+        // while the store's blocking worker is still committing this change.
+        use crate::runner::runner::BudgetUpdateError;
+        let graph = self.0.orchestrator.neo4j_arc();
+        tokio::spawn(async move { PlanRunner::update_budget(graph.as_ref(), run, usd).await })
+            .await
+            .map_err(|why| AppError::Internal(why.into()))?
+            .map_err(|why| match why {
+                BudgetUpdateError::Refused(message) => AppError::Conflict(message),
+                BudgetUpdateError::Persistence(error) => AppError::Internal(error),
+            })?;
         let answer = json!({"updated": true, "run_id": run, "max_cost_usd": usd});
         Ok(Written::quietly(answer))
     }
@@ -706,10 +716,38 @@ impl Read for Costs {
 }
 
 #[cfg(test)]
-mod scope_tests {
+pub(crate) mod scope_tests {
     use super::RunPlanRequest;
     use serde_json::json;
     use uuid::Uuid;
+
+    // Let the repository restart fixture exercise the actual POST decoder
+    // without constructing a chat manager or dispatching a plan.
+    #[cfg(all(
+        feature = "obrain-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn restart_request(
+        body: serde_json::Value,
+    ) -> (
+        super::ExpectedMultiProjectScope,
+        crate::runner::state::RunLimits,
+    ) {
+        let req: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(req.cwd, body["cwd"].as_str().unwrap());
+        assert_eq!(req.project_slug.as_deref(), body["project_slug"].as_str());
+        assert_eq!(req.triggered_by.as_deref(), Some("manual"));
+        assert!(req.provider.is_none() && req.model.is_none());
+        let limits = crate::runner::state::RunLimits {
+            budget: crate::runner::state::RunBudget {
+                max_cost_usd: req.max_cost_usd.unwrap(),
+                // A separate server-wide run cap, never the per-session limit.
+                max_tokens: Some(48),
+            },
+            session_max_tokens: req.max_tokens,
+        };
+        (req.expected_multi_project_scope.unwrap(), limits)
+    }
 
     #[test]
     fn existing_requests_need_no_scope_and_a_guard_needs_effective_targets() {

@@ -29,7 +29,7 @@ use crate::runner::persona::{
 use crate::runner::prompt::{build_runner_constraints, RunnerPromptContext};
 use crate::runner::pull_request;
 use crate::runner::repositories::{ExpectedMultiProjectScope, RepositoryRun};
-use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunnerState};
+use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunLimits, RunnerState};
 use crate::runner::vector::VectorCollector;
 use crate::runner::verifier::TaskVerifier;
 
@@ -863,7 +863,46 @@ pub struct RunStatus {
     pub max_tokens: Option<u64>,
 }
 
+/// Refusal to change an inactive run differs from a storage failure.
+#[derive(Debug, thiserror::Error)]
+pub enum BudgetUpdateError {
+    #[error("{0}")]
+    Refused(String),
+    #[error(transparent)]
+    Persistence(#[from] anyhow::Error),
+}
+
 impl PlanRunner {
+    // At start we cannot use effective_budget(): a previous run can still
+    // own the process-wide override. Only this instance knows the request.
+    fn configured_limits(&self) -> RunLimits {
+        RunLimits {
+            budget: RunBudget {
+                max_cost_usd: self.config.max_cost_usd,
+                max_tokens: self.config.max_tokens,
+            },
+            session_max_tokens: self.run_max_tokens,
+        }
+    }
+
+    fn restore_limits(&mut self, state: &RunnerState) {
+        if let Some(limits) = state.limits {
+            self.config.max_cost_usd = limits.budget.max_cost_usd;
+            self.config.max_tokens = limits.budget.max_tokens;
+            self.run_max_tokens = limits.session_max_tokens;
+        }
+    }
+
+    // Called with the runner's state write lock held, after the admission
+    // checks. A failed recovery cannot change another run's budget.
+    fn install_run(&self, slot: &mut Option<RunnerState>, mut state: RunnerState) {
+        let limits = self.configured_limits();
+        state.limits = Some(limits);
+        RUNNER_BUDGET.store(limits.budget.max_cost_usd.to_bits(), Ordering::Relaxed);
+        RUNNER_MAX_TOKENS.store(limits.budget.max_tokens.unwrap_or(0), Ordering::Relaxed);
+        *slot = Some(state);
+    }
+
     /// Get the effective max_cost_usd, checking for a runtime override.
     pub fn effective_budget(&self) -> f64 {
         let bits = RUNNER_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
@@ -910,24 +949,42 @@ impl PlanRunner {
 
     /// Update the budget override for the currently running execution.
     /// The new value takes effect on the next budget check in the execution loop.
-    pub async fn update_budget(run_id: Uuid, new_budget: f64) -> Result<()> {
-        if new_budget <= 0.0 {
-            return Err(anyhow!("Budget must be positive"));
+    pub async fn update_budget(
+        graph: &dyn GraphStore,
+        run_id: Uuid,
+        new_budget: f64,
+    ) -> Result<(), BudgetUpdateError> {
+        if !new_budget.is_finite() || new_budget <= 0.0 {
+            return Err(BudgetUpdateError::Refused("Budget must be positive".into()));
         }
-        let global = RUNNER_STATE.read().await;
-        match &*global {
+        let mut global = RUNNER_STATE.write().await;
+        match global.as_mut() {
             Some(state) if state.run_id == run_id && state.status == PlanRunStatus::Running => {
-                let bits = new_budget.to_bits();
-                RUNNER_BUDGET.store(bits, std::sync::atomic::Ordering::Relaxed);
+                // Serialize with task checkpoints. A failed write must not
+                // acknowledge the PATCH or publish a different live limit.
+                let mut next = state.clone();
+                let limits = next.limits.get_or_insert_with(|| RunLimits {
+                    budget: RunBudget {
+                        max_cost_usd: new_budget,
+                        max_tokens: Self::current_max_tokens(),
+                    },
+                    session_max_tokens: None,
+                });
+                limits.budget.max_cost_usd = new_budget;
+                graph.update_plan_run(&next).await?;
+                *state = next;
+                RUNNER_BUDGET.store(new_budget.to_bits(), Ordering::Relaxed);
                 info!("Budget updated to ${:.2} for run {}", new_budget, run_id);
                 Ok(())
             }
-            Some(state) => Err(anyhow!(
-                "Run {} is not running (status: {})",
-                run_id,
+            Some(state) if state.run_id != run_id => Err(BudgetUpdateError::Refused(format!(
+                "Run {run_id} is no longer active"
+            ))),
+            Some(state) => Err(BudgetUpdateError::Refused(format!(
+                "Run {run_id} is not running (status: {})",
                 state.status
-            )),
-            None => Err(anyhow!("No active run")),
+            ))),
+            None => Err(BudgetUpdateError::Refused("No active run".into())),
         }
     }
 
@@ -1261,6 +1318,18 @@ impl PlanRunner {
         another_run_resumed: bool,
     ) -> Result<bool> {
         let run_id = saved_state.run_id;
+        // The startup scan may include a new run already driven by this
+        // process. Even a missing cwd is normal just after creation. Never
+        // write the snapshot back over a live or since-completed run.
+        if is_plan_run_live(run_id).await {
+            return Ok(false);
+        }
+        let Some(saved_state) = self.graph.get_plan_run(run_id).await? else {
+            return Ok(false);
+        };
+        if saved_state.status != PlanRunStatus::Running || is_plan_run_live(run_id).await {
+            return Ok(false);
+        }
         let plan_id = saved_state.plan_id;
         info!(
             "Recovering run {} for plan {} (wave {}, {}/{} tasks done)",
@@ -1337,6 +1406,7 @@ impl PlanRunner {
 
         // Rehydrate the authenticated owner, never a service-account fallback.
         let mut runner = self.as_ref().clone();
+        runner.restore_limits(&saved_state);
         if let Some(routes) = &saved_state.repositories {
             match routes.resume_owner(self.graph.as_ref()).await {
                 Ok(owner) => runner.user_claims = Some(owner),
@@ -1365,10 +1435,13 @@ impl PlanRunner {
         let live = LiveRunGuard::register(run_id);
         {
             let mut global = RUNNER_STATE.write().await;
-            *global = Some(RunnerState {
-                project_id: plan.project_id,
-                ..saved_state.clone()
-            });
+            runner.install_run(
+                &mut global,
+                RunnerState {
+                    project_id: plan.project_id,
+                    ..saved_state.clone()
+                },
+            );
         }
         self.cancel.store(false, Ordering::SeqCst);
         drop(start_guard);
@@ -1456,6 +1529,7 @@ impl PlanRunner {
         let plan = self.graph.get_plan(plan_id).await?;
         let run_id = Uuid::new_v4();
         let mut state = RunnerState::new(run_id, plan_id, total_tasks, trigger.clone());
+        state.limits = Some(self.configured_limits());
         state.project_id = plan.as_ref().and_then(|plan| plan.project_id);
         state.repositories = RepositoryRun::prepare(
             self.graph.as_ref(),
@@ -1499,19 +1573,11 @@ impl PlanRunner {
         // 4. Store in global state
         {
             let mut global = RUNNER_STATE.write().await;
-            *global = Some(state.clone());
+            self.install_run(&mut global, state.clone());
         }
 
-        // Reset cancel flag, budget override, and vector collector
+        // Reset cancel flag and vector collector
         self.cancel.store(false, Ordering::SeqCst);
-        RUNNER_BUDGET.store(
-            self.config.max_cost_usd.to_bits(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        RUNNER_MAX_TOKENS.store(
-            self.config.max_tokens.unwrap_or(0),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         {
             let mut collector = VECTOR_COLLECTOR.write().await;
             *collector = VectorCollector::new();
@@ -2195,6 +2261,15 @@ impl PlanRunner {
         Ok(())
     }
 
+    async fn wave_must_stop(&self, run_id: Uuid) -> Result<bool> {
+        let global = RUNNER_STATE.read().await;
+        let state = global
+            .as_ref()
+            .filter(|s| s.run_id == run_id && s.status == PlanRunStatus::Running)
+            .ok_or_else(|| anyhow!("run is no longer active"))?;
+        Ok(self.cancel.load(Ordering::SeqCst) || state.budget_breach(&self.run_budget()).is_some())
+    }
+
     /// Keep a single global wave barrier, budget and continuity history. Verify
     /// each task against its own checkout before letting another write there.
     async fn execute_repository_wave(
@@ -2212,18 +2287,9 @@ impl PlanRunner {
             aborted: false,
         };
         for task in eligible_wave_tasks(wave) {
-            {
-                let global = RUNNER_STATE.read().await;
-                let state = global
-                    .as_ref()
-                    .filter(|s| s.run_id == run_id && s.status == PlanRunStatus::Running)
-                    .ok_or_else(|| anyhow!("run is no longer active"))?;
-                if self.cancel.load(Ordering::SeqCst)
-                    || state.budget_breach(&self.run_budget()).is_some()
-                {
-                    result.aborted = true;
-                    break;
-                }
+            if self.wave_must_stop(run_id).await? {
+                result.aborted = true;
+                break;
             }
             if !self.graph.get_task_blockers(task.id).await?.is_empty() {
                 self.update_task_status_with_event(task.id, TaskStatus::Blocked)
@@ -2471,9 +2537,10 @@ impl PlanRunner {
             return Ok(wave_result);
         }
 
-        // Check cancel flag before spawning any agents in this wave
-        if self.cancel.load(Ordering::SeqCst) {
-            info!("Cancel detected at wave start — skipping wave");
+        // A restart or a reduced ceiling may leave no budget even before
+        // the first attempt of a single-repository wave.
+        if self.wave_must_stop(run_id).await? {
+            info!("Cancellation or budget breach at wave start — skipping wave");
             wave_result.aborted = true;
             return Ok(wave_result);
         }
@@ -4421,7 +4488,8 @@ impl PlanRunner {
         // Note: agent cost is already updated in listen_for_result for real-time tracking
         {
             let mut global = RUNNER_STATE.write().await;
-            if let Some(ref mut s) = *global {
+            // A late result after force-cancel belongs to its own run.
+            if let Some(s) = global.as_mut().filter(|s| s.run_id == run_id) {
                 s.add_attempt_cost(&attempt_cost);
                 let budget = self.run_budget();
                 if let Some(breach) = s.budget_breach(&budget) {
@@ -6037,6 +6105,93 @@ mod tests {
         RUNNER_CANCEL.store(false, Ordering::SeqCst);
         RUNNER_BUDGET.store(0, std::sync::atomic::Ordering::Relaxed);
         RUNNER_MAX_TOKENS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn run_limits_follow_the_checkpoint_and_keep_session_tokens_separate() {
+        let _guard = TEST_MUTEX.lock().await;
+        reset_globals().await;
+        let (mut original, graph) = test_plan_runner_with_graph();
+        original.config.max_cost_usd = 1.0;
+        original.config.max_tokens = Some(48);
+        original.run_max_tokens = Some(44);
+        let mut state = RunnerState::new(Uuid::new_v4(), Uuid::new_v4(), 4, TriggerSource::Manual);
+        state.cost_usd = 0.5;
+        state.tokens_used = 22;
+        state.limits = Some(original.configured_limits());
+        graph.create_plan_run(&state).await.unwrap();
+        original.install_run(&mut *RUNNER_STATE.write().await, state.clone());
+        assert!(
+            PlanRunner::update_budget(graph.as_ref(), Uuid::new_v4(), 4.0)
+                .await
+                .is_err()
+        );
+        for invalid in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                PlanRunner::update_budget(graph.as_ref(), state.run_id, invalid)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(original.effective_budget(), 1.0);
+        PlanRunner::update_budget(graph.as_ref(), state.run_id, 0.75)
+            .await
+            .unwrap();
+        let saved = graph.get_plan_run(state.run_id).await.unwrap().unwrap();
+        let saved: RunnerState =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        reset_globals().await;
+        let (mut restarted, _) = test_plan_runner_with_graph();
+        restarted.config.max_cost_usd = 8.0;
+        restarted.config.max_tokens = Some(96);
+        restarted.restore_limits(&saved);
+        restarted.install_run(&mut *RUNNER_STATE.write().await, saved);
+        let status = PlanRunner::status().await;
+        assert_eq!((status.max_cost_usd, status.max_tokens), (0.75, Some(48)));
+        assert_eq!((status.cost_usd, status.tokens_used), (0.5, 22));
+        assert_eq!(restarted.run_max_tokens, Some(44));
+        assert_eq!(restarted.run_budget().max_tokens, Some(48));
+        assert_eq!(restarted.remaining_marginal_budget().await, Some(0.25));
+
+        // A pre-upgrade record lacks the entire field. Installation must
+        // discard the previous run's override, including its token limit.
+        let mut legacy = serde_json::to_value(state).unwrap();
+        legacy.as_object_mut().unwrap().remove("limits");
+        let legacy: RunnerState = serde_json::from_value(legacy).unwrap();
+        let (mut fallback, _) = test_plan_runner_with_graph();
+        fallback.config.max_cost_usd = 0.0;
+        fallback.config.max_tokens = None;
+        fallback.restore_limits(&legacy);
+        fallback.install_run(&mut *RUNNER_STATE.write().await, legacy);
+        assert_eq!(fallback.remaining_marginal_budget().await, None);
+        assert_eq!(PlanRunner::current_max_tokens(), None);
+        assert_eq!(PlanRunner::current_budget(), 0.0);
+        reset_globals().await;
+    }
+
+    #[cfg(feature = "obrain-backend")]
+    #[tokio::test]
+    async fn run_limits_failed_checkpoint_does_not_change_live_budget() {
+        use crate::obrain::{Creation, ObrainGraphStore};
+        let _guard = TEST_MUTEX.lock().await;
+        reset_globals().await;
+        let (mut runner, _) = test_plan_runner_with_graph();
+        runner.config.max_cost_usd = 1.0;
+        let dir = tempfile::tempdir().unwrap();
+        let empty = ObrainGraphStore::open(dir.path().join("base"), Creation::Permise).unwrap();
+        let id = Uuid::new_v4();
+        runner.install_run(
+            &mut *RUNNER_STATE.write().await,
+            RunnerState::new(id, Uuid::new_v4(), 4, TriggerSource::Manual),
+        );
+        assert!(PlanRunner::update_budget(&empty, id, 2.0).await.is_err());
+        assert_eq!(runner.effective_budget(), 1.0);
+        assert_eq!(
+            RUNNER_STATE.read().await.as_ref().unwrap().limits,
+            Some(runner.configured_limits())
+        );
+        empty.close().await.unwrap();
+        reset_globals().await;
     }
 
     #[tokio::test]
@@ -12154,6 +12309,79 @@ mod tests {
         s.cwd = cwd;
         g.create_plan_run(&s).await.unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn recovery_ignores_stale_snapshots_of_live_and_finished_runs() {
+        let _guard = TEST_MUTEX.lock().await;
+        reset_globals().await;
+        let (runner, g) = test_plan_runner_with_graph();
+        let runner = Arc::new(runner);
+        let state = resumable_candidate(&g, None, 1).await;
+        let id = state.run_id;
+        *g.frozen_active_plan_runs.lock().unwrap() = Some(vec![state.clone()]);
+        runner.install_run(&mut *RUNNER_STATE.write().await, state);
+        PlanRunner::update_budget(g.as_ref(), id, 0.75)
+            .await
+            .unwrap();
+        assert_eq!(runner.clone().recover_interrupted_runs().await.unwrap(), 0);
+        let mut current = g.get_plan_run(id).await.unwrap().unwrap();
+        assert_eq!(current.status, PlanRunStatus::Running);
+        assert_eq!(current.limits.unwrap().budget.max_cost_usd, 0.75);
+        current.finalize(PlanRunStatus::Completed);
+        g.update_plan_run(&current).await.unwrap();
+        reset_globals().await;
+        assert_eq!(runner.recover_interrupted_runs().await.unwrap(), 0);
+        let ended = g.get_plan_run(id).await.unwrap().unwrap();
+        assert_eq!(ended.status, PlanRunStatus::Completed);
+        assert_eq!(ended.limits, current.limits);
+    }
+
+    #[tokio::test]
+    async fn run_limits_stop_before_the_first_agent_after_recovery() {
+        let _guard = TEST_MUTEX.lock().await;
+        reset_globals().await;
+        let (mut runner, g) = test_plan_runner_with_graph();
+        let mut state = resumable_candidate(&g, None, 1).await;
+        let id = state.run_id;
+        state.cost_usd = 0.75;
+        state.tokens_used = 20;
+        runner.config.max_cost_usd = 1.0;
+        runner.config.max_tokens = Some(21);
+        runner.install_run(&mut *RUNNER_STATE.write().await, state.clone());
+        assert!(!runner.wave_must_stop(id).await.unwrap());
+        assert!(runner.wave_must_stop(Uuid::new_v4()).await.is_err());
+        PlanRunner::update_budget(g.as_ref(), id, 0.5)
+            .await
+            .unwrap();
+        let saved = g.get_plan_run(id).await.unwrap().unwrap();
+        reset_globals().await;
+        let (mut restarted, _) = test_plan_runner_with_graph();
+        restarted.restore_limits(&saved);
+        restarted.install_run(&mut *RUNNER_STATE.write().await, saved);
+        assert!(restarted.wave_must_stop(id).await.unwrap());
+        let waves = g.compute_waves(state.plan_id).await.unwrap();
+        let wave = &waves.waves[0];
+        let dir = tempfile::tempdir().unwrap();
+        let result = restarted
+            .execute_wave(
+                id,
+                state.plan_id,
+                wave,
+                dir.path().to_str().unwrap(),
+                None,
+                None,
+                "",
+            )
+            .await
+            .unwrap();
+        assert!(result.aborted);
+        assert!(result.tasks_completed.is_empty() && result.tasks_failed.is_empty());
+        assert_eq!(result.wave_cost_usd, 0.0);
+        runner.config.max_tokens = Some(19);
+        runner.install_run(&mut *RUNNER_STATE.write().await, state);
+        assert!(runner.wave_must_stop(id).await.unwrap());
+        reset_globals().await;
     }
 
     #[tokio::test]
