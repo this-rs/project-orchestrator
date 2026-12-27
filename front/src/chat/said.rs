@@ -9,11 +9,12 @@ use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::ResizeObserver;
 
+use super::called::Block;
 use super::head::{Head, NewHead, Open};
 use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
-use super::{Chat, at, composer, draft, export, piece};
+use super::{Chat, at, called, composer, draft, export, piece};
 use crate::api;
 use crate::live::{self, Line};
 use crate::reading::{Answer, Reading, reading};
@@ -286,6 +287,23 @@ fn Said(
     }
 }
 
+/// `820`, `12.4k`, `1.2M`.
+fn few(n: u64) -> String {
+    let short = |n: f64, unit: &str| {
+        let said = if n < 100.0 {
+            format!("{n:.1}")
+        } else {
+            format!("{n:.0}")
+        };
+        format!("{}{unit}", said.trim_end_matches(".0"))
+    };
+    match n {
+        ..1_000 => n.to_string(),
+        1_000..1_000_000 => short(n as f64 / 1e3, "k"),
+        _ => short(n as f64 / 1e6, "M"),
+    }
+}
+
 /// What one said, and then the other. Who speaks is seen by its place, and written for whoever does not see it.
 #[component]
 fn Speaks(
@@ -302,7 +320,7 @@ fn Speaks(
         Voice::Person => ("po-turn po-turn--person", tr!("front.chat.user")),
         Voice::Assistant => ("po-turn", tr!("front.chat.assistant")),
     };
-    let many = Memo::new(move |_| turn.with(|turn| turn.pieces.len()));
+    let blocks = Memo::new(move |_| turn.with(called::blocks));
     let end = Memo::new(move |_| turn.with(|turn| turn.end.clone()));
     let at = Memo::new(move |_| turn.with(|turn| turn.at));
     let copy = move |_| {
@@ -317,6 +335,10 @@ fn Speaks(
     let cost = move || {
         let end = end.get()?;
         let mut says = vec![piece::lasts(end.ms as i64)];
+        says.extend(
+            end.tokens
+                .map(|(read, wrote)| format!("↑ {} ↓ {}", few(read), few(wrote))),
+        );
         says.extend(
             end.usd
                 .filter(|usd| *usd > 0.0)
@@ -339,11 +361,26 @@ fn Speaks(
         </p>
     })
     };
-    let pieces = view! {
-        <For each=move || 0..many.get() key=|rank| *rank let(rank)>
-            <piece::Shown turn=turn rank=rank heard=heard talk=talk mirror=mirror />
-        </For>
+    let one = move |rank: usize| {
+        view! { <piece::Shown turn=turn rank=rank heard=heard talk=talk mirror=mirror /> }
     };
+    let block = move |(it, _): (Block, usize)| match it {
+        Block::One(rank) => one(rank).into_any(),
+        Block::Many(first) => {
+            let many = Memo::new(move |_| {
+                let blocks = blocks.read();
+                let known = blocks.iter().find(|known| known.0 == it);
+                known.map_or(0, |it| it.1)
+            });
+            view! {
+                <called::Group turn=turn first=first many=many>
+                    <For each=move || first..first + many.get() key=|rank| *rank let(rank)>{one(rank)}</For>
+                </called::Group>
+            }
+            .into_any()
+        }
+    };
+    let pieces = view! { <For each=move || blocks.get() key=|it| it.0 let(it)>{block(it)}</For> };
     let pieces = match voice {
         Voice::Person => view! { <div class="po-bubble">{pieces}</div> }.into_any(),
         Voice::Assistant => pieces.into_any(),

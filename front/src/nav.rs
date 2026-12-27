@@ -329,6 +329,10 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
             return Some(Activity.one_at(workspace, id));
         }
         "persona" if standalone() => return Some(Personas.one_at(workspace, id)),
+        // A project has its name in its address, and not its number.
+        "project" if uuid::Uuid::parse_str(id).is_err() => {
+            return Some(Projects.one_at(workspace, id));
+        }
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));

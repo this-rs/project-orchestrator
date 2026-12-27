@@ -260,6 +260,9 @@ pub enum Statement {
         /// This one can be allowed for good.
         #[serde(default)]
         always: Option<bool>,
+        /// It is about a place of the network, and not about a tool.
+        #[serde(default)]
+        consent: Option<Consent>,
     },
     PermissionDecision {
         id: String,
@@ -267,6 +270,9 @@ pub enum Statement {
         /// `session`, `always`. None: this time.
         #[serde(default)]
         scope: Option<String>,
+        /// What it covers from now on: `Bash: git status`.
+        #[serde(default)]
+        rule: Option<String>,
     },
     AskUserQuestion {
         id: String,
@@ -298,6 +304,26 @@ pub enum Statement {
         stop_reason: Option<String>,
         #[serde(default)]
         error_message: Option<String>,
+        #[serde(default)]
+        usage: Option<Usage>,
+    },
+    /// What the message before it names.
+    RefsResolved {
+        refs: Vec<Reference>,
+    },
+    /// What the answer before it names.
+    CitesResolved {
+        refs: Vec<Reference>,
+    },
+    /// Its program starts, with what it can call.
+    SystemInit {
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        tools: Vec<String>,
+        /// `{ name, status }`.
+        #[serde(default)]
+        mcp_servers: Vec<Value>,
     },
     StreamingStatus {
         is_streaming: bool,
@@ -357,6 +383,51 @@ pub enum Statement {
     EventsLagged,
     #[serde(other)]
     Other,
+}
+
+/// Something of the graph that a text names with `#plan:…`, as the server read it for this conversation.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Reference {
+    pub kind: String,
+    pub id: String,
+    /// `ok`, `truncated`; anything else: it is not there, or not for this conversation, and nobody says which.
+    pub status: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl Reference {
+    pub fn is_read(&self) -> bool {
+        matches!(self.status.as_str(), "ok" | "truncated")
+    }
+}
+
+/// A place of the network that a call reaches, as the server judges it: what is allowed is the place, not the call.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Consent {
+    /// `https://example.com`.
+    pub subject: String,
+    /// What is kept when it is allowed for good.
+    #[serde(default)]
+    pub destinations: Vec<String>,
+}
+
+/// How much a turn read, and wrote. What was read before and kept by the engine counts too: it was read.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+}
+
+impl Usage {
+    pub fn both(&self) -> Option<(u64, u64)> {
+        let kept = self.cache_read_tokens.unwrap_or(0) + self.cache_creation_tokens.unwrap_or(0);
+        let read = self.input_tokens.map(|it| it + kept);
+        Some((read?, self.output_tokens?)).filter(|(read, wrote)| read + wrote > 0)
+    }
 }
 
 /// A message that waits for the end of the turn.

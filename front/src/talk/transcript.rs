@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use po_contract::conversations::{HistoryEvent, Statement, Waiting};
+use po_contract::conversations::{Consent, HistoryEvent, Reference, Statement, Usage, Waiting};
 use serde_json::Value;
 
 /// Who speaks.
@@ -25,6 +25,8 @@ pub struct Turn {
     /// Milliseconds since the epoch.
     pub at: Option<i64>,
     pub pieces: Vec<Arc<Piece>>,
+    /// The things that its texts name, and that the server read.
+    pub known: Vec<Reference>,
     pub end: Option<End>,
 }
 
@@ -32,6 +34,8 @@ pub struct Turn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct End {
     pub ms: u64,
+    /// What it read, and what it wrote. None: nobody counted.
+    pub tokens: Option<(u64, u64)>,
     pub usd: Option<f64>,
     pub model: Option<String>,
 }
@@ -58,6 +62,12 @@ pub enum Word {
     Gone(String),
     MaxTurns,
     Model(String),
+    /// What it can call from here on: its tools, and the servers that lend some, each with whether it answers.
+    Begins {
+        model: Option<String>,
+        tools: usize,
+        servers: Vec<(String, bool)>,
+    },
     Compacted(Option<u64>),
     Again {
         attempt: u32,
@@ -71,16 +81,19 @@ pub enum Word {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Went {
+    #[default]
     Runs,
+    /// It did not begin: somebody has to allow it.
+    Asked,
     Well,
     Wrong,
     /// Nobody will answer for it: it was stopped, or its turn ended before it did.
     Cut,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Call {
     pub id: String,
     pub tool: String,
@@ -105,6 +118,10 @@ pub struct Permission {
     pub category: Option<String>,
     /// It can be given for good.
     pub always: bool,
+    /// It is about a place of the network, and not about a tool.
+    pub consent: Option<Consent>,
+    /// What was given covers from now on, when it is more than this time.
+    pub rule: Option<String>,
     pub stands: Stands,
 }
 
@@ -285,6 +302,39 @@ impl Transcript {
         [self.also.take(), turn].into_iter().flatten()
     }
 
+    /// It says it each time that its program starts: it is worth a word the first time, and when it is not the same any more.
+    fn begins(
+        &mut self,
+        said: &HistoryEvent,
+        model: &Option<String>,
+        tools: &[String],
+        servers: &[Value],
+    ) -> Option<usize> {
+        let server = |it: &Value| {
+            let name = it.get("name").and_then(Value::as_str).or(it.as_str())?;
+            let status = it.get("status").and_then(Value::as_str);
+            Some((name.to_string(), status.is_none_or(|it| it == "connected")))
+        };
+        let word = Word::Begins {
+            model: model.clone(),
+            tools: tools.len(),
+            servers: servers.iter().filter_map(server).collect(),
+        };
+        let all = self
+            .turns
+            .iter()
+            .rev()
+            .flat_map(|it| it.pieces.iter().rev());
+        let last = all.into_iter().find_map(|it| match &**it {
+            Piece::Word(word @ Word::Begins { .. }) => Some(word),
+            _ => None,
+        });
+        if last == Some(&word) || (tools.is_empty() && servers.is_empty()) {
+            return None;
+        }
+        Some(self.adds(said, None, Piece::Word(word)))
+    }
+
     fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
         if let Some(mark) = mark(&said.event) {
             if said.seq > 0 {
@@ -311,10 +361,13 @@ impl Transcript {
                     voice: Voice::Person,
                     at,
                     pieces: vec![Arc::new(piece)],
+                    known: Vec::new(),
                     end: None,
                 });
                 Some(self.turns.len() - 1)
             }
+            Statement::RefsResolved { refs } => self.knows(Voice::Person, refs),
+            Statement::CitesResolved { refs } => self.knows(Voice::Assistant, refs),
             Statement::StreamDelta {
                 text,
                 parent_tool_use_id: None,
@@ -450,6 +503,7 @@ impl Transcript {
                 input,
                 category,
                 always,
+                consent,
                 ..
             } => {
                 let asks = Piece::Permission(Permission {
@@ -458,12 +512,20 @@ impl Transcript {
                     input: input.clone(),
                     category: category.clone(),
                     always: *always == Some(true),
+                    consent: consent.clone(),
+                    rule: None,
                     stands: Stands::Open,
                 });
                 Some(self.adds(said, None, asks))
             }
-            Statement::PermissionDecision { id, allow, scope } => self.each(|piece| match piece {
+            Statement::PermissionDecision {
+                id,
+                allow,
+                scope,
+                rule,
+            } => self.each(|piece| match piece {
                 Piece::Permission(it) if it.id == *id => {
+                    it.rule = rule.clone();
                     it.stands = match allow {
                         true => Stands::Allowed(scope.clone()),
                         false => Stands::Denied,
@@ -513,6 +575,7 @@ impl Transcript {
                 model,
                 stop_reason,
                 error_message,
+                usage,
                 ..
             } => {
                 let turn = self.speaks(said);
@@ -521,6 +584,7 @@ impl Transcript {
                 let it = &mut self.turns[turn];
                 it.end = Some(End {
                     ms: *duration_ms,
+                    tokens: usage.as_ref().and_then(Usage::both),
                     usd: *cost_usd,
                     model: model.clone(),
                 });
@@ -555,6 +619,11 @@ impl Transcript {
                 self.works = false;
                 Some(turn)
             }
+            Statement::SystemInit {
+                model,
+                tools,
+                mcp_servers,
+            } => self.begins(said, model, tools, mcp_servers),
             Statement::ModelChanged { model } => {
                 Some(self.adds(said, None, Piece::Word(Word::Model(model.clone()))))
             }
@@ -619,6 +688,7 @@ impl Transcript {
                 voice: Voice::Assistant,
                 at: ms(said.created_at),
                 pieces: Vec::new(),
+                known: Vec::new(),
                 end: None,
             };
             self.turns.push(turn);
@@ -679,6 +749,18 @@ impl Transcript {
                 Piece::Call(it) => change(it),
                 _ => return None,
             },
+        }
+        Some(turn)
+    }
+
+    /// It is said after the turn that names them, once.
+    fn knows(&mut self, voice: Voice, refs: &[Reference]) -> Option<usize> {
+        let turn = self.turns.iter().rposition(|it| it.voice == voice)?;
+        let known = &mut self.turns[turn].known;
+        for it in refs.iter().filter(|it| it.is_read()) {
+            if !known.contains(it) {
+                known.push(it.clone());
+            }
         }
         Some(turn)
     }
