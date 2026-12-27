@@ -1,11 +1,15 @@
 //! What is asked to the server, and what it refuses.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use gloo_net::http::{Method, RequestBuilder, Response};
+use js_sys::Promise;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortSignal, Blob, FormData, RequestCredentials};
+use web_sys::{AbortSignal, Blob, FormData, ProgressEvent, RequestCredentials, XmlHttpRequest};
 
 use crate::session;
 use crate::tr;
@@ -159,13 +163,16 @@ async fn refused(answer: Response) -> Asked<Response> {
 }
 
 async fn read<T: DeserializeOwned>(answer: Response, at: &str) -> Asked<T> {
-    let what = || Failure::Unreadable {
-        what: at.split('?').next().unwrap_or(at).to_string(),
-    };
     let body = answer.text().await.map_err(|_| Failure::Unreachable)?;
-    serde_json::from_str(&body).map_err(|error| {
+    parsed(&body, at)
+}
+
+fn parsed<T: DeserializeOwned>(body: &str, at: &str) -> Asked<T> {
+    serde_json::from_str(body).map_err(|error| {
         leptos::logging::error!("{at}: {error}");
-        what()
+        Failure::Unreadable {
+            what: at.split('?').next().unwrap_or(at).to_string(),
+        }
     })
 }
 
@@ -185,6 +192,89 @@ pub async fn file(at: &str) -> Asked<Blob> {
 /// Sends a file, and reads what became of it.
 pub async fn send_file<T: DeserializeOwned>(at: &str, form: FormData) -> Asked<T> {
     read(ask(Method::POST, at, Body::Form(form)).await?, at).await
+}
+
+/// What stops a file on its way.
+#[derive(Clone, Default)]
+pub struct Stop(Rc<RefCell<Option<XmlHttpRequest>>>);
+
+impl Stop {
+    pub fn stops(&self) {
+        if let Some(leaves) = self.0.take() {
+            let _ = leaves.abort();
+        }
+    }
+}
+
+/// The same, told how much of it left, in hundredths: `fetch` does not say it.
+pub async fn send_file_watched<T: DeserializeOwned>(
+    at: &str,
+    form: &FormData,
+    far: impl Fn(u32) + 'static,
+    stop: &Stop,
+) -> Asked<T> {
+    let far = Closure::<dyn Fn(ProgressEvent)>::new(move |event: ProgressEvent| {
+        if event.length_computable() && event.total() > 0.0 {
+            far((event.loaded() / event.total() * 100.0).round() as u32);
+        }
+    });
+    let (mut status, mut body) = leaves(at, form, &far, stop).await?;
+    if status == 401 && session::renew().await.is_ok() {
+        (status, body) = leaves(at, form, &far, stop).await?;
+    }
+    if status == 401 {
+        session::over();
+    }
+    match status {
+        200..=299 => parsed(&body, at),
+        _ => Err(Failure::Refused {
+            status,
+            why: why(&body),
+        }),
+    }
+}
+
+/// One round trip: its number, and what was answered.
+async fn leaves(
+    at: &str,
+    form: &FormData,
+    far: &Closure<dyn Fn(ProgressEvent)>,
+    stop: &Stop,
+) -> Asked<(u16, String)> {
+    let starts = || {
+        let it = XmlHttpRequest::new()?;
+        it.open("POST", at)?;
+        it.set_with_credentials(true);
+        it.set_timeout(FILE_MS);
+        if let Some(token) = session::token() {
+            it.set_request_header("Authorization", &format!("Bearer {token}"))?;
+        }
+        it.upload()?
+            .set_onprogress(Some(far.as_ref().unchecked_ref()));
+        Ok::<_, JsValue>(it)
+    };
+    let it = starts().map_err(|_| Failure::Unreachable)?;
+    // It was stopped before it began.
+    stop.0.replace(Some(it.clone()));
+    let is_late = Rc::new(Cell::new(false));
+    let late = {
+        let is_late = is_late.clone();
+        Closure::<dyn Fn()>::new(move || is_late.set(true))
+    };
+    it.set_ontimeout(Some(late.as_ref().unchecked_ref()));
+    let ends = Promise::new(&mut |ends, _| it.set_onloadend(Some(&ends)));
+    it.send_with_opt_form_data(Some(form))
+        .map_err(|_| Failure::Unreachable)?;
+    let _ = JsFuture::from(ends).await;
+    stop.0.replace(None);
+    match it.status().unwrap_or(0) {
+        0 if is_late.get() => Err(Failure::Late),
+        0 => Err(Failure::Unreachable),
+        status => Ok((
+            status,
+            it.response_text().ok().flatten().unwrap_or_default(),
+        )),
+    }
 }
 
 /// Changes something: what the server answers besides "done" is not looked at.

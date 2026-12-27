@@ -765,6 +765,16 @@ impl Transcript {
         Some(turn)
     }
 
+    /// The question that somebody can answer now: it is never far from the end.
+    pub fn asked(&self) -> Option<&Question> {
+        let last = self.turns.iter().rev().take(3);
+        let mut pieces = last.flat_map(|turn| turn.pieces.iter().rev());
+        pieces.find_map(|piece| match &**piece {
+            Piece::Question(it) => (it.answer.is_none() && !it.expired).then_some(it),
+            _ => None,
+        })
+    }
+
     fn question(&mut self, call: &str, change: impl Fn(&mut Question)) -> Option<usize> {
         self.each(|piece| match piece {
             Piece::Question(it) if it.call == call && it.answer.is_none() => {
@@ -956,6 +966,7 @@ mod tests {
         assert_eq!(texts(&it)[1], ["Bash Runs 0", "Open", "? None false"]);
         let _ = it.hear(&told(stopped));
         assert_eq!(texts(&it)[1], ["Bash Cut 0", "Expired", "? None true"]);
+        assert_eq!(it.asked(), None);
 
         let mut it = Transcript::of(&kept(&[user("go"), permission, question]));
         let _ = it.hear(&told(
@@ -979,9 +990,11 @@ mod tests {
         let receipt = json!({"type": "tool_result", "id": "c", "result": "The question was shown to the user."});
         let mut it = Transcript::of(&kept(&[user("go"), asks, question, receipt, end()]));
         assert_eq!(texts(&it)[1], ["? None false"]);
+        assert_eq!(it.asked().map(|it| it.call.as_str()), Some("c"));
         // The turn of the question is not the last one, and it is drawn again too.
         assert_eq!(changed(&mut it, user("A, B")), [1, 2]);
         assert_eq!(texts(&it)[1], [r#"? Some("A, B") false"#]);
+        assert_eq!(it.asked(), None);
         let Piece::Question(it) = &*it.turns[1].pieces[0] else {
             panic!()
         };

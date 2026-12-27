@@ -331,7 +331,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-sheet-text { color: var(--po-ink-2); line-height: 22px; }
 .po-form { display: grid; gap: 14px; }
 .po-form-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 14px 12px; }
-.po-notices { position: fixed; z-index: 90; inset-block-end: max(16px, env(safe-area-inset-bottom)); inset-inline-end: 16px;
+.po-notices { position: fixed; z-index: 90; inset-block-end: calc(var(--po-dock, 0px) + max(16px, env(safe-area-inset-bottom))); inset-inline-end: 16px;
   display: grid; justify-items: end; gap: 8px; pointer-events: none; }
 .po-notices > * { pointer-events: auto; background: var(--po-over); }
 .po-notices > * > span:first-child { display: grid; }

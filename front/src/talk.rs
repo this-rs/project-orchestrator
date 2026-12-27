@@ -4,4 +4,5 @@ pub mod code;
 pub mod compact;
 pub mod line;
 pub mod message;
+pub mod naming;
 pub mod transcript;

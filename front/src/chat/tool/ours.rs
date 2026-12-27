@@ -2,12 +2,6 @@
 
 use icondata_core::Icon;
 use leptos::prelude::*;
-use po_contract::decisions::DecisionStatus;
-use po_contract::notes::NoteStatus;
-use po_contract::objectives::MilestoneStatus;
-use po_contract::plans::PlanStatus;
-use po_contract::tasks::{StepStatus, TaskStatus};
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{Text, answered, first, said};
@@ -15,7 +9,7 @@ use crate::moment::Moment;
 use crate::shell::Here;
 use crate::talk::compact;
 use crate::talk::transcript::Went;
-use crate::ui::{Priority, RelativeTime, Status, Written, icon, shown, things, words};
+use crate::ui::{Priority, RelativeTime, Written, icon, stands, things, words};
 use crate::{tr, trn};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -298,28 +292,6 @@ fn leads(here: Here, kind: &'static str, it: &Value) -> Option<String> {
     here.leads_to(kind, id).get_untracked()
 }
 
-/// How it stands, with the words that its screen has for it.
-fn state(kind: &str, it: &Value) -> Option<AnyView> {
-    fn of<S: Status + DeserializeOwned>(it: &Value) -> Option<AnyView> {
-        let status = serde_json::from_value::<S>(it.clone()).ok()?;
-        Some(shown(&status).into_any())
-    }
-    let status = it.get("status").filter(|it| it.is_string())?;
-    let known = match kind {
-        "task" => of::<TaskStatus>(status),
-        "plan" => of::<PlanStatus>(status),
-        "step" => of::<StepStatus>(status),
-        "note" => of::<NoteStatus>(status),
-        "decision" => of::<DecisionStatus>(status),
-        "milestone" | "workspace_milestone" => of::<MilestoneStatus>(status),
-        _ => None,
-    };
-    known.or_else(|| {
-        let word = words::spelled(status.as_str()?);
-        Some(view! { <span class="po-status">{word}</span> }.into_any())
-    })
-}
-
 fn facts(kind: &'static str, it: &Value) -> AnyView {
     let priority = it
         .get("priority")
@@ -363,7 +335,7 @@ fn facts(kind: &'static str, it: &Value) -> AnyView {
         .map(|it| it.timestamp_millis())
         .filter(|it| (*it as f64) < Moment::now().ms + 86_400_000.0);
     view! {
-        {state(kind, it)}
+        {it.get("status").and_then(Value::as_str).map(|it| stands(kind, it))}
         {priority.map(|it| view! { <Priority of=Some(it) /> })}
         {kinds}
         {far.map(|it| view! { <span>{it}</span> })}

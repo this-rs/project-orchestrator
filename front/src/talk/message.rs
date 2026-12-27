@@ -1,6 +1,7 @@
 //! What a person said, and what they said it with: the server writes the files and the things that a message names at its
 //! end, in two blocks. Who reads it sees neither.
 
+use po_contract::conversations::Point;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -12,18 +13,11 @@ pub struct File {
     pub filename: String,
 }
 
-/// Something that a message points at.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Pointed {
-    pub kind: String,
-    pub id: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Message {
     pub text: String,
     pub files: Vec<File>,
-    pub points: Vec<Pointed>,
+    pub points: Vec<Point>,
 }
 
 /// The last block of a text, when it is one: what cannot be read stays in the text.
