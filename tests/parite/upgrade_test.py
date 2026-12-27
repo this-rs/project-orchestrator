@@ -7,8 +7,19 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import indexed_notes
+from upgrade import check_account, expected_account, indexed_notes
 from upgrade import add, loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class AccountContinuity(unittest.TestCase):
+    def test_same_permissions_and_identity(self):
+        email = "fixture@example.test"
+        account = expected_account(email)
+        check_account(dict(account, picture_url=None), email)
+        for change in ({"id": expected_account("second@example.test")["id"]},
+                       {"email": "second@example.test"}, {"is_root": False}, {"is_root": 1}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check_account({**account, **change}, email)
 
 
 class RawIndex(unittest.TestCase):

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from urllib.request import urlopen
+from uuid import UUID
 
 from build import verify as verify_bundle
 
@@ -157,15 +158,55 @@ def legacy_profile(root, pair):
 
 
 def candidate_profile(root, original):
-    # Preserve the original YAML. The new host accepts an explicit migrated
-    # copy with local transport and refuses to create a missing database.
+    # The fixture writes JSON-compatible YAML. Keep unknown fields, including
+    # nested preferences and inactive migration settings, in the new profile.
     config = json.loads(original)
-    config["desktop"]["http_enabled"] = False
-    config["storage"] = {"backend": "obrain", "obrain_path": str(root / "obrain"), "obrain_create": False}
+    storage = config.setdefault("storage", {})
+    require(isinstance(storage, dict) and storage.get("backend", "default") == "default",
+            "expected the historical source backend")
+    migration = storage.get("migration", {})
+    require(isinstance(migration, dict) and migration.get("from") is None
+            and all(migration.get(key) is None or migration[key] is False
+                    for key in ("rollback", "disposable")), "unexpected migration in the profile")
+    config.setdefault("desktop", {})["http_enabled"] = False
+    storage.update(backend="obrain", obrain_path=str(root / "obrain"), obrain_create=False)
     path = root / "config.yaml"
-    with path.open("x") as stream:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
         json.dump(config, stream)
+    check_profile(root, original, path.read_bytes())
     return path
+
+
+def check_profile(root, original, saved):
+    # Independent comparison of the two documents, allowing exactly the
+    # storage target selection and turning off the desktop HTTP listener.
+    before, after = json.loads(original), json.loads(saved)
+    expected = {"desktop": {"http_enabled": False}, "storage": {
+        "backend": "obrain", "obrain_path": str(root / "obrain"), "obrain_create": False}}
+    for section, edits in expected.items():
+        old = before.setdefault(section, {})
+        new = after.get(section)
+        require(isinstance(old, dict) and isinstance(new, dict), "missing profile section")
+        for field, value in edits.items():
+            require(type(new.get(field)) is type(value) and new[field] == value, "wrong local profile")
+            old.pop(field, None)
+            del new[field]
+    require(json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True),
+            "unrelated profile fields changed")
+
+
+def account_id(read, expected=None):
+    # The v0.0.21 password account is configured locally, not an OIDC user.
+    # Do not log account data or propagate a request error containing a body.
+    try:
+        account = read("/auth/me")
+        identifier = UUID(account["id"])
+    except Exception:
+        raise AssertionError("desktop account unavailable or malformed") from None
+    require(identifier.int != 0 and account.get("email") == po.COMPTE["email"]
+            and account.get("is_root") is True, "unexpected desktop account")
+    require(expected is None or identifier == expected, "desktop account identifier changed")
+    return identifier
 
 
 def populate(root, app, pair, old_port):
@@ -184,9 +225,10 @@ def populate(root, app, pair, old_port):
             require(status == 404 if missing else 200 <= status < 300, f"v0.0.21: {method} {path}: {status}")
             return data
 
+        identifier = account_id(read)
         state = up.seed(read, root, VERSION)
         up.verify(read, state, "historical-desktop")
-        return state
+        return state, identifier
 
 
 def reference(read, state):
@@ -213,7 +255,18 @@ def exercise(root, app, config, notes, old_port, phase):
     record(phase, engine="obrain", webview="WKWebView", notes=len(notes), transport="ipc", http=False)
 
 
+def require_isolated(root):
+    # HOME does not isolate a macOS login keychain. The legacy app is only
+    # launched on a disposable hosted machine. Keep the candidate's distinct ID.
+    require(sys.platform == "darwin" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("GITHUB_ACTIONS") == "true", "use a fresh hosted macOS runner")
+    require(root.resolve() == root and root.parent == Path("/tmp").resolve()
+            and root.name.startswith("po-mac-") and root.is_dir()
+            and not any(root.iterdir()), "expected an empty temporary desktop sandbox")
+
+
 def run(root, artifacts):
+    require_isolated(root)
     for directory in ("home", "tmp", "Applications", "project"):
         (root / directory).mkdir()
     (root / ".env").touch()
@@ -225,11 +278,14 @@ def run(root, artifacts):
         historical = legacy_profile(root, pair)
         original = historical.read_bytes()
         old_port = json.loads(original)["server"]["port"]
-        state = populate(root, target, pair, old_port)
+        state, identifier = populate(root, target, pair, old_port)
         require(historical.read_bytes() == original, "legacy settings changed")
         config = candidate_profile(root, original)
         saved = config.read_bytes()
-        with up.server(root, "migrate", cli, pair, backend="obrain", source="default") as read:
+        # The CLI must resolve the same isolated home and temporary files as the WebView.
+        profile_env = environment(root)
+        with up.server(root, "migrate", cli, pair | profile_env, backend="obrain", source="default") as read:
+            account_id(read, identifier)
             up.verify(read, state, "migrated", snapshot=True)
             up.change(read, state)
             up.verify(read, state, "obrain-writes", snapshot=True)
@@ -244,10 +300,13 @@ def run(root, artifacts):
     for phase in ("write", "reopen"):
         exercise(root, target, config, notes, old_port, phase)
         require(historical.read_bytes() == original and config.read_bytes() == saved, "settings changed")
-    with up.server(root, "persisted", cli, ISOLATED, backend="obrain") as read:
+    with up.server(root, "persisted", cli, ISOLATED | profile_env, backend="obrain") as read:
+        account_id(read, identifier)
         up.verify(read, state, "persisted", snapshot=True)
         require(read("/api/workspaces/native-desktop")["name"] == "Native desktop", "native write lost")
-    record("desktop-upgrade", version=VERSION, native_write=True, historical_profile_preserved=True)
+    require(historical.read_bytes() == original and config.read_bytes() == saved, "settings changed")
+    record("desktop-upgrade", version=VERSION, native_write=True,
+           historical_profile_preserved=True, password_account_id_preserved=True)
 
 
 if __name__ == "__main__":

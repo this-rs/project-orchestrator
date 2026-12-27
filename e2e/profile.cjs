@@ -5,7 +5,7 @@ const { chromium } = require('playwright')
 const { installGate } = require('./ws-gate.cjs')
 const { setTimeout: delay } = require('node:timers/promises')
 const assert = require('node:assert/strict')
-const { url, profile, credentials, version, task, rounds } = JSON.parse(readFileSync(0, 'utf8'))
+const { url, profile, credentials, account, version, task, rounds } = JSON.parse(readFileSync(0, 'utf8'))
 assert.equal(new URL(url).hostname, '127.0.0.1')
 assert.equal(new URL(url).protocol, 'http:')
 const path = '/workspace/upgrade/tasks/' + task
@@ -54,7 +54,7 @@ async function loseOnMigratedScreen(context) {
     evidence.push({ids: changes.map(n => n.id), dropped: gate.dropped - dropped,
       sequence, checkpoint: gate.checkpoint})
   }
-  console.log(JSON.stringify({phase: 'upgraded-profile', version, task, rounds: evidence,
+  console.log(JSON.stringify({phase: 'upgraded-profile', same_root_account: true, version, task, rounds: evidence,
     dropped: gate.dropped, sequence: evidence.at(-1).sequence, checkpoint: gate.checkpoint}))
 }
 
@@ -84,7 +84,11 @@ async function run() {
         calls.push([endpoint, r.status()])
       }
     })
+    const renewed = page.waitForResponse(r => r.url() === url + '/auth/me')
     await page.goto(path)
+    const me = await (await renewed).json()
+    assert(account && me.id === account.id && me.email === account.email && me.is_root === true,
+      'the upgraded profile belongs to a different account')
     await page.locator('h1').filter({ hasText: 'Vérifier' }).last().waitFor()
     await page.getByText('Relire', { exact: true }).first().waitFor()
     assert.equal(new URL(page.url()).pathname, '/next' + path)

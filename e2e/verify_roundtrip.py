@@ -11,7 +11,7 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def audit(records, version):
+def audit(records, version, *, require_identity=True):
     """Equality is required within a phase and a change across each write barrier."""
     phases, indexes = {}, {}
     sequence = []
@@ -70,6 +70,8 @@ def audit(records, version):
         roots.update(digests)
     require(len(roots) == 2, "stale index on return")
     profile = phases["upgraded-profile"]
+    if require_identity or "same_root_account" in profile:
+        require(profile.get("same_root_account") is True, "profile identity changed or missing")
     require(profile["task"] == phases["legacy"]["task"], "wrong profile task")
     rounds = profile["rounds"]
     require(len(rounds) == 3, "incomplete loss series")
@@ -82,11 +84,12 @@ def audit(records, version):
         last = int(wave["sequence"])
     require(profile["sequence"] == profile["checkpoint"] == rounds[-1]["sequence"], "stale final checkpoint")
     return dict(version=version, manifests=observed, indexed_reads=len(indexes),
+                same_root_account=profile.get("same_root_account"),
                 rounds=len(rounds), returned_notes=phases["legacy-return"]["notes"],
                 deleted=len(deleted), anchors=phases["legacy-return"]["anchors"])
 
 
-def check_negative_controls(records, version):
+def check_negative_controls(records, version, *, require_identity=True):
     """Corrupt one detail at a time in memory using this job's own reports."""
     def at(data, phase, stage=None):
         return next(r for r in data if r["phase"] == phase and r.get("stage") == stage)
@@ -104,11 +107,14 @@ def check_negative_controls(records, version):
         "only one lost write": lambda d: at(d, "upgraded-profile")["rounds"][2].update(dropped=1),
         "repeated target": lambda d: at(d, "upgraded-profile")["rounds"][0].update(ids=["same", "same"]),
     }
+    if require_identity:
+        cases["different account"] = lambda d: at(d, "upgraded-profile").update(same_root_account=False)
+        cases["missing account"] = lambda d: at(d, "upgraded-profile").pop("same_root_account")
     for name, corrupt in cases.items():
         mutated = deepcopy(records)
         corrupt(mutated)
         try:
-            audit(mutated, version)
+            audit(mutated, version, require_identity=require_identity)
         except ValueError:
             continue
         raise AssertionError(f"false positive for {name}")
@@ -118,10 +124,12 @@ def check_negative_controls(records, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    folder = parser.parse_args().directory
+    parser.add_argument("--pre-identity", action="store_true", help="accept reports predating the account check")
+    args = parser.parse_args()
+    folder = args.directory
     for release, name in (("v0.0.20", "upgrade-v20.jsonl"), ("v0.0.21", "upgrade.jsonl")):
         data = (folder / name).read_text().splitlines()
         rows = [json.loads(line) for line in data]
-        summary = audit(rows, release)
-        summary["rejected_controls"] = check_negative_controls(rows, release)
+        summary = audit(rows, release, require_identity=not args.pre_identity)
+        summary["rejected_controls"] = check_negative_controls(rows, release, require_identity=not args.pre_identity)
         print(json.dumps(summary))

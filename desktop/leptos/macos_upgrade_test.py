@@ -1,5 +1,6 @@
 """Portable checks of the macOS qualification harness. No GUI or service needed."""
-from io import BytesIO
+from contextlib import redirect_stderr, redirect_stdout
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 import tomllib
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import build
 import macos_upgrade as mac
@@ -58,6 +60,73 @@ class Desktop(unittest.TestCase):
         self.assertEqual(json.loads(new.read_bytes()), expected)
         with self.assertRaises(FileExistsError):
             mac.candidate_profile(self.root, original)
+
+    def test_profile_keeps_unknown_fields_and_disabled_migration(self):
+        old = {
+            "storage": {"backend": "default", "future": {"limits": [3, 5]},
+                        "migration": {"from": None, "rollback": False, "disposable": False}},
+            "desktop": {"http_enabled": True, "http_bind_addr": "127.0.0.1", "future": 1},
+            "chat": {"auto_update_cli": False, "process_path": "/test-config/custom"},
+            "auth": {"root_account": {"email": "fixture@example.invalid"}},
+            "unrecognized": {"nested": ["retained"]},
+        }
+        original = json.dumps(old).encode()
+        path = mac.candidate_profile(self.root, original)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["storage"]["future"], old["storage"]["future"])
+        self.assertEqual(saved["storage"]["migration"], old["storage"]["migration"])
+        self.assertEqual(saved["unrecognized"], old["unrecognized"])
+        self.assertEqual(saved["desktop"]["future"], 1)
+        self.assertEqual(saved["auth"], old["auth"])
+        for section, key, wrong in [("storage", "future", {}), ("storage", "obrain_create", True),
+                                    ("desktop", "http_enabled", True), ("desktop", "future", True),
+                                    ("chat", "process_path", ""), ("auth", "root_account", {})]:
+            changed = json.loads(path.read_bytes())
+            changed[section][key] = wrong
+            with self.subTest(section=section, key=key), self.assertRaises(AssertionError):
+                mac.check_profile(self.root, original, json.dumps(changed))
+
+    def test_rejects_migration_state_before_writing_a_copy(self):
+        for migration in [{"from": "default"}, {"rollback": True}, {"disposable": True},
+                          {"rollback": "false"}, None]:
+            old = {"storage": {"backend": "default", "migration": migration}}
+            with self.assertRaises(AssertionError):
+                mac.candidate_profile(self.root, json.dumps(old))
+            self.assertFalse((self.root / "config.yaml").exists())
+        with self.assertRaises(AssertionError):
+            mac.candidate_profile(self.root, '{"storage":{"backend":"obrain"}}')
+
+    def test_password_account_id_must_match_at_each_read_and_stay_private(self):
+        fixture = {"email": mac.po.COMPTE["email"], "is_root": True, "id": str(uuid4())}
+        read = Mock(return_value=fixture)
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            old = mac.account_id(read)
+            read.assert_called_once_with("/auth/me")
+            self.assertEqual(mac.account_id(read, old), old)
+            for mismatch in [dict(id=str(uuid4())), dict(id="invalid"), dict(id=None),
+                             dict(email="different@example.invalid"), dict(is_root=False)]:
+                with self.assertRaises(AssertionError) as error:
+                    mac.account_id(Mock(return_value=fixture | mismatch), old)
+                self.assertNotIn(fixture["email"], str(error.exception))
+                self.assertNotIn(fixture["id"], str(error.exception))
+            with self.assertRaisesRegex(AssertionError, "^desktop account unavailable or malformed$"):
+                mac.account_id(Mock(side_effect=RuntimeError(str(fixture))), old)
+        self.assertEqual(output.getvalue(), "")
+
+    def test_integrated_run_refuses_existing_or_non_hosted_profile(self):
+        with tempfile.TemporaryDirectory(prefix="po-mac-", dir="/tmp") as work:
+            root = Path(work).resolve()
+            with patch.object(mac.sys, "platform", "darwin"), patch.dict(os.environ, {
+                    "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}):
+                with self.assertRaises(AssertionError):
+                    mac.require_isolated(root)
+                os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+                mac.require_isolated(root)
+                (root / "home").mkdir()
+                with self.assertRaises(AssertionError):
+                    mac.require_isolated(root)
 
     def test_release_identity_and_executable(self):
         app = self.root / mac.NAME

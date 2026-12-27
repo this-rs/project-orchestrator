@@ -22,7 +22,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 from urllib.request import urlopen
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import serveur_po as po
 
@@ -34,6 +34,18 @@ DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SPACE = "/api/workspaces/upgrade"
 NOTES = "/api/notes"
 FIELDS = ("id", "project_id", "note_type", "content", "tags", "status")
+
+
+def expected_account(email):
+    # Both public releases identify the root account by its configured email.
+    return dict(id=str(uuid5(NAMESPACE_URL, email)), email=email, is_root=True)
+
+
+def check_account(me, email):
+    expected = expected_account(email)
+    require(isinstance(me, dict) and me.get("is_root") is True
+            and all(me.get(k) == v for k, v in expected.items()),
+            "unexpected identity or permissions on /auth/me")
 
 
 def require(ok, message):
@@ -226,6 +238,7 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
             require(expected, f"{phase}: {method} {path}: {status} {str(data)[:180]}")
             return data
 
+        check_account(request("/auth/me"), po.COMPTE["email"])
         request.origin = url
         yield request
         if browser:
@@ -456,6 +469,7 @@ def visit_profile(read, profile, state, *, old=False):
         payload["credentials"] = po.COMPTE
         subprocess.run(["node", str(script)], input=json.dumps(payload), text=True, check=True, timeout=90)
         return
+    payload["account"] = expected_account(po.COMPTE["email"])
     payload["rounds"] = loss_rounds(state)
 
     def write(note):
@@ -477,6 +491,7 @@ def visit_profile(read, profile, state, *, old=False):
             require(child.wait(timeout=100) == 0, "migrated screen did not converge")
             report = json.loads(child.stdout.read())
             verify_recovery(report, payload["rounds"])
+            require(report.get("same_root_account") is True, "browser identity was not checked")
             record(**report)
         finally:
             if child.poll() is None:
