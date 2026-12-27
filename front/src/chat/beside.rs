@@ -113,7 +113,12 @@ impl Goes {
         let now = RwSignal::new(now_ms());
         let state = Memo::new(move |_| {
             let what = what.read();
-            let it = &what.as_ref()?.0;
+            let Some(Its(it)) = what.as_ref() else {
+                // It says nothing, and the server knows that it runs.
+                let call = call.read();
+                let id = call.as_ref()?.id.as_str();
+                return (followed?.knows(Some(id)) == Some(true)).then_some(State::Runs);
+            };
             let known = followed.and_then(|all| all.knows(it.id.as_deref()));
             Some(it.state(call.read().as_ref(), known, now.get()))
         });
@@ -140,8 +145,8 @@ impl Goes {
     pub fn took(self) -> Option<String> {
         let ms = match self.state.get()?.is_open() {
             true => {
-                self.now.get()
-                    - self.with(|it, call| call.and_then(|it| it.began).or(it.began))??
+                let called = self.call.read().as_ref().and_then(|it| it.began);
+                self.now.get() - called.or_else(|| self.with(|it, _| it.began)?)?
             }
             false => self.with(|it, _| it.took())??,
         };

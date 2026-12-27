@@ -829,6 +829,12 @@ impl Transcript {
         }
     }
 
+    /// What it does, in the words of whoever called it.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let said = self.called(id)?.input.get("description")?.as_str()?;
+        Some(first(said).to_string()).filter(|it| !it.is_empty())
+    }
+
     /// The turn where it is.
     pub fn turn_of(&self, id: &str) -> Option<i64> {
         let place = self.calls.get(id).map(|it| it.turn);

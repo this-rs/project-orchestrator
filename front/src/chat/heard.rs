@@ -270,6 +270,11 @@ impl Heard {
         turn.flatten().is_some()
     }
 
+    pub fn name_of(self, call: &str) -> Option<String> {
+        let name = self.said.try_with_value(|said| said.name_of(call));
+        name.flatten()
+    }
+
     /// Brings a call on the screen, wherever one reads.
     pub fn shows_it(self, call: String) {
         if self.away.get_untracked() {

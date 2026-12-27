@@ -249,7 +249,13 @@ pub fn Around(
     ticks(now, some);
     let ones = Memo::new(move |_| {
         let (tasks, runs) = (heard.runs.get(), children.ready());
-        let (tasks, runs) = (tasks.unwrap_or_default(), runs.unwrap_or_default());
+        let (mut tasks, runs) = (tasks.unwrap_or_default(), runs.unwrap_or_default());
+        // The server calls a command by what was typed; whoever typed it said what it does.
+        for task in &mut tasks {
+            if let Some(name) = heard.name_of(&task.id) {
+                task.description = name;
+            }
+        }
         all(&tasks, &runs, &heard.under.read(), now.get())
     });
     Effect::new(move |_| ones.with(|all| stops.forgets(all)));
