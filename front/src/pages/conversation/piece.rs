@@ -238,19 +238,24 @@ fn Called(call: Memo<Option<Call>>) -> impl IntoView {
     }
 }
 
-/// All that a call is called with: a change shows its two sides.
+/// All that a call is called with: a change shows its two sides, and what they do not say.
 fn called_with(input: &serde_json::Value) -> AnyView {
-    if let Some((old, new)) = named::change(input) {
-        return view! {
+    let main = match named::change(input) {
+        Some((old, new)) => view! {
             {(!old.is_empty()).then(|| view! { <Long said=old class="po-code po-code--old" /> })}
             <Long said=new class="po-code po-code--new" />
         }
-        .into_any();
-    }
-    let whole = named::whole(input);
-    (!whole.is_empty())
-        .then(|| view! { <Long said=whole class="po-code" /> })
-        .into_any()
+        .into_any(),
+        None => {
+            let whole = named::whole(input);
+            (!whole.is_empty())
+                .then(|| view! { <Long said=whole class="po-code" /> })
+                .into_any()
+        }
+    };
+    let rest = named::rest(input);
+    let rest = (!rest.is_empty()).then(|| view! { <Long said=rest class="po-code" /> });
+    view! { {main}{rest} }.into_any()
 }
 
 #[component]
@@ -367,7 +372,8 @@ fn Permits(it: Memo<Option<Permission>>, heard: Heard, mirror: Memo<bool>) -> im
             Stands::Denied => (Tone::Danger, tr!("chatA-tools.permission.denied")),
             Stands::Expired => (Tone::Neutral, tr!("front.chat.expired")),
         };
-        let gist = named::gist(&it.input);
+        let exact = named::path(&it.input).map(str::to_string);
+        let gist = exact.unwrap_or_else(|| named::gist(&it.input));
         let with = (it.stands == Stands::Open).then(|| called_with(&it.input));
         Some(view! {
             <p class=format!("po-status {}", tone.class())>{icon(tone.icon())}{says}</p>

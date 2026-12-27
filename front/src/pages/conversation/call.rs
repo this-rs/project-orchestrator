@@ -115,6 +115,36 @@ pub fn change(input: &Value) -> Option<(String, String)> {
     }
 }
 
+/// The file that it is about, by its whole path: who allows a call has to know exactly which one.
+pub fn path(input: &Value) -> Option<&str> {
+    let all = ["file_path", "notebook_path", "path"];
+    all.into_iter()
+        .find_map(|name| input.get(name).and_then(Value::as_str))
+}
+
+/// What the command, or the two sides of a change, do not say: a sandbox that is left, a time, every place at once.
+pub fn rest(input: &Value) -> String {
+    let said: &[&str] = match (command(input), change(input)) {
+        (Some(_), _) => &["command", "cmd", "description"],
+        (_, Some(_)) => &[
+            "file_path",
+            "old_string",
+            "new_string",
+            "content",
+            "description",
+        ],
+        _ => return String::new(),
+    };
+    let all = input.as_object().into_iter().flatten();
+    let rest = all.filter(|(name, _)| !said.contains(&name.as_str()));
+    let rest: serde_json::Map<String, Value> =
+        rest.map(|(name, it)| (name.clone(), it.clone())).collect();
+    match rest.is_empty() {
+        true => String::new(),
+        false => serde_json::to_string_pretty(&rest).unwrap_or_default(),
+    }
+}
+
 /// The start of a long text, and whether there is more.
 pub fn folded(said: &str) -> (&str, bool) {
     match said.char_indices().nth(FOLDED) {
@@ -172,6 +202,17 @@ mod tests {
     #[test]
     fn what_it_is_called_with_is_read_as_it_is_written() {
         assert_eq!(whole(&json!({"command": "a\nb", "timeout": 1})), "a\nb");
+        // What it does not say is said beside it.
+        let left =
+            rest(&json!({"command": "a", "description": "d", "dangerouslyDisableSandbox": true}));
+        assert!(left.contains("dangerouslyDisableSandbox") && !left.contains("\"command\""));
+        assert_eq!(rest(&json!({"command": "a"})), "");
+        assert!(rest(&json!({"file_path": "a", "old_string": "x", "new_string": "y", "replace_all": true})).contains("replace_all"));
+        assert_eq!(rest(&json!({"n": 1})), "");
+        assert_eq!(
+            path(&json!({"file_path": "/etc/hosts"})),
+            Some("/etc/hosts")
+        );
         assert_eq!(whole(&json!({})), "");
         assert!(whole(&json!({"n": 1})).contains("\"n\": 1"));
         let edit = json!({"file_path": "a", "old_string": "x", "new_string": "y"});
