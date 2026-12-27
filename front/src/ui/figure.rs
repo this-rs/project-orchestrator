@@ -171,15 +171,16 @@ pub fn html(text: &str, code: &str) -> String {
 #[component]
 pub fn Wide(figures: Figures) -> impl IntoView {
     let real = RwSignal::new(false);
-    let close = Callback::new(move |()| {
-        figures.wide.set(None);
-        real.set(false);
-    });
+    let close = Callback::new(move |()| figures.wide.set(None));
     move || {
         let text = figures.wide.get()?;
-        let Figure::Drawn(at, _) = figures.known.read_untracked().get(&text)?.clone() else {
+        let Figure::Drawn(at, (width, _)) = figures.known.read_untracked().get(&text)?.clone()
+        else {
             return None;
         };
+        // On a phone, all of a wide one is no larger there than where it was.
+        let window = window().inner_width().ok().and_then(|it| it.as_f64());
+        real.set(window.is_some_and(|it| width > 1.5 * it));
         let name = title(&text).unwrap_or_else(|| tr!("chatA-tools.viz.mermaid.title"));
         let size = move || match real.get() {
             true => tr!("front.figure.fit"),
