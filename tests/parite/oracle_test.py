@@ -15,9 +15,10 @@ from unittest import mock
 
 import exceptions as admis
 import lectures
+from depot import git, preparer
 from formes import formes, schema
 from lectures import lisible, trie
-from monde import avec_ses_notes
+from monde import Monde, avec_ses_notes, cas_formulaires, plan_interprojets, verifier_interprojets
 from oracle import ecarts, juger, rapprocher, vides
 from rejouer import adresses, relever_deux_fois, routeur, verdict
 
@@ -35,6 +36,143 @@ def trouves(*notes_et_chemins):
     hits = [{"document": {"path": chemin, "imports": ["b", "a"]}, "score": note} for note, chemin in notes_et_chemins]
     classes = [{"path": chemin, "rank": n, "score": note} for n, (note, chemin) in enumerate(notes_et_chemins, 1)]
     return {"hits": hits, "ranked": {"items": classes, "total_candidates": len(hits)}}
+
+
+class DepotDuBanc(unittest.TestCase):
+    def test_amont_local_sur_un_checkout_partiel_en_retard(self):
+        with tempfile.TemporaryDirectory() as temporaire:
+            racine = Path(temporaire) / "dossier avec espaces"
+            racine.mkdir()
+            source = racine / "source"
+            checkout = racine / "checkout"
+            git(racine, "init", "-q", "--initial-branch=main", str(source))
+
+            def ajouter(n):
+                (source / "preuve").write_text(str(n))
+                git(source, "add", "preuve")
+                git(source, "-c", "user.name=Banc", "-c", "user.email=banc@example.org",
+                    "commit", "-qm", str(n))
+
+            for n in range(4):
+                ajouter(n)
+            git(racine, "clone", "-q", "--no-local", "--depth=3", str(source), str(checkout))
+            git(checkout, "checkout", "-q", "--detach", "HEAD~1")
+            self.assertEqual(git(checkout, "rev-list", "--count", "HEAD..origin/main"), "1")
+            premier = preparer(checkout, racine)
+            ajouter(4)
+            second = preparer(checkout, racine, retour=True)
+            self.assertNotEqual(premier, second)
+            for depot in (premier, second):
+                git(depot, "fetch", "--quiet")
+                self.assertEqual(git(depot, "rev-list", "--count", "HEAD..origin/main"), "0")
+                self.assertEqual(git(depot, "rev-list", "HEAD"), git(checkout, "rev-list", "HEAD"))
+                self.assertEqual((depot / "preuve").read_text(), "2")
+            self.assertEqual(git(checkout, "rev-list", "--count", "HEAD..origin/main"), "1")
+            git(checkout, "checkout", "-q", "--detach", "origin/main")
+            with self.assertRaises(RuntimeError):
+                preparer(checkout, racine, retour=True)
+
+    def test_une_alerte_qui_change_reste_un_ecart(self):
+        alerte = {"id": "a", "alert_type": "git_drift", "last_seen": "2026-12-27T02:25:30Z"}
+        for champ in ("id", "last_seen"):
+            gauche = lu({"items": [alerte]})
+            droite = lu({"items": [{**alerte, champ: "autre"}]})
+            route = "/api/alerts"
+            verdicts = list(juger({route: gauche}, {route: droite}, [route]))
+            self.assertEqual(verdicts[0][1:3], ("valeur", None))
+
+
+class Interprojets(unittest.TestCase):
+    ids = dict(projet="a", voisin="b", plan_multi="p", tache_execution="x", tache_heritee="y",
+               contrainte_gardee="c", contrainte_effacee="d")
+
+    def reponses(self, avant=False):
+        membres = [{"id": "b"}, {"id": "a"}]
+        r = {"/api/plans/p/project": membres}
+        for tache, choix, liens in (("x", "a", []), ("y", "a" if avant else None, ["x"])):
+            route = "/api/tasks/" + tache
+            r[route] = {"task": {"id": tache, "tags": ["avant"] if avant and tache == "x" else []}, "depends_on": liens}
+            r[route + "/execution-project"] = {"project_id": choix, "effective_project_id": choix or "b",
+                                                 "projects": list(reversed(membres))}
+            r[route + "/plan"] = {"task_id": tache, "plan_id": "p", "project": {"id": choix or "b"}}
+        for cle in ("c", "d"):
+            r["/api/constraints/" + cle] = dict(cas_formulaires()["constraint"], id=cle)
+        if not avant:
+            r["/api/constraints/d"]["enforced_by"] = None
+        r["/api/plans/p"] = dict(plan={"id": "p", "project_id": "b"},
+                                 tasks=copy.deepcopy([r["/api/tasks/y"], r["/api/tasks/x"]]),
+                                 constraints=copy.deepcopy([r["/api/constraints/c"], r["/api/constraints/d"]]))
+        return r
+
+    def verifier(self, reponses, avant=False, code=200):
+        def get(methode, adresse):
+            self.assertEqual(methode, "GET")
+            return code, reponses[adresse.removeprefix("http://serveur")], 1.0
+
+        with mock.patch("monde.demander", side_effect=get) as lire, contextlib.redirect_stdout(io.StringIO()):
+            verifier_interprojets("http://serveur", self.ids, avant)
+            self.assertEqual(lire.call_count, len(reponses))
+
+    def test_chaque_etat_a_ses_propres_attendus(self):
+        for avant in (True, False):
+            with self.subTest(avant=avant):
+                self.verifier(self.reponses(avant), avant)
+                with self.assertRaises(ValueError):
+                    self.verifier(self.reponses(avant), not avant)
+
+    def test_les_ecritures_attendent_le_refus_de_severity(self):
+        for recu in (422, 200):
+            monde = Monde("http://serveur", "")
+            monde.projet, monde.ids = "a", {"projet": "a", "voisin": "b"}
+            crees = iter("pxycd")
+            etats = [self.reponses(True), self.reponses(False)]
+            effacements = []
+
+            def echange(methode, adresse, corps=None):
+                chemin = adresse.removeprefix(monde.url)
+                if methode == "GET":
+                    return 200, etats[bool(effacements)][chemin], 1.0
+                if "severity" in corps:
+                    return recu, {}, 1.0
+                if methode == "POST":
+                    return 201, {"id": next(crees)}, 1.0
+                if methode in ("DELETE", "PATCH"):
+                    effacements.append((methode, chemin, corps))
+                return 204, {}, 1.0
+
+            with mock.patch("monde.demander", side_effect=echange), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                plan_interprojets(monde)
+            self.assertEqual(monde.ids, self.ids)
+            self.assertEqual(len(monde.refus), 0 if recu == 422 else 2)
+            self.assertEqual(effacements, [
+                ("DELETE", "/api/tasks/y/execution-project", {}),
+                ("PATCH", "/api/tasks/x", {"tags": []}),
+                ("PATCH", "/api/constraints/d", {"enforced_by": ""}),
+            ])
+
+    def test_la_meme_perte_sur_deux_serveurs_reste_une_perte(self):
+        for chemin, abimer in (
+            ("/api/plans/p/project", lambda v: v.append({"id": "a"})),
+            ("/api/plans/p", lambda v: v["plan"].update(project_id="a")),
+            ("/api/tasks/x/execution-project", lambda v: v.update(project_id=None, effective_project_id="b")),
+            ("/api/tasks/y/execution-project", lambda v: v.update(project_id="b")),
+            ("/api/tasks/y/execution-project", lambda v: v.pop("project_id")),
+            ("/api/tasks/y/plan", lambda v: v["project"].update(id="a")),
+            ("/api/tasks/y", lambda v: v.update(depends_on=[])),
+            ("/api/tasks/x", lambda v: v["task"].update(tags=["avant"])),
+            ("/api/constraints/c", lambda v: v.update(enforced_by=None)),
+            ("/api/constraints/d", lambda v: v.pop("enforced_by")),
+            ("/api/constraints/d", lambda v: v.update(enforced_by="")),
+            ("/api/plans/p", lambda v: v["constraints"][0].update(severity="high")),
+        ):
+            with self.subTest(chemin=chemin):
+                r = self.reponses()
+                abimer(r[chemin])
+                with self.assertRaises((ValueError, KeyError)):
+                    self.verifier(r)
+        with self.assertRaises(ValueError):
+            self.verifier(self.reponses(), code=500)
 
 
 class Oracle(unittest.TestCase):
@@ -381,6 +519,7 @@ class Rejeu(unittest.TestCase):
             dite = {"elapsed_ms": duree, "signes": 2}
             monde_vide = {"parametres": lambda _: str, "avec_ses_notes": lambda *_: None, "routes_lues": lambda: [ROUTE]}
             with (tempfile.NamedTemporaryFile("w+") as monde, tempfile.NamedTemporaryFile("w+") as sortie,
+                  mock.patch("lectures.verifier_interprojets"),
                   mock.patch.multiple(lectures, demander=lambda *_, **__: (200, dite, 1.0), **monde_vide),
                   mock.patch("time.sleep"), contextlib.redirect_stdout(io.StringIO())):
                 monde.write('{"ids": {}}')
