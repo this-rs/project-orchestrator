@@ -2,6 +2,7 @@
 """Build a separate unsigned Tauri qualification bundle. Never stage in desktop/dist."""
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,35 @@ REPO = HERE.parents[1]
 COMMANDS = ["po_transport", "po_request", "po_ws_open", "po_ws_send", "po_ws_close"]
 GLUE = re.compile(r"po[-_]front(?:-[0-9a-f]{12,})?\.js$")
 WASM = re.compile(r"po[-_]front(?:-[0-9a-f]{12,})?_bg\.wasm$")
+CSS = re.compile(r"(po|chat)(?:-[0-9a-f]+)?\.css")
+
+
+class Stylesheets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "link" and "stylesheet" in (values.get("rel") or "").lower().split():
+            self.links.append(values.get("href"))
+
+
+def check_stylesheets(names, html):
+    """Trunk emits two stylesheets. The chat rules follow the base rules."""
+    sheets = {}
+    for name in names:
+        if match := CSS.fullmatch(name):
+            key = match.group(1)
+            require(key not in sheets, f"duplicate {key} stylesheet")
+            sheets[key] = name
+    require(sheets.keys() == {"po", "chat"}, "expected the po and chat stylesheets")
+    links = Stylesheets()
+    links.feed(html)
+    links.close()
+    require(links.links == ["/next/" + sheets[key] for key in ("po", "chat")],
+            "incorrect stylesheet references")
+    return sheets.values()
 
 
 def require(ok, message):
@@ -53,13 +83,14 @@ def check_dist(dist):
             scripts.append(name)
         elif WASM.fullmatch(name):
             wasm.append(name)
-        else:
+        elif not CSS.fullmatch(name):
             require(re.fullmatch(r"(?:fonts/[^/]+\.(?:woff2|txt)|texts/[a-z]+\.json|"
-                                 r"logo-[0-9]+\.png|favicon\.ico|po(?:-[0-9a-f]+)?\.css|"
+                                 r"logo-[0-9]+\.png|favicon\.ico|"
                                  r"po[-_]front(?:_bg\.wasm)?\.d\.ts)", name),
                     f"unexpected asset {name}")
     require(len(scripts) == len(wasm) == 1, "expected one Trunk module and one WASM binary")
     html = (dist / "index.html").read_text()
+    check_stylesheets((p.removeprefix("next/") for p in files), html)
     require("/next/" + scripts[0] in html and "/next/native.js" in html and "/assets/" not in html,
             "wrong boot scripts")
     require((dist / "next/native.js").read_bytes() == (HERE / "native.js").read_bytes(),

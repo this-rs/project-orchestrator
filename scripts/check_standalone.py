@@ -15,12 +15,11 @@ import tarfile
 from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from desktop.leptos.build import GLUE, WASM, REPO, digest, inventory, require
+from desktop.leptos.build import CSS, GLUE, WASM, REPO, check_stylesheets, digest, inventory, require
 
 LAUNCHER = REPO / "scripts/serve-leptos"
 PROGRAMS = {"orchestrator", "mcp_server", LAUNCHER.name}
 LICENSES = {"LICENSE", "LICENSE-EE", "LICENSE-MIT"}
-CSS = re.compile(r"po(?:-[0-9a-f]+)?\.css")
 TYPES = re.compile(r"po[-_]front(?:_bg\.wasm)?\.d\.ts")
 LEGACY = re.compile(r"""(?:^|[/\s"'\x60(])(?:assets/|index\.html|index-[\w-]+\.js)|"""
                     r"react-dom|react/jsx-runtime|__REACT_DEVTOOLS_GLOBAL_HOOK__", re.I)
@@ -67,7 +66,7 @@ def web_files(dist):
     require("index.html" in names, "missing Leptos entry")
     require(all(any(rule.fullmatch(p) for rule in (GLUE, WASM, CSS, TYPES)) for p in outputs),
             "unexpected file in next/")
-    for rule in (GLUE, WASM, CSS):
+    for rule in (GLUE, WASM):
         require(sum(bool(rule.fullmatch(p)) for p in outputs) == 1, f"expected one {rule.pattern}")
     js = next(p for p in outputs if GLUE.fullmatch(p))
     wasm = next(p for p in outputs if WASM.fullmatch(p))
@@ -79,7 +78,8 @@ def web_files(dist):
     require(entry.modules == 1 and "/next/" + js in html, "wrong module entry")
     glue = (web / js).read_text()
     check_text(glue)
-    check_text((web / next(p for p in outputs if CSS.fullmatch(p))).read_text())
+    for sheet in check_stylesheets(outputs, html):
+        check_text((web / sheet).read_text())
     require("WebAssembly" in glue and "__wbindgen" in glue, "missing wasm-bindgen loader")
     with (web / wasm).open("rb") as stream:
         require(stream.read(8) == b"\x00asm\x01\x00\x00\x00", "wrong WebAssembly header")

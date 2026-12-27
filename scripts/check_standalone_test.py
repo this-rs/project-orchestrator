@@ -11,10 +11,13 @@ from threading import Thread
 import unittest
 
 from check_standalone import LAUNCHER, LICENSES, PROGRAMS, REPO, archive, candidate, served
+from desktop.leptos.build import check_dist, prepare
 
 JS = "po-front-1234567890abcdef.js"
 WASM = "po-front-1234567890abcdef_bg.wasm"
-HTML = f'''<html><head><link href="/next/po-01234567.css" rel="stylesheet"></head>
+CHAT = "chat-72eca895c0b9995c.css"
+HTML = f'''<html><head><link href="/next/po-01234567.css" rel="stylesheet">
+<link rel="stylesheet" href="/next/{CHAT}"></head>
 <body><script type="module">import init from "/next/{JS}";
 await init("/next/{WASM}");</script></body></html>'''.encode()
 
@@ -41,8 +44,50 @@ class Distribution(unittest.TestCase):
         (web / WASM).write_bytes(b"\x00asm\x01\0\0\0")
         (web / JS).write_bytes(b"const __wbindgen = WebAssembly;")
         (web / "po-01234567.css").write_text("body {}")
+        (web / CHAT).write_text(".po-chat {}")
         self.web = web
         self.files = candidate(self.root)
+
+    def test_linked_stylesheets_in_both_packages(self):
+        self.check_sheets(self.web, (self.web / "index.html",), lambda: candidate(self.root))
+        desktop = self.root.parent / "desktop"
+        (desktop / "src-tauri").mkdir(parents=True)
+        prepare(self.web, desktop, "deb")
+        dist = desktop / "dist"
+        self.check_sheets(dist / "next", (dist / "index.html", dist / "next/index.html"),
+                          lambda: check_dist(dist))
+
+    def check_sheets(self, web, entries, validate):
+        validate()
+        original = entries[0].read_bytes()
+        for name in ("po-01234567.css", CHAT):
+            sheet = web / name
+            content = sheet.read_bytes()
+            sheet.unlink()
+            with self.assertRaises(ValueError):
+                validate()
+            sheet.write_bytes(content)
+        for name in ("chat-deadbeef.css", "po.css", "chat-extra.css", "old.css"):
+            extra = web / name
+            extra.write_text("body {}")
+            with self.assertRaises(ValueError):
+                validate()
+            extra.unlink()
+        for changed in (
+            original.replace(CHAT.encode(), b"po-01234567.css"),
+            original.replace(b"po-01234567.css", b"tmp").replace(CHAT.encode(), b"po-01234567.css")
+                    .replace(b"tmp", CHAT.encode()),
+            original.replace(CHAT.encode(), b"chat-abcdef.css"),
+            original.replace(b'rel="stylesheet"', b'rel="preload"', 1),
+            original.replace(b"</head>", b'<link rel="stylesheet" href="/next/' + CHAT.encode() + b'"></head>'),
+        ):
+            for entry in entries:
+                entry.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                validate()
+        for entry in entries:
+            entry.write_bytes(original)
+        validate()
 
     def test_round_trip_and_no_overwrite(self):
         archive(self.root, self.bundle, self.files, pack=True)
@@ -121,6 +166,7 @@ class Distribution(unittest.TestCase):
             (JS, b"__wbindgen = WebAssembly; location.href='../index%2ehtml'"),
             (JS, b"__wbindgen = WebAssembly; import 'react-dom'"),
             ("po-01234567.css", b"body {background:url('/assets/logo.svg')}"),
+            (CHAT, b".po-chat {background:url('/assets/logo.svg')}"),
             (WASM, b"not wasm"),
         ):
             with self.subTest(name=name, payload=payload):
