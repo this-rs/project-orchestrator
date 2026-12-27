@@ -358,7 +358,7 @@ async fn registry_publication_and_import_survive_two_reopens() {
     let (graph, api) = open(&path, Creation::Interdite).await;
     assert_eq!(api.reads::<Value>(&entry).await, before);
     let import = format!("{entry}/import");
-    let request = json!({"project_id":target.id, "conflict_strategy":"skip"});
+    let request = json!({"project_id":target.id, "conflict_strategy":"skip", "local_only":true});
     let (code, raw) = api.ask("POST", &import, Some(request.clone())).await;
     assert_eq!(code, StatusCode::CREATED);
     let receipt: Value = serde_json::from_slice(&raw).unwrap();
@@ -390,6 +390,37 @@ async fn registry_publication_and_import_survive_two_reopens() {
     }
     assert_eq!(notes[0], note.id);
     assert_ne!(notes[0], notes[1]);
+    drop(api);
+    graph.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disappearing_local_package_never_triggers_a_remote_import() {
+    use crate::test_helpers::{server_state_with, test_auth_config};
+    use std::{io::ErrorKind, net::TcpListener, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let graph =
+        Arc::new(ObrainGraphStore::open(dir.path().join("store"), Creation::Permise).unwrap());
+    let mut services = mock_app_state();
+    services.neo4j = graph.clone();
+    services.meili = Arc::new(graph.recherche());
+    let mut state = server_state_with(services, None, Some(test_auth_config())).await;
+    let witness = TcpListener::bind("127.0.0.1:0").unwrap();
+    witness.set_nonblocking(true).unwrap();
+    Arc::get_mut(&mut state).unwrap().registry_remote_url =
+        Some(format!("http://{}", witness.local_addr().unwrap()));
+    let api = Screens::new(crate::api::routes::create_router(state));
+    let path = format!("/api/registry/{}/import", Uuid::new_v4());
+    let request = json!({"project_id":Uuid::new_v4(), "local_only":true});
+    let (status, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        api.ask("POST", &path, Some(request)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(witness.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     drop(api);
     graph.close().await.unwrap();
 }

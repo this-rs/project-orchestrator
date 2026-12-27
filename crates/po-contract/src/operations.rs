@@ -124,6 +124,7 @@ pub struct Server {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Job {
+    pub started_at: Option<String>,
     pub status: String,
     pub progress: Option<Progress>,
     pub error: Option<String>,

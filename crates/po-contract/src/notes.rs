@@ -274,6 +274,9 @@ impl fmt::Display for NoteScope {
 /// A note, as the screens read it: a part of what the server answers wherever it answers with one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoteSeen {
+    /// Historical responses may predate the consent field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing_consent: Option<crate::consent::SharingConsent>,
     pub id: Uuid,
     pub project_id: Option<Uuid>,
     pub note_type: NoteType,
