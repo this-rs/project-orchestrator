@@ -2,6 +2,8 @@
 // A fresh authenticated PO + Obrain, with only the language model supplied
 // by tests/parite. No intercepted HTTP request or synthetic browser event.
 const assert = require('node:assert/strict')
+const { existsSync, writeFileSync } = require('node:fs')
+const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { chromium } = require('playwright')
 
@@ -9,6 +11,7 @@ const baseURL = process.env.PO_TEST_URL
 const workspace = process.env.PO_TEST_WORKSPACE
 const origin = process.env.PO_TEST_CHAT_ORIGIN
 const answer = process.env.PO_TEST_CHAT_ANSWER
+const held = process.env.PO_TEST_CHAT_HOLD, late = process.env.PO_TEST_CHAT_LATE
 for (const name of ['PO_TEST_CHAT', 'PO_ISOLATED_OBRAIN', 'PO_LEPTOS_ONLY']) {
   assert.equal(process.env[name], '1', name)
 }
@@ -18,7 +21,7 @@ for (const address of [baseURL, origin]) {
   assert.equal(local.protocol, 'http:')
   assert(local.port && local.origin === address)
 }
-assert(answer && workspace)
+assert(answer && workspace && held && late && process.env.TMPDIR)
 const sessions = '/api/chat/sessions'
 const prefix = '/workspace/' + encodeURIComponent(workspace)
 const activity = prefix + '/activity'
@@ -81,6 +84,27 @@ async function checkAnchors(page, api, id, one, title) {
     ['DELETE', anchorPath, etag(3), null],
   ])
   return writes
+}
+
+function interrupted({ messages, total_count }, ranks) {
+  assert.equal(messages.length, total_count)
+  assert(!JSON.stringify(messages).includes(late), 'late response persisted')
+  const ends = messages.filter(e => e.type === 'result' && !e.parent_tool_use_id)
+  if (ends.length < 3) return null
+  assert.equal(ends.length, 3)
+  const last = ends[2]
+  assert.equal(last.stop_reason, 'interrupted')
+  assert.equal(last.subtype, 'interrupted')
+  assert.equal(last.is_error, false)
+  const spoken = messages.filter(e => e.type === 'user_message' ||
+    (e.type === 'assistant_text' && e.parent_tool_use_id == null))
+  const user = spoken.pop()
+  assert.equal(user.type, 'user_message')
+  assert(user.content.includes(held))
+  assert(ends[1].seq < user.seq && user.seq < last.seq)
+  assert.deepEqual(spoken.map(e => e.seq), ranks, 'earlier transcript changed')
+  assert(user.id && last.id)
+  return { message: user.id, result: last.id, seq: last.seq, reason: last.stop_reason }
 }
 
 async function qualify(browser) {
@@ -242,6 +266,62 @@ async function qualify(browser) {
   await byHeading(page, title).waitFor()
   await compare(2)
   await page.locator('.po-line--open').waitFor()
+
+  // W017. The provider has opened the stream but cannot answer until
+  // after a real Stop click has ended this specific turn in storage.
+  const marker = name => join(process.env.TMPDIR, 'chat-' + name)
+  async function waitForMarker(name) {
+    const deadline = Date.now() + 30000
+    while (!existsSync(marker(name))) {
+      assert(Date.now() < deadline, 'provider did not signal ' + name)
+      await delay(50)
+    }
+  }
+  const interrupts = []
+  page.on('request', r => {
+    const pathname = new URL(r.url()).pathname
+    if (pathname.endsWith('/interrupt')) interrupts.push([r.method(), pathname, r.postDataJSON()])
+  })
+  await submit('reply', held, path, { content: held })
+  await waitForMarker('held')
+  const form = page.locator('[data-chat-compose="reply"]')
+  const stop = form.getByRole('button', { name: 'Stop generating', exact: true })
+  const delivery = response('POST', one + '/interrupt')
+  await stop.click()
+  const res = await delivery
+  assert.equal(res.status(), 200)
+  const outcome = await res.json()
+  assert.equal(outcome.delivered, true)
+  assert.equal(outcome.routed, 'local')
+  const history = () => api('GET', path + '?offset=0&limit=1000')
+  const deadline = Date.now() + 30000
+  let interruption
+  while (!(interruption = interrupted(await history(), ranks))) {
+    assert(Date.now() < deadline, 'missing interrupted result while model held')
+    await delay(100)
+  }
+  assert(!existsSync(marker('released')))
+  writeFileSync(marker('release'), '', { flag: 'wx' })
+  await waitForMarker('released')
+  async function checkStopped() {
+    await form.locator('button[type=submit]').waitFor()
+    await page.locator('.po-talk-state').waitFor({ state: 'detached' })
+    await page.locator('[data-chat-voice="person"] .po-prose').filter({ hasText: held }).waitFor()
+    assert.equal(await stop.count(), 0)
+    assert.equal(await page.locator('[data-chat-voice="person"]').count(), 3)
+    const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
+    for (const prompt of [...prompts, held]) assert.equal(text.split(prompt).length - 1, 1)
+    const compact = s => s.replace(/\s+/gu, '')
+    assert.equal(compact(text).split(compact(answer)).length - 1, 2)
+    assert(!compact(text).includes(late), 'late response displayed')
+    assert.deepEqual(interrupted(await history(), ranks), interruption)
+  }
+  await checkStopped()
+  await page.reload()
+  await byHeading(page, title).waitFor()
+  await page.locator('.po-line--open').waitFor()
+  await checkStopped()
+  assert.deepEqual(interrupts, [['POST', one + '/interrupt', {}]])
   assert.equal((await api('DELETE', one)).deleted, true)
   await byHeading(page, 'Conversation not found').waitFor()
   assert.equal(await page.locator('[data-chat-compose], [data-chat-voice]').count(), 0)
@@ -249,7 +329,7 @@ async function qualify(browser) {
   assert.deepEqual(errors, [])
   assert(scripts.size > 0 && [...scripts].every(p => p.startsWith('/next/') && !p.includes('/assets/')))
   console.log(JSON.stringify({ client: 'leptos', workspace, id, provider: 'local deterministic',
-    turns: 2, ranks, foreignHistoryReads: reads.length, renamed: true, anchorWrites: writes.length, deleted: true, scripts: [...scripts] }))
+    turns: 2, ranks, interruption, foreignHistoryReads: reads.length, renamed: true, anchorWrites: writes.length, deleted: true, scripts: [...scripts] }))
 }
 
 ;(async () => {

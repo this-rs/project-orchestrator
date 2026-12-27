@@ -5,7 +5,7 @@ Use the upgrade workflow on an unmerged branch. All launchers create disposable 
 ## Audit a completed run
 
 1. Check the requested commit and job conclusions. The workflow retains partial files on failure for diagnostics. An uploaded archive alone cannot establish a pass.
-2. Extract `upgrade-v20-results` and `upgrade-v21-results` from the **same run** into a new directory. Run `python3 e2e/verify_roundtrip.py DIRECTORY`. Both versions must pass. This checks the progression of the manifests and raw search indexes as well as the loss series. It also checks that eleven deliberately damaged copies per version fail. This includes a different account and a missing identity check. Only for earlier reports such as 292b2a21, supply `--pre-identity` to run the original nine controls. The reported identity check then stays null. All mutations stay in memory.
+2. Extract `upgrade-v20-results` and `upgrade-v21-results` from the **same run** into a new directory. Run `python3 e2e/verify_roundtrip.py DIRECTORY`. Both versions must pass. This checks the progression of the manifests and raw search indexes as well as the loss series. It cross-checks the project, task and decision IDs, both migration markers, the loss targets, the rendered note IDs and the old bookmarks. Each release must reject 22 damaged copies, including a different account and a missing identity check. Only for earlier reports such as 292b2a21, supply `--pre-identity` to run the 20 checks possible without the account evidence. The reported identity check then stays null. All mutations stay in memory.
 3. Inspect `leptos-archive.json`, `leptos-loss.json` and `leptos-objectives-loss.json`. Check the packaged assets twice, the full workload with no skipped cases and the per-tab ordered pagination and filter observations. The `verified-writes` archive contains the independent legacy comparison, including the mixed loss series.
 4. Require the separate `native-receiver-lag` artifact and successful native test. See [the transport scenarios](convergence.md) for what is dropped at each layer. Compare the three rounds and both views separately.
 
@@ -23,6 +23,8 @@ python3 e2e/launch.py --retire-react --react react-continuity/dist \
 ```
 
 The same Obrain binary initially serves the pinned React client alongside Leptos, then restarts twice with only the Leptos distribution. The launcher renames its own temporary directory of symbolic links. Both external build directories stay intact. The browser keeps the same origin and context with default cache behavior. Check the original bookmark, automatic session renewal, the rendered note, the actual former script URLs returning 404 and persistence of a subsequent write. This isolates UI replacement from the separate database upgrade fixtures.
+
+The human note starts at critical importance so startup maintenance cannot promote it. The complete rows and revision must survive each restart unchanged. Only the explicit edit may change the revision. The companion Rust test `snapshot_revision_distinguishes_reopen_from_promotion` covers the normal case in which a medium-importance human note acquires a new history entry.
 
 ## Exercise an isolated Linux image
 
@@ -63,6 +65,8 @@ PO_TEST_SEMANTIC=1 PO_TEST_DELAY_EMBEDDINGS=1 \
 | Vector and synapse jobs | Seed without a provider, enable loopback vectors on restart, verify search and graph after completion and another restart | Checks storage and indexing using deterministic vectors. The cancellation guard compares the requested start time while holding the job lock. |
 | Search and neural routing | Persistent engine registration and reset of process-local routing | No real search service or secret is required. |
 | Thread routing | Change mode twice, send a follow-up to a second loopback provider, inspect the received history and reopen the same thread | Only the explicit switch forwards the message. The two test providers use different local origins. |
+| Interrupt a turn | Hold the third response until the browser has clicked Stop and the stored result confirms interruption. Then release the response and compare the history and screen before and after reload. | Only a generated marker in a disposable local conversation can hold the test provider. |
+| Provider edits | Submit the Leptos PATCH, restart, rename the same instance via the historical PUT and restart again. Compare every stored field, the rendered label, roles, pool and consent state. | The PUT uses an HTTP client. The mock provider must receive no generation request. |
 | Chat defaults | Check effective defaults, tool lists and persisted settings twice | The form re-reads current values. Persistence is checked separately in a disposable configuration. |
 | Federation | Register a local streamable HTTP server, check the exact handshake and read back its identity | No credentials, tool calls or automatic reconnect from the form. |
 | Retired hooks | Check inert fixture files and permissions after visiting the project and after restart | Preserve the retired route's absence from the UI. No hook is installed. |

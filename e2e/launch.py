@@ -107,7 +107,7 @@ def embeddings():
 
 
 @contextmanager
-def chat_provider():
+def chat_provider(work):
     """Only the model is deterministic. The PO APIs, events and storage are real."""
     if os.getenv("PO_TEST_CHAT") != "1":
         yield {}
@@ -118,24 +118,56 @@ def chat_provider():
 
     # Keep the existing provider's capability probes. For the transcript
     # itself answer in text only, so no tool or permission is needed.
-    tool = model.outil
+    tool, turn = model.outil, model.tour
+    prompt, late = "StopThisTurn" + secrets.token_hex(8), "LateReply" + secrets.token_hex(8)
+    release = work / "chat-release"
 
     def when_required(request):
         if isinstance(request.get("tool_choice"), dict) or len(request.get("tools") or []) == 1:
             return tool(request)
         return None, None
 
-    with ThreadingHTTPServer((HOST, 0), model.Service) as server:
-        model.outil = when_required
+    def controlled_turn(request):
+        last = (request.get("messages") or [{}])[-1]
+        if request.get("stream") and prompt in str(last.get("content")):
+            return [{"role": "assistant", "content": late}], "stop"
+        return turn(request)
+
+    class ControlledModel(model.Service):
+        def repondre(self, corps, genre="application/json"):
+            if late.encode() not in corps:
+                return super().repondre(corps, genre)
+            # Open the real stream, withholding its first token until the
+            # browser has verified the terminal event in PO's history.
+            self.send_response(200)
+            self.send_header("content-type", genre)
+            self.send_header("content-length", str(len(corps)))
+            self.end_headers()
+            (work / "chat-held").touch(exist_ok=False)
+            deadline = time.monotonic() + 120
+            while not release.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("test never released the held turn")
+                time.sleep(.05)
+            try:
+                self.wfile.write(corps)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass  # The cancelled client may already have closed the stream.
+            (work / "chat-released").touch(exist_ok=False)
+
+    with ThreadingHTTPServer((HOST, 0), ControlledModel) as server:
+        model.outil, model.tour = when_required, controlled_turn
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             yield {"PO_TEST_CHAT_ORIGIN": f"http://{HOST}:{server.server_port}",
-                   "PO_TEST_CHAT_ANSWER": model.REPONSE}
+                   "PO_TEST_CHAT_ANSWER": model.REPONSE,
+                   "PO_TEST_CHAT_HOLD": prompt, "PO_TEST_CHAT_LATE": late}
         finally:
+            release.touch()
             server.shutdown()
             worker.join()
-            model.outil = tool
+            model.outil, model.tour = tool, turn
 
 
 def run(args, work, embedding_env, chat_env):
@@ -301,7 +333,7 @@ def main():
     sys.path.insert(0, str(args.po / "tests/parite"))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with (tempfile.TemporaryDirectory(prefix="po-ws-") as directory,
-          embeddings() as embedding_env, chat_provider() as chat_env):
+          embeddings() as embedding_env, chat_provider(Path(directory).resolve()) as chat_env):
         work = Path(directory).resolve()
         result = 1
         try:
