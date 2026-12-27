@@ -392,9 +392,8 @@ pub enum StartupOutcome {
     ServeTarget {
         dest: PathBuf,
         already_migrated: bool,
-        /// Set when this start serves a target after a rollback started the
-        /// process on the source: the writes made on the source meanwhile are
-        /// NOT in the target. Says since when.
+        /// Kept for callers of the old API. Always None now: an unresolved
+        /// rollback refuses the start and the trace remains on disk.
         after_rollback: Option<String>,
         /// The scratch directory of a disposable run: removed when dropped, so
         /// the caller hands it to the store that serves it.
@@ -476,10 +475,15 @@ pub(crate) fn holds_anything(dest: &Path) -> anyhow::Result<bool> {
 /// A configured target with migration or rollback traces cannot clear a
 /// return to `default`, unless all it holds was given back ([`run_return`]).
 /// This is a read-only refusal, shared by config rollback and direct selection.
-/// It does not inspect or open the graph.
-pub(super) fn verifier_retour_default(dest: &Path) -> anyhow::Result<()> {
+/// Removing `migration.from` after a successful return must not let the next
+/// startup silently select a different Neo4j. Only a verified return needs
+/// to contact the receiver. Other decisions remain local.
+pub(super) async fn verifier_retour_default(
+    dest: &Path,
+    migrator: &dyn Migrator,
+) -> anyhow::Result<()> {
     use anyhow::Context;
-    if read_marker(dest, RETURNED_MARKER)?.is_some() {
+    if given_already(dest, migrator).await? {
         return Ok(());
     }
     lire_autorite_cible(dest).with_context(|| {
@@ -492,16 +496,46 @@ pub(super) fn verifier_retour_default(dest: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// An older PO could serve Neo4j after the switch. No marker can say
+/// whether those writes were reconciled. Preserve both sides until they are.
+fn refuse_interrupted_switch(dest: &Path) -> anyhow::Result<()> {
+    for name in [
+        ROLLBACK_MARKER,
+        ".po-migration-rolled-back.tmp",
+        ".po-migration-done.tmp",
+        ".po-returned.tmp",
+    ] {
+        let path = dest.join(name);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => anyhow::bail!(
+                "storage migration refused: cannot inspect {}: {e}",
+                path.display()
+            ),
+            Ok(_) => anyhow::bail!(
+                "storage migration refused: unresolved switch ({}). Preserve both databases and \
+                 reconcile the writes on Neo4j and Obrain before restarting. No trace was removed",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
 /// A target that was given back is served no more: what is written since is in the source.
 pub(super) fn refuse_returned(dest: &Path) -> anyhow::Result<()> {
     if let Some(marker) = read_marker(dest, RETURNED_MARKER)? {
         anyhow::bail!(
             "storage backend refused: all that {} held was given back to Neo4j ({}), where the \
-             writes are since then. To leave Neo4j again, empty this directory and migrate again",
+             writes are since then. To leave Neo4j again, migrate into a new empty directory",
             dest.display(),
             marker["verified_at"].as_str().unwrap_or("date unknown")
         );
     }
+    refuse_interrupted_switch(dest)?;
+    // Direct obrain selection must not bypass validation of an old migration
+    // marker. A native base that never went through migration has none.
+    read_marker(dest, DONE_MARKER)?;
     Ok(())
 }
 
@@ -559,6 +593,7 @@ fn lire_autorite_cible(dest: &Path) -> anyhow::Result<()> {
                     "marqueur de migration présent : continuité non prouvée",
                 ),
                 (".po-migration-done.tmp", "marqueur de migration temporaire"),
+                (".po-returned.tmp", "marqueur de retour temporaire"),
                 ("po-obrain-base", "autorité Obrain indéterminée"),
                 ("po-base-id", "autorité Obrain indéterminée"),
                 ("substrate.meta", "autorité Obrain indéterminée"),
@@ -610,7 +645,7 @@ fn write_marker(
     }
     let tmp = dest.join(format!("{name}.tmp"));
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::create_new(&tmp)?;
         f.write_all(&serde_json::to_vec_pretty(&body)?)?;
         f.sync_all()?;
     }
@@ -629,8 +664,16 @@ fn read_marker(dest: &Path, name: &str) -> anyhow::Result<Option<serde_json::Val
         true => returned_marker_remedy(&path),
         false => marker_remedy(dest),
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A dangling link is not an absent marker. A FIFO cannot stall startup.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(&path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => anyhow::bail!(
             "storage migration refused: the marker {} cannot be read ({e}); the target is not \
@@ -647,6 +690,12 @@ fn read_marker(dest: &Path, name: &str) -> anyhow::Result<Option<serde_json::Val
             remedy()
         )
     };
+    if !file.metadata()?.is_file() || path.symlink_metadata()?.file_type().is_symlink() {
+        return Err(invalid("not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|e| invalid(&format!("cannot be read: {e}")))?;
     if bytes.is_empty() {
         return Err(invalid("empty file"));
     }
@@ -658,8 +707,31 @@ fn read_marker(dest: &Path, name: &str) -> anyhow::Result<Option<serde_json::Val
             "version {its} instead of {MARKER_VERSION}"
         )));
     }
-    if !v["nodes"].is_object() || !v["relationships"].is_object() {
-        return Err(invalid("no verified counts"));
+    let (source, target) = match name {
+        DONE_MARKER => ("default", "obrain"),
+        RETURNED_MARKER => ("obrain", "default"),
+        _ => return Err(invalid("unknown marker")),
+    };
+    if v["source"] != source || v["target"] != target {
+        return Err(invalid("wrong migration direction"));
+    }
+    if v["verified_at"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_none()
+    {
+        return Err(invalid("missing or malformed verification date"));
+    }
+    for key in ["nodes", "relationships"] {
+        if !v[key]
+            .as_object()
+            .is_some_and(|counts| counts.values().all(serde_json::Value::is_u64))
+        {
+            return Err(invalid("missing or malformed verified counts"));
+        }
+    }
+    if (name == RETURNED_MARKER) == v["given_to"].is_null() {
+        return Err(invalid("missing or unexpected return destination"));
     }
     Ok(Some(v))
 }
@@ -668,9 +740,8 @@ fn read_marker(dest: &Path, name: &str) -> anyhow::Result<Option<serde_json::Val
 /// because under a supervisor that restarts the process the refusal repeats.
 fn marker_remedy(dest: &Path) -> String {
     format!(
-        "To recover: either EMPTY the directory {} (delete its content: the source is \
-         untouched) and restart, which migrates again; or start on the source meanwhile with \
-         STORAGE_MIGRATION_ROLLBACK=true (storage.migration.rollback: true)",
+        "To recover: preserve {} and the source. Check both for writes since the switch. \
+         Once the authoritative source is established, migrate into a new empty directory",
         dest.display()
     )
 }
@@ -678,9 +749,8 @@ fn marker_remedy(dest: &Path) -> String {
 /// What to do about a marker that does not prove that the base was given back.
 fn returned_marker_remedy(marker: &Path) -> String {
     format!(
-        "To recover: remove {}, which leaves the base as it is, empty the Neo4j and the \
-         Meilisearch that it was to be given to, and restart with storage.migration.from = \
-         'obrain'",
+        "To recover: preserve {} and both databases. Restore the verified marker from backup \
+         or reconcile writes on both sides before attempting another return",
         marker.display()
     )
 }
@@ -848,7 +918,7 @@ pub async fn run_startup_migration(
 
     if req.rollback {
         if let Some(dest) = req.configured_dest.as_deref() {
-            verifier_retour_default(dest)?;
+            verifier_retour_default(dest, migrator).await?;
         }
         return Ok(StartupOutcome::StayOnSource {
             reason: "rollback demanded by configuration — staying on the source".into(),
@@ -950,12 +1020,12 @@ async fn given_already(from: &Path, migrator: &dyn Migrator) -> anyhow::Result<b
     let Some(marker) = read_marker(from, RETURNED_MARKER)? else {
         return Ok(false);
     };
+    refuse_interrupted_switch(from)?;
     let here = migrator.was_given_here(&marker["given_to"]).await;
     here.with_context(|| {
         format!(
             "storage way back refused: {} was given back already, on {}, and not to what is named \
-             now. Name the Neo4j and the Meilisearch that have it; or remove {} to give it back again, \
-             without what was written there since",
+             now. Name the Neo4j and the Meilisearch that have it. Preserve {} and both databases",
             from.display(),
             marker["verified_at"].as_str().unwrap_or("an unknown date"),
             from.join(RETURNED_MARKER).display()
@@ -985,6 +1055,7 @@ pub async fn run_return(
         from.display()
     );
     let _lock = MigrationLock::acquire(from)?;
+    refuse_interrupted_switch(from)?;
     if given_already(from, migrator).await? {
         return Ok(());
     }
@@ -1004,25 +1075,13 @@ pub async fn run_return(
     })
 }
 
-/// The outcome of a start that serves an already migrated target, with the
-/// rollback trace when there is one: a trace that cannot be read refuses the
-/// start. It stays until the target is served, so that a start that fails does
-/// not lose the warning.
+/// Only a reconciled target can be served after an earlier switch.
 fn served(dest: PathBuf) -> anyhow::Result<StartupOutcome> {
-    let trace = dest.join(ROLLBACK_MARKER);
-    let after_rollback = match std::fs::read_to_string(&trace) {
-        Ok(since) => Some(since.trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => anyhow::bail!(
-            "storage migration refused: the trace {} cannot be read ({e}). It says since when the \
-             source was written, which this target lacks: read it, then remove it",
-            trace.display()
-        ),
-    };
+    refuse_returned(&dest)?;
     Ok(StartupOutcome::ServeTarget {
         dest,
         already_migrated: true,
-        after_rollback,
+        after_rollback: None,
         scratch: None,
     })
 }
@@ -1324,7 +1383,10 @@ mod tests {
         let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
         let base = a_base(root.path());
         let (fake, held) = (Fake::new(&gate, data()), gate.enter());
-        let refused = format!("{:#}", verifier_retour_default(&base).unwrap_err());
+        let refused = format!(
+            "{:#}",
+            verifier_retour_default(&base, &fake).await.unwrap_err()
+        );
         assert!(refused.contains("storage.migration.from"), "{refused}");
         refuse_returned(&base).unwrap();
         for _ in 0..2 {
@@ -1340,7 +1402,7 @@ mod tests {
             (&"obrain".into(), &7.into())
         );
         assert!(base.join("substrate.meta").exists());
-        verifier_retour_default(&base).unwrap();
+        verifier_retour_default(&base, &fake).await.unwrap();
         let refused = refuse_returned(&base).unwrap_err().to_string();
         assert!(refused.contains("given back to Neo4j"), "{refused}");
     }
@@ -1354,6 +1416,11 @@ mod tests {
         run_return(&base, &fake, &held).await.unwrap();
         let marker = std::fs::read(base.join(RETURNED_MARKER)).unwrap();
         fake.is = "another";
+        let restart = verifier_retour_default(&base, &fake).await.unwrap_err();
+        assert!(
+            format!("{restart:#}").contains("this is another"),
+            "{restart:#}"
+        );
         let refused = format!("{:#}", run_return(&base, &fake, &held).await.unwrap_err());
         assert!(
             refused.contains("this is another") && refused.contains(RETURNED_MARKER),
@@ -1406,15 +1473,12 @@ mod tests {
         std::fs::write(base.join(RETURNED_MARKER), "").unwrap();
         let answers = [
             run_return(&base, &fake, &held).await,
-            verifier_retour_default(&base),
+            verifier_retour_default(&base, &fake).await,
             refuse_returned(&base),
         ];
         for refused in answers.map(|answer| answer.unwrap_err().to_string()) {
             assert!(refused.contains("is invalid (empty file)"), "{refused}");
-            assert!(
-                refused.contains("which leaves the base as it is"),
-                "{refused}"
-            );
+            assert!(refused.contains("preserve"), "{refused}");
         }
         assert!(fake.given_back.lock().unwrap().is_empty());
     }
@@ -1523,9 +1587,9 @@ mod tests {
         // It says exactly what to do (a supervisor restarts the process, so the
         // refusal repeats until the operator acts).
         assert!(
-            err.contains("EMPTY the directory")
+            err.contains("preserve")
                 && err.contains(&dest.display().to_string())
-                && err.contains("STORAGE_MIGRATION_ROLLBACK=true"),
+                && err.contains("new empty directory"),
             "{err}"
         );
         assert_eq!(fake.copies(), 0, "never overwritten");
@@ -1963,57 +2027,111 @@ mod tests {
                 .expect_err(why)
                 .to_string();
             assert!(
-                err.contains("is invalid") && err.contains("EMPTY the directory"),
+                err.contains("is invalid") && err.contains("preserve"),
                 "{why}: {err}"
             );
             assert_eq!(fake.copies(), 0, "{why}: never overwritten");
         }
     }
 
-    /// A trace written by an older binary is still reported on the existing
-    /// v1 target-serving path. This fixture does not perform a rollback.
     #[tokio::test]
-    async fn the_trace_of_a_rollback_is_reported_until_the_target_is_served() {
+    async fn legacy_or_interrupted_switches_preserve_both_sides_across_restarts() {
         let gate = ReadOnlyGate::new();
-        let root = tempfile::tempdir().unwrap();
-        let dest = root.path().join("base");
-        migrated(&gate, &dest).await;
+        let held = gate.enter();
+        for trace in [
+            ROLLBACK_MARKER,
+            ".po-migration-rolled-back.tmp",
+            ".po-migration-done.tmp",
+            ".po-returned.tmp",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().join("base");
+            migrated(&gate, &base).await;
+            let fake = Fake::new(&gate, data());
+            let marker = std::fs::read(base.join(DONE_MARKER)).unwrap();
+            std::fs::write(base.join(trace), "2026-11-29T00:00:00Z").unwrap();
+            for _ in 0..2 {
+                let err = run_startup_migration(&request(&base), &fake, &held)
+                    .await
+                    .unwrap_err();
+                assert!(format!("{err:#}").contains(trace), "{err:#}");
+                assert!(verifier_retour_default(&base, &fake).await.is_err());
+                assert!(refuse_returned(&base).is_err());
+                assert!(run_return(&base, &fake, &held).await.is_err());
+                assert_eq!(std::fs::read(base.join(DONE_MARKER)).unwrap(), marker);
+                assert_eq!(
+                    std::fs::read_to_string(base.join(trace)).unwrap(),
+                    "2026-11-29T00:00:00Z"
+                );
+            }
+            assert_eq!(fake.copies(), 0);
+            assert!(fake.given_back.lock().unwrap().is_empty());
+        }
+    }
 
-        let ro = gate.enter();
-        let plain = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
-            .await
-            .unwrap();
-        assert!(
-            matches!(
-                plain,
-                StartupOutcome::ServeTarget {
-                    after_rollback: None,
-                    ..
-                }
-            ),
-            "{plain:?}"
-        );
-
-        std::fs::write(dest.join(ROLLBACK_MARKER), "2026-11-29T00:00:00Z").unwrap();
-
-        for _ in 0..2 {
-            let after = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro)
-                .await
-                .unwrap();
+    #[tokio::test]
+    async fn a_foreign_marker_cannot_switch_the_direction_or_clear_a_return() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let base = root.path().join("base");
+        migrated(&gate, &base).await;
+        let fake = Fake::new(&gate, data());
+        let held = gate.enter();
+        let marker = read_marker(&base, DONE_MARKER).unwrap().unwrap();
+        let bytes = serde_json::to_vec(&marker).unwrap();
+        std::fs::write(base.join(RETURNED_MARKER), &bytes).unwrap();
+        for answer in [
+            verifier_retour_default(&base, &fake).await,
+            run_return(&base, &fake, &held).await,
+            refuse_returned(&base),
+        ] {
+            let error = answer.unwrap_err();
             assert!(
-                matches!(&after, StartupOutcome::ServeTarget { after_rollback: Some(t), .. } if !t.is_empty()),
-                "{after:?}"
+                error.to_string().contains("wrong migration direction"),
+                "{error:#}"
             );
         }
+        assert_eq!(std::fs::read(base.join(RETURNED_MARKER)).unwrap(), bytes);
+        std::fs::remove_file(base.join(RETURNED_MARKER)).unwrap();
+        for (field, invalid) in [
+            ("verified_at", serde_json::json!("yesterday")),
+            ("nodes", serde_json::json!({"Project": -1})),
+            ("relationships", serde_json::json!({"LINKED_TO": "4"})),
+            ("given_to", serde_json::json!("elsewhere")),
+        ] {
+            let mut corrupted = marker.clone();
+            corrupted[field] = invalid;
+            std::fs::write(base.join(DONE_MARKER), corrupted.to_string()).unwrap();
+            assert!(refuse_returned(&base).is_err());
+            assert!(run_startup_migration(&request(&base), &fake, &held)
+                .await
+                .is_err());
+        }
+        assert_eq!(fake.copies(), 0);
+        assert!(fake.given_back.lock().unwrap().is_empty());
+    }
 
-        std::fs::write(dest.join(ROLLBACK_MARKER), [0xff]).unwrap();
-        let refused = run_startup_migration(&request(&dest), &Fake::new(&gate, data()), &ro).await;
-        let refused = refused.unwrap_err().to_string();
-        assert!(
-            refused.contains(ROLLBACK_MARKER) && refused.contains("cannot be read"),
-            "{refused}"
-        );
-        assert_eq!(std::fs::read(dest.join(ROLLBACK_MARKER)).unwrap(), [0xff]);
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_return_marker_does_not_authorize_either_store() {
+        let (gate, root) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
+        let base = a_base(root.path());
+        let fake = Fake::new(&gate, data());
+        let held = gate.enter();
+        run_return(&base, &fake, &held).await.unwrap();
+        let marker = base.join(RETURNED_MARKER);
+        let other = root.path().join("elsewhere");
+        std::fs::rename(&marker, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &marker).unwrap();
+        for _ in 0..2 {
+            assert!(verifier_retour_default(&base, &fake).await.is_err());
+            assert!(refuse_returned(&base).is_err());
+            assert!(run_return(&base, &fake, &held).await.is_err());
+            assert!(marker.is_symlink());
+            if other.exists() {
+                std::fs::remove_file(&other).unwrap();
+            }
+        }
+        assert_eq!(fake.given_back.lock().unwrap().len(), 1);
     }
 
     /// Regression (operational trap): a failed non-disposable copy left data in

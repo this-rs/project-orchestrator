@@ -9,7 +9,7 @@ on:
     # which runs everything (build, API, coverage and the parity matrix). See the FULL-tier `if`.
     # ready_for_review: marking a draft PR into main as ready is what starts its FULL tier.
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, "integ/**", "consolidation/**"]
+    branches: [main, "integ/**", "consolidation/**", feat/continuity-notes-obrain, feat/upgrade-obrain-leptos]
   # Cold run: nothing restored from any cache (see "Cache policy" below).
   schedule:
     - cron: "17 3 * * *"
@@ -973,7 +973,8 @@ jobs:
       - name: Run the migrator unit tests
         run: |
           set -o pipefail
-          cargo test --features obrain-backend --lib storage::migrator 2>&1 | tee /tmp/migrator.log
+          cargo test --locked --features obrain-backend --lib storage:: 2>&1 | tee /tmp/migrator.log
+          grep -F 'a_legacy_rollback_never_serves_the_stale_obrain_base ... ok' /tmp/migrator.log
           grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/migrator.log
       - name: Run the task-and-step portage tests
         run: |

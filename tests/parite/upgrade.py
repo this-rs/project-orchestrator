@@ -1,0 +1,328 @@
+"""Upgrade an actual v0.0.21 installation, then give its data back to v0.0.21.
+
+Pass the released orchestrator and then the candidate. Requires local Docker.
+Only this invocation's fresh containers and directories are used. No database
+address, credentials, volume, container name or production config is accepted.
+"""
+import argparse
+from contextlib import contextmanager, ExitStack
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import urlopen
+from uuid import UUID
+
+import serveur_po as po
+
+# Same versions and digests as .github/workflows/parite-rest.yml.
+NEO4J = "ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069"
+MEILI = "ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681"
+LOCAL = "127.0.0.1"
+SPACE = "/api/workspaces/upgrade"
+NOTES = "/api/notes"
+FIELDS = ("id", "project_id", "note_type", "content", "tags", "status")
+
+
+def require(ok, message):
+    if not ok:
+        raise AssertionError(message)
+
+
+def record(phase, **details):
+    print(json.dumps({"phase": phase, **details}, ensure_ascii=False), flush=True)
+
+
+def docker(*args):
+    return subprocess.check_output(
+        ["docker", "--host", "unix:///var/run/docker.sock", *args], text=True, timeout=300
+    ).strip()
+
+
+@contextmanager
+def container(image, port, *options):
+    cid = docker("run", "--rm", "-d", "-p", f"{LOCAL}::{port}", *options, image)
+    try:
+        address = docker("port", cid, f"{port}/tcp")
+        host, actual = address.split(":")
+        require(host == LOCAL and actual.isdigit(), f"unexpected publication: {address}")
+        yield cid, address
+    finally:
+        docker("rm", "--force", "--volumes", cid)
+
+
+@contextmanager
+def databases():
+    # Build two independent pairs, never clear the old pair to make room.
+    key = secrets.token_hex(24)
+    with container(NEO4J, 7687, "-e", "NEO4J_AUTH=none", "-e", 'NEO4J_PLUGINS=["apoc"]',
+                   "-e", "NEO4J_server_memory_heap_max__size=768m",
+                   "-e", "NEO4J_server_memory_pagecache_size=256m") as (graph, bolt), \
+         container(MEILI, 7700, "-e", f"MEILI_MASTER_KEY={key}",
+                   "-e", "MEILI_NO_ANALYTICS=true") as (_, http):
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                with urlopen(f"http://{http}/health", timeout=2):
+                    pass
+                answer = docker("exec", graph, "cypher-shell", "--format", "plain",
+                                "MATCH (n) RETURN count(n) AS nodes;")
+                require(answer.splitlines()[-1].strip() == "0", "new Neo4j is not empty")
+                break
+            except (OSError, subprocess.CalledProcessError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(2)
+        yield {"NEO4J_URI": f"bolt://{bolt}", "MEILISEARCH_URL": f"http://{http}",
+               "MEILISEARCH_KEY": key}
+
+
+def marker(base, forward):
+    name = ".po-migration-done" if forward else ".po-returned"
+    data = json.loads((base / name).read_text())
+    direction = ("default", "obrain") if forward else ("obrain", "default")
+    require((data["source"], data["target"]) == direction, f"wrong direction in {name}")
+    require(data["verified_at"] and sum(data["nodes"].values()) > 0
+            and sum(data["relationships"].values()) > 0, f"empty verification in {name}")
+    if not forward:
+        require(data["given_to"]["neo4j"] and data["given_to"]["documents"] > 0,
+                "return lacks Neo4j identity or indexed documents")
+    record(name, nodes=data["nodes"], relationships=data["relationships"])
+
+
+@contextmanager
+def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None):
+    """Run each phase in a fresh process, with migration.from present for one boot only."""
+    base = root / "obrain"
+    with socket.socket() as sock:
+        sock.bind((LOCAL, 0))
+        port = sock.getsockname()[1]
+    url = f"http://{LOCAL}:{port}"
+    env = {"HOME": str(root / "home"), "PATH": os.environ["PATH"], "RUST_LOG": "info",
+           "PO_UPDATE_CHECK": "off", "SERVER_BIND_ADDR": LOCAL, "EMBEDDING_PROVIDER": "disabled",
+           "STORAGE_BACKEND": backend, "STORAGE_OBRAIN_PATH": str(base),
+           "STORAGE_OBRAIN_CREATE": "0", **pair}
+    if source:
+        env["STORAGE_MIGRATION_FROM"] = source
+    log = root / (phase + ".log")
+    with log.open("wb") as stream:
+        process = subprocess.Popen([binary, "serve", "--port", str(port), "--no-frontend"],
+                                   cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
+    try:
+        if refusal:
+            code = process.wait(timeout=90)
+            messages = log.read_text(errors="replace")
+            require(code > 0 and refusal in messages, f"{phase}: missing refusal {refusal}")
+            record(phase, refusal=refusal)
+            yield None
+            return
+        deadline = time.monotonic() + 300
+        while process.poll() is None and time.monotonic() < deadline:
+            try:
+                with urlopen(url + "/health", timeout=2):
+                    break
+            except OSError:
+                time.sleep(.25)
+        else:
+            raise RuntimeError(f"{phase}: startup failed or timed out")
+        messages = log.read_text(errors="replace")
+        if backend == "obrain":
+            require("storage backend: obrain" in messages, f"{phase}: source fallback")
+        if source:
+            proof = ("storage migration: content fingerprint verified" if source == "default"
+                     else "storage way back: Neo4j holds all")
+            require(proof in messages, f"{phase}: migration not verified")
+            marker(base, source == "default")
+
+        po.JETON.clear()
+        code, result, _ = po.envoyer("POST", url + "/auth/login", po.COMPTE, 30, po.JSON)
+        require(code == 200 and result["token"], f"{phase}: password login failed")
+        po.JETON["authorization"] = "Bearer " + result["token"]
+
+        def request(path, method="GET", body=None, *, missing=False):
+            status, data, _ = po.demander(method, url + path, body, delai=60)
+            expected = status == 404 if missing else 200 <= status < 300
+            require(expected, f"{phase}: {method} {path}: {status} {str(data)[:180]}")
+            return data
+
+        yield request
+        require(process.poll() is None, f"{phase}: unexpected process exit")
+    except Exception:
+        for line in log.read_text(errors="replace").splitlines()[-30:]:
+            print(line[:420], file=sys.stderr)
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+
+
+def identifier(response):
+    return str(UUID(response["id"]))
+
+
+def fields(note):
+    return {key: note[key] for key in FIELDS}
+
+
+def add(read, state, number, text):
+    payload = {"project_id": state["project"], "note_type": "tip" if number % 2 else "gotcha",
+               "content": text, "tags": ["upgrade", f"case-{number}"]}
+    note_id = identifier(read(NOTES, "POST", payload))
+    state["notes"][note_id] = dict(payload, id=note_id, status="active")
+    return note_id
+
+
+def remove(read, state, note_id):
+    read(f"{NOTES}/{note_id}", "DELETE")
+    del state["notes"][note_id]
+    state["deleted"].append(note_id)
+
+
+def seed(read, root):
+    workspace = identifier(read("/api/workspaces", "POST", {
+        "name": "Upgrade", "slug": "upgrade", "metadata": {"provenance": "v0.0.21"}}))
+    project = identifier(read("/api/projects", "POST", {
+        "name": "Fixture", "slug": "fixture", "root_path": str(root / "project")}))
+    read(SPACE + "/projects", "POST", {"project_id": project})
+    plan = identifier(read("/api/plans", "POST", {
+        "project_id": project, "title": "Passage", "description": "Données antérieures", "priority": 2}))
+    task = identifier(read(f"/api/plans/{plan}/tasks", "POST", {
+        "title": "Vérifier", "description": "Vérifier la reprise", "steps": [{"description": "Relire"}]}))
+    decision = identifier(read(f"/api/tasks/{task}/decisions", "POST", {
+        "description": "Conserver les UUID", "rationale": "Références durables",
+        "alternatives": ["Recréer les liens"]}))
+    state = dict(workspace=workspace, project=project, plan=plan, task=task, decision=decision,
+                 notes={}, deleted=[], search={})
+    for n in range(26):
+        add(read, state, n, f"Note du dépôt {n} — déjà écrite\nLigne 2")
+    state["search"]["orchiddepot"] = add(read, state, 27, "orchiddepot témoin historique")
+    remove(read, state, add(read, state, 28, "Supprimée avant la migration"))
+    return state
+
+
+def change(read, state):
+    changed, deleted = list(state["notes"])[:2]
+    patch = {"content": "Modifiée sur Obrain", "status": "needs_review", "tags": ["changed"]}
+    read(f"{NOTES}/{changed}", "PATCH", patch)
+    state["notes"][changed].update(patch)
+    remove(read, state, deleted)
+    state["search"]["orchidretour"] = add(read, state, 29, "orchidretour créée sur Obrain")
+
+
+def check_pages(read, expected, kind, snapshot):
+    query = "workspace_slug=upgrade" + ("&note_type=" + kind if kind else "")
+    if snapshot:
+        query += "&snapshot=true"
+    required = {key: note for key, note in expected.items() if not kind or note["note_type"] == kind}
+    rows, revisions = [], set()
+    for offset in range(0, len(required), 7):
+        page = read(f"{NOTES}?{query}&offset={offset}&limit=7")
+        require(page["total"] == len(required), f"wrong total for {query}")
+        require(len(page["items"]) == min(7, len(required) - offset), f"short page at {offset}")
+        rows.extend(fields(n) for n in page["items"])
+        if snapshot:
+            revisions.add(page["revision"])
+    require(len(rows) == len(required) and {n["id"]: n for n in rows} == required,
+            f"missing, duplicated or changed notes for {query}")
+    if snapshot:
+        require(len(revisions) == 1 and all(revisions), f"mixed snapshots for {query}")
+
+
+def verify(read, state, phase, snapshot=False):
+    workspace = read(SPACE)
+    require(workspace["id"] == state["workspace"] and workspace["metadata"]["provenance"] == "v0.0.21",
+            "workspace changed")
+    require([p["id"] for p in read(SPACE + "/projects")] == [state["project"]], "lost membership")
+    require(read("/api/projects/fixture")["id"] == state["project"], "project changed")
+    plan = read("/api/plans/" + state["plan"])
+    require(plan["plan"]["title"] == "Passage" and [t["task"]["id"] for t in plan["tasks"]]
+            == [state["task"]], "plan or task link changed")
+    task = read("/api/tasks/" + state["task"])
+    require(task["task"]["title"] == "Vérifier" and [s["description"] for s in task["steps"]]
+            == ["Relire"], "task or steps changed")
+    require([d["id"] for d in task["decisions"]] == [state["decision"]], "lost decision link")
+    decision = read("/api/decisions/" + state["decision"])
+    require(decision["description"] == "Conserver les UUID" and decision["rationale"] == "Références durables"
+            and decision["alternatives"] == ["Recréer les liens"], "decision changed")
+    for kind in ("", "tip"):
+        check_pages(read, state["notes"], kind, snapshot)
+    for note_id, expected in state["notes"].items():
+        require(fields(read(f"{NOTES}/{note_id}")) == expected, f"changed detail {note_id}")
+    for note_id in state["deleted"]:
+        read(f"{NOTES}/{note_id}", missing=True)
+    for token, note_id in state["search"].items():
+        deadline = time.monotonic() + 45
+        while note_id not in {hit["note"]["id"] for hit in read(f"{NOTES}/search?q={token}")}:
+            require(time.monotonic() < deadline, f"missing search document {note_id}")
+            time.sleep(.4)
+    digest = sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
+    record(phase, notes=len(state["notes"]), removed=state["deleted"], project=state["project"],
+           task=state["task"], decision=state["decision"], verified_sha256=digest)
+
+
+def run(old, candidate):
+    require(not old.samefile(candidate), "expected two distinct binaries")
+    with tempfile.TemporaryDirectory(prefix="po-upgrade-") as directory, ExitStack() as stack:
+        root = Path(directory).resolve()
+        (root / "home").mkdir()
+        (root / "project").mkdir()
+        (root / ".env").touch()
+        po.COMPTE["password"] = secrets.token_hex(16)
+        (root / "config.yaml").write_text(f"""
+setup_completed: true
+server:
+  bind_addr: "{LOCAL}"
+  serve_frontend: false
+auth:
+  jwt_secret: "{secrets.token_hex(32)}"
+  root_account:
+    email: "{po.COMPTE['email']}"
+    name: Banc
+    password_hash: "{po.COMPTE['password']}"
+""")
+        before = stack.enter_context(databases())
+        isolated = {"NEO4J_URI": "bolt://127.0.0.1:1", "MEILISEARCH_URL": "http://127.0.0.1:1"}
+        with server(root, "legacy", old, before) as read:
+            state = seed(read, root)
+            verify(read, state, "legacy")
+        with server(root, "upgrade", candidate, before, backend="obrain", source="default") as read:
+            verify(read, state, "upgrade", snapshot=True)
+            change(read, state)
+            verify(read, state, "obrain-writes", snapshot=True)
+        with server(root, "reopen", candidate, isolated, backend="obrain") as read:
+            verify(read, state, "reopen", snapshot=True)
+        with server(root, "stale-source", candidate, before, refusal="storage rollback refused"):
+            pass
+        after = stack.enter_context(databases())
+        with server(root, "return", candidate, after, source="obrain") as read:
+            verify(read, state, "return")
+        with server(root, "reopen-return", candidate, after) as read:
+            verify(read, state, "reopen-return")
+        with server(root, "wrong-neo4j", candidate, before, refusal="storage way back refused"):
+            pass
+        with server(root, "returned-base", candidate, isolated, backend="obrain",
+                    refusal="storage backend refused"):
+            pass
+        with server(root, "legacy-return", old, after) as read:
+            verify(read, state, "legacy-return")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("old", type=Path)
+    parser.add_argument("candidate", type=Path)
+    args = parser.parse_args()
+    run(args.old.resolve(), args.candidate.resolve())

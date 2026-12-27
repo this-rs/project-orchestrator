@@ -1,0 +1,78 @@
+name: Upgrade from PO v0.0.21
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [feat/continuity-notes-obrain, "consolidation/**", main]
+    paths:
+      - .github/workflows/upgrade.yml
+      - tests/parite/**
+      - src/storage/**
+      - src/obrain/**
+      - src/modules/**
+      - src/lib.rs
+      - src/main.rs
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: upgrade-v21-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  round-trip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test the migration assertions
+        run: python3 tests/parite/upgrade_test.py
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/test-profile
+      - uses: ./.github/actions/pinned-toolchain-only
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-obrain-upgrade
+          save-if: false
+          cache-workspace-crates: false
+      # Keep the database containers out of the compiler's peak memory use.
+      - name: Compile the candidate
+        run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - name: Verify the published Linux x86_64 archive before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          # Asset 867220592 of release v0.0.21, including the matching ONNX shared library.
+          gh api -H 'Accept: application/octet-stream' \
+            repos/this-rs/project-orchestrator/releases/assets/867220592 > v21.tar.gz
+          echo '1e6ceb263141cb43f185c50f1858e3c5b0d4e7ab381bbcd0a479831b56302400  v21.tar.gz' | sha256sum --check
+          tar -xzf v21.tar.gz
+          test -x orchestrator-0.0.21-linux-x86_64/orchestrator
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Read back the upgrade and the return with both generations
+        run: |
+          set -o pipefail
+          python3 tests/parite/upgrade.py \
+            "$RUNNER_TEMP/orchestrator-0.0.21-linux-x86_64/orchestrator" \
+            target/debug/orchestrator | tee "$RUNNER_TEMP/upgrade.jsonl"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upgrade-v21-results
+          path: ${{ runner.temp }}/upgrade.jsonl
+          if-no-files-found: warn

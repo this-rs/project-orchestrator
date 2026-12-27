@@ -707,7 +707,20 @@ async fn what_was_written_since_the_switch_goes_back_to_an_empty_neo4j() {
         format!("{refused:#}").contains("that one was another"),
         "{refused:#}"
     );
+    // Removing migration.from must not skip the receiver check on restart.
+    let mut plain = config(dir.path(), &base);
+    plain.storage_backend = "default".into();
+    plain.storage_migration.from = None;
+    for _ in 0..2 {
+        let start = StorageBackend::from_config_in(&plain, &migrator(), &gate).await;
+        let error = start.err().expect("the receiving Neo4j must match");
+        assert!(
+            format!("{error:#}").contains("that one was another"),
+            "{error:#}"
+        );
+    }
     assert_eq!(unknown_to_po(&g).await, unknown);
+    assert_eq!(since.read(&client).await, read);
 }
 
 /// A way back that stops, wherever it does, leaves the base as it was: PO serves it again, or gives it back once

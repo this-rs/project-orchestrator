@@ -8,7 +8,7 @@ name: Parité REST
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: ["consolidation/**"]
+    branches: ["consolidation/**", feat/continuity-notes-obrain]
     paths:
       - tests/parite/**
       - docs/parity/inventory.tsv
@@ -35,8 +35,8 @@ env:
 jobs:
   parite:
     name: Parité REST Neo4j / Obrain
-    # Un brouillon ne la déclenche pas : une compilation complète, puis deux lectures de toutes les routes.
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    # Qualifier aussi la migration historique sur son brouillon, avant toute bascule.
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft || github.head_ref == 'feat/upgrade-obrain-leptos'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
