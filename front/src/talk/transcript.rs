@@ -376,14 +376,15 @@ impl Transcript {
         if last == Some(&word) || (tools.is_empty() && servers.is_empty()) {
             return None;
         }
-        let (rank, ended) = match self.turns.last() {
-            Some(turn) if turn.end.is_some() => (self.turns.len() - 1, turn),
+        let (rank, turn) = match self.turns.last() {
+            Some(turn) if turn.voice == Voice::Assistant => (self.turns.len() - 1, turn),
             _ => return Some(self.adds(said, None, Piece::Word(word))),
         };
-        // An answer can be over before the program that gives it says so. It is the start of this turn, and no other one.
+        // A program can say that it starts after its first call, or once its answer is over. It is the start of this turn,
+        // and no other one.
         let is_first = |it: &Arc<Piece>| matches!(**it, Piece::Word(Word::Begins { .. }));
-        let pieces = match ended.pieces.iter().any(is_first) {
-            true => ended.pieces.len(),
+        let pieces = match turn.pieces.iter().any(is_first) {
+            true => turn.pieces.len(),
             false => 0,
         };
         self.turns[rank]
@@ -1263,6 +1264,9 @@ mod tests {
         let _ = it.hear(&told(starts(&["Bash", "Read"])));
         assert!(is_a_start(&it, 4), "{:?}", texts(&it));
         assert_eq!(it.turns.len(), 2);
+        // Or in the middle of its turn.
+        let it = Transcript::of(&kept(&[user("go"), call("a"), starts(&["Bash"])]));
+        assert!(is_a_start(&it, 0), "{:?}", texts(&it));
     }
 
     #[test]
