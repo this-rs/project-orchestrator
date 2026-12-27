@@ -1177,7 +1177,7 @@ async fn a_component_cut_while_it_changes_project_is_not_lost() {
         let its = store.get_project(new).await.unwrap().unwrap().name;
         for _ in 0..2 {
             let seen = store.get_workspace_topology(world.workspace).await;
-            assert_eq!(named(seen.unwrap()), [its.clone()], "cut {cut}");
+            assert_eq!(named(seen.unwrap()), [&*its], "cut {cut}");
             drop(store);
             store = open(&base).await;
         }
