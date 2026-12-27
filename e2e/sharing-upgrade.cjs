@@ -8,6 +8,9 @@ const restart = require('node:util').promisify(require('node:child_process').exe
 const {env} = process
 const baseURL = env.PO_TEST_URL
 const project = env.PO_TEST_PROJECT
+const control = env.PO_TEST_CONTROL_PROJECT
+assert.match(control, /^[a-f0-9-]{36}$/)
+assert.notEqual(project, control)
 assert.equal(env.PO_ISOLATED_OBRAIN, '1')
 assert.equal(env.PO_LEPTOS_ONLY, '1')
 assert.equal(env.PO_TEST_WORKSPACE, 'convergence')
@@ -60,11 +63,10 @@ async function submit(page, method, path, body) {
 }
 
 async function configure({api, page}) {
-  const second = await api('/api/projects', { slug:'control', name:'Control', profile:'work' })
-  await api('/api/workspaces/convergence/projects', {project_id:second.id})
+  assert.equal((await api('/api/projects/control')).id, control)
   const make = async project_id => (await api('/api/notes', {project_id, note_type:'tip', content:'Same note'})).id
   mine = await make(project)
-  other = await make(second.id)
+  other = await make(control)
   assert(mine && other && mine !== other)
   untouched = await api(far)
   expected = await api(policy)
@@ -124,6 +126,8 @@ async function openForRetraction(page) {
 }
 
 async function check({api}, consent) {
+  const members = await api('/api/workspaces/convergence/projects')
+  assert.deepEqual(members.map(p => p.id).sort(), [project, control].sort())
   assert.deepEqual(await api(policy), expected)
   assert.deepEqual(await api(far), untouched)
   assert.equal((await api(note(mine))).sharing_consent, consent)

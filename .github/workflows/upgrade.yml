@@ -127,6 +127,18 @@ jobs:
             --next "$RUNNER_TEMP/candidate/dist/next" python3 -B scripts/check_standalone.py \
             "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate.tar.gz" --pack --served > "$RUNNER_TEMP/leptos-archive.json"
           python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive_sha256"])' "$RUNNER_TEMP/leptos-archive.json"
+      - name: Check the same package in a local read-only image, including a restart
+        if: success() || failure()
+        run: |
+          bash scripts/check-obrain-image.sh "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/leptos-image.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, sys
+          from pathlib import Path
+          folder = Path(sys.argv[1])
+          archive, image = [json.loads((folder / f"leptos-{name}.json").read_text()) for name in ("archive", "image")]
+          assert image["archive_sha256"] == archive["archive_sha256"] and image["assets_checked_twice"]
+          print(image["image"])
+          PY
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |
@@ -260,7 +272,7 @@ jobs:
         if: success() || failure()
         run: |
           report="$RUNNER_TEMP/leptos-sharing-upgrade.json"
-          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+          python3 e2e/launch.py --leptos-only --control-project --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/sharing-upgrade.cjs > "$report"
           python3 - "$report" <<'PY'
           import json, sys
@@ -296,6 +308,21 @@ jobs:
         run: |
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/provider-checks-upgrade.cjs > "$RUNNER_TEMP/leptos-provider-checks-upgrade.json"
           python3 -m json.tool "$RUNNER_TEMP/leptos-provider-checks-upgrade.json" >/dev/null
+      - name: Change chat permissions and defaults and check two process restarts
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/chat-policy-upgrade.cjs > "$RUNNER_TEMP/leptos-chat-policy-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-chat-policy-upgrade.json" >/dev/null
+      - name: Register a loopback MCP server without tools and verify its persistence
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/federation-upgrade.cjs > "$RUNNER_TEMP/leptos-federation-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-federation-upgrade.json" >/dev/null
+      - name: Confirm the retired hook installer remains inactive and preserves local files
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/hooks-upgrade.cjs > "$RUNNER_TEMP/leptos-hooks-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-hooks-upgrade.json" >/dev/null
       - name: Reopen a disposable local vault and verify metadata and locking
         if: success() || failure()
         run: |
@@ -316,6 +343,14 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/activity.cjs > "$RUNNER_TEMP/leptos-activity.json"
           cat "$RUNNER_TEMP/leptos-activity.json"
+      - name: Verify an in-place transfer of a disposable thread between two local providers
+        if: success() || failure()
+        env:
+          PO_TEST_CHAT: "1"
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/session-upgrade.cjs > "$RUNNER_TEMP/leptos-session-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-session-upgrade.json"
       - name: Reopen personal defaults and loopback provider without grants
         if: success() || failure()
         run: |
@@ -395,6 +430,14 @@ jobs:
           test ! -e "$RUNNER_TEMP/candidate/dist/assets"
           mkdir -p "$RUNNER_TEMP/verified-writes"
           mv "$RUNNER_TEMP/mixed-loss.json" "$RUNNER_TEMP/verified-writes/"
+      - name: Retire the loaded React client on the same origin and reopen in Leptos twice
+        run: |
+          report="$RUNNER_TEMP/retire-react.json"
+          python3 e2e/launch.py --retire-react --react react-continuity/dist \
+            --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" \
+            node e2e/retire-react.cjs > "$report"
+          cat "$report"
+          mv "$report" "$RUNNER_TEMP/verified-writes/"
       - name: Retain verified comparisons only
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
