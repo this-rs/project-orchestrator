@@ -307,6 +307,7 @@ pub fn Panel() -> impl IntoView {
             <Edge pulled=pulled />
             <Show when=move || was_open.get()>
                 {engine::provide()}
+                {crate::safe::provide()}
                 <aside class="po-chat-list" aria-label=tr!("chatA-messages.panel.conversations")>
                     <header class="po-chat-head">
                         <h2>{tr!("chatA-messages.panel.conversations")}</h2>

@@ -439,6 +439,34 @@ pub enum Statement {
         #[serde(default)]
         tasks: Vec<BesideTask>,
     },
+    /// The agent asks for a secret. What is typed goes to the safe, and is never said here.
+    SecretRequest {
+        id: Uuid,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        exists: bool,
+    },
+    SecretRequestResolved {
+        id: Uuid,
+    },
+    /// What its engine says of itself: it waits for somebody, or for a model.
+    ProviderNotice {
+        /// `credentials_locked`, `model_retry`, `model_recovered`…
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: String,
+        /// `action_required`, `latency`, `diagnostic`.
+        #[serde(default)]
+        severity: String,
+        #[serde(default)]
+        data: Option<Value>,
+    },
     /// The socket: who listens was recognised.
     AuthOk,
     AuthError,

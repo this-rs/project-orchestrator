@@ -13,7 +13,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Un bouton dans l'en-tête de toutes les pages l'ouvre ; il porte ce qui attend une réponse | `layout`, `ChatPanel` | partiel : sans ce qui attend une réponse |
 | Trois formes : fermé, posé à droite (320 à 800 px, à la souris), plein écran ; sur téléphone, plein écran | `ChatPanel` | fait : la largeur se garde, et se règle aussi au clavier |
 | L'adresse le garde (`?chat=<id>&chatView=open`) : un rechargement rouvre la même conversation | `useChatUrlSync`, `chatUrlState` | fait |
-| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans les réglages, rattacher, ni l'arbre des agents ; renommer et supprimer en plus |
+| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans rattacher ni l'arbre des agents ; renommer et supprimer en plus. Les réglages de permission s'ouvrent depuis le mode, à côté de ce qu'on écrit : c'est lui qu'ils règlent |
 | Le composeur flotte sur la conversation, qui défile dessous ; la dernière ligne reste dégagée | `ComposerDock` | fait |
 | Sur iPhone, le bas suit le clavier | `useVisualViewportHeight` | fait, à voir sur un iPhone |
 | Plein écran : les conversations à gauche, la conversation au milieu, l'arbre ou la chronologie à droite | `timelineRoom` | partiel : sans l'arbre ni la chronologie ; passer d'une forme à l'autre ne relit ni ne redessine rien |
@@ -42,7 +42,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
 | La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
 | Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | fait |
-| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | partiel : sans ouvrir le coffre ni donner le consentement sur place. Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
+| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | fait : le coffre s'ouvre dans le menu quand la clé d'un fournisseur y est ; le consentement s'y donne aussi, après avoir lu où part ce qui est dit (React ne le propose qu'une fois le message refusé). Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
 | L'effort de réflexion, dans le même menu | `EffortSection` | fait |
 | Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | fait |
 | Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | fait : choisir un autre fournisseur le rallume |
@@ -85,9 +85,9 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | partiel : celles qui tournent et les finies, leur coût, leur conversation ; sans le détail d'une exécution, le fil d'Ariane ni l'arbre |
 | La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
 | Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | fait ; un fournisseur qui ne garde rien pour la session le dit en refusant, et non avant |
-| Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | manque |
-| Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner` | manque |
-| « Exécuter dans X ? » | `ExecPlaceConfirmTray` | manque |
+| Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | fait : un mode que personne n'a touché repart tel quel |
+| Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place ; ce qu'un tour muet attend, et depuis quand (le coffre, un modèle qui ne répond pas) | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner`, `ModelWaitBanner` | fait : l'attente se retrouve après un rechargement, et compte depuis son début ; dans React elle est perdue |
+| « Exécuter dans X ? » | `ExecPlaceConfirmTray` | fait : avec la tâche qui le demande et le temps qui reste ; répondue ailleurs, la carte s'en va |
 | Pourquoi une conversation ne s'ouvre pas, et ce qu'on peut y faire ; panne d'un fournisseur ; ce que ce modèle ne sait pas faire | `ProviderStateCard`, `SessionOpenError`, `EngineBanner`, `ProviderOutageBanner` | manque |
 
 ## 6. D'où l'on vient

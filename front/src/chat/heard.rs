@@ -18,7 +18,9 @@ use super::at;
 use crate::api::{self, Asked, Failure};
 use crate::talk::beside::Under;
 use crate::talk::line::Listens;
-use crate::talk::transcript::{Piece, Question, Standing, Transcript, Turn, Voice, remembers};
+use crate::talk::transcript::{
+    Hold, Piece, Question, Standing, Transcript, Turn, Voice, remembers,
+};
 
 /// So many events are read at once, from the end. One of them is a word, a call, or what it gave.
 pub const AT_ONCE: usize = 200;
@@ -139,6 +141,10 @@ pub struct Heard {
     pub waiting: RwSignal<Vec<Waiting>>,
     /// The question that waits for its answer.
     pub asked: RwSignal<Option<Question>>,
+    /// What the turn under way waits for.
+    pub held: RwSignal<Option<Hold>>,
+    /// A secret is asked for, or is not any more: the safe has the list.
+    pub secrets: Trigger,
     /// What it runs on, as it last said it.
     pub standing: RwSignal<Standing>,
     /// The commands and the monitors that run now. None: nobody said.
@@ -174,6 +180,8 @@ impl Heard {
             works: RwSignal::new(false),
             waiting: RwSignal::new(Vec::new()),
             asked: RwSignal::new(None),
+            held: RwSignal::new(None),
+            secrets: Trigger::new(),
             standing: RwSignal::new(Standing::default()),
             runs: RwSignal::new(None),
             under: RwSignal::new(Vec::new()),
@@ -245,6 +253,9 @@ impl Heard {
             let under = said.under_way();
             if self.under.with_untracked(|it| *it != under) {
                 self.under.set(under);
+            }
+            if self.held.with_untracked(|it| it.as_ref() != said.held()) {
+                self.held.set(said.held().cloned());
             }
             let asked = said.asked();
             if self.asked.with_untracked(|it| it.as_ref() != asked) {
@@ -542,12 +553,20 @@ impl Listens for Heard {
         // It is told again, or it is kept now.
         self.told.update_value(Vec::clear);
         self.joins.set_value(true);
+        // What was asked for while the line was cut was told to nobody.
+        self.secrets.notify();
         self.puts_together();
     }
 
     fn hears(&self, said: HistoryEvent) {
         if self.told.is_disposed() {
             return;
+        }
+        if matches!(
+            said.event,
+            Statement::SecretRequest { .. } | Statement::SecretRequestResolved { .. }
+        ) {
+            self.secrets.notify();
         }
         let turns = self.said.try_update_value(|it| it.hear(&said));
         let is_over = said.event == Statement::ReplayComplete;

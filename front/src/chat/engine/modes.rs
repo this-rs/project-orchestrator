@@ -3,12 +3,13 @@
 use icondata_lu as lu;
 use leptos::prelude::*;
 
+use super::settings::Settings;
 use super::{Mode, Target};
 use crate::tr;
 use crate::ui::{Menu, MenuItem, icon, use_notices};
 
 impl Mode {
-    fn class(self) -> &'static str {
+    pub(super) fn class(self) -> &'static str {
         match self {
             Self::Trust => "po-mode po-mode--trust",
             Self::AutoEdits => "po-mode po-mode--edits",
@@ -58,10 +59,14 @@ pub fn ModeMenu(target: Target) -> impl IntoView {
             </Show>
         }
     };
+    let sets = RwSignal::new(false);
     view! {
+        <Show when=move || sets.get()><Settings target=target open=sets /></Show>
         <Menu label=label class="po-runs"
             face=move || view! { <i class=move || mode.get().class()></i><span>{name}</span>{icon(lu::LuChevronDown)} }>
             {Mode::ALL.map(one).collect_view()}
+            <hr />
+            <MenuItem on_choice=move || sets.set(true)>{icon(lu::LuSlidersHorizontal)}<span>{tr!("siteChat.permissions.title")}"…"</span></MenuItem>
         </Menu>
     }
 }

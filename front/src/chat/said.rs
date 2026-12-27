@@ -15,7 +15,9 @@ use super::head::{Head, NewHead, Open};
 use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
-use super::{Chat, around, at, beside, called, composer, draft, export, piece, stops, tool};
+use super::{
+    Chat, around, at, beside, called, composer, demands, draft, export, held, piece, stops, tool,
+};
 use crate::api;
 use crate::live::{self, Line};
 use crate::reading::{Answer, Reading, reading};
@@ -276,6 +278,12 @@ fn Said(
         let by = it.as_ref()?.spawned_by.as_ref()?;
         by.parent_session_id.filter(|_| by.kind == "conversation")
     });
+    // Somebody talks in it, and not an agent: what is asked of a person is asked there.
+    let is_held = Memo::new(move |_| {
+        let it = it.read();
+        it.as_ref()
+            .is_some_and(|it| it.spawned_by.is_none() && it.mirror_of.is_none())
+    });
     let waits = Memo::new(move |_| heard.asked.get());
     let empty = move || heard.turns.read().is_empty() && !heard.works.get();
     let higher = Callback::new(move |()| {
@@ -325,6 +333,9 @@ fn Said(
                         <button type="button" class="po-link" on:click=move |_| chat.opens(parent)>{tr!("chatA-messages.panel.openParent")}</button>
                     </p>
                 })}
+                <demands::Secrets id=id heard=heard />
+                <demands::Places is_held=is_held />
+                <held::Held heard=heard />
                 <around::Around id=id heard=heard seen=session stops=stops />
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}

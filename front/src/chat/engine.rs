@@ -6,6 +6,7 @@ pub mod efforts;
 mod menu;
 mod modes;
 mod quota;
+mod settings;
 
 use std::collections::HashMap;
 
@@ -527,6 +528,14 @@ impl Target {
             }
         };
         said.or_else(of_all).unwrap_or_default()
+    }
+
+    /// What is always allowed, or never, holds there too.
+    fn reads_rules(self) -> bool {
+        let runs = self.seen().map(|it| it.runs).unwrap_or_default();
+        let said = runs.capabilities.and_then(|it| it.permission_scopes);
+        let of_model = || self.known.capabilities(&self.model()?).permission_scopes;
+        said.or_else(of_model).is_some_and(|it| !it.is_empty())
     }
 
     /// Its tools run on another machine, which does not want them to run without asking.

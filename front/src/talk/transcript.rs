@@ -185,6 +185,33 @@ pub struct Standing {
     pub capabilities: Option<Capabilities>,
 }
 
+/// Why a turn that is under way says nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    /// The key of its engine is in the safe, and nobody opened it. It goes on by itself once somebody did.
+    Safe,
+    /// Its model did not answer, and is asked again.
+    Model {
+        again: Option<Again>,
+        /// In the words of the server, when it did not count.
+        says: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Again {
+    pub attempt: u64,
+    pub of: u64,
+    pub in_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hold {
+    pub why: Why,
+    /// The first time that it was said, and not the last one.
+    pub since: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub turns: Vec<Turn>,
@@ -192,6 +219,7 @@ pub struct Transcript {
     /// Something is under way.
     pub works: bool,
     pub waiting: Vec<Waiting>,
+    hold: Option<Hold>,
     /// The commands and the monitors that run, as the server follows them. None: it did not say.
     pub runs: Option<Vec<BesideTask>>,
     calls: HashMap<String, Place>,
@@ -210,6 +238,25 @@ pub struct Transcript {
 
 fn ms(seconds: Option<f64>) -> Option<i64> {
     seconds.map(|it| (it * 1000.0).round() as i64)
+}
+
+/// Whether the turn says something, or is over: nothing holds it any more.
+fn goes_on(said: &Statement) -> bool {
+    matches!(
+        said,
+        Statement::UserMessage { .. }
+            | Statement::AssistantText { .. }
+            | Statement::StreamDelta { .. }
+            | Statement::PartialText { .. }
+            | Statement::Thinking { .. }
+            | Statement::ToolUse { .. }
+            | Statement::Result { .. }
+            | Statement::Error { .. }
+            | Statement::SessionError { .. }
+            | Statement::StreamingStatus {
+                is_streaming: false
+            }
+    )
 }
 
 /// What a call gave: a text, or the texts of its blocks, or whatever it is.
@@ -308,7 +355,14 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
                 return before.push_str(text);
             }
         }
-        Statement::StreamDelta { .. } | Statement::Other => return,
+        Statement::StreamDelta { .. }
+        | Statement::SecretRequest { .. }
+        | Statement::SecretRequestResolved { .. }
+        | Statement::Other => return,
+        // It says how many times it was asked: only the last one is of use.
+        Statement::ProviderNotice { kind, .. } if kind == MODEL_RETRY => told.retain(
+            |it| !matches!(&it.event, Statement::ProviderNotice { kind, .. } if kind == MODEL_RETRY),
+        ),
         Statement::AssistantText {
             parent_tool_use_id: None,
             ..
@@ -329,6 +383,8 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
     }
     told.push(said);
 }
+
+const MODEL_RETRY: &str = "model_retry";
 
 impl Transcript {
     /// What is kept, from its first event on.
@@ -402,7 +458,44 @@ impl Transcript {
         Some(rank)
     }
 
+    /// What the turn under way waits for, when it said it.
+    pub fn held(&self) -> Option<&Hold> {
+        self.hold.as_ref().filter(|_| self.works)
+    }
+
+    /// An engine says something of itself. What it waits for lasts from the first time that it says it.
+    fn holds(&mut self, at: Option<i64>, kind: &str, is_locked: bool, says: &str, data: &Value) {
+        let why = match kind {
+            _ if is_locked => Why::Safe,
+            MODEL_RETRY => {
+                let count = |name: &str| data.get(name).and_then(Value::as_u64);
+                let again = || {
+                    Some(Again {
+                        attempt: count("attempt")?,
+                        of: count("max_attempts")?,
+                        in_ms: i64::try_from(count("delay_ms")?).ok()?,
+                    })
+                };
+                Why::Model {
+                    again: again(),
+                    says: says.to_string(),
+                }
+            }
+            "model_recovered" => return self.hold = None,
+            _ => return,
+        };
+        let same = |it: &&Hold| std::mem::discriminant(&it.why) == std::mem::discriminant(&why);
+        let since = self.hold.as_ref().filter(same).and_then(|it| it.since);
+        self.hold = Some(Hold {
+            why,
+            since: since.or(at),
+        });
+    }
+
     fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
+        if goes_on(&said.event) {
+            self.hold = None;
+        }
         if let Some(mark) = mark(&said.event) {
             if said.seq > 0 {
                 *self.kept.entry(mark).or_default() += 1;
@@ -750,7 +843,24 @@ impl Transcript {
                 self.runs = Some(tasks.clone());
                 None
             }
-            Statement::AuthOk
+            Statement::ProviderNotice {
+                kind,
+                code,
+                message,
+                severity,
+                data,
+            } => {
+                const LOCKED: &str = "credentials_locked";
+                let is_locked = severity == "action_required"
+                    && (kind == LOCKED || code.as_deref() == Some(LOCKED));
+                let data = data.as_ref().unwrap_or(&Value::Null);
+                self.holds(at, kind, is_locked, message, data);
+                None
+            }
+            // The safe says which ones wait: they are read there.
+            Statement::SecretRequest { .. }
+            | Statement::SecretRequestResolved { .. }
+            | Statement::AuthOk
             | Statement::AuthError
             | Statement::ReplayComplete
             | Statement::EventsLagged
@@ -1447,6 +1557,58 @@ mod tests {
         assert!(again.works);
         let keys = |it: &Transcript| it.turns.iter().map(|it| it.key).collect::<Vec<_>>();
         assert_eq!(keys(&again), keys(&whole));
+    }
+
+    #[test]
+    fn a_turn_that_waits_says_for_what_until_it_goes_on() {
+        let status = |works: bool| json!({"type": "streaming_status", "is_streaming": works});
+        let notice = |kind: &str, severity: &str, at: i64, data: Value| json!({"type": "provider_notice", "kind": kind, "severity": severity, "message": "…", "data": data, "created_at": at});
+        let count = |attempt: u64| json!({"attempt": attempt, "max_attempts": 5, "delay_ms": 2000});
+        let retry = |n: u64, at: i64| notice("model_retry", "latency", at, count(n));
+        let locked = |at: i64| notice("credentials_locked", "action_required", at, Value::Null);
+        let mut it = Transcript::of(&kept(&[user("go")]));
+        let _ = changed(&mut it, status(true));
+        assert_eq!(it.held(), None);
+        // It counts from the first time, however many times it is said.
+        for (n, at) in [(1, 10), (2, 14)] {
+            assert_eq!(changed(&mut it, retry(n, at)), Vec::<usize>::new());
+        }
+        let hold = it.held().unwrap();
+        assert_eq!(hold.since, Some(10_000));
+        assert!(matches!(
+            hold.why,
+            Why::Model {
+                again: Some(Again {
+                    attempt: 2,
+                    of: 5,
+                    ..
+                }),
+                ..
+            }
+        ));
+        // Something else holds it now: that has a beginning of its own.
+        let _ = changed(&mut it, locked(20));
+        let _ = changed(&mut it, locked(25));
+        let safe = Hold {
+            why: Why::Safe,
+            since: Some(20_000),
+        };
+        assert_eq!(it.held(), Some(&safe));
+        let _ = changed(&mut it, delta("Here"));
+        assert_eq!(it.held(), None);
+        let _ = changed(&mut it, locked(30));
+        // A turn that is over waits for nothing, and neither does one that is read again long after.
+        let _ = changed(&mut it, end());
+        assert_eq!(it.held(), None);
+        let old = Transcript::of(&kept(&[user("go"), locked(3)]));
+        assert_eq!(old.held(), None);
+        let _ = changed(&mut it, status(true));
+        let _ = changed(&mut it, retry(1, 40));
+        let _ = changed(
+            &mut it,
+            notice("model_recovered", "diagnostic", 41, Value::Null),
+        );
+        assert_eq!(it.held(), None);
     }
 
     #[test]

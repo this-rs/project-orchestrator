@@ -33,6 +33,9 @@ pub struct Engine {
     /// Where its key is, and never the key: `vault:…`, `env:…`, `none`.
     #[serde(default)]
     pub credential: String,
+    /// `https://api.example.com`: where what is said goes. A project says yes to this, and not to its name.
+    #[serde(default)]
+    pub endpoint_origin: Option<String>,
     pub health: Health,
     #[serde(default)]
     pub models: Vec<Model>,
@@ -42,7 +45,15 @@ pub struct Engine {
     pub remote: Option<Remote>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// What is said in a project may go there: `PUT /api/projects/{slug}/llm-consent`, or `/api/chat/llm-consents` for what is
+/// outside of any.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Consented<'a> {
+    pub provider_id: &'a str,
+    pub origin: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 pub struct Health {
     /// `ok`, `auth_required`, `unreachable`, `cli_not_found`, `unknown`.
     pub state: String,
@@ -73,6 +84,8 @@ pub struct Capabilities {
     pub resume: Option<bool>,
     /// The tools of a turn can be stopped without it.
     pub tool_cancel: Option<bool>,
+    /// For how long a call can be allowed there: `session`, `always`. None of them: it reads no rule.
+    pub permission_scopes: Option<Vec<String>>,
 }
 
 /// What the next turn can carry, once it is known where it can go.
@@ -218,4 +231,44 @@ pub struct Held {
     pub reset_known: bool,
     #[serde(default)]
     pub window: Option<String>,
+}
+
+/// What every conversation may do without asking, or never: `GET` and `PATCH /api/chat/config`, of which this is a part.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolRules {
+    pub mode: String,
+    /// In the words of Claude Code: `Bash(git *)`. The other engines read none of it.
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
+}
+
+/// The calls that this person allowed for good: `GET /api/chat/permission-rules`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct LastingRules {
+    /// This server keeps some.
+    pub enabled: bool,
+    #[serde(default)]
+    pub rules: Vec<Lasting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Lasting {
+    pub id: uuid::Uuid,
+    /// The call, as it was shown when it was allowed.
+    pub rule: String,
+    #[serde(default)]
+    pub project: String,
+    /// The folder where it holds.
+    #[serde(default)]
+    pub root: String,
+    /// `claude_code`, `native`.
+    #[serde(default)]
+    pub engine: String,
+    /// False: it was changed by hand, or it does more than read now. It allows nothing.
+    #[serde(default)]
+    pub holds: bool,
+    #[serde(default)]
+    pub sandbox_disabled: bool,
 }

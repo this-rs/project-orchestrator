@@ -7,12 +7,13 @@ use gloo_net::http::Method;
 use gloo_timers::future::TimeoutFuture;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use po_contract::engines::{ClaudeModel, Engine, Model, Pick};
+use po_contract::engines::{ClaudeModel, Consented, Engine, Model, Pick};
 
 use super::efforts::{self, AUTO};
 use super::quota::Quota;
-use super::{Listed, Target, distinct, is_claude, unusable};
+use super::{Known, Listed, Target, distinct, is_claude, unusable};
 use crate::api;
+use crate::safe::{Opening, Safe};
 use crate::tr;
 use crate::ui::{Opens, icon, words};
 
@@ -139,6 +140,25 @@ pub fn EngineMenu(target: Target) -> impl IntoView {
 fn Panel(target: Target) -> impl IntoView {
     let known = target.known;
     let is_open = target.open.is_some();
+    // One looks at it: whether the safe is locked is asked now, when a key is there.
+    let safe = Safe::using();
+    let needs_the_safe = Memo::new(move |_| {
+        let all = known.engines.ready().map(|it| it.providers);
+        let mut all = all.unwrap_or_default().into_iter();
+        all.any(|it| it.credential.starts_with("vault:"))
+    });
+    // It stays once it is opened, to say so.
+    let unlocks = RwSignal::new(false);
+    Effect::new(move |_| {
+        if needs_the_safe.get() {
+            safe.looks();
+        }
+    });
+    Effect::new(move |_| {
+        if needs_the_safe.get() && safe.is_locked() {
+            unlocks.set(true);
+        }
+    });
     // One looks at it: what each engine has is asked now.
     Effect::new(move |_| {
         let all = known
@@ -252,8 +272,11 @@ fn Panel(target: Target) -> impl IntoView {
         <Efforts target=target />
         {summary}
         <div class="po-engines" class=("po-engines--rest", move || auto.get() && !is_open)>
+            <Show when=move || unlocks.get()>
+                <div class="po-engine"><Opening on_open=Callback::new(move |()| known.engines.again()) done=tr!("session.vaultUnlock.done") /></div>
+            </Show>
             <Show when=move || engines.read().is_empty()><p class="po-panel-says">{tr!("routing.menu.noProvider")}</p></Show>
-            <For each=move || engines.get() key=|it| it.id.clone() let(it)><OneEngine target=target engine=it /></For>
+            <For each=move || engines.get() key=|it| (it.id.clone(), it.health.clone(), it.allowed_for_project) let(it)><OneEngine target=target engine=it /></For>
         </div>
     }
 }
@@ -453,11 +476,87 @@ fn OneEngine(target: Target, engine: Engine) -> impl IntoView {
             </div>
             <Quota engine=engine.id.clone() name=engine.label.clone() />
             {why.map(|why| view! { <p>{why}{engine.health.action.clone().map(|it| view! { " "<code>{it}</code> })}</p> })}
+            {(engine.allowed_for_project == Some(false)).then(|| view! { <Allows known=known engine=engine.clone() /> })}
             <Show when=move || is_locked.get()><p>{tr!("providers.setModelUnsupported")}</p></Show>
             <Show when=move || is_other.get() && is_shown()><p>{tr!("routing.switch.hint")}</p></Show>
             <Show when=is_shown>{what}</Show>
         </section>
     }
+}
+
+/// What is said may not go there yet: whoever is here can allow it, once they read where it goes.
+#[component]
+fn Allows(known: Known, engine: Engine) -> impl IntoView {
+    let project = known.project.get_untracked().flatten();
+    let Some(origin) = engine.endpoint_origin.clone() else {
+        return view! { <p>{tr!("providerErrors.consent.noOrigin")}</p> }.into_any();
+    };
+    // What is outside of any project is decided for everybody, by one account.
+    if project.is_none() && !crate::session::decides_for_all() {
+        return view! { <p>{tr!("providerErrors.consent.askAdmin")}</p> }.into_any();
+    }
+    let (asks, busy) = (RwSignal::new(false), RwSignal::new(false));
+    let wrong = RwSignal::new(None::<String>);
+    let title = match &project {
+        Some(slug) => tr!(
+            "providerAdmin.consent.allowTitle",
+            project = slug,
+            origin = origin
+        ),
+        None => tr!("providerErrors.consent.allowNoProject", origin = origin),
+    };
+    let says = tr!("providerAdmin.consent.allowBody", provider = engine.label);
+    let yes = tr!("providerAdmin.consent.allowConfirm", origin = origin);
+    let at = match &project {
+        Some(slug) => format!("/api/projects/{}/llm-consent", api::encoded(slug)),
+        None => "/api/chat/llm-consents".to_string(),
+    };
+    let given = StoredValue::new((at, engine.id, origin));
+    let allows = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        wrong.set(None);
+        leptos::task::spawn_local(async move {
+            let (at, id, origin) = given.get_value();
+            let with = Consented {
+                provider_id: &id,
+                origin: &origin,
+            };
+            let answer = api::change(Method::PUT, &at, Some(&with)).await;
+            // What the engine can do is read again, whoever looks at it now.
+            if answer.is_ok() {
+                known.engines.again();
+            }
+            if busy.try_set(false).is_some() {
+                return;
+            }
+            if let Err(why) = answer {
+                wrong.set(Some(tr!(
+                    "providerErrors.consent.failed",
+                    reason = why.said()
+                )));
+            }
+        });
+    };
+    let texts = StoredValue::new((title, says, yes));
+    view! {
+        <Show when=move || asks.get() fallback=move || view! {
+            <button type="button" class="po-link" on:click=move |_| asks.set(true)>{tr!("providerAdmin.consent.allow")}"…"</button>
+        }>
+            <div class="po-allows" role="group" aria-label=move || texts.read_value().0.clone()>
+                <b>{texts.read_value().0.clone()}</b>
+                <p>{texts.read_value().1.clone()}</p>
+                <div>
+                    <button type="button" class="vw-bouton vw-bouton--primaire vw-bouton--petit" disabled=busy on:click=allows>{texts.read_value().2.clone()}</button>
+                    <button type="button" class="vw-bouton vw-bouton--fantome vw-bouton--petit" disabled=busy on:click=move |_| asks.set(false)>{tr!("ui.cancel")}</button>
+                </div>
+                {move || wrong.get().map(|why| view! { <p class="vw-champ-erreur" role="alert">{why}</p> })}
+            </div>
+        </Show>
+    }
+    .into_any()
 }
 
 /// Those of Claude: a line for each family, and its versions, the newest first.

@@ -793,3 +793,72 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   .po-welcome > *, .po-pulse::after, .po-dot--works, .po-works > i, .po-rail--runs, .po-send--waits > .po-icon { animation: none; }
   .po-turn--found { animation: none; outline: 2px solid var(--po-accent); outline-offset: 6px; }
 }
+
+/* What is asked of whoever is here, and that no message answers: over what one writes, and never as high as the page. */
+.po-demand { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; max-height: min(56dvh, 460px); padding: 10px 12px 12px; border: 1px solid rgba(251, 191, 36, .45); border-radius: 14px;
+  background: color-mix(in srgb, var(--po-warning) 7%, rgba(24, 27, 38, .88)); color: var(--po-ink-2); font-size: 13px; line-height: 19px; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%); box-shadow: 0 8px 24px rgba(0, 0, 0, .28); }
+.po-demand .vw-champ-saisie, .po-demand .vw-bouton, .po-opening .vw-champ-saisie { min-height: 38px; }
+.po-demand--over { border-color: var(--po-line); background: rgba(24, 27, 38, .88); }
+.po-demand > p { margin: 0; overflow-wrap: anywhere; }
+.po-demand-head { display: flex; align-items: flex-start; gap: 8px; min-height: 24px; color: var(--po-ink); font-weight: 500; }
+.po-demand-head > .po-icon { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--po-warning); }
+.po-demand--over > .po-demand-head > .po-icon { color: var(--po-ink-3); }
+.po-demand-head > span { flex: 1; min-width: 0; }
+.po-demand-head code { color: var(--po-warning); font: 13px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-demand-head > .po-icon-button { flex: none; width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+.po-demand-why { color: var(--po-ink-3); font-size: 12.5px; }
+.po-demand-path > code { font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--po-ink); }
+.po-demand-task > a { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; color: var(--po-accent-ink); }
+.po-demand-task > a > .po-icon { flex: none; width: 13px; height: 13px; }
+.po-demand-task bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-demand .po-link { min-height: 0; padding: 0; font-size: inherit; }
+.po-pass { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.po-pass > label { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px 6px; color: var(--po-ink-3); font-size: 12px; }
+.po-pass > label > .po-icon { width: 13px; height: 13px; }
+.po-pass > label > input { grid-column: 1 / -1; }
+p.po-pass-done.po-pass-done { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--po-success); font-size: 12.5px; outline: 0; }
+.po-pass-done > .po-icon { flex: none; width: 13px; height: 13px; }
+.po-opening { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.po-opening > div:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.po-secret-value { display: flex; align-items: center; gap: 4px; }
+.po-secret-value > input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-secret-given { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--po-ink-3); font-size: 12px; }
+.po-secret-given > .vw-champ { flex: 0 1 auto; min-width: 0; }
+.po-secret-given > .vw-bouton { margin-inline-start: auto; }
+.po-held > .po-opening, .po-held > .po-pass-done { flex: 1 1 100%; }
+.po-engine > .po-allows { margin: 4px 0; }
+.po-allows { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid rgba(251, 191, 36, .4); border-radius: 10px; font-size: 12.5px; line-height: 18px; }
+.po-allows > b { font-weight: 500; overflow-wrap: anywhere; }
+.po-allows > p { margin: 0; color: var(--po-ink-3); font-size: 12px; }
+.po-allows > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.po-allows .vw-bouton { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+
+/* What every conversation may do, and what was allowed for good. */
+.po-menu > hr { height: 1px; margin: 4px 0; border: 0; background: var(--po-line); }
+.po-modes { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.po-modes > legend { grid-column: 1 / -1; font-weight: 500; }
+.po-modes b > .po-mode { display: inline-block; margin-inline-end: 7px; vertical-align: 1px; }
+.po-rules { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.po-rules > h3 { margin: 0; font-size: 13px; font-weight: 500; }
+.po-rules > p { margin: -4px 0 0; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-patterns { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.po-patterns:empty { display: none; }
+.po-patterns > li { display: flex; align-items: center; max-width: 100%; border: 1px solid var(--po-edge); border-radius: 8px; background: var(--po-card); }
+.po-patterns code { min-width: 0; padding-inline-start: 9px; font: 12px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-patterns button { flex: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; background: none; color: var(--po-ink-3); cursor: pointer; }
+.po-patterns button:hover { color: var(--po-ink); }
+.po-patterns button > .po-icon { width: 12px; height: 12px; }
+.po-pattern { display: flex; gap: 6px; }
+.po-pattern > input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.po-often { display: flex; flex-wrap: wrap; gap: 5px; }
+.po-often:empty { display: none; }
+.po-often > .po-chip > .po-icon { width: 11px; height: 11px; margin-inline-end: 4px; }
+.po-lasting { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.po-lasting > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; padding: 8px 10px; border: 1px solid var(--po-line); border-radius: 10px; }
+.po-lasting code { font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-lasting p { grid-row: 2; margin: 0; color: var(--po-ink-3); font-size: 11.5px; }
+.po-lasting p > b { color: var(--po-danger); font-weight: 500; }
+.po-lasting p > em { color: var(--po-warning); font-style: normal; }
+.po-lasting button { grid-column: 2; grid-row: 1 / 3; }
+.po-lasting--off > code { color: var(--po-ink-3); text-decoration: line-through; }

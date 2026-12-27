@@ -88,6 +88,11 @@ fn why(body: &str) -> String {
 enum Body {
     Nothing,
     Json(String),
+    /// The same, from somebody who opened the safe: what says so goes with it.
+    Proven {
+        with: String,
+        proof: String,
+    },
     /// A file, with what says where it goes.
     Form(FormData),
 }
@@ -137,6 +142,10 @@ async fn send(method: &Method, at: &str, body: &Body) -> Asked<Response> {
         Body::Json(body) => {
             let asked = asked.header("Content-Type", "application/json");
             asked.body(body.clone())
+        }
+        Body::Proven { with, proof } => {
+            let asked = asked.header("Content-Type", "application/json");
+            asked.header("x-vault-proof", proof).body(with.clone())
         }
         // The browser says what separates the parts.
         Body::Form(form) => {
@@ -289,6 +298,17 @@ pub async fn write<T: DeserializeOwned>(
     with: &impl Serialize,
 ) -> Asked<T> {
     read(ask(method, at, Body::of(Some(with))).await?, at).await
+}
+
+/// The same, with what the server gave to whoever opened the safe.
+pub async fn write_proven<T: DeserializeOwned>(
+    method: Method,
+    at: &str,
+    with: &impl Serialize,
+    proof: String,
+) -> Asked<T> {
+    let with = serde_json::to_string(with).unwrap_or_default();
+    read(ask(method, at, Body::Proven { with, proof }).await?, at).await
 }
 
 /// The same, for the routes that open a session: with no token, and nothing to renew.

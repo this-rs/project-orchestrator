@@ -42,5 +42,5 @@ pub use prose::{Prose, Rewrites, Written};
 pub use row::{Each, Row, Rows};
 pub use selection::{RemoveAll, Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};
-pub use size::size;
+pub use size::{size, span};
 pub use status::{Priority, Status, StatusChoice, Tone, shown, stands};
