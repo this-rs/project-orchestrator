@@ -235,11 +235,28 @@ def reference(read, state):
     page = read(up.NOTES + "?workspace_slug=upgrade&limit=50&offset=0&snapshot=true")
     ids = [row["id"] for row in page["items"]]
     require(len(ids) == len(state["notes"]) and set(ids) == state["notes"].keys(), "incomplete reference")
-    return [{"id": uid, "title": state["notes"][uid]["content"].split("\n")[0]} for uid in ids]
+    rows = []
+    for uid in ids:
+        title, *preview = state["notes"][uid]["content"].splitlines()
+        rows.append({"id": uid, "title": title, "preview": " ".join(preview)})
+    return rows
 
 
-def exercise(root, app, config, notes, old_port, phase):
-    fixture = {"phase": phase, "credentials": po.COMPTE, "notes": notes, "preferences": {
+def linked_notes(state):
+    # Both samples were written with the same three links, on different stores.
+    # Take the UUIDs from the write manifest, never from the page being checked.
+    ids = [state["search"][key] for key in ("orchiddepot", "orchidretour")]
+    targets = {kind: state[kind] for kind in ("project", "plan", "task")}
+    expected = sorted(targets.items())
+    require(len(set(ids)) == 2, "expected two distinct notes")
+    for uid in ids:
+        actual = sorted((a["entity_type"], a["entity_id"]) for a in state["anchors"][uid])
+        require(uid in state["notes"] and actual == expected, "incomplete note fixture")
+    return dict(targets, decision=state["decision"], notes=ids)
+
+
+def exercise(root, app, config, notes, links, old_port, phase):
+    fixture = {"phase": phase, "credentials": po.COMPTE, "notes": notes, "links": links, "preferences": {
         "port": old_port, "http_enabled": False, "auto_update_app": False, "auto_update_cli": False,
         "custom_cli": False, "custom_path": True}}
     env = dict(environment(root) | ISOLATED, PO_LEPTOS_DESKTOP_CONFIG=str(config),
@@ -252,7 +269,8 @@ def exercise(root, app, config, notes, old_port, phase):
         if line.startswith("WKWebView: "):
             print(line, flush=True)
     require(status == 0 and "WKWebView: migration verified via IPC" in log, f"{phase}: native probe failed ({status})")
-    record(phase, engine="obrain", webview="WKWebView", notes=len(notes), transport="ipc", http=False)
+    record(phase, engine="obrain", webview="WKWebView", notes=len(notes), transport="ipc", http=False,
+           linked_notes=len(links["notes"]), plan_task_decision=True)
 
 
 def require_isolated(root):
@@ -290,6 +308,7 @@ def run(root, artifacts):
             up.change(read, state)
             up.verify(read, state, "obrain-writes", snapshot=True)
             notes = reference(read, state)
+            links = linked_notes(state)
 
     # Both external services have stopped. Keep the old bundle and its
     # configuration intact. Relaunch the replacement from the same app path.
@@ -298,7 +317,7 @@ def run(root, artifacts):
     subprocess.run(["ditto", bundle, target], check=True)
     verify_bundle(target, json.loads((candidate / "resources.json").read_text()))
     for phase in ("write", "reopen"):
-        exercise(root, target, config, notes, old_port, phase)
+        exercise(root, target, config, notes, links, old_port, phase)
         require(historical.read_bytes() == original and config.read_bytes() == saved, "settings changed")
     with up.server(root, "persisted", cli, ISOLATED | profile_env, backend="obrain") as read:
         account_id(read, identifier)

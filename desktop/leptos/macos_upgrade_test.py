@@ -44,8 +44,11 @@ class Desktop(unittest.TestCase):
     def test_migration_uses_a_copy_and_refuses_overwrite(self):
         pair = {"NEO4J_URI": "bolt://127.0.0.1:61000", "MEILISEARCH_URL": "http://127.0.0.1:61001",
                 "MEILISEARCH_KEY": "ephemeral-secret"}
-        old = mac.legacy_profile(self.root, pair)
+        # No process starts in this test. Only the integrated run needs an available port.
+        with patch.object(mac, "port", return_value=61002), patch.dict(mac.po.COMPTE):
+            old = mac.legacy_profile(self.root, pair)
         original = old.read_bytes()
+        self.assertEqual(json.loads(original)["server"], {"port": 61002, "bind_addr": mac.LOCAL})
         self.assertEqual(json.loads(original)["neo4j"]["uri"], pair["NEO4J_URI"])
         self.assertEqual(json.loads(original)["meilisearch"]["url"], pair["MEILISEARCH_URL"])
         self.assertNotIn(pair["MEILISEARCH_KEY"].encode(), original)
@@ -164,10 +167,25 @@ class Desktop(unittest.TestCase):
             return lambda _: {"items": [{"id": uid} for uid in ids]}
 
         self.assertEqual(mac.reference(page("b", "a"), state),
-                         [{"id": "b", "title": "second"}, {"id": "a", "title": "first"}])
+                         [{"id": "b", "title": "second", "preview": ""},
+                          {"id": "a", "title": "first", "preview": "rest"}])
         for bad in [("a",), ("b", "b"), ("a", "b", "a"), ("a", "new")]:
             with self.assertRaises(AssertionError):
                 mac.reference(page(*bad), state)
+
+    def test_native_samples_need_the_same_complete_links_on_both_stores(self):
+        targets = {"project": "p", "plan": "a", "task": "b"}
+        anchors = [dict(entity_type=k, entity_id=v) for k, v in targets.items()]
+        state = dict(targets, decision="d", notes={"old": {}, "new": {}},
+                     search={"orchiddepot": "old", "orchidretour": "new"},
+                     anchors={"old": anchors, "new": anchors[::-1]})
+        self.assertEqual(mac.linked_notes(state), dict(targets, decision="d", notes=["old", "new"]))
+        for wrong in [anchors[:-1], anchors + anchors[:1], anchors[:-1] + anchors[:1],
+                      anchors[:-1] + [dict(entity_type="task", entity_id="other")]]:
+            with self.subTest(wrong=wrong), self.assertRaises(AssertionError):
+                mac.linked_notes(dict(state, anchors={"old": anchors, "new": wrong}))
+        with self.assertRaises(AssertionError):
+            mac.linked_notes(dict(state, search={"orchiddepot": "old", "orchidretour": "old"}))
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@
     const request = {
       method, path: target + url.search,
       headers: [...source.headers].filter(([key]) =>
-        ['authorization', 'content-type', 'accept', 'accept-language'].includes(key))
+        ['authorization', 'content-type', 'accept', 'accept-language', 'if-match'].includes(key))
     }
     if (signal.aborted) throw signal.reason
     if (method !== 'GET' && method !== 'HEAD') {
