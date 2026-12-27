@@ -292,6 +292,37 @@ async function runTests(){
   const peerDepth=(await assertList(r,oracle,150)).length
   for(const p of [l,r]) assert(p.windows.some(w=>w.offset>=100),p.which+' did not request snapshot pagination')
   record({case:'two clients read snapshot windows',clients:[l.which,r.which],depth:[priorDepth,peerDepth],total:oracle.total})
+  // Once interception is enabled, aborted reads from a previous recovery
+  // can outlive the barrier in Playwright. Prove an isolated silent loss
+  // on the same pair of paged tabs before delaying any HTTP requests.
+  const lists=[l,r]
+  // Drop a final update, then forward only the real checkpoint. No missed
+  // message, socket reopen, extra CRUD, reload, or user action may help.
+  await eventually('settled reads before silent tail',async()=>{
+    for (const p of lists) assert(p.gate.idle(),p.which+' still has a pending read or no checkpoint')
+  })
+  lose(lists)
+  const silent=oracle.rows[7]
+  const changedTail=await change(silent,{content:run+' silent tail\ncheckpoint witness'})
+  await observedLoss(lists,silent.id)
+  for (const {gate} of lists) assert.equal(gate.dropped,1,'expected one missing final note event')
+  const controls=lists.map(({gate})=>({auth:gate.auth,delivered:gate.delivered,signals:gate.signals,checkpoints:gate.checkpoints,last:[...gate.connections][0].last}))
+  for(const p of lists) {
+    assert.equal((await dom(p)).find(row=>row.id===silent.id).title,silent.content.split('\n')[0])
+  }
+  await Promise.all(lists.map(p=>p.gate.recover(slug,silent.id,changedTail.content)))
+  oracle=await checkLedger()
+  await eventually('real checkpoint advertised the lost tail',async()=>{
+    lists.forEach(({gate},i)=>{
+      assert(gate.checkpoints>controls[i].checkpoints)
+      assert.equal(gate.checkpoint,controls[i].last)
+    })
+  })
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
+  lists.forEach(({gate},i)=>{
+    for(const field of ['auth','signals','delivered'])assert.equal(gate[field],controls[i][field])
+  })
+  record({case:'silent final loss / real checkpoints / zero injected markers',sequence:controls.map(c=>c.last)})
   // Wave 1. Mutations from independent concurrent HTTP requests, no delivery.
   lose(pages)
   const changed=await Promise.all([
@@ -326,7 +357,6 @@ async function runTests(){
   record({case:'repeated loss / old response / deletes / parallel writes',depth:priorDepth,total:oracle.total})
   // The next page sees a new revision with identical total. Keep all later
   // events and checkpoints withheld. Only HTTP coherence can repair this.
-  const lists=[l,r]
   const first=oracle.rows[0]
   const barriers=await Promise.all(lists.map(p=>hold(p,u=>Number(u.searchParams.get('offset'))>=100,true)))
   const starts=lists.map(p=>p.windows.length)
@@ -353,35 +383,10 @@ async function runTests(){
   record({case:'equal count / different revisions / HTTP-only restart',offsets:lists.map((p,i)=>p.windows.slice(starts[i]).map(w=>w.offset))})
   // HTTP alone repaired the rows, but the relay is still withholding the
   // previous sequence. Deliver its real checkpoint and wait for the fresh
-  // first window before isolating the next, single-frame loss.
+  // first window before stopping the process.
   const prior = oracle.rows.find(n=>n.id===first.id)
   await Promise.all(lists.map(p=>p.gate.recover(slug,first.id,prior.content)))
   await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
-  // Drop a final update, then forward only the real checkpoint. No missed
-  // message, socket reopen, extra CRUD, reload, or user action may help.
-  await eventually('settled reads before silent tail',async()=>assert(lists.every(p=>p.gate.idle())))
-  lose(lists)
-  const silent=oracle.rows[0]
-  const changedTail=await change(silent,{content:run+' silent tail\ncheckpoint witness'})
-  await observedLoss(lists,silent.id)
-  for (const {gate} of lists) assert.equal(gate.dropped,1,'expected one missing final note event')
-  const controls=lists.map(({gate})=>({auth:gate.auth,delivered:gate.delivered,signals:gate.signals,checkpoints:gate.checkpoints,last:[...gate.connections][0].last}))
-  for(const p of lists) {
-    assert.equal((await dom(p)).find(row=>row.id===silent.id).title,silent.content.split('\n')[0])
-  }
-  await Promise.all(lists.map(p=>p.gate.recover(slug,silent.id,changedTail.content)))
-  oracle=await checkLedger()
-  await eventually('real checkpoint advertised the lost tail',async()=>{
-    lists.forEach(({gate},i)=>{
-      assert(gate.checkpoints>controls[i].checkpoints)
-      assert.equal(gate.checkpoint,controls[i].last)
-    })
-  })
-  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
-  lists.forEach(({gate},i)=>{
-    for(const field of ['auth','signals','delivered'])assert.equal(gate[field],controls[i][field])
-  })
-  record({case:'silent final loss / real checkpoints / zero injected markers',sequence:controls.map(c=>c.last)})
   if(process.env.PO_TEST_RESTART){
     lose(lists)
     const target=oracle.rows[0]

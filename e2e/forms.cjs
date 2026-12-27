@@ -49,6 +49,19 @@ async function screen(client, path, exercise, canNavigate = false) {
   const route = (client === 'leptos' ? '/next' : '') + scope + path
   const errors = []
   const mutations = []
+  // Only test route paths, response codes and headings from this disposable
+  // workspace. Never log response bodies, cookies or the generated login.
+  const reads = []
+  page.on('response', r => {
+    const path = new URL(r.url()).pathname
+    if (r.request().method() === 'GET' && path.startsWith('/api/')) {
+      reads.push([path, r.status()])
+    }
+  })
+  page.on('requestfailed', r => {
+    const path = new URL(r.url()).pathname
+    if (r.method() === 'GET' && path.startsWith('/api/')) reads.push([path, 'failed'])
+  })
   page.on('pageerror', err => errors.push(err.message))
   page.on('request', req => {
     const path = new URL(req.url()).pathname
@@ -81,6 +94,11 @@ async function screen(client, path, exercise, canNavigate = false) {
     assert.equal(mutations.length, expectedWrites, 'unexpected or repeated form submission')
     assert.deepEqual(errors, [], 'uncaught browser error')
     return result
+  } catch (error) {
+    const headings = await page.locator('h1').allTextContents().catch(() => [])
+    console.error('screen failed', { phase, client, route, at: new URL(page.url()).pathname,
+      headings, reads: reads.slice(-25), browserErrors: errors.length })
+    throw error
   } finally {
     await page.close()
   }

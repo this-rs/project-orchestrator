@@ -176,9 +176,14 @@ async function match(v, reference, depth, wave) {
     const actual = await dom(v)
     if (v.auth) intact(v)
     const drained = !wave || v.plans.includes('other-' + wave + '-1499')
-    if (drained && v.auth && !v.pending.size && JSON.stringify(actual) === JSON.stringify(expected)) {
-      assert.deepEqual(actual, expected)
-      return
+    if (drained && v.auth && !v.pending.size && actual.rows.length >= depth && actual.total === reference.total) {
+      // The More button also prefetches on intersection. A click may have
+      // already loaded the next 50 while Playwright scrolled it into view.
+      if (!wave) {
+        assert.deepEqual(actual.rows, shown(reference.rows.slice(0, actual.rows.length)))
+        return actual.rows.length
+      }
+      if (JSON.stringify(actual) === JSON.stringify(expected)) return actual.rows.length
     }
     await delay(120)
   } while (Date.now() < until)
@@ -196,10 +201,16 @@ async function open(context, kind) {
   const v = observe(await context.newPage(), kind)
   await v.page.goto(path + (kind ? '?type=' + kind : ''))
   assert.equal(new URL(v.page.url()).pathname, path)
-  for (let depth = 50; ; depth += 50) {
-    if (depth > 50) await v.page.locator('.po-more').click()
-    await match(v, reference, Math.min(depth, reference.total), 0)
-    if (depth >= reference.total) break
+  let depth = await match(v, reference, 50, 0)
+  while (depth < reference.total) {
+    try {
+      await v.page.locator('.po-more').click({ timeout: 3000 })
+    } catch (error) {
+      // IntersectionObserver can finish the last page and remove the
+      // button between scrolling and clicking. Still require real progress.
+      if (error.name !== 'TimeoutError') throw error
+    }
+    depth = await match(v, reference, Math.min(depth + 50, reference.total), 0)
   }
   assert(v.gets.some(r => r.offset === 0 && r.limit === 50))
   assert.equal(v.losses.length, 0)
@@ -283,6 +294,7 @@ async function qualify() {
   const browser = await chromium.launch({ headless: true, executablePath: env.PO_CHROMIUM })
   try {
     const context = await browser.newContext({ baseURL: ui, locale: 'en-US' })
+    context.setDefaultTimeout(45000)
     const data = { email: env.PO_TEST_EMAIL, password: env.PO_TEST_PASSWORD }
     assert(data.email && data.password, 'missing isolated credentials')
     const login = await context.request.post('/auth/login', { data, maxRedirects: 0 })
