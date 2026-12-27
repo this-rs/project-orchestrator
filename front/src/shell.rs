@@ -179,14 +179,13 @@ pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
 
 /// Before one knows who looks: the mark, and what goes wrong.
 #[component]
-pub fn Splash(#[prop(optional, into)] failed: String) -> impl IntoView {
-    let failed = (!failed.is_empty()).then_some(failed);
-    let busy = failed.is_none();
+pub fn Splash(#[prop(optional)] notice: Option<(String, String)>) -> impl IntoView {
+    let busy = notice.is_none();
     view! {
         <main class="po-splash" aria-busy=busy.to_string()>
             <img src=format!("{BASE}/logo-192.png") alt="Project Orchestrator" width="56" height="56" />
-            {failed.map(|why| view! {
-                <h1>{tr!("auth.bootRefreshFailed.title")}</h1>
+            {notice.map(|(title, why)| view! {
+                <h1>{title}</h1>
                 <p>{why}</p>
                 <button type="button" class="vw-bouton vw-bouton--primaire"
                     on:click=move |_| leptos::task::spawn_local(session::open())>

@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "工作所朝向的方向。",
  "providers.run.modelAlias": "模型别名",
  "providers.run.modelAliasInherit": "继承（不覆盖）",
+ "setup.pending.description": "请联系服务器管理员完成 config.yaml 的配置并重启 Project Orchestrator，然后重试。",
+ "setup.pending.title": "需要配置服务器",
  "shell.noOtherWorkspaces": "没有其他工作区",
  "shell.switchWorkspace": "切换工作区",
  "siteChat.providerState.copy": "复制",

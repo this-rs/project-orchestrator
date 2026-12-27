@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "What the work is heading toward.",
  "providers.run.modelAlias": "Model alias",
  "providers.run.modelAliasInherit": "Inherit (no override)",
+ "setup.pending.description": "Ask the server administrator to complete config.yaml and restart Project Orchestrator. Then try again.",
+ "setup.pending.title": "Server setup required",
  "shell.noOtherWorkspaces": "No other workspaces",
  "shell.switchWorkspace": "Switch workspace",
  "siteChat.providerState.copy": "Copy",

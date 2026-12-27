@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "Hướng mà công việc đang tiến tới.",
  "providers.run.modelAlias": "Bí danh mô hình",
  "providers.run.modelAliasInherit": "Kế thừa (không ghi đè)",
+ "setup.pending.description": "Hãy nhờ quản trị viên máy chủ hoàn tất cấu hình trong config.yaml và khởi động lại Project Orchestrator. Sau đó, hãy thử lại.",
+ "setup.pending.title": "Cần thiết lập máy chủ",
  "shell.noOtherWorkspaces": "Không có không gian làm việc khác",
  "shell.switchWorkspace": "Chuyển không gian làm việc",
  "siteChat.providerState.copy": "Sao chép",

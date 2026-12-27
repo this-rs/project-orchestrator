@@ -1,11 +1,46 @@
 """Negative controls for the upgrade oracle. The browser and migration gates run separately."""
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import check_pages, marker, v20_command
+from upgrade import check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class Interruption(unittest.TestCase):
+    def test_kill_the_child_only_after_it_has_written_to_the_staging_area(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = ("from pathlib import Path; import time; "
+                      "p=Path('.obrain.po-copy'); p.mkdir(); (p/'data').write_text('partial'); time.sleep(10)")
+            with subprocess.Popen([sys.executable, "-c", script], cwd=root) as process:
+                stop_during_copy(process, root)
+            self.assertEqual((partial_copy(root) / "data").read_text(), "partial")
+
+    def test_a_completed_copy_is_never_counted_as_an_interruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "obrain").mkdir()
+            (root / "obrain" / ".po-migration-done").touch()
+            with subprocess.Popen([sys.executable, "-c", "pass"]) as process:
+                with self.assertRaisesRegex(AssertionError, "did not observe"):
+                    stop_during_copy(process, root)
+                self.assertEqual(process.wait(), 0)
+
+
+class Anchors(unittest.TestCase):
+    def test_compare_target_type_id_and_multiplicity_independent_of_order(self):
+        task = dict(entity_type="task", entity_id="a")
+        plan = dict(entity_type="plan", entity_id="b")
+        wanted = [task, plan]
+        check_anchors(dict(id="n", anchors=[plan, dict(task, last_verified="later")]), wanted)
+        for wrong in ([], [task], [task, task], [plan, task, task],
+                      [task, dict(plan, entity_id="c")], [plan, dict(task, entity_type="plan")]):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(AssertionError, "wrong anchors"):
+                check_anchors(dict(id="n", anchors=wrong), wanted)
 
 
 class PreviousRelease(unittest.TestCase):
@@ -73,6 +108,10 @@ class Return(unittest.TestCase):
             data["nodes"]["Note"] = 1
             file.write_text(json.dumps(data))
             with self.assertRaisesRegex(AssertionError, "indexed documents"):
+                marker(file.parent, False)
+            data["given_to"]["documents"] = 10
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "notes index"):
                 marker(file.parent, False)
 
 

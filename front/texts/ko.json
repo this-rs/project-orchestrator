@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "작업이 향하는 방향.",
  "providers.run.modelAlias": "모델 별칭",
  "providers.run.modelAliasInherit": "상속(재정의 없음)",
+ "setup.pending.description": "서버 관리자에게 config.yaml 설정을 완료하고 Project Orchestrator를 다시 시작하도록 요청한 다음 다시 시도하세요.",
+ "setup.pending.title": "서버 설정이 필요합니다",
  "shell.noOtherWorkspaces": "다른 워크스페이스 없음",
  "shell.switchWorkspace": "워크스페이스 전환",
  "siteChat.providerState.copy": "복사",

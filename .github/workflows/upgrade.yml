@@ -8,6 +8,7 @@ on:
       - .github/workflows/upgrade.yml
       - tests/parite/**
       - src/storage/**
+      - src/meilisearch/**
       - src/obrain/**
       - src/modules/**
       - src/lib.rs
@@ -26,7 +27,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: upgrade-v21-${{ github.event.pull_request.number || github.run_id }}
+  group: upgrade-recovery-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -57,6 +58,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check that the loss oracle rejects stale responses
+        run: node --test e2e/ws-gate.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
@@ -109,6 +112,12 @@ jobs:
           name: upgrade-v20-results
           path: ${{ runner.temp }}/upgrade-v20.jsonl
           if-no-files-found: warn
+      - name: Check an unconfigured server in automatic, forced, mixed and API-only modes
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
+            | tee "$RUNNER_TEMP/leptos-firstboot.json"
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |

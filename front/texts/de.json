@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "Worauf die Arbeit hinausläuft.",
  "providers.run.modelAlias": "Modell-Alias",
  "providers.run.modelAliasInherit": "Erben (keine Überschreibung)",
+ "setup.pending.description": "Bitten Sie die Serveradministration, config.yaml zu vervollständigen und Project Orchestrator neu zu starten. Versuchen Sie es anschließend erneut.",
+ "setup.pending.title": "Servereinrichtung erforderlich",
  "shell.noOtherWorkspaces": "Keine weiteren Arbeitsbereiche",
  "shell.switchWorkspace": "Arbeitsbereich wechseln",
  "siteChat.providerState.copy": "Kopieren",

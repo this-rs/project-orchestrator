@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "Para onde o trabalho está caminhando.",
  "providers.run.modelAlias": "Apelido do modelo",
  "providers.run.modelAliasInherit": "Herdar (sem exceção)",
+ "setup.pending.description": "Peça a quem administra o servidor que complete o arquivo config.yaml e reinicie o Project Orchestrator. Depois, tente novamente.",
+ "setup.pending.title": "O servidor precisa ser configurado",
  "shell.noOtherWorkspaces": "Nenhum outro espaço de trabalho",
  "shell.switchWorkspace": "Trocar de espaço de trabalho",
  "siteChat.providerState.copy": "Copiar",

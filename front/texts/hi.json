@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "काम किस दिशा में बढ़ रहा है।",
  "providers.run.modelAlias": "मॉडल उपनाम",
  "providers.run.modelAliasInherit": "विरासत में लें (कोई ओवरराइड नहीं)",
+ "setup.pending.description": "सर्वर के व्यवस्थापक से config.yaml की सेटिंग पूरी करने और Project Orchestrator को फिर से शुरू करने को कहें। इसके बाद दोबारा कोशिश करें।",
+ "setup.pending.title": "सर्वर का सेटअप ज़रूरी है",
  "shell.noOtherWorkspaces": "कोई और वर्कस्पेस नहीं",
  "shell.switchWorkspace": "वर्कस्पेस बदलें",
  "siteChat.providerState.copy": "कॉपी करें",

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
 import socket
 import subprocess
@@ -120,12 +121,38 @@ def marker(base, forward):
     if not forward:
         require(data["given_to"]["neo4j"] and data["given_to"]["documents"] > 0,
                 "return lacks Neo4j identity or indexed documents")
+        require(data["given_to"].get("meili_created_at", {}).get("notes"),
+                "return lacks the notes index creation time")
     record(name, nodes=data["nodes"], relationships=data["relationships"])
+
+
+def partial_copy(root):
+    return root / ".obrain.po-copy"
+
+
+def stop_during_copy(process, root):
+    """Only for the candidate started here, in this test's fresh directory."""
+    stage = partial_copy(root)
+    deadline = time.monotonic() + 180
+    while process.poll() is None and time.monotonic() < deadline:
+        if (root / "obrain" / ".po-migration-done").exists():
+            break
+        if stage.is_dir() and any(p.is_file() and p.stat().st_size for p in stage.rglob("*")):
+            process.kill()
+            require(process.wait(timeout=30) == -signal.SIGKILL, "candidate did not receive SIGKILL")
+            require(not (root / "obrain").exists() and stage.is_dir()
+                    and not (stage / ".po-migration-done").exists(), "copy already published or verified")
+            written = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+            require(written > 0, "no partial data after SIGKILL")
+            record("interrupted-copy", signal="SIGKILL", staged_bytes=written)
+            return
+        time.sleep(.001)
+    raise AssertionError("did not observe an unfinished copy")
 
 
 @contextmanager
 def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None, browser=None,
-           legacy_version=None):
+           legacy_version=None, interrupt=False, expect_source=False):
     """Run each phase in a fresh process, with migration.from present for one boot only."""
     base = root / "obrain"
     with socket.socket() as sock:
@@ -151,6 +178,11 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
     with log.open("wb") as stream:
         process = subprocess.Popen(command, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
     try:
+        if interrupt:
+            require(source == "default" and backend == "obrain" and not legacy_version, "unsafe interrupt")
+            stop_during_copy(process, root)
+            yield None
+            return
         if refusal:
             code = process.wait(timeout=90)
             messages = log.read_text(errors="replace")
@@ -168,9 +200,13 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
         else:
             raise RuntimeError(f"{phase}: startup failed or timed out")
         messages = log.read_text(errors="replace")
-        if backend == "obrain":
+        if expect_source:
+            require("storage: staying on the source backend" in messages
+                    and "an earlier copy stopped before it was whole" in messages
+                    and "storage backend: obrain" not in messages, "partial copy was not rejected")
+        elif backend == "obrain":
             require("storage backend: obrain" in messages, f"{phase}: source fallback")
-        if source:
+        if source and not expect_source:
             proof = ("storage migration: content fingerprint verified" if source == "default"
                      else "storage way back: Neo4j holds all")
             require(proof in messages, f"{phase}: migration not verified")
@@ -187,6 +223,7 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
             require(expected, f"{phase}: {method} {path}: {status} {str(data)[:180]}")
             return data
 
+        request.origin = url
         yield request
         if browser:
             # Compare the real legacy links and the rendered rows after the
@@ -228,7 +265,12 @@ def fields(note):
 def add(read, state, number, text):
     payload = {"project_id": state["project"], "note_type": "tip" if number % 2 else "gotcha",
                "content": text, "tags": ["upgrade", f"case-{number}"]}
-    note_id = identifier(read(NOTES, "POST", payload))
+    # Give every note a real target before the background orphan sweep can
+    # add a fallback project link. Keep a multi-target witness on both sides.
+    kinds = ("task", "plan") if number in (27, 29) else ("task" if number % 2 else "plan",)
+    anchors = [dict(entity_type=kind, entity_id=state[kind]) for kind in kinds]
+    note_id = identifier(read(NOTES, "POST", dict(payload, anchors=anchors)))
+    state["anchors"][note_id] = anchors
     state["notes"][note_id] = dict(payload, id=note_id, status="active")
     return note_id
 
@@ -236,6 +278,7 @@ def add(read, state, number, text):
 def remove(read, state, note_id):
     read(f"{NOTES}/{note_id}", "DELETE")
     del state["notes"][note_id]
+    del state["anchors"][note_id]
     state["deleted"].append(note_id)
 
 
@@ -254,7 +297,7 @@ def seed(read, root, version):
         "description": "Conserver les UUID", "rationale": "Références durables",
         "alternatives": ["Recréer les liens"]}))
     state = dict(version=version, workspace=workspace, project=project, plan=plan, task=task, step=step, decision=decision,
-                 notes={}, deleted=[], search={})
+                 notes={}, anchors={}, deleted=[], search={})
     for n in range(26):
         add(read, state, n, f"Note du dépôt {n} — déjà écrite\nLigne 2")
     state["search"]["orchiddepot"] = add(read, state, 27, "orchiddepot témoin historique")
@@ -290,6 +333,14 @@ def check_pages(read, expected, kind, snapshot):
         require(len(revisions) == 1 and all(revisions), f"mixed snapshots for {query}")
 
 
+def check_anchors(note, expected):
+    def targets(links):
+        return sorted((link["entity_type"], link["entity_id"]) for link in links)
+
+    actual, wanted = targets(note["anchors"]), targets(expected)
+    require(actual == wanted, f"wrong anchors for {note['id']}: {actual} != {wanted}")
+
+
 def verify(read, state, phase, snapshot=False):
     workspace = read(SPACE)
     require(workspace["id"] == state["workspace"] and workspace["metadata"]["provenance"] == state["version"],
@@ -312,7 +363,9 @@ def verify(read, state, phase, snapshot=False):
     for kind in ("", "tip"):
         check_pages(read, state["notes"], kind, snapshot)
     for note_id, expected in state["notes"].items():
-        require(fields(read(f"{NOTES}/{note_id}")) == expected, f"changed detail {note_id}")
+        detail = read(f"{NOTES}/{note_id}")
+        require(fields(detail) == expected, f"changed detail {note_id}")
+        check_anchors(detail, state["anchors"][note_id])
     for note_id in state["deleted"]:
         read(f"{NOTES}/{note_id}", missing=True)
     for token, note_id in state["search"].items():
@@ -322,7 +375,39 @@ def verify(read, state, phase, snapshot=False):
             time.sleep(.4)
     digest = sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
     record(phase, version=state["version"], notes=len(state["notes"]), removed=state["deleted"], project=state["project"],
-           task=state["task"], decision=state["decision"], verified_sha256=digest)
+           anchors=sum(map(len, state["anchors"].values())), task=state["task"],
+           decision=state["decision"], verified_sha256=digest)
+
+
+def visit_profile(read, profile, state, *, old=False):
+    payload = dict(profile=profile, url=read.origin, task=state["task"], version=state["version"])
+    script = Path(__file__).resolve().parents[2] / "e2e/profile.cjs"
+    if old:
+        payload["credentials"] = po.COMPTE
+        subprocess.run(["node", str(script)], input=json.dumps(payload), text=True, check=True, timeout=90)
+        return
+    note_id = state["search"]["orchiddepot"]
+    expected = state["notes"][note_id]
+    after = "orchiddepot après reprise du profil"
+    payload["note"] = dict(id=note_id, before=expected["content"], after=after)
+    with subprocess.Popen(["node", str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as child:
+        try:
+            child.stdin.write(json.dumps(payload))
+            child.stdin.close()
+            require(select.select([child.stdout], [], [], 120)[0], "no profile signal")
+            require(child.stdout.readline().strip() == "ready-for-migrated-note", "profile not resumed")
+            read(f"{NOTES}/{note_id}", "PATCH", {"content": after})
+            expected["content"] = after
+            require(child.wait(timeout=100) == 0, "migrated screen did not converge")
+            report = json.loads(child.stdout.read())
+            require(report["note"] == note_id and report["dropped"] > 0
+                    and report["sequence"] == report["checkpoint"], "missing recovery evidence")
+            record(**report)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 def run(old, candidate, browser_dist=None, version="v0.0.21"):
@@ -346,10 +431,25 @@ auth:
     password_hash: "{po.COMPTE['password']}"
 """)
         before = stack.enter_context(databases(version))
+        profile = stack.enter_context(tempfile.TemporaryDirectory(prefix="po-upgrade-profile-"))
         isolated = {"NEO4J_URI": "bolt://127.0.0.1:1", "MEILISEARCH_URL": "http://127.0.0.1:1"}
         with server(root, "legacy", old, before, legacy_version=version) as read:
             state = seed(read, root, version)
             verify(read, state, "legacy")
+            if browser_dist:
+                visit_profile(read, profile, state, old=True)
+        with server(root, "interrupt", candidate, before, backend="obrain", source="default", interrupt=True):
+            pass
+        with server(root, "unfinished", candidate, isolated, backend="obrain",
+                    refusal="stopped before it was whole"):
+            pass
+        with server(root, "fallback", candidate, before, backend="obrain",
+                    source="default", expect_source=True) as read:
+            verify(read, state, "fallback")
+        # A partial directory is operator evidence. Quarantine only our own
+        # disposable copy, after all processes have exited, then retry.
+        require(not (root / "obrain").exists(), "partial copy became visible")
+        partial_copy(root).rename(root / "quarantined-copy")
         with server(root, "upgrade", candidate, before, backend="obrain", source="default") as read:
             verify(read, state, "upgrade", snapshot=True)
             change(read, state)
@@ -357,6 +457,9 @@ auth:
         browser = (browser_dist, state) if browser_dist else None
         with server(root, "reopen", candidate, isolated, backend="obrain", browser=browser) as read:
             verify(read, state, "reopen", snapshot=True)
+            if browser_dist:
+                visit_profile(read, profile, state)
+                verify(read, state, "after-profile-loss", snapshot=True)
         with server(root, "stale-source", candidate, before, refusal="storage rollback refused"):
             pass
         after = stack.enter_context(databases(version))
@@ -365,6 +468,11 @@ auth:
         with server(root, "reopen-return", candidate, after) as read:
             verify(read, state, "reopen-return")
         with server(root, "wrong-neo4j", candidate, before, refusal="storage way back refused"):
+            pass
+        # A nonempty search service can belong to a different generation even
+        # when the Neo4j identity is correct. Keep its matching access key.
+        wrong_index = dict(before, NEO4J_URI=after["NEO4J_URI"])
+        with server(root, "wrong-meili", candidate, wrong_index, refusal="storage way back refused"):
             pass
         with server(root, "returned-base", candidate, isolated, backend="obrain",
                     refusal="storage backend refused"):

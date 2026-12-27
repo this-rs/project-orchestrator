@@ -128,6 +128,16 @@ async function verify(browser) {
     assert.deepEqual(actual, incident.map(e=>[e.source,e.type,e.target]))
     return incident
   }
+  // An API response and its rendered projection can agree while both are
+  // missing an edge. Compare them to the independent write manifest as well.
+  const links = edges.filter(e=>e.type==='LINKED_TO').map(e=>[e.source,e.target])
+  const expectedLinks = notesInGraph.flatMap(id=>state.anchors[id].map(a=>[id,a.entity_id]))
+  assert.deepEqual(links.sort(),expectedLinks.sort())
+  for (const id of Object.values(state.search)) {
+    const incident = await neighbors(id)
+    assert.deepEqual(incident.filter(e=>e.type==='LINKED_TO' && e.source===id)
+      .map(e=>e.target).sort(),[state.plan,state.task].sort())
+  }
   const adjacent = await neighbors(state.plan)
   assert(adjacent.some(e=>[e.source,e.target].includes(state.task)))
   await neighbors(state.task)
@@ -146,7 +156,7 @@ async function verify(browser) {
   }
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ phase: 'leptos-reopen', browser: browser.version(), visited,
-    graph: { nodes:nodes.length, edges:edges.length, projection:points.length },
+    graph: { nodes:nodes.length, edges:edges.length, links:links.length, projection:points.length },
     ordered: rendered.map(note => note.id), deleted: state.deleted }))
 }
 

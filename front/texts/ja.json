@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "作業が目指している先。",
  "providers.run.modelAlias": "モデルのエイリアス",
  "providers.run.modelAliasInherit": "継承（上書きなし）",
+ "setup.pending.description": "サーバー管理者に config.yaml の設定と Project Orchestrator の再起動を依頼してから、もう一度お試しください。",
+ "setup.pending.title": "サーバーの設定が必要です",
  "shell.noOtherWorkspaces": "ほかのワークスペースはありません",
  "shell.switchWorkspace": "ワークスペースを切り替え",
  "siteChat.providerState.copy": "コピー",

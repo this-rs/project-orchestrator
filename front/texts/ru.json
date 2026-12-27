@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "К чему движется работа.",
  "providers.run.modelAlias": "Псевдоним модели",
  "providers.run.modelAliasInherit": "Наследовать (без переопределения)",
+ "setup.pending.description": "Попросите администратора сервера завершить настройку config.yaml и перезапустить Project Orchestrator. Затем повторите попытку.",
+ "setup.pending.title": "Требуется настройка сервера",
  "shell.noOtherWorkspaces": "Других рабочих пространств нет",
  "shell.switchWorkspace": "Сменить рабочее пространство",
  "siteChat.providerState.copy": "Копировать",

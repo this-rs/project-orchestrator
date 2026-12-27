@@ -25,7 +25,7 @@ pub enum Index {
 impl Index {
     pub const ALL: [Self; 4] = [Self::Code, Self::Decisions, Self::Notes, Self::Messages];
 
-    fn name(self) -> String {
+    pub(crate) fn name(self) -> String {
         match self {
             Self::Code => index_names::CODE.to_string(),
             Self::Decisions => index_names::DECISIONS.to_string(),
@@ -69,6 +69,25 @@ impl Indexes {
             Err(Error::Meilisearch(e)) if e.error_code == ErrorCode::IndexNotFound => Ok(0),
             Err(e) => Err(e).with_context(|| format!("reading {name} in Meilisearch")),
         }
+    }
+
+    /// The creation instant survives document and settings updates. Read the
+    /// existing index directly, without creating it if it has disappeared.
+    pub(crate) async fn created_at(&self, index: Index) -> Result<chrono::DateTime<chrono::Utc>> {
+        let name = index.name();
+        let seen =
+            self.client.get_index(&name).await.with_context(|| {
+                format!("reading the creation date of Meilisearch index {name}")
+            })?;
+        ensure!(
+            seen.uid == name,
+            "Meilisearch index {name} returned a different uid"
+        );
+        let date = seen
+            .created_at
+            .with_context(|| format!("Meilisearch index {name} has no creation date"))?;
+        chrono::DateTime::from_timestamp(date.unix_timestamp(), date.nanosecond())
+            .with_context(|| format!("invalid creation date for Meilisearch index {name}"))
     }
 
     /// Adds these documents, and waits until they are there.

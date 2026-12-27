@@ -14,14 +14,20 @@ pub fn App() -> impl IntoView {
     provide_notices();
     provide_time();
     // Nothing that reads the server is there before one knows who reads.
-    let screen = move || match session.get() {
+    let screen = move || {
+        match session.get() {
         Session::Opening => view! { <Splash /> }.into_any(),
+        Session::Setup => view! {
+            <Splash notice=(tr!("setup.pending.title"), tr!("setup.pending.description")) />
+        }
+        .into_any(),
         Session::Unreachable => view! {
-            <Splash failed=tr!("auth.bootRefreshFailed.description") />
+            <Splash notice=(tr!("auth.bootRefreshFailed.title"), tr!("auth.bootRefreshFailed.description")) />
         }
         .into_any(),
         Session::Out => view! { <SignIn /> }.into_any(),
         Session::In(_) => view! { <Screens /> }.into_any(),
+    }
     };
     view! {
         // The sheets of the shared components, then ours, which gives them its colours (`styles/po.css`).

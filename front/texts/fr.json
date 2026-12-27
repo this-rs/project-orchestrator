@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "Ce vers quoi le travail se dirige.",
  "providers.run.modelAlias": "Alias de modèle",
  "providers.run.modelAliasInherit": "Hériter (aucune surcharge)",
+ "setup.pending.description": "Demandez à la personne qui administre le serveur de compléter config.yaml et de redémarrer Project Orchestrator. Réessayez ensuite.",
+ "setup.pending.title": "Serveur à configurer",
  "shell.noOtherWorkspaces": "Aucun autre espace de travail",
  "shell.switchWorkspace": "Changer d'espace de travail",
  "siteChat.providerState.copy": "Copier",

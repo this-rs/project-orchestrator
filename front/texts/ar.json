@@ -426,6 +426,8 @@
  "projects.workspace.objectivesDescription": "الوجهة التي يتجه إليها العمل.",
  "providers.run.modelAlias": "اسم النموذج المستعار",
  "providers.run.modelAliasInherit": "وراثة (بدون تجاوز)",
+ "setup.pending.description": "اطلب من مسؤول الخادم إكمال إعداد ملف config.yaml وإعادة تشغيل Project Orchestrator. ثم أعد المحاولة.",
+ "setup.pending.title": "يلزم إعداد الخادم",
  "shell.noOtherWorkspaces": "لا توجد مساحات عمل أخرى",
  "shell.switchWorkspace": "تبديل مساحة العمل",
  "siteChat.providerState.copy": "نسخ",
