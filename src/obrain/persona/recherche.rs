@@ -18,14 +18,13 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::liens::poids;
+use super::liens::{fichiers_nommes, poids};
 use super::{EntreePersona, PORTEE, SAIT, UTILISE};
 use crate::neo4j::models::{PersonaNode, PersonaStatus};
 use crate::neo4j::persona::PersonaAffinityScore;
-use crate::notes::EntityType;
 use crate::obrain::code::IMPORTE;
 use crate::obrain::decision::effets::AFFECTE;
-use crate::obrain::entites::{etiquette, noeuds_de};
+use crate::obrain::entites::etiquette;
 use crate::obrain::featuregraph::INCLUT;
 use crate::obrain::synapse::{aretes_de, incidentes, SYNAPSE};
 use crate::obrain::trigger::refus_reserve;
@@ -162,7 +161,7 @@ impl ObrainGraphStore {
                     tenu.1 = tenu.1.max(poids);
                 }
             };
-            for (fichier, _) in noeuds_de(db, etat, &EntityType::File, &chemin, &[])? {
+            for (fichier, _) in fichiers_nommes(db, etat, &chemin)? {
                 for (e, poids) in personas_vers(db, etat, fichier, SAIT, projet)? {
                     retenir(e, poids.unwrap_or(1.0));
                 }
@@ -258,7 +257,7 @@ impl ObrainGraphStore {
                     .strip_prefix("./")
                     .or_else(|| chemin.strip_prefix('/'));
                 let relatif = relatif.unwrap_or(chemin);
-                let designes = noeuds_de(db, etat, &EntityType::File, relatif, &[])?;
+                let designes = fichiers_nommes(db, etat, relatif)?;
                 fichiers.extend(designes.into_iter().map(|(n, _)| n));
             }
             qui_connaissent(db, etat, &fichiers, projet)

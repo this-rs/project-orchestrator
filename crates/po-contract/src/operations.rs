@@ -69,6 +69,8 @@ pub struct MatrixEntry {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Environment {
+    pub id: Uuid,
+    pub project_id: Uuid,
     pub name: String,
     pub kind: String,
     pub description: Option<String>,
@@ -76,6 +78,9 @@ pub struct Environment {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Deployment {
+    pub id: Uuid,
+    pub environment_id: Uuid,
+    pub notes: Option<String>,
     pub version: Option<String>,
     pub status: String,
     pub started_at: DateTime<Utc>,
@@ -119,6 +124,7 @@ pub struct Server {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Job {
+    pub started_at: Option<String>,
     pub status: String,
     pub progress: Option<Progress>,
     pub error: Option<String>,

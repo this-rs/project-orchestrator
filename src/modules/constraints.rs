@@ -105,6 +105,7 @@ impl Create for Constraints {
 
 /// Request to update a constraint
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateConstraintRequest {
     pub description: Option<String>,
     pub constraint_type: Option<ConstraintType>,

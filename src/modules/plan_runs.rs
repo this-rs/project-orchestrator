@@ -47,6 +47,7 @@ use crate::neo4j::agent_execution::{AgentExecutionNode, CostBreakdownRow, CostGr
 use crate::neo4j::models::{PlanNode, PlanStatus, TaskStatus};
 use crate::neo4j::GraphStore;
 use crate::runner::pull_request::{self, PullRequest};
+use crate::runner::repositories::ExpectedMultiProjectScope;
 use crate::runner::vector::{
     compare_vectors, predict_run, ComparisonResult, ExecutionVector, RunPrediction,
 };
@@ -156,6 +157,9 @@ struct RunPlanRequest {
     model: Option<String>,
     /// For each session: the only budget that a provider without prices can have
     max_tokens: Option<u64>,
+    /// Optional precondition on the primary project and every task's effective
+    /// project in the prepared waves. Requires two or more actual checkouts.
+    expected_multi_project_scope: Option<ExpectedMultiProjectScope>,
 }
 
 /// What makes the runs of this server, whoever starts them: nothing does on a server that has no conversations.
@@ -222,7 +226,15 @@ impl Sign for UnderWay {
             model: req.model,
             max_tokens: req.max_tokens,
         });
-        let start = runner.start(id, source, req.cwd, req.project_slug).await;
+        let start = runner
+            .start_with_scope(
+                id,
+                source,
+                req.cwd,
+                req.project_slug,
+                req.expected_multi_project_scope,
+            )
+            .await;
         // The run tells of itself.
         Ok(Written::quietly(start.map_err(not_started)?))
     }
@@ -690,5 +702,28 @@ impl Read for Costs {
             to,
             groups: groups.await?,
         })
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::RunPlanRequest;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn existing_requests_need_no_scope_and_a_guard_needs_effective_targets() {
+        let mut body = json!({"cwd":".","triggered_by":"manual","max_cost_usd":8.0});
+        let old: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(old.expected_multi_project_scope.is_none());
+        body["expected_multi_project_scope"] = json!({
+            "primary_project_id":Uuid::from_u128(1),
+            "tasks":[{"task_id":Uuid::from_u128(10),"project_id":Uuid::from_u128(2)}]
+        });
+        let guarded: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(guarded.expected_multi_project_scope.is_some());
+        assert_eq!(guarded.max_cost_usd, Some(8.0));
+        body["expected_multi_project_scope"]["tasks"][0]["project_id"] = json!(null);
+        assert!(serde_json::from_value::<RunPlanRequest>(body).is_err());
     }
 }

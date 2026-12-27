@@ -86,6 +86,9 @@ pub struct RunnerState {
     /// this field existed: those cannot be resumed safely.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Frozen task routes and local branches. Older single-project runs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<super::repositories::RepositoryRun>,
 }
 
 /// What one attempt cost, as the provider reported it on the turn's `Result`
@@ -164,6 +167,7 @@ impl RunnerState {
             project_id: None,
             lifecycle_run_id: None,
             cwd: None,
+            repositories: None,
         }
     }
 

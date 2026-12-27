@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -171,13 +171,30 @@ async fn status<P: Clone>(State(job): State<Shared<P>>) -> Json<JobState<P>> {
     Json(job.last.read().await.clone())
 }
 
+#[derive(Deserialize)]
+struct CancelJob {
+    // Older clients cancel the current job without naming a start time.
+    started_at: Option<String>,
+}
+
 /// `DELETE` asks it to stop: it finishes what it has begun, and says then that it was cancelled.
-async fn cancel<P>(State(job): State<Shared<P>>) -> Result<Json<Value>> {
-    if job.last.read().await.status != JobStatus::Running {
+async fn cancel<P>(
+    State(job): State<Shared<P>>,
+    Query(asked): Query<CancelJob>,
+) -> Result<Json<Value>> {
+    // Prevent start() from resetting the flag between the check and the store.
+    let last = job.last.read().await;
+    if last.status != JobStatus::Running {
         let why = format!("No {} job is currently running", job.name);
         return Err(AppError::BadRequest(why));
     }
+    if asked.started_at.is_some() && asked.started_at != last.started_at {
+        return Err(AppError::Conflict(
+            "The requested job is no longer running".into(),
+        ));
+    }
     job.cancelled.store(true, Ordering::SeqCst);
+    drop(last);
     let step = job.step;
     let says = format!("Cancellation requested. The job will stop after the current {step}.");
     Ok(Json(json!({ "message": says })))
@@ -235,4 +252,35 @@ async fn connect(
             .await
     });
     Ok((StatusCode::ACCEPTED, Json(started.await?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::{mock_app_state, server_state_with};
+
+    #[tokio::test]
+    async fn stale_cancel_does_not_stop_the_next_batch() {
+        let state = server_state_with(mock_app_state(), None, None).await;
+        let job = Job::<()>::new(&state, "backfill", "batch");
+        let (release, until) = tokio::sync::oneshot::channel();
+        let current = job
+            .clone()
+            .start(move |_| async move {
+                until.await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let ask = |started_at| cancel(State(job.clone()), Query(CancelJob { started_at }));
+        let stale = ask(Some("different run".into())).await;
+        assert!(matches!(stale, Err(AppError::Conflict(_))));
+        assert!(!job.cancelled.load(Ordering::SeqCst));
+        assert!(current.started_at.is_some());
+        assert!(ask(current.started_at).await.is_ok());
+        assert!(job.cancelled.load(Ordering::SeqCst));
+        // Clients which predate the optional guard retain their contract.
+        assert!(ask(None).await.is_ok());
+        release.send(()).unwrap();
+    }
 }

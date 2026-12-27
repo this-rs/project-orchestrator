@@ -712,10 +712,13 @@ async fn the_milestones_of_a_workspace() {
     };
 
     // A date that cannot be read is refused: it was kept as none. A day is a date.
+    api.since();
     let soon = json!({"title": "Beta", "target_date": "soon"});
     let (status, why) = api.ask("POST", of_team, Some(soon)).await;
     assert_eq!(status, 422);
     assert!(why.to_string().contains("'soon' is no date"), "{why}");
+    assert_eq!(api.get(of_team).await, (200, page(json!([]))));
+    assert!(api.since().is_empty());
     let asked = json!({"title": "Beta", "target_date": "2027-01-31", "tags": ["x"]});
     let (status, made) = api.ask("POST", of_team, Some(asked)).await;
     let id = made["id"].clone();
@@ -750,6 +753,14 @@ async fn the_milestones_of_a_workspace() {
     assert_eq!((status, &now["status"]), (200, &json!("in_progress")));
     assert_eq!(now["target_date"], "2027-01-01T00:00:00+00:00");
     api.told(kind, "updated", &id, Value::Null, None);
+    // A malformed edit must leave both the resource and the event stream untouched.
+    let before = api.get(&one).await;
+    let malformed = json!({"title": "must not change", "target_date": "soon"});
+    let (status, why) = api.ask("PATCH", &one, Some(malformed)).await;
+    assert_eq!(status, 422);
+    assert!(why.to_string().contains("'soon' is no date"), "{why}");
+    assert_eq!(api.get(&one).await, before);
+    assert!(api.since().is_empty());
     // A date that is not spoken of stays, an empty one takes it away.
     for (change, date) in [
         (json!({"target_date": null}), now["target_date"].clone()),
@@ -1396,6 +1407,7 @@ fn well_asked(path: &str) -> Value {
         "/api/skills/{skill_id}/members" => json!({"entity_type": "note", "entity_id": id()}),
         "/api/tasks/{task_id}/decisions" => json!({"description": "d", "rationale": "r"}),
         "/api/tasks/{task_id}/dependencies" => json!({"depends_on": [id()]}),
+        "/api/tasks/{task_id}/execution-project" => json!({"project_id": id()}),
         "/api/vault/requests/{id}/answer" => json!({"action": "decline"}),
         "/api/vault/secrets/{name}" => json!({"value": "v"}),
         "/api/workspaces/{slug}/components" => json!({"name": "n", "component_type": "Service"}),
@@ -1440,6 +1452,12 @@ async fn nothing_is_done_to_what_is_not_there(state: AppState) {
         });
         let uri = named.collect::<Vec<_>>().join("/");
         let otherwise = SAID_OTHERWISE.iter().find(|(at, _)| *at == path);
+        if path == "/api/tasks/{task_id}/execution-project" && method == "PUT" {
+            // Invalid input is rejected before resolving the task. The valid
+            // request below must still reach the lookup and answer 404.
+            let (malformed, _) = api.ask(method, &uri, Some(json!({}))).await;
+            assert_eq!(malformed, 422);
+        }
         let (status, answer) = api.ask(method, &uri, Some(well_asked(path))).await;
         if status != otherwise.map_or(404, |(_, status)| *status) {
             said.push(format!("{status} {method} {path} {answer}"));
@@ -13051,9 +13069,11 @@ async fn somebody_thinks_something_of_a_result() {
     let expected = [json!(3), json!(0.5), json!(-0.5), json!(1.0)];
     assert_eq!(of(&counted["stats"][0], says), expected);
     let counted = count(&api, &format!("project_id={}", project.id)).await;
-    assert_eq!(counted["total_feedback_count"], 3);
+    // Two explicit votes, the note and the human completion of the task.
+    assert_eq!(counted["total_feedback_count"], 4);
     let ids = each(&counted["stats"], "target_id");
-    assert_eq!(ids, [&json!(note.id), &task], "the last judged first");
+    assert_eq!(ids, [&task, &json!(note.id)], "the last judged first");
+    assert_eq!(of(&counted["stats"][0], says), expected);
     let nobody = json!(Uuid::new_v4());
     let of_nobody = count(&api, &format!("target_id={}", nobody.as_str().unwrap())).await;
     let nothing = json!({"stats": [], "total_feedback_count": 0, "avg_score": 0.0});

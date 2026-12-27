@@ -8,7 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 import exceptions as admis
-from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR, avec_ses_notes
+from monde import DANS_LE_CODE, DANS_LES_CONVERSATIONS, DANS_LES_DECISIONS, DANS_LES_NOTES, JOUR, avec_ses_notes, verifier_interprojets
 from serveur_po import demander
 from vecteurs_d_essai import CHIFFRE, chiffrer
 
@@ -55,6 +55,8 @@ def parametres(monde):
     # Les routes qui parlent d'une autre tâche, ou d'un autre skill, que les autres.
     suivante = {
         "/api/tasks/{task_id}/blockers": {"task_id": ids["tache_suivante"]},
+        "/api/plans/{plan_id}/project": {"plan_id": ids["plan_multi"]},
+        "/api/tasks/{task_id}/execution-project": {"task_id": ids["tache_execution"]},
         "/api/skills/{skill_id}/health": {"skill_id": ids["skill_recu"]},
     }
 
@@ -188,6 +190,7 @@ def relever(url, monde, sortie):
     """Chaque route cinq fois, en deux passages : un âge en secondes ne change pas entre deux lectures de suite, et un
     calcul prend parfois cinq fois le même temps. Celles qui écrivent sont lues après les autres."""
     monde = json.loads(Path(monde).read_text())
+    verifier_interprojets(url, monde["ids"])
     avec_ses_notes(url, monde["ids"])
     remplir = parametres(monde)
     releve = {route: {"chemin": remplir(route), "codes": [], "durees": [], "variable": set()} for route in routes_lues()}
