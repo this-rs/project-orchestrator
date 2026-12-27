@@ -172,7 +172,7 @@ async fn apply(before: &Options, change: Change) -> Asked<bool> {
 }
 
 #[component]
-pub(super) fn Actions(id: Uuid, workspace: String, done: Callback<()>) -> impl IntoView {
+pub(crate) fn Actions(id: Uuid, workspace: String, done: Callback<()>) -> impl IntoView {
     let open = RwSignal::new(false);
     view! {
         <button type="button" class="vw-bouton vw-bouton--petit" data-session-settings=id.to_string()

@@ -77,6 +77,7 @@ pub(super) fn view(it: ChatSessionNode) -> ChatSession {
         permission_mode: it.permission_mode,
         add_dirs: it.add_dirs,
         spawned_by: read(it.spawned_by),
+        children: 0,
         linked_plans: Vec::new(),
         linked_tasks: Vec::new(),
         linked_rfcs: Vec::new(),
@@ -197,10 +198,13 @@ pub(super) async fn list(
     };
     let ids: Vec<Uuid> = page.iter().map(|it| it.id).collect();
     let links = store.get_session_links_batch(&ids).await?;
+    let children = store.count_session_children(&ids).await?;
     let nothing = LinkedSessionInfo::default();
     let page = page.into_iter().map(|it| {
-        let to = links.get(&it.id).unwrap_or(&nothing);
-        linked(view(it), to)
+        let id = it.id;
+        let mut it = linked(view(it), links.get(&id).unwrap_or(&nothing));
+        it.children = children.get(&id).copied().unwrap_or_default();
+        it
     });
     let mut page: Vec<_> = page.collect();
     at_work_now(&state, &mut page).await;

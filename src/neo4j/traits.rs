@@ -3658,6 +3658,12 @@ pub trait ChatStore: Send + Sync {
     /// Get child sessions spawned by a parent session
     async fn get_session_children(&self, parent_id: Uuid) -> Result<Vec<ChatSessionNode>>;
 
+    /// How many [`GraphStore::get_session_children`] gives for each of these, in one read. One that has none is not in it.
+    async fn count_session_children(
+        &self,
+        parents: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, usize>>;
+
     /// Create a SPAWNED_BY relation between two chat sessions
     async fn create_spawned_by_relation(
         &self,

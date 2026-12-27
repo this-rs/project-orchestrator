@@ -126,7 +126,11 @@ async function qualify(browser) {
   await page.locator('input[type=email]').fill(process.env.PO_TEST_EMAIL)
   await page.locator('input[type=password]').fill(process.env.PO_TEST_PASSWORD)
   const login = response('POST', '/auth/login')
-  const listing = response('GET', sessions)
+  // The list, and not what its filters are made of.
+  const listing = page.waitForResponse(r => {
+    const url = new URL(r.url())
+    return r.request().method() === 'GET' && url.pathname === sessions && url.searchParams.get('offset') === '0'
+  }, { timeout: 90000 })
   await page.locator('button[type=submit]').click()
   const auth = await login
   assert(auth.ok(), 'password login failed')
@@ -136,7 +140,7 @@ async function qualify(browser) {
   const query = new URL(first.url()).searchParams
   assert.equal(query.get('workspace_slug'), workspace)
   assert.equal(query.get('offset'), '0')
-  assert.equal(query.get('limit'), '50')
+  assert.equal(query.get('limit'), '30')
   assert.equal((await first.json()).total, 0)
   await page.getByText('No conversations in this workspace', { exact: true }).waitFor()
 
@@ -168,18 +172,24 @@ async function qualify(browser) {
     const result = response('POST', path)
     await send.click()
     const res = await result
-    assert.deepEqual(res.request().postDataJSON(), body)
+    const sent = res.request().postDataJSON()
+    for (const [name, value] of Object.entries(body)) assert.deepEqual(sent[name], value, name)
     if (!res.ok()) assert.fail(path + ' returned ' + res.status() + ' ' + (await res.text()).slice(0, 250))
     return res.json()
   }
 
   const prompts = ['Activity first turn', 'Activity second turn']
-  await page.locator('summary').filter({ hasText: 'New conversation' }).click()
-  const opened = await submit('new', prompts[0], sessions, { workspace_slug: workspace, message: prompts[0] })
+  await page.locator('.po-chat-toggle').click()
+  await page.locator('.po-scope select').waitFor()
+  const opened = await submit('new', prompts[0], sessions, {
+    workspace_slug: workspace, cwd: join(process.env.TMPDIR, 'project'), message: prompts[0]
+  })
   const id = opened.session_id
   assert.match(id, /^[0-9a-f-]{36}$/)
   const one = sessions + '/' + id, path = one + '/messages'
-  await page.waitForURL(new URL(local + '/' + id, baseURL).href)
+  // The chat is over the page, that does not move: the address says which conversation is there.
+  await page.waitForURL(url => url.searchParams.get('chat') === id && url.searchParams.get('chatView') === 'open')
+  assert.equal(new URL(page.url()).pathname, local)
   const session = await api('GET', one)
   assert.equal(session.id, id)
   assert.equal(session.workspace_slug, workspace)
@@ -216,7 +226,7 @@ async function qualify(browser) {
     await page.waitForFunction(expected => {
       const said = voice => document.querySelectorAll('[data-chat-voice="' + voice + '"]').length
       return said('person') === expected && said('assistant') === expected &&
-        !document.querySelector('.po-talk-state')
+        !document.querySelector('.po-works, .po-talk-state')
     }, turns, { timeout: 90000 })
     const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
     for (const prompt of prompts.slice(0, turns)) assert.equal(text.split(prompt).length - 1, 1)
@@ -247,10 +257,11 @@ async function qualify(browser) {
   await other.close()
 
   await page.goto(activity)
-  const link = page.locator('a[href="' + local + '/' + id + '"]')
+  const link = page.locator('[data-chat-session="' + id + '"] a.po-chats-name')
   await link.waitFor()
+  assert.equal(await link.getAttribute('href'), '/next' + prefix + '/chat/' + id)
   assert.equal(await page.locator('[data-chat-session]').count(), 1)
-  await page.locator('.po-line--open').waitFor()
+  await page.locator('.po-top .po-line--open').waitFor()
   const title = 'Conversation visible after rename'
   await api('PATCH', one, { title })
   await link.filter({ hasText: title }).waitFor()
@@ -265,7 +276,8 @@ async function qualify(browser) {
   await page.goto(prefix + '/chat/' + id + '/timeline')
   await byHeading(page, title).waitFor()
   await compare(2)
-  await page.locator('.po-line--open').waitFor()
+  await page.locator('.po-top .po-line--open').waitFor()
+  await page.locator('.po-chat-one .po-line--open').waitFor()
 
   // W017. The provider has opened the stream but cannot answer until
   // after a real Stop click has ended this specific turn in storage.
@@ -305,7 +317,7 @@ async function qualify(browser) {
   await waitForMarker('released')
   async function checkStopped() {
     await form.locator('button[type=submit]').waitFor()
-    await page.locator('.po-talk-state').waitFor({ state: 'detached' })
+    await page.locator('.po-works, .po-talk-state').waitFor({ state: 'detached' })
     await page.locator('[data-chat-voice="person"] .po-prose').filter({ hasText: held }).waitFor()
     assert.equal(await stop.count(), 0)
     assert.equal(await page.locator('[data-chat-voice="person"]').count(), 3)
@@ -319,7 +331,8 @@ async function qualify(browser) {
   await checkStopped()
   await page.reload()
   await byHeading(page, title).waitFor()
-  await page.locator('.po-line--open').waitFor()
+  await page.locator('.po-top .po-line--open').waitFor()
+  await page.locator('.po-chat-one .po-line--open').waitFor()
   await checkStopped()
   assert.deepEqual(interrupts, [['POST', one + '/interrupt', {}]])
   assert.equal((await api('DELETE', one)).deleted, true)

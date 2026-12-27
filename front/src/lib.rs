@@ -10,6 +10,7 @@
 pub mod address;
 pub mod api;
 pub mod app;
+pub mod chat;
 pub mod live;
 pub mod moment;
 pub mod nav;

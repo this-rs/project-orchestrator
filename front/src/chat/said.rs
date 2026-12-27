@@ -1,0 +1,358 @@
+//! What one reads, and where one writes.
+
+use icondata_lu as lu;
+use leptos::html;
+use leptos::prelude::*;
+use po_contract::conversations::ConversationSeen;
+use po_contract::events::EntityType;
+use uuid::Uuid;
+use wasm_bindgen::prelude::*;
+use web_sys::ResizeObserver;
+
+use super::head::{Head, NewHead, Open};
+use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
+use super::scope::Scope;
+use super::welcome::Welcome;
+use super::{Chat, at, composer, draft, export, piece};
+use crate::api;
+use crate::live::{self, Line};
+use crate::reading::{Answer, Reading, reading};
+use crate::shell::Here;
+use crate::talk::line::{self, Talk};
+use crate::talk::transcript::{Turn, Voice};
+use crate::tr;
+use crate::ui::{Empty, RelativeTime, RowsToCome, Tone, TryAgain, copied, icon, use_notices};
+
+/// Where one writes floats over what one reads, which goes under it: the end of what is read stays clear of it.
+#[component]
+fn Dock(
+    /// It got higher, or lower.
+    #[prop(optional, into)]
+    on_height: Option<Callback<()>>,
+    children: Children,
+) -> impl IntoView {
+    let dock = NodeRef::<html::Div>::new();
+    let kept = StoredValue::new_local(None::<(ResizeObserver, Closure<dyn FnMut()>)>);
+    Effect::new(move |_| {
+        let Some(dock) = dock.get() else { return };
+        let measured = dock.clone();
+        let changes = Closure::new(move || {
+            // Never a pixel less than what it covers.
+            let high = measured.get_bounding_client_rect().height().ceil();
+            let around = measured.parent_element();
+            if let Some(around) = around.and_then(|it| it.dyn_into::<web_sys::HtmlElement>().ok()) {
+                let _ = around
+                    .style()
+                    .set_property("--po-dock", &format!("{high}px"));
+            }
+            if let Some(on_height) = on_height {
+                on_height.try_run(());
+            }
+        });
+        if let Ok(observer) = ResizeObserver::new(changes.as_ref().unchecked_ref()) {
+            observer.observe(&dock);
+            kept.set_value(Some((observer, changes)));
+        }
+    });
+    on_cleanup(move || {
+        kept.with_value(|kept| {
+            if let Some((observer, _)) = kept {
+                observer.disconnect();
+            }
+        });
+    });
+    view! { <div node_ref=dock class="po-dock">{children()}</div> }
+}
+
+/// What one began to write there, kept as one writes it.
+fn written(of: draft::Of) -> RwSignal<String> {
+    let text = RwSignal::new(draft::kept(&of));
+    Effect::new(move |before: Option<()>| {
+        let text = text.read();
+        if before.is_some() {
+            draft::keep(&of, &text);
+        }
+    });
+    text
+}
+
+// ============================================================================
+// One that has not begun
+// ============================================================================
+
+#[component]
+pub fn New() -> impl IntoView {
+    let here = Here::using();
+    // Each workspace has its own.
+    move || {
+        let slug = here.slug.get();
+        let text = written(draft::Of::Workspace(slug));
+        // What was sent, until the server says that the conversation is there.
+        let sent = RwSignal::new(None::<String>);
+        let body = move || {
+            match sent.get() {
+            None => view! { <Welcome text=text /> }.into_any(),
+            Some(said) => view! {
+                <ol class="po-turns">
+                    <li class="po-turn po-turn--person"><div class="po-bubble"><p dir="auto">{said}</p></div></li>
+                </ol>
+                <p class=format!("po-status po-talk-state {}", Tone::Progress.class()) role="status">
+                    {icon(Tone::Progress.icon())}{tr!("front.chat.opens")}
+                </p>
+            }
+            .into_any(),
+        }
+        };
+        view! {
+            <NewHead />
+            <Scope />
+            <div class="po-chat-talk">
+                <div class="po-chat-said"><div class="po-chat-measure">{body}</div></div>
+                <Dock><composer::First text=text sent=sent /></Dock>
+            </div>
+        }
+    }
+}
+
+// ============================================================================
+// One that has
+// ============================================================================
+
+#[component]
+pub fn Conversation(id: Uuid) -> impl IntoView {
+    let (chat, live, here) = (Chat::using(), live::using(), Here::using());
+    let session = reading(move || {
+        live.follow(EntityType::ChatSession);
+        async move { api::get::<ConversationSeen>(&at(id)).await }
+    });
+    let it = Memo::new(move |_| session.ready());
+    // What it links to is in its own workspace, whatever the page that is under it.
+    let slug = Memo::new(move |_| {
+        let own = it.read().as_ref().and_then(|it| it.workspace_slug.clone());
+        own.unwrap_or_else(|| here.slug.get())
+    });
+    provide_context(Here { slug, ..here });
+    let open: Open = RwSignal::new(None);
+    let name = Callback::new(move |title: String| {
+        session.amend(|it| it.session.title = Some(title));
+    });
+    // Once: what comes later is said by the line.
+    let first = reading(move || the_last(AT_ONCE, read(id)));
+    let gone = Memo::new(
+        move |_| matches!(&*session.state.read(), Answer::Failed(why) if why.is_not_there()),
+    );
+    let body = move || {
+        if gone.get() {
+            let begins = move |_| chat.begins();
+            let action = move || {
+                view! {
+                    <button type="button" class="vw-bouton" on:click=begins>{tr!("chatA-messages.panel.newConversation")}</button>
+                }
+            };
+            return view! { <Empty title=tr!("front.chat.notFound") action=action /> }.into_any();
+        }
+        match first.get() {
+            Answer::Waiting => {
+                view! { <div class="po-chat-said"><div class="po-chat-measure"><RowsToCome /></div></div> }.into_any()
+            }
+            Answer::Failed(why) => {
+                let again = Callback::new(move |()| first.again());
+                view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
+            }
+            Answer::Ready(kept) => {
+                view! { <Said id=id it=it kept=kept session=session open=open /> }.into_any()
+            }
+        }
+    };
+    view! {
+        <Head id=id it=it gone=gone open=open on_name=name />
+        <Origin it=it open=open />
+        <div class="po-chat-talk">{body}</div>
+    }
+}
+
+/// Where it comes from, whether one can write in it, and whether one hears it.
+#[component]
+fn Origin(it: Memo<Option<ConversationSeen>>, open: Open) -> impl IntoView {
+    let chat = Chat::using();
+    let parent = Memo::new(move |_| it.read().as_ref()?.spawned_by.as_ref()?.parent_session_id);
+    let mirror = Memo::new(move |_| it.read().as_ref().is_some_and(|it| it.mirror_of.is_some()));
+    let cut = Memo::new(move |_| {
+        open.get()
+            .is_some_and(|(_, talk)| talk.state.get() == Line::Cut)
+    });
+    view! {
+        {move || parent.get().map(|parent| view! {
+            <button type="button" class="po-band po-band--back" on:click=move |_| chat.opens(parent)>
+                {icon(lu::LuArrowLeft)}{tr!("chatA-messages.panel.backToParent")}
+            </button>
+        })}
+        <Show when=move || mirror.get()>
+            <p class="po-band po-band--mirror" role="note">{icon(lu::LuEye)}{tr!("chatA-messages.panel.mirrorBanner")}</p>
+        </Show>
+        <Show when=move || cut.get()>
+            <p class="po-band po-band--cut" role="status">{icon(lu::LuWifiOff)}{tr!("front.chat.cut")}</p>
+        </Show>
+    }
+}
+
+#[component]
+fn Said(
+    id: Uuid,
+    it: Memo<Option<ConversationSeen>>,
+    kept: Kept,
+    session: Reading<ConversationSeen>,
+    open: Open,
+) -> impl IntoView {
+    let chat = Chat::using();
+    let heard = Heard::new(id, kept, written(draft::Of::Session(id)));
+    let talk = line::open(id, heard);
+    open.set(Some((heard, talk)));
+    on_cleanup(move || {
+        open.try_set(None);
+    });
+    watches(heard.end, heard.follows);
+    heard.to_the_end();
+    // What it is about, and its title, change with what is said in it.
+    Effect::new(move |before: Option<bool>| {
+        let works = heard.works.get();
+        if before == Some(true) && !works {
+            session.again();
+        }
+        works
+    });
+    let reads = RwSignal::new(false);
+    let notices = use_notices();
+    let more = move |_| {
+        if reads.get_untracked() {
+            return;
+        }
+        reads.set(true);
+        leptos::task::spawn_local(async move {
+            if let Err(why) = heard.more().await {
+                notices.failed(why.said());
+            }
+            reads.try_set(false);
+        });
+    };
+    // A conversation that somebody else writes: one can only read it.
+    let mirror = Memo::new(move |_| it.read().as_ref().is_some_and(|it| it.mirror_of.is_some()));
+    // What one writes in it goes to it, and not to the one that opened it.
+    let parent = Memo::new(move |_| {
+        let it = it.read();
+        let by = it.as_ref()?.spawned_by.as_ref()?;
+        by.parent_session_id.filter(|_| by.kind == "conversation")
+    });
+    let empty = move || heard.turns.read().is_empty() && !heard.works.get();
+    let higher = Callback::new(move |()| {
+        if heard.follows.get_untracked() {
+            heard.to_the_end();
+        }
+    });
+    view! {
+        <div class="po-chat-said" tabindex="0" role="region" aria-label=tr!("chatA-messages.panel.chatTitle")>
+            <div class="po-chat-measure">
+                <Show when=move || heard.earlier.get()>
+                    <button class="vw-bouton po-more" type="button" disabled=reads on:click=more>{tr!("front.chat.earlier")}</button>
+                </Show>
+                <Show when=empty><Empty title=tr!("front.chat.empty") /></Show>
+                <ol class="po-turns" aria-live="polite" aria-busy=move || heard.works.get().to_string()>
+                    <For each=move || heard.turns.get() key=|it| it.0 let(turn)>
+                        <Speaks key=turn.0 turn=turn.1 heard=heard talk=talk mirror=mirror />
+                    </For>
+                </ol>
+                <Show when=move || heard.works.get()>
+                    <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span></p>
+                </Show>
+                <div node_ref=heard.end class="po-talk-end"></div>
+            </div>
+        </div>
+        <Dock on_height=higher>
+            <Show when=move || !heard.follows.get()>
+                <button type="button" class="po-talk-down" aria-label=tr!("chatA-page.scrollBottom")
+                    title=tr!("chatA-page.scrollBottom") on:click=move |_| heard.to_the_end()>{icon(lu::LuArrowDown)}</button>
+            </Show>
+            <Show when=move || !mirror.get() fallback=|| view! { <p class="po-dock-says">{icon(lu::LuEye)}{tr!("front.chat.readOnly")}</p> }>
+                {move || parent.get().map(|parent| view! {
+                    <p class="po-dock-says" role="note">
+                        {icon(lu::LuLink2)}<span>{tr!("chatA-messages.panel.subagentNotice")}</span>
+                        <button type="button" class="po-link" on:click=move |_| chat.opens(parent)>{tr!("chatA-messages.panel.openParent")}</button>
+                    </p>
+                })}
+                <composer::Queue heard=heard talk=talk />
+                <composer::Reply id=id heard=heard talk=talk />
+            </Show>
+        </Dock>
+    }
+}
+
+/// What one said, and then the other. Who speaks is seen by its place, and written for whoever does not see it.
+#[component]
+fn Speaks(
+    key: i64,
+    turn: ArcRwSignal<Turn>,
+    heard: Heard,
+    talk: Talk,
+    mirror: Memo<bool>,
+) -> impl IntoView {
+    let notices = use_notices();
+    let turn = RwSignal::from(turn);
+    let voice = turn.with_untracked(|turn| turn.voice);
+    let (class, named) = match voice {
+        Voice::Person => ("po-turn po-turn--person", tr!("front.chat.user")),
+        Voice::Assistant => ("po-turn", tr!("front.chat.assistant")),
+    };
+    let many = Memo::new(move |_| turn.with(|turn| turn.pieces.len()));
+    let end = Memo::new(move |_| turn.with(|turn| turn.end.clone()));
+    let at = Memo::new(move |_| turn.with(|turn| turn.at));
+    let copy = move |_| {
+        copied(
+            notices,
+            turn.with_untracked(export::said),
+            tr!("chatA-messages.panel.copied"),
+        )
+    };
+    // One that is still said has no foot: it is not over.
+    let is_said = Memo::new(move |_| voice == Voice::Person || end.read().is_some());
+    let cost = move || {
+        let end = end.get()?;
+        let mut says = vec![piece::lasts(end.ms as i64)];
+        says.extend(
+            end.usd
+                .filter(|usd| *usd > 0.0)
+                .map(|usd| format!("${usd:.2}")),
+        );
+        says.extend(end.model);
+        Some(
+            says.into_iter()
+                .map(|it| view! { <span><bdi>{it}</bdi></span> })
+                .collect_view(),
+        )
+    };
+    let foot = move || {
+        is_said.get().then(|| view! {
+        <p class="po-turn-foot">
+            <button type="button" class="po-icon-button" aria-label=tr!("siteChat.providerState.copy") title=tr!("siteChat.providerState.copy")
+                on:click=copy>{icon(lu::LuCopy)}</button>
+            {move || at.get().map(|at| view! { <RelativeTime ms=at /> })}
+            {cost}
+        </p>
+    })
+    };
+    let pieces = view! {
+        <For each=move || 0..many.get() key=|rank| *rank let(rank)>
+            <piece::Shown turn=turn rank=rank heard=heard talk=talk mirror=mirror />
+        </For>
+    };
+    let pieces = match voice {
+        Voice::Person => view! { <div class="po-bubble">{pieces}</div> }.into_any(),
+        Voice::Assistant => pieces.into_any(),
+    };
+    view! {
+        <li class=class id=format!("turn-{key}") data-chat-voice=if voice == Voice::Person { "person" } else { "assistant" }>
+            <span class="po-unseen">{named}</span>
+            {pieces}
+            {foot}
+        </li>
+    }
+}

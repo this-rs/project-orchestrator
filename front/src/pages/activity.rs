@@ -1,102 +1,136 @@
-//! The conversations of this workspace.
+//! The conversations of this workspace, on a page of their own. One is read in the chat, which is over every page.
 
-use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::conversations::ConversationSeen;
-use po_contract::events::EntityType;
+use po_contract::workspaces::ProjectSeen;
 use uuid::Uuid;
 
-use super::conversation::New;
+use super::one::named_here;
+use crate::api::{self, Asked, Failure, encoded};
+use crate::chat::{Chat, List, View, asked};
 use crate::nav::Concept;
-use crate::reading::{Answer, Known, Shape};
-use crate::shell::{Here, listed};
+use crate::shell::Here;
 use crate::tr;
-use crate::ui::{
-    Each, Empty, Fact, More, Page, RelativeTime, Row, Rows, RowsToCome, TryAgain, icon,
-};
-
-pub(super) const SESSIONS: &str = "/api/chat/sessions";
-
-impl Known for ConversationSeen {
-    fn id(&self) -> Uuid {
-        self.session.id
-    }
-}
-
-pub(super) fn title(it: &ConversationSeen) -> String {
-    it.session
-        .title
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| tr!("anchors.linked.untitled"))
-}
-
-fn streaming(it: &ConversationSeen) -> bool {
-    it.session.activity.as_ref().is_some_and(|a| a.streaming)
-}
+use crate::ui::{Page, TryAgain};
 
 #[component]
 pub fn Activity() -> impl IntoView {
-    // Drop the previous workspace's pages and draft when the slug changes.
-    let here = Here::using();
-    move || view! { <Sessions workspace=here.slug.get() /> }
+    view! { <Page title=Concept::Activity.name()><List /></Page> }
 }
 
+fn missing() -> Failure {
+    Failure::Refused {
+        status: 404,
+        why: String::new(),
+    }
+}
+
+fn in_scope(
+    it: &ConversationSeen,
+    id: Uuid,
+    workspace: &str,
+    mut projects: impl Iterator<Item = String>,
+) -> bool {
+    it.session.id == id
+        && !workspace.is_empty()
+        && (it.workspace_slug.as_deref() == Some(workspace)
+            || it
+                .project_slug
+                .as_ref()
+                .is_some_and(|project| projects.any(|p| p == *project)))
+}
+
+/// An address of this workspace leads to what is in it: the conversation of another one, or of nobody, is not there. It is
+/// known before anything that was said in it is asked for.
+async fn scoped(workspace: String, id: Option<Uuid>) -> Asked<ConversationSeen> {
+    let id = id.ok_or_else(missing)?;
+    if workspace.is_empty() {
+        return Err(missing());
+    }
+    let it: ConversationSeen = api::get(&format!("/api/chat/sessions/{id}")).await?;
+    let projects = if it.workspace_slug.as_deref() != Some(&workspace) && it.project_slug.is_some()
+    {
+        // Always read the membership of this exact slug. The sidebar can
+        // still be showing the preceding workspace while a read is pending.
+        let at = format!("/api/workspaces/{}/projects", encoded(&workspace));
+        api::get::<Vec<ProjectSeen>>(&at).await?
+    } else {
+        Vec::new()
+    };
+    if !in_scope(&it, id, &workspace, projects.into_iter().map(|p| p.slug)) {
+        return Err(missing());
+    }
+    Ok(it)
+}
+
+/// The address of one: it opens it over the page, for whoever comes from elsewhere. Once one is there, the address says what
+/// the chat shows, and it is that one that comes back.
 #[component]
-fn Sessions(workspace: String) -> impl IntoView {
-    let list = listed::<ConversationSeen>(SESSIONS, 50, EntityType::ChatSession, Vec::new);
-    let shape = Memo::new(move |_| list.state.with(|s| Shape::of(s, |p| p.items.is_empty())));
-    let items = Signal::derive(move || match list.state.get() {
-        Answer::Ready(pages) => pages.items,
-        _ => Vec::new(),
-    });
-    let row = move |it: ConversationSeen| {
-        let href = Concept::Activity.one_at(&workspace, &it.id().to_string());
-        let id = it.id().to_string();
-        let ms = it.session.updated_at.timestamp_millis();
-        let active = streaming(&it);
-        let session_id = it.id();
-        let own =
-            it.mirror_of.is_none() && it.workspace_slug.as_deref() == Some(workspace.as_str());
-        let slug = workspace.clone();
-        view! {
-            <Row title=title(&it) href=href says=it.preview.unwrap_or_default()
-                leading=ViewFnOnce::from(move || view! {
-                    <span data-chat-session=id>{icon(lu::LuMessageSquare)}</span>
-                })
-                trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
-                menu=ViewFnOnce::from(move || (own && !active).then(|| view! {
-                    <super::session_actions::Actions id=session_id workspace=slug done=Callback::new(move |()| list.again()) />
-                }))
-                facts=ViewFnOnce::from(move || view! {
-                    {active.then(|| view! { <Fact says=tr!("anchors.linked.active") /> })}
-                    {it.project_slug.map(|slug| view! { <Fact says=slug /> })}
-                    <Fact says=it.model />
-                }) />
+pub fn Conversation() -> impl IntoView {
+    let (chat, here, id) = (Chat::using(), Here::using(), named_here());
+    let wrong = RwSignal::new(None::<Failure>);
+    let tries = Trigger::new();
+    Effect::new(move |_| {
+        tries.track();
+        let (workspace, id) = (here.slug.get(), id.read().parse().ok());
+        let search = window().location().search().unwrap_or_default();
+        if asked(&search).0.is_some() {
+            return;
         }
-    };
-    let body = move || match shape.get() {
-        Shape::Waiting => view! { <RowsToCome /> }.into_any(),
-        Shape::Failed(why) => {
-            let again = Callback::new(move |()| list.again());
-            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
-        }
-        Shape::Nothing => view! { <Empty title=tr!("front.chat.none") /> }.into_any(),
-        Shape::Something => {
-            let row = row.clone();
-            view! {
-                <Rows><Each of=items row=row /></Rows>
-                <Show when=move || items.read().len() < list.total().unwrap_or_default()>
-                    <More list=list />
-                </Show>
+        wrong.set(None);
+        leptos::task::spawn_local(async move {
+            match scoped(workspace, id).await {
+                // One that went elsewhere meanwhile stays there.
+                Ok(it) if named_is(it.session.id) => {
+                    chat.id.set(Some(it.session.id));
+                    chat.view.set(View::Whole);
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    wrong.try_set(Some(why));
+                }
             }
-            .into_any()
+        });
+    });
+    move || match wrong.get() {
+        None => view! { <Activity /> }.into_any(),
+        Some(why) if why.is_not_there() => {
+            view! { <Page title=tr!("front.chat.notFound")><List /></Page> }.into_any()
         }
-    };
-    view! {
-        <Page title=Concept::Activity.name() count=Signal::derive(move || list.total())>
-            <details class="po-explained"><summary>{tr!("front.chat.new")}</summary><New /></details>
-            {body}
-        </Page>
+        Some(why) => {
+            let again = Callback::new(move |()| tries.notify());
+            let title = tr!("ui.errorState.title");
+            view! { <Page title=Concept::Activity.name()><TryAgain title=title why=why again=again /></Page> }.into_any()
+        }
+    }
+}
+
+/// The page is still that of this one.
+fn named_is(id: Uuid) -> bool {
+    let path = window().location().pathname().unwrap_or_default();
+    path.contains(&id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn direct_links_require_the_requested_session_in_this_workspace_or_a_member_project() {
+        let id = Uuid::from_u128(10);
+        let mut it: ConversationSeen = serde_json::from_value(json!({
+            "id":id, "model":"local", "updated_at":"2026-01-01T12:00:00Z",
+            "workspace_slug":"here"
+        }))
+        .unwrap();
+        let projects = || ["inside".to_string()].into_iter();
+        assert!(in_scope(&it, id, "here", projects()));
+        assert!(!in_scope(&it, Uuid::nil(), "here", projects()));
+        assert!(!in_scope(&it, id, "elsewhere", projects()));
+        it.workspace_slug = None;
+        it.project_slug = Some("inside".to_string());
+        assert!(in_scope(&it, id, "here", projects()));
+        assert!(!in_scope(&it, id, "here", std::iter::empty()));
     }
 }

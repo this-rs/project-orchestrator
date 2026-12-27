@@ -1672,6 +1672,20 @@ impl ChatStore for ObrainGraphStore {
         })
     }
 
+    async fn count_session_children(&self, parents: &[Uuid]) -> Result<HashMap<Uuid, usize>> {
+        self.lire(|_, etat| {
+            let chat = &etat.chat;
+            let la = parents.iter().filter(|id| chat.sessions.contains_key(id));
+            let comptes = la.map(|id| {
+                let dits = chat.enfants_dits.get(id).into_iter().flatten().copied();
+                let enfants = chat.lancees_par(*id).chain(dits);
+                let combien = enfants.filter(|id| chat.sessions.contains_key(id)).count();
+                (*id, combien)
+            });
+            Ok(comptes.filter(|(_, combien)| *combien > 0).collect())
+        })
+    }
+
     async fn create_spawned_by_relation(
         &self,
         child_session_id: &str,

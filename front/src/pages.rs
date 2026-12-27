@@ -3,7 +3,6 @@
 mod activity;
 mod agenda;
 mod catalog;
-mod conversation;
 mod conversations;
 mod decision;
 mod decisions;
@@ -39,12 +38,11 @@ mod vault;
 mod workspace_assets;
 mod workspaces;
 
-pub use activity::Activity;
+pub use activity::{Activity, Conversation};
 pub use agenda::Today;
 pub use catalog::{
     FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols, Skill, Skills,
 };
-pub use conversation::Conversation;
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -67,6 +65,7 @@ pub use projects::Projects;
 pub use proposal::Proposal;
 pub use proposals::Proposals;
 pub use protocols::Protocols as ManageProtocols;
+pub(crate) use session_actions::Actions as SessionActions;
 pub use settings::{Providers, Settings};
 pub use sign_in::SignIn;
 pub use skills::Skills as ManageSkills;

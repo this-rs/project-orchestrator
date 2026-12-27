@@ -148,19 +148,27 @@ async function open(browser, origins, seed) {
   return { context, page, api, verifyDefaults }
 }
 
+const chatRow = (page, id) => page.locator('.po-content .po-chats-one[data-chat-session="' + id + '"]')
+const inPanel = (url, id) => url.pathname === activity &&
+  url.searchParams.get('chat') === id && url.searchParams.get('chatView') === 'open'
+const panelTitle = page => page.locator('.po-chat-one').getByRole('heading', { name: title, exact: true, level: 2 })
+
 async function create(page) {
   await page.getByText('No conversations in this workspace', { exact: true }).waitFor()
-  await page.locator('summary').filter({ hasText: 'New conversation' }).click()
+  await page.locator('.po-chat-toggle').click()
+  await page.locator('.po-scope select').waitFor()
   const form = page.locator('[data-chat-compose="new"]')
   await form.locator('textarea').fill(prompts[0])
   const sent = page.waitForResponse(r => r.request().method() === 'POST' && pathOf(r) === sessions)
   await form.locator('button[type=submit]').click()
   const response = await sent
-  assert.deepEqual(response.request().postDataJSON(), { workspace_slug: workspace, message: prompts[0] })
+  assert.deepEqual(response.request().postDataJSON(), {
+    workspace_slug: workspace, cwd: join(env.TMPDIR, 'project'), message: prompts[0]
+  })
   assert(response.ok())
   const { session_id: id } = await response.json()
   assert.match(id, /^[0-9a-f-]{36}$/)
-  await page.waitForURL(baseURL + activity + '/' + id)
+  await page.waitForURL(url => inPanel(url, id))
   return id
 }
 
@@ -222,10 +230,10 @@ async function visible(page, spoken) {
     }
   }
   await page.waitForFunction(expected => {
-    if (document.querySelector('.po-talk-state')) return false
+    if (document.querySelector('.po-works, .po-talk-state')) return false
     const actual = [...document.querySelectorAll('li[data-chat-voice]')].map(turn => ({
       voice: turn.dataset.chatVoice,
-      text: [...turn.querySelectorAll(':scope > .po-prose')].map(p => p.textContent).join('').replace(/\s+/gu, '')
+      text: [...turn.querySelectorAll(':scope > .po-prose, :scope > .po-bubble > .po-prose')].map(p => p.textContent).join('').replace(/\s+/gu, '')
     }))
     return JSON.stringify(actual) === JSON.stringify(expected)
   }, turns, { timeout: 90000 })
@@ -247,18 +255,19 @@ async function verify(site, before, model, route, by) {
   assert.equal(listing.items.length, 1)
   identity(listing.items[0], before, model, route, by)
   identity(await site.api(sessions + '/' + before.id), before, model, route, by)
-  const row = site.page.locator('.po-row').filter({
-    has: site.page.locator('[data-chat-session="' + before.id + '"]')
-  })
-  await row.getByText(model, { exact: true }).first().waitFor()
-  assert.equal(await site.page.locator('[data-chat-session]').count(), 1)
+  const row = chatRow(site.page, before.id)
+  // Provider and model can have the same label. Check the actual model.
+  const modelText = row.locator('.po-chats-facts span[title="' + model + '"] > bdi')
+  await modelText.waitFor()
+  assert.equal(await modelText.innerText(), model)
+  assert.equal(await site.page.locator('.po-content [data-chat-session]').count(), 1)
 }
 
 async function edit(page, id, mode, target) {
   const moving = mode === 'switch'
   const method = moving ? 'POST' : 'PUT'
   const path = sessions + '/' + id + (moving ? '/switch-provider' : '/routing')
-  await page.locator('button[data-session-settings="' + id + '"]').click()
+  await chatRow(page, id).locator('button[data-session-settings="' + id + '"]').click()
   const dialog = page.locator('dialog[open]'), form = dialog.locator('form#po-form')
   const select = key => form.locator('[data-session-' + key + '] select')
   const submit = dialog.locator('button[type=submit][form=po-form]')
@@ -313,9 +322,11 @@ async function edit(page, id, mode, target) {
 }
 
 async function view(site, id, recorded) {
-  await site.page.locator('a[href="' + activity + '/' + id + '"]').click()
-  await site.page.waitForURL(baseURL + activity + '/' + id)
-  await site.page.getByRole('heading', { name: title, exact: true, level: 1 }).waitFor()
+  const link = chatRow(site.page, id).locator('a.po-chats-name')
+  assert.equal(await link.getAttribute('href'), '/next/workspace/' + workspace + '/chat/' + id)
+  await link.click()
+  await site.page.waitForURL(url => inPanel(url, id))
+  await panelTitle(site.page).waitFor()
   await visible(site.page, recorded)
 }
 
@@ -351,8 +362,8 @@ async function observe(browser, origins, id, first) {
   })
   return async both => {
     await visible(page, both)
-    await page.getByRole('heading', { name: title, exact: true, level: 1 }).waitFor()
-    assert.equal(pathOf(page), activity + '/' + id)
+    await panelTitle(page).waitFor()
+    assert(inPanel(new URL(page.url()), id))
     assert.equal(await page.evaluate(() => performance.timeOrigin), boot)
     assert.deepEqual(reads, [], 'listener reloaded or fetched the transcript again')
     assert.deepEqual({ connections, closed, replayed }, { connections: 1, closed: 0, replayed: 1 })

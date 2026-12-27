@@ -1,5 +1,7 @@
 //! The conversations, as another screen shows them.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,11 +32,44 @@ pub struct SessionSeen {
     pub activity: Option<ActivitySeen>,
 }
 
-/// What it is doing now, when it does something.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What it does now. A server that says nothing of it, or of a part of it, says that it does nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ActivitySeen {
-    #[serde(default)]
+    /// Its program runs.
+    pub live: bool,
     pub streaming: bool,
+    pub pending_permissions: usize,
+    /// What it watches, and the commands that it left running.
+    pub monitors: usize,
+    pub bash_tasks: usize,
+    /// `working`, `waiting_on_person`, `done`…, and the rule that says so.
+    pub state: Option<String>,
+    pub state_reason: Option<StateReason>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateReason {
+    pub rule: String,
+}
+
+impl ActivitySeen {
+    /// It asked something, and it waits for the answer. Only what the server says for sure counts: an answer to a question
+    /// that is over is said to nobody.
+    pub fn awaits_an_answer(&self) -> bool {
+        let rule = self.state_reason.as_ref().map(|it| it.rule.as_str());
+        self.live
+            && self.state.as_deref() == Some("waiting_on_person")
+            && rule == Some("question_open")
+    }
+}
+
+/// What every conversation does now: `/api/chat/live-activity`. One that is not there does nothing.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AtWork {
+    #[serde(default)]
+    pub sessions: HashMap<Uuid, ActivitySeen>,
 }
 
 /// How it is about the thing: `focus`, `mention`, `origin`, and whether the thing is still there. The words stay words: a
@@ -57,11 +92,63 @@ pub struct ConversationSeen {
     pub model: String,
     pub mirror_of: Option<String>,
     #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub total_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub cwd: String,
+    /// `project`, `neutral`: the folder that the server made for it is nobody's.
+    #[serde(default)]
+    pub execution_place: Option<String>,
+    #[serde(default)]
+    pub spawned_by: Option<SpawnedBySeen>,
+    /// So many conversations were opened from this one. A server that does not count them says none.
+    #[serde(default)]
+    pub children: usize,
+    #[serde(default)]
     pub linked_plans: Vec<Subject>,
     #[serde(default)]
     pub linked_tasks: Vec<Subject>,
     #[serde(default)]
     pub linked_rfcs: Vec<Subject>,
+}
+
+/// What opened a conversation that nobody opened by hand: `runner`, `pipeline`, `gate`, `trigger`, `conversation`,
+/// `delegation`, or a word that a newer server adds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpawnedBySeen {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub parent_session_id: Option<Uuid>,
+}
+
+/// The conversations where something was said: `/api/chat/search`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Found {
+    pub session_id: String,
+    #[serde(default)]
+    pub session_title: Option<String>,
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    #[serde(default)]
+    pub workspace_slug: Option<String>,
+    #[serde(default)]
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Hit {
+    pub message_id: String,
+    /// `user`, `assistant`.
+    pub role: String,
+    pub content_snippet: String,
+    /// Seconds since the epoch.
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,12 +413,17 @@ pub struct Rename<'a> {
     pub title: &'a str,
 }
 
-/// Opening a conversation does not select a directory, grant permissions
-/// or override the provider configured on the server.
-#[derive(Debug, Serialize)]
+/// The first message of a conversation, and where it opens. It grants nothing, and chooses no provider: those of the server
+/// hold.
+#[derive(Debug, Default, Serialize)]
 pub struct StartConversation<'a> {
-    pub workspace_slug: &'a str,
     pub message: &'a str,
+    /// The folder of a project. Empty: one that the server makes.
+    pub cwd: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_slug: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_slug: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]

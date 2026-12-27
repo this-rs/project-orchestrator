@@ -210,6 +210,7 @@ pub fn over() {
 }
 
 pub async fn sign_out() {
+    crate::chat::forget_drafts();
     let _ = alone(async {
         let left = api::change(Method::POST, "/auth/logout", None::<&()>);
         let _ = left.await;
