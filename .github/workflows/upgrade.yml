@@ -3,7 +3,7 @@ name: Upgrade from PO v0.0.21
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/continuity-notes-obrain, "consolidation/**", main]
+    branches: ["consolidation/**", main]
     paths:
       - .github/workflows/upgrade.yml
       - tests/parite/**
