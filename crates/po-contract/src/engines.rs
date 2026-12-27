@@ -94,8 +94,9 @@ pub struct Runs {
     pub routing_mode: Option<String>,
     /// Those that PO chooses among.
     pub routing_pool: Option<Vec<Pick>>,
-    /// Who chose: `request`, `auto`, `project_rule`…, and why.
+    /// Who chose: `request`, `auto`, `project_rule`…
     pub routed_by: Option<String>,
+    /// Why, when it is PO. The contract of the chat has it; the server does not say it yet.
     pub route_reason: Option<String>,
     /// How hard its model was asked to think, and how hard it does.
     pub effort: Option<String>,

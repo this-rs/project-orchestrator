@@ -462,7 +462,7 @@ fn what_the_screens_change_of_a_conversation_is_understood() {
 fn the_screens_read_the_engines() {
     let said = json!({
         "id": Uuid::new_v4(), "cwd": "/w", "model": "m", "created_at": "2026-12-27T00:00:00Z", "updated_at": "2026-12-27T00:00:00Z",
-        "message_count": 1, "provider_id": "e", "routed_by": "request", "route_reason": "why", "routing_mode": "mixed",
+        "message_count": 1, "provider_id": "e", "routed_by": "request", "routing_mode": "mixed",
         "routing_pool": [{"provider": "e", "model": "m"}], "effort": "high", "effort_applied": "medium",
         "capabilities": {"images": true, "set_model_live": false},
     });
@@ -473,12 +473,11 @@ fn the_screens_read_the_engines() {
     let said = [
         &runs.routing_mode,
         &runs.routed_by,
-        &runs.route_reason,
         &runs.effort,
         &runs.effort_applied,
     ];
     let said = said.map(|it| it.as_deref().unwrap_or_default());
-    assert_eq!(said, ["mixed", "request", "why", "high", "medium"]);
+    assert_eq!(said, ["mixed", "request", "high", "medium"]);
     assert_eq!(runs.routing_pool.unwrap()[0].model, "m");
     assert_eq!(runs.capabilities.unwrap().set_model_live, Some(false));
 
