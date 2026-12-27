@@ -137,7 +137,17 @@ is exercised here.
 
 ## Isolated write scenarios
 
-The upgrade workflow launches each case on a fresh instance. Read the
+The [write inventory](../../e2e/write_scenarios.tsv) assigns each of the
+95 historical entries to an upgrade step. Some entries share a request,
+and one (W008) checks that the retired action stays inactive. Run
+`python3 e2e/write_scenarios.py` from the repository root to verify the
+mapping. This check alone does not count any scenario as passed. To check
+the Actions results, use a single attempt from this revision with
+`python3 e2e/write_scenarios.py --sha <full-head-sha> --jobs jobs.json`.
+Follow the export format documented in the script. Keep the two jobs
+together. A successful group of tests is not a production cutover decision.
+
+The upgrade workflow launches each server case on a fresh instance. Read the
 individual JSON files in `upgrade-v21-results` alongside the job status.
 Only the migration and profile cases start on a historical release. The
 following editor scenarios start on native Obrain. The environment, persona, feature, protocol, trigger and vault scenarios
@@ -153,9 +163,11 @@ The conversation case checks both directions of the link in one session.
 | [32](../../e2e/features-upgrade.cjs) | Build feature graphs from indexed functions | Reject a foreign symbol and compare entity roles after restart. |
 | [35–36](../../e2e/protocols-upgrade.cjs) | Compose a protocol and simulate matching and opposite contexts | Check both state IDs, the transition, the linked skill and activation scores. No protocol execution. |
 | [46–51](../../e2e/personas-upgrade.cjs) | Create manually and from code, import, edit and remove file and function links | Inspect the graph, note copy, untouched links and both project scopes. |
+| [63](../../e2e/w063.cjs) | Submit a diagnostic on a separate [test page](../../front/examples/w063.rs) | In-memory response for a reserved synthetic name only. Check both rendered labels and the unchanged catalogue. No remote connection. |
 | [72–73](../../e2e/rfc-upgrade.cjs) | Create and edit proposals, transition status | Read note tags before the RFC endpoint can repair them. Check scope and sections. |
+| [76](../../e2e/plan-run-upgrade.cjs) | Confirm one run on a completed plan | Check the 202 response, the identifier, both limits and the reopened history. No agent runs. |
 | [87–88](../../e2e/triggers-upgrade.cjs) | Add and edit a disabled trigger with a project scope | Inspect the persisted configuration and filter by project. No scheduled action. |
-| [89](../../e2e/vault-upgrade.cjs) | Read metadata and lock the disposable local vault | Create, update, grant, revoke and delete via API only. The vault is a local file outside Obrain. This case does not establish parity for the historical write forms. |
+| [89](../../e2e/vault-upgrade.cjs) | Read metadata and lock the disposable local vault | This shipped page only refreshes and locks. Its test fixture manages temporary records via HTTP. A separate [Leptos test page](../../front/examples/w089.rs) drives all four historical intents through the [native management router](../../tests/vault_w089.rs), with two vault reopens. It does not enable these forms in the shipped page. |
 
 The standalone candidate contains only `dist/next`. The external comparison
 clients and the macOS test probe must stay out of distributed packages. A

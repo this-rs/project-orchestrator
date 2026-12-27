@@ -14,6 +14,9 @@ on:
       - src/main.rs
       - src/api/screens.rs
       - e2e/**
+      - front/examples/w063.rs
+      - front/examples/w089.rs
+      - tests/vault_w089.rs
       - scripts/build-obrain-leptos.sh
   workflow_dispatch:
 
@@ -37,7 +40,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Test the migration assertions
-        run: python3 tests/parite/upgrade_test.py
+        run: |
+          python3 tests/parite/upgrade_test.py
+          python3 e2e/write_scenarios.py
+          python3 -m unittest discover -s e2e -p test_write_scenarios.py -v
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: ./.github/actions/test-profile
       - uses: ./.github/actions/pinned-toolchain-only
@@ -54,7 +60,7 @@ jobs:
         with:
           node-version: 24
       - name: Check that the loss oracle rejects stale responses
-        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs
+        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs e2e/vault-upgrade.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
@@ -369,6 +375,19 @@ jobs:
           cargo fmt --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Check the W063 Leptos form offline and preserve the provider catalogue
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          node --test e2e/w063.test.cjs
+          (
+            cd front
+            cargo test --locked --example w063
+            cargo build --locked --release --example w063 --target wasm32-unknown-unknown
+            wasm-bindgen --target no-modules --out-name w063 --out-dir "$RUNNER_TEMP/w063" \
+              "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/w063.wasm"
+          )
+          node e2e/w063.cjs "$RUNNER_TEMP/w063" | tee "$RUNNER_TEMP/leptos-w063.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -486,6 +505,29 @@ jobs:
           grep -Fx 'test api::front_contract_tests::settings::sync_and_watch_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -Fx 'test api::front_contract_tests::settings::registry_publication_and_import_survive_two_reopens ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -Fx 'test chat::event_stream::tests::a_native_join_only_replays_the_unfinished_part_as_a_draft ... ok' "$RUNNER_TEMP/forms-tests.log"
+      - name: Check disposable vault answers and grant lifetime in the Rust backend
+        shell: bash
+        run: |
+          cases=(
+            modules::vault::tests::answering_a_card_does_not_block_the_worker_while_waiting_for_a_grant_writer
+            modules::vault::tests::locking_while_a_grant_waits_invalidates_direct_and_card_approvals
+            modules::vault::tests::no_management_response_ever_carries_a_value
+            modules::vault::tests::two_answers_to_one_request_cannot_both_succeed
+            vault::grants::tests::a_session_grant_covers_that_session_only
+            vault::grants::tests::an_expired_grant_covers_nothing
+            vault::grants::tests::grant_duration_is_bounded
+            vault::grants::tests::grants_survive_a_reload
+            vault::grants::tests::revocation_is_immediate
+            vault::service::tests::requests_expire
+          )
+          # No raw handler responses in the public report, even on failure.
+          report="$(mktemp "$RUNNER_TEMP/vault-tests.XXXXXXXX")"
+          trap 'rm -f "$report"' EXIT
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            --exact --test-threads=1 --format pretty --color never "${cases[@]}" > "$report"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$report"
+          done
       - name: Separate a durable reopen from a lifecycle promotion
         run: |
           set -o pipefail
@@ -559,4 +601,22 @@ jobs:
             --exact "${cases[@]}" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-contracts.log"
           for name in "${cases[@]}"; do
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/forms-contracts.log"
+          done
+
+      - name: Confirm the four native vault commands from an isolated Leptos test page
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never copy this example into dist, never run it on a user vault.
+          export PO_W089_UI="$(mktemp -d "$RUNNER_TEMP/w089.XXXXXXXX")"
+          trap 'rm -rf "$PO_W089_UI"' EXIT
+          (cd front && cargo build --locked --example w089 --target wasm32-unknown-unknown --release --target-dir target)
+          wasm-bindgen --target no-modules --out-dir "$PO_W089_UI" \
+            front/target/wasm32-unknown-unknown/release/examples/w089.wasm
+          for name in native_vault_four_writes_survive_two_reopens leptos_vault_fixture_drives_the_four_native_writes; do
+            cargo test --locked --no-default-features --features obrain-backend --test vault_w089 -- \
+              --include-ignored --exact "$name" --test-threads=1 --format pretty --color never > "$PO_W089_UI/result"
+            grep -Fx "test $name ... ok" "$PO_W089_UI/result"
           done

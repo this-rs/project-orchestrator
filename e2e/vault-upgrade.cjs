@@ -34,6 +34,30 @@ function isolated() {
   }
 }
 
+// Only compare the observed method, phase and origin. Never print a raw
+// request, response, path, ID, marker, or the exception from a failed check.
+function checkedWrites(observed) {
+  requireThat(isDeepStrictEqual(observed, [
+    'create fixture POST /init',
+    'create fixture PUT /secrets/temporary-item',
+    'create fixture POST /grants',
+    'create browser POST /lock',
+    'create fixture POST /unlock',
+    'create fixture PUT /secrets/temporary-item',
+    'reopen fixture DELETE /grants/:id',
+    'reopen fixture POST /unlock',
+    'reopen fixture DELETE /secrets/temporary-item',
+    'reopen browser POST /lock'
+  ]))
+  return {
+    browser: { metadata: true, refresh: true, locks: 2 },
+    apiFixture: { created: true, replaced: true, grantCreated: true, grantMinutes: 10,
+      grantRevoked: true, deleted: true },
+    agentRequests: 0,
+    w089: { browser: [], fixture: ['putSecret', 'createGrant', 'deleteSecret'], missing: ['answer'] }
+  }
+}
+
 async function qualify(browser) {
   const passphrase = randomUUID() + randomUUID()
   const scope = { kind: 'session', value: randomUUID() } // no such session, no consumer
@@ -42,7 +66,7 @@ async function qualify(browser) {
   const clean = text => requireThat(markers.every(value => !text.includes(value)))
   const checkLogs = () => clean(readFileSync(join(env.TMPDIR, 'po.log'), 'utf8'))
   let kept, grant
-  const browserWrites = []
+  const writes = []
 
   for (const stage of phases) {
     phase = stage
@@ -69,6 +93,12 @@ async function qualify(browser) {
         headers: proof ? { ...headers, 'x-vault-proof': proof } : headers
       })
       requireThat(response.status() === status)
+      if (method === 'GET') {
+        requireThat(path === '')
+      } else {
+        const route = grant && path === '/grants/' + grant.id ? '/grants/:id' : path
+        writes.push(stage + ' fixture ' + method + ' ' + route)
+      }
       if (status !== 204) return response.json()
     }
 
@@ -105,7 +135,10 @@ async function qualify(browser) {
     page.on('pageerror', () => { pageFailed = true })
     const path = r => new URL(r.url()).pathname
     page.on('request', r => {
-      if (path(r).startsWith(endpoint) && r.method() !== 'GET') browserWrites.push(r.method() + ' ' + path(r))
+      if (path(r).startsWith(endpoint)) {
+        const route = path(r).slice(endpoint.length)
+        if (r.method() !== 'GET' || route !== '') writes.push(stage + ' browser ' + r.method() + ' ' + route)
+      }
       if (r.resourceType() === 'script' && !path(r).startsWith('/next/')) pageFailed = true
     })
     const main = page.locator('main.po-alone')
@@ -179,11 +212,8 @@ async function qualify(browser) {
     requireThat(!pageFailed)
     checkLogs()
   }
-  requireThat(isDeepStrictEqual(browserWrites, Array(2).fill('POST /api/vault/lock')))
   console.log(JSON.stringify({ client: 'leptos', scope: 'disposable HOME', restarts: 2,
-    browser: { metadata: true, refresh: true, locks: 2 },
-    apiFixture: { created: true, replaced: true, grantRevoked: true, deleted: true },
-    agentRequests: 0 }))
+    ...checkedWrites(writes) }))
 }
 
 async function main() {
@@ -191,7 +221,8 @@ async function main() {
   const browser = await require('playwright').chromium.launch({ headless: true, executablePath: env.PO_CHROMIUM })
   try { await qualify(browser) } finally { await browser.close() }
 }
-main().catch(() => {
+module.exports = { checkedWrites }
+if (require.main === module) main().catch(() => {
   console.log('vault-upgrade failed at ' + phase + ' / ' + step)
   process.exitCode = 1
 })
