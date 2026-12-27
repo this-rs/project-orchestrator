@@ -1,0 +1,170 @@
+name: Leptos desktop · Linux x86_64
+
+on:
+  pull_request:
+    branches: [feat/leptos-upgrade-matrix]
+    paths:
+      - desktop/leptos/**
+      - .github/workflows/desktop-leptos.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-leptos-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    name: Unsigned Debian package and native WebView
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the native adapter contract
+        run: node --test desktop/leptos/native.test.cjs
+
+      - uses: dtolnay/rust-toolchain@1.95.0
+      # Reuse the hosted runner's swap and zswap setup for the Obrain build.
+      - uses: ./.github/actions/test-profile
+      - uses: ./.github/actions/pinned-toolchain-only
+      - uses: ./.github/actions/trunk
+      - name: Install Linux build and WebKit automation dependencies
+        run: |
+          test "$(uname -m)" = x86_64
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libssl-dev xdg-utils desktop-file-utils dpkg-dev dbus-x11 \
+            webkit2gtk-driver xvfb xauth
+          command -v WebKitWebDriver
+          cargo install tauri-cli --version '=2.13.1' --locked
+
+      # build.py stages the Trunk output in a fresh workspace and checks the
+      # embedded inventory as well as the resources shipped alongside the host.
+      - name: Build the isolated application without signing or publishing
+        run: python3 -B desktop/leptos/build.py "$RUNNER_TEMP/desktop"
+      - name: Recheck the packaged files and extract as an ordinary user
+        run: |
+          packages=("$RUNNER_TEMP"/desktop/*.deb)
+          test "${#packages[@]}" -eq 1
+          package="${packages[0]}"
+          test "$(dpkg-deb --field "$package" Architecture)" = amd64
+          python3 -B desktop/leptos/build.py --verify "$package"
+          dpkg-deb --extract "$package" "$RUNNER_TEMP/extracted"
+          test -x "$RUNNER_TEMP/extracted/usr/bin/po-leptos-desktop"
+          git diff --exit-code -- desktop/src-tauri .github/workflows/release.yml
+
+      - name: Sign in, write through IPC and observe the native event stream
+        timeout-minutes: 6
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          TAURI_WEBVIEW_AUTOMATION: "true"
+          PO_UPDATE_CHECK: "off"
+          EMBEDDING_PROVIDER: none
+        run: |
+          # Linux Tauri uses WebKitWebDriver with webkitgtk:browserOptions.
+          # The driver launches the executable from the extracted package.
+          dbus-run-session -- xvfb-run -a python3 -B - "$RUNNER_TEMP/extracted/usr/bin/po-leptos-desktop" <<'PY'
+          import json, os, secrets, socket, subprocess, sys, tempfile, time
+          from pathlib import Path
+          from urllib.error import HTTPError, URLError
+          from urllib.request import Request, urlopen
+
+          with tempfile.TemporaryDirectory() as work:
+              profile = Path(work)
+              config = profile / "config.yaml"
+              email, password = "desktop@example.test", secrets.token_hex(16)
+              config.write_text(json.dumps({
+                  "setup_completed": True,
+                  "storage": {"backend": "obrain", "obrain_path": str(profile / "base"),
+                              "obrain_create": True},
+                  "desktop": {"http_enabled": False},
+                  "auth": {"jwt_secret": secrets.token_hex(32), "root_account": {
+                      "name": "Desktop", "email": email, "password_hash": password}},
+              }))
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  port = sock.getsockname()[1]
+              origin = f"http://127.0.0.1:{port}"
+              driver = subprocess.Popen(
+                  ["WebKitWebDriver", "--host=127.0.0.1", f"--port={port}"], cwd=work,
+                  env={**os.environ, "HOME": work, "PO_LEPTOS_DESKTOP_CONFIG": str(config)})
+              session = ""
+
+              def call(path, body=None, method=None):
+                  req = Request(origin + session + path, method=method,
+                                data=None if body is None else json.dumps(body).encode(),
+                                headers={"Content-Type": "application/json"})
+                  try:
+                      with urlopen(req, timeout=100) as response:
+                          return json.load(response)["value"]
+                  except HTTPError as exc:
+                      # Report the operation and error class, never the entered text.
+                      code = json.load(exc)["value"]["error"]
+                      raise RuntimeError(f"WebKit {path}: {code}") from None
+
+              def element(selector):
+                  found = call("/element", {"using": "css selector", "value": selector})
+                  return "/element/" + found["element-6066-11e4-a52e-4f735466cecf"]
+
+              def enter(selector, text):
+                  call(element(selector) + "/value", {"text": text})
+
+              def click(selector):
+                  call(element(selector) + "/click", {})
+
+              try:
+                  for _ in range(100):
+                      if driver.poll() is not None:
+                          raise RuntimeError("WebKitWebDriver exited")
+                      try:
+                          if call("/status")["ready"]:
+                              break
+                      except URLError:
+                          pass
+                      time.sleep(.1)
+                  else:
+                      raise TimeoutError("WebKitWebDriver did not start")
+                  started = call("/session", {"capabilities": {"alwaysMatch": {
+                      "webkitgtk:browserOptions": {"binary": sys.argv[1], "args": []}}}})
+                  session = "/session/" + started["sessionId"]
+                  call("/timeouts", {"implicit": 60000, "script": 30000})
+                  enter("input[type=email]", email)
+                  enter("input[type=password]", password)
+                  click("button[type=submit]")
+                  click(".po-page-head button")
+                  enter("dialog[open] input", "Native desktop")
+                  click("dialog[open] button[type=submit]")
+                  path = "/next/workspace/native-desktop/overview"
+                  click(f'a[href="{path}"]')
+                  element(".po-shell .po-line--open")
+                  assert call("/url") == "tauri://localhost" + path
+                  status = call("/execute/async", {"script": """
+                    const done = arguments[arguments.length - 1];
+                    window.__TAURI__.core.invoke('po_transport').then(done, () => done(null));
+                  """, "args": []})
+                  assert status and status["transport"] == "ipc" and status["engine"] == "ready"
+                  assert not status["http"]["enabled"] and not status["http"]["listening"]
+                  for marker in ("po-obrain-base", "substrate.meta"):
+                      assert (profile / "base" / marker).is_file(), marker
+                  print("Packaged Leptos signed in, created a workspace and connected to Obrain via IPC.")
+              finally:
+                  try:
+                      if session:
+                          call("", method="DELETE")
+                  finally:
+                      driver.terminate()
+                      driver.wait(timeout=10)
+          PY
