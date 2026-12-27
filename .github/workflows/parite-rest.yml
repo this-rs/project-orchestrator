@@ -122,7 +122,7 @@ jobs:
           NEO4J_URI: bolt://127.0.0.1:17687
           MEILISEARCH_URL: http://127.0.0.1:17700
           MEILISEARCH_KEY: test-master-key
-        run: tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
+        run: bash tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
 
       - name: Relever la forme de la source, puis la vider
         if: success() || failure()
@@ -147,7 +147,7 @@ jobs:
           MEILISEARCH_KEY: test-master-key
         run: |
           etat=0
-          tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite" retour || etat=1
+          bash tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite" retour || etat=1
           docker exec -i "$BASE" cypher-shell --format plain < tests/parite/forme.cypher |
             tail -n +2 | tr -d '"' > "$RUNNER_TEMP/forme-rendue.txt"
           python3 tests/parite/parite_rest.py formes "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/forme-rendue.txt" || etat=1
