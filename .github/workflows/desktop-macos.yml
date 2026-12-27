@@ -1,0 +1,84 @@
+name: Upgrade the native macOS desktop from v0.0.21
+
+on:
+  pull_request:
+    branches: [feat/qualify-leptos-obrain-stack]
+    paths:
+      - desktop/leptos/**
+      - desktop/src-tauri/**
+      - front/**
+      - tests/parite/upgrade.py
+      - .github/workflows/desktop-macos.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-macos-upgrade-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    name: Apple Silicon · published desktop to Leptos and Obrain
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the bridge and fixture guards
+        run: |
+          test "$(uname -m)" = arm64
+          node --check desktop/leptos/macos_probe.js
+          node --test desktop/leptos/native.test.cjs
+          python3 -B desktop/leptos/macos_upgrade_test.py
+      - name: Verify the public release and native database archives before use
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh api -H 'Accept: application/octet-stream' \
+            repos/this-rs/project-orchestrator/releases/assets/867220587 > previous.tar.gz
+          unset GH_TOKEN
+          curl -fsSL --retry 3 https://dist.neo4j.org/neo4j-community-5.26.31-unix.tar.gz -o graph.tar.gz
+          curl -fsSL --retry 3 https://github.com/meilisearch/meilisearch/releases/download/v1.34.3/meilisearch-macos-apple-silicon -o search
+          # v0.0.21 arm64 app, Neo4j official 5.26.31 community Dockerfile, Meilisearch v1.34.3 arm64 release.
+          shasum -a 256 -c <<'HASHES'
+          a48a74b2bdaba11d81973847d906f7ed9585316437cf3549b06e02f827f2d4d6  previous.tar.gz
+          f8fc23340561405f1ff10ca6ac2d317d095d3c74509a616883c45d7a61f5cfec  graph.tar.gz
+          68343ef6bdddae07b1250cf2e08059ffbb0f6a84c23fbb2eabb6c0dc21f15af7  search
+          HASHES
+          mkdir previous
+          tar -xzf previous.tar.gz -C previous
+          chmod u+x search
+          test -d "previous/Project Orchestrator.app/Contents/MacOS"
+          test "$(plutil -extract CFBundleShortVersionString raw 'previous/Project Orchestrator.app/Contents/Info.plist')" = 0.0.21
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/trunk
+      - name: Compile the candidate and a local-only WebView probe
+        run: |
+          cargo install tauri-cli --version '=2.13.1' --locked
+          python3 -B desktop/leptos/build.py --macos-probe "$RUNNER_TEMP/candidate"
+          apps=("$RUNNER_TEMP"/candidate/*.app)
+          test "${#apps[@]}" -eq 1
+          python3 -B desktop/leptos/build.py --verify "${apps[0]}"
+          git diff --exit-code -- desktop/src-tauri .github/workflows/release.yml
+      - name: Migrate a disposable legacy installation, write via WKWebView and reopen offline
+        timeout-minutes: 22
+        run: python3 -B desktop/leptos/macos_upgrade.py
