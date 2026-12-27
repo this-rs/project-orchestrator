@@ -41,7 +41,7 @@ flowchart TD
     subgraph open["Ouverture — live::conversation::open → talks"]
         direction TB
         UPGRADE["✅ ready du client, puis auth_ok (user, features) ; 5 s d'attente pour les premiers clients<br/>test: auth_ok_announces_refs_v1_while_the_switch_is_on"]
-        REPLAY["✅ rejeu : get_events_since(last_event) depuis Neo4j<br/>→ subscribe (broadcast local) ou nats.subscribe_chat_events si distante<br/>→ get_streaming_snapshot (ou nats.request_streaming_snapshot) : partial_text + streaming_status<br/>→ replay_complete → auto_continue_state_changed (état réel, gardé pour les anciens frontends)<br/><i>vérifié : test_snapshot_fingerprints_cleared_on_dormant</i>"]
+        REPLAY["✅ rejeu : get_events_since(last_event) depuis Neo4j<br/>→ subscribe (broadcast local) ou nats.subscribe_chat_events si distante<br/>→ get_streaming_snapshot (ou nats.request_streaming_snapshot)<br/>→ seconde lecture depuis le dernier rang donné : ce qui s'est terminé entre le rejeu et l'abonnement<br/>(test: what_ends_while_the_beginning_is_sent_is_told_too)<br/>→ partial_text + streaming_status<br/>→ replay_complete → auto_continue_state_changed (état réel, gardé pour les anciens frontends)<br/><i>vérifié : test_snapshot_fingerprints_cleared_on_dormant</i>"]
         UPGRADE --> REPLAY
     end
 

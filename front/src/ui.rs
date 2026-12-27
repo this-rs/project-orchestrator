@@ -36,7 +36,7 @@ pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
 pub use page::{
     Empty, Explained, Fact, Facts, ListGroup, Page, RowsToCome, Section, TryAgain, named,
 };
-pub use prose::Prose;
+pub use prose::{Prose, Written};
 pub use row::{Each, Row, Rows};
 pub use selection::{RemoveAll, Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};

@@ -99,6 +99,7 @@ test('an early channel frame stays ordered until ready can be sent', async () =>
   assert.deepEqual(sent, [['po_ws_send', 23, 'ready'], ['po_ws_close', 23, undefined]])
   assert.deepEqual(received, ['open', 'auth_ok', 'close'])
   assert.throws(() => new window.WebSocket('ws://example.org/ws/events'))
+  assert.throws(() => new window.WebSocket('ws://localhost/ws/run/' + '0'.repeat(36)))
 })
 
 test('leaving before the upgrade releases the native channel once', async () => {
@@ -118,4 +119,15 @@ test('leaving before the upgrade releases the native channel once', async () => 
   await tick()
   assert.equal(opened, false)
   assert.deepEqual(closed, [5])
+})
+
+test('one conversation is followed as the changes are', async () => {
+  const id = '0b6f0c3e-1d2a-4c1a-9a41-0f7a1c8b2d31', paths = []
+  const { window } = load(async (command, payload) => {
+    if (command === 'po_ws_open') { paths.push(payload.path); return 7 }
+  }, 'tauri://localhost/index.html')
+  const socket = new window.WebSocket('ws://localhost/ws/chat/' + id + '?last_event=42')
+  await tick()
+  socket.close()
+  assert.deepEqual(paths, ['/ws/chat/' + id + '?last_event=42'])
 })

@@ -17,5 +17,6 @@ pub mod pages;
 pub mod reading;
 pub mod session;
 pub mod shell;
+pub mod talk;
 pub mod texts;
 pub mod ui;

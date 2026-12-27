@@ -1,0 +1,1008 @@
+//! What was said, put in order: who spoke, what was called and what came of it.
+//!
+//! Every event says what changed ([`Transcript::hear`]): a page draws that turn again, and not the others. Nothing here
+//! knows a browser.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use po_contract::conversations::{HistoryEvent, Statement, Waiting};
+use serde_json::Value;
+
+/// Who speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voice {
+    Person,
+    Assistant,
+}
+
+/// What one says until the other does.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    /// Its name for as long as it is shown: the rank of what began it, or a number of its own when it has none yet.
+    pub key: i64,
+    pub voice: Voice,
+    /// Milliseconds since the epoch.
+    pub at: Option<i64>,
+    pub pieces: Vec<Arc<Piece>>,
+    pub end: Option<End>,
+}
+
+/// What a turn cost, once it is over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct End {
+    pub ms: u64,
+    pub usd: Option<f64>,
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Piece {
+    /// `draft`: its words are still coming.
+    Text {
+        said: String,
+        draft: bool,
+    },
+    Thought(String),
+    Call(Call),
+    Permission(Permission),
+    Question(Question),
+    Word(Word),
+}
+
+/// What is said of the conversation, and not in it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    Wrong(String),
+    /// The program that worked is gone. The next message starts another one.
+    Gone(String),
+    MaxTurns,
+    Model(String),
+    Compacted(Option<u64>),
+    Again {
+        attempt: u32,
+        of: u32,
+        why: String,
+    },
+    /// Said by what runs beside the turn.
+    Beside {
+        source: String,
+        said: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Went {
+    Runs,
+    Well,
+    Wrong,
+    /// Nobody will answer for it: it was stopped, or its turn ended before it did.
+    Cut,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub id: String,
+    pub tool: String,
+    pub input: Value,
+    pub category: Option<String>,
+    pub went: Went,
+    /// Milliseconds since the epoch.
+    pub began: Option<i64>,
+    pub ended: Option<i64>,
+    pub result: Option<String>,
+    /// What the sub-agent that it started says and does.
+    pub inside: Vec<Arc<Piece>>,
+    /// What it says after its result, when it goes on beside the turn.
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Permission {
+    pub id: String,
+    pub tool: String,
+    pub input: Value,
+    pub category: Option<String>,
+    /// It can be given for good.
+    pub always: bool,
+    pub stands: Stands,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stands {
+    /// Somebody can answer.
+    Open,
+    Allowed(Option<String>),
+    Denied,
+    /// Its turn ended without an answer.
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    /// The call that asks.
+    pub call: String,
+    pub asks: Vec<Asked>,
+    /// The answer is the next message.
+    pub synthetic: bool,
+    pub answer: Option<String>,
+    pub expired: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Asked {
+    pub header: Option<String>,
+    pub question: String,
+    /// What can be chosen, and what each means.
+    pub options: Vec<(String, Option<String>)>,
+    pub several: bool,
+}
+
+/// Where a call is: its turn, its piece, and its rank in that piece when a sub-agent made it.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    turn: usize,
+    piece: usize,
+    inside: Option<usize>,
+}
+
+/// So many of the lines that something says beside the turn are kept: the last ones.
+const LINES: usize = 40;
+
+#[derive(Debug, Default)]
+pub struct Transcript {
+    pub turns: Vec<Turn>,
+    /// Something is under way.
+    pub works: bool,
+    pub waiting: Vec<Waiting>,
+    calls: HashMap<String, Place>,
+    /// What is kept of the turn under way, and how many times: who joins it is told all of it once more.
+    kept: HashMap<String, usize>,
+    unnamed: i64,
+    /// Another turn that what was said changes: that of the question that a message answers.
+    also: Option<usize>,
+}
+
+fn ms(seconds: Option<f64>) -> Option<i64> {
+    seconds.map(|it| (it * 1000.0).round() as i64)
+}
+
+/// What a call gave: a text, or the texts of its blocks, or whatever it is.
+fn plain(result: &Value) -> String {
+    let text = |it: &Value| {
+        it.get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| it.as_str().map(str::to_string))
+    };
+    match result {
+        Value::Null => String::new(),
+        Value::String(said) => said.clone(),
+        Value::Array(blocks) if !blocks.is_empty() => {
+            let texts: Option<Vec<String>> = blocks.iter().map(text).collect();
+            match texts {
+                Some(texts) => texts.join("\n"),
+                None => serde_json::to_string_pretty(result).unwrap_or_default(),
+            }
+        }
+        _ => serde_json::to_string_pretty(result).unwrap_or_default(),
+    }
+}
+
+fn asked(questions: &Value) -> Vec<Asked> {
+    let all = questions.as_array().map(Vec::as_slice).unwrap_or_default();
+    let said = |it: &Value, name: &str| {
+        let said = it.get(name).and_then(Value::as_str).map(str::trim);
+        said.filter(|it| !it.is_empty()).map(str::to_string)
+    };
+    let one = |it: &Value| {
+        let options = it.get("options").and_then(Value::as_array);
+        let option = |it: &Value| match it.as_str() {
+            Some(label) => Some((label.to_string(), None)),
+            None => Some((said(it, "label")?, said(it, "description"))),
+        };
+        Some(Asked {
+            header: said(it, "header"),
+            question: said(it, "question")?,
+            options: options
+                .map(|all| all.iter().filter_map(option).collect())
+                .unwrap_or_default(),
+            several: it.get("multiSelect").and_then(Value::as_bool) == Some(true),
+        })
+    };
+    all.iter().filter_map(one).collect()
+}
+
+/// What tells one event of a turn from another, for those that can be told twice.
+fn mark(said: &Statement) -> Option<String> {
+    Some(match said {
+        Statement::UserMessage { content } => format!("user {content}"),
+        Statement::AssistantText { content, .. } => format!("text {content}"),
+        Statement::Thinking { content, .. } => format!("thought {content}"),
+        Statement::ToolUse { id, .. } => format!("call {id}"),
+        Statement::ToolUseInputResolved { id, .. } => format!("input {id}"),
+        Statement::ToolResult { id, .. } => format!("result {id}"),
+        Statement::ToolCancelled { id } => format!("cancelled {id}"),
+        Statement::ToolTiming { id, .. } => format!("timing {id}"),
+        Statement::PermissionRequest { id, .. } => format!("permission {id}"),
+        Statement::PermissionDecision { id, .. } => format!("decision {id}"),
+        Statement::AskUserQuestion { id, .. } => format!("question {id}"),
+        Statement::Error { message, .. } => format!("error {message}"),
+        Statement::ModelChanged { model } => format!("model {model}"),
+        _ => return None,
+    })
+}
+
+/// Keeps what is told now, as short as it can be: the words that came, but not one by one, and the last of what only says
+/// how things are.
+pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
+    let is_a_draft = |it: &HistoryEvent| {
+        matches!(
+            it.event,
+            Statement::StreamDelta { .. } | Statement::PartialText { .. }
+        )
+    };
+    match &said.event {
+        Statement::StreamDelta {
+            text,
+            parent_tool_use_id: None,
+        } => {
+            if let Some(Statement::StreamDelta { text: before, .. }) =
+                told.last_mut().map(|it| &mut it.event)
+            {
+                return before.push_str(text);
+            }
+        }
+        Statement::StreamDelta { .. } | Statement::Other => return,
+        Statement::AssistantText {
+            parent_tool_use_id: None,
+            ..
+        } => told.retain(|it| !is_a_draft(it)),
+        Statement::StreamingStatus { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::StreamingStatus { .. }));
+        }
+        Statement::PendingQueue { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::PendingQueue { .. }));
+        }
+        _ => {}
+    }
+    told.push(said);
+}
+
+impl Transcript {
+    /// What is kept, from its first event on.
+    pub fn of<'a>(events: impl IntoIterator<Item = &'a HistoryEvent>) -> Self {
+        let mut made = Self::default();
+        for event in events {
+            let _ = made.hear(event);
+        }
+        made
+    }
+
+    /// Takes what is said, and gives the turns that are not the same any more.
+    pub fn hear(&mut self, said: &HistoryEvent) -> impl Iterator<Item = usize> + use<> {
+        let turn = self.takes(said);
+        [self.also.take(), turn].into_iter().flatten()
+    }
+
+    fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
+        if let Some(mark) = mark(&said.event) {
+            if said.seq > 0 {
+                *self.kept.entry(mark).or_default() += 1;
+            } else if said.replaying
+                && let Some(left) = self.kept.get_mut(&mark)
+                && *left > 0
+            {
+                *left -= 1;
+                return None;
+            }
+        }
+        let at = ms(said.created_at);
+        match &said.event {
+            Statement::UserMessage { content } => {
+                self.also = self.answers(content);
+                let piece = Piece::Text {
+                    said: content.clone(),
+                    draft: false,
+                };
+                let key = self.name(said.seq);
+                self.turns.push(Turn {
+                    key,
+                    voice: Voice::Person,
+                    at,
+                    pieces: vec![Arc::new(piece)],
+                    end: None,
+                });
+                Some(self.turns.len() - 1)
+            }
+            Statement::StreamDelta {
+                text,
+                parent_tool_use_id: None,
+            } => {
+                let turn = self.speaks(said);
+                let pieces = &mut self.turns[turn].pieces;
+                match pieces.last_mut().map(Arc::make_mut) {
+                    Some(Piece::Text { said, draft: true }) => said.push_str(text),
+                    _ => pieces.push(Arc::new(Piece::Text {
+                        said: text.clone(),
+                        draft: true,
+                    })),
+                }
+                Some(turn)
+            }
+            // A sub-agent is shown by what it does, and by what it says once it has said it.
+            Statement::StreamDelta { .. } => None,
+            Statement::PartialText { content } => {
+                let turn = self.speaks(said);
+                self.turns[turn].pieces.push(Arc::new(Piece::Text {
+                    said: content.clone(),
+                    draft: true,
+                }));
+                Some(turn)
+            }
+            Statement::AssistantText {
+                content,
+                parent_tool_use_id,
+            } => {
+                if content.is_empty() {
+                    return None;
+                }
+                let whole = Piece::Text {
+                    said: content.clone(),
+                    draft: false,
+                };
+                if parent_tool_use_id.is_some() {
+                    return Some(self.adds(said, parent_tool_use_id.as_deref(), whole));
+                }
+                let turn = self.speaks(said);
+                let pieces = &mut self.turns[turn].pieces;
+                // The draft that it ends: the first one that begins as it does, or the first one.
+                let draft = |it: &Arc<Piece>| match &**it {
+                    Piece::Text { said, draft: true } => Some(said.trim_end().to_string()),
+                    _ => None,
+                };
+                let same = pieces.iter().position(|it| {
+                    draft(it).is_some_and(|it| {
+                        content.starts_with(&it) || it.starts_with(content.as_str())
+                    })
+                });
+                match same.or_else(|| pieces.iter().position(|it| draft(it).is_some())) {
+                    Some(place) => pieces[place] = Arc::new(whole),
+                    None => pieces.push(Arc::new(whole)),
+                }
+                Some(turn)
+            }
+            Statement::Thinking {
+                content,
+                parent_tool_use_id,
+            } => {
+                if content.trim().is_empty() {
+                    return None;
+                }
+                let thought = Piece::Thought(content.clone());
+                Some(self.adds(said, parent_tool_use_id.as_deref(), thought))
+            }
+            Statement::ToolUse {
+                id,
+                tool,
+                input,
+                category,
+                parent_tool_use_id,
+            } => {
+                if let Some(place) = self.calls.get(id).copied() {
+                    // Announced a second time, with what it is called with.
+                    if !input.as_object().is_some_and(serde_json::Map::is_empty) {
+                        self.call(id, |call| call.input = input.clone());
+                    }
+                    return Some(place.turn);
+                }
+                let call = Piece::Call(Call {
+                    id: id.clone(),
+                    tool: tool.clone(),
+                    input: input.clone(),
+                    category: category.clone(),
+                    went: Went::Runs,
+                    began: at,
+                    ended: None,
+                    result: None,
+                    inside: Vec::new(),
+                    lines: Vec::new(),
+                });
+                Some(self.adds(said, parent_tool_use_id.as_deref(), call))
+            }
+            Statement::ToolUseInputResolved { id, input } => {
+                self.call(id, |call| call.input = input.clone())
+            }
+            Statement::ToolResult {
+                id,
+                result,
+                is_error,
+            } => {
+                let result = plain(result);
+                let answered = self.question(id, |it| {
+                    // The receipt of an engine that has no question of its own is not an answer.
+                    if !it.synthetic {
+                        it.answer = Some(result.clone());
+                    }
+                });
+                let went = if *is_error { Went::Wrong } else { Went::Well };
+                let called = self.call(id, |call| {
+                    (call.went, call.result) = (went, Some(result.clone()));
+                    call.ended = call.ended.or(at);
+                });
+                called.or(answered)
+            }
+            Statement::ToolCancelled { id } => self.call(id, |call| {
+                call.went = Went::Cut;
+                call.ended = call.ended.or(at);
+            }),
+            Statement::ToolTiming {
+                id,
+                run_started_at,
+                ended_at,
+            } => self.call(id, |call| {
+                call.began = ms(*run_started_at).or(call.began);
+                call.ended = ms(Some(*ended_at));
+            }),
+            Statement::PermissionRequest {
+                id,
+                tool,
+                input,
+                category,
+                always,
+                ..
+            } => {
+                let asks = Piece::Permission(Permission {
+                    id: id.clone(),
+                    tool: tool.clone(),
+                    input: input.clone(),
+                    category: category.clone(),
+                    always: *always == Some(true),
+                    stands: Stands::Open,
+                });
+                Some(self.adds(said, None, asks))
+            }
+            Statement::PermissionDecision { id, allow, scope } => self.each(|piece| match piece {
+                Piece::Permission(it) if it.id == *id => {
+                    it.stands = match allow {
+                        true => Stands::Allowed(scope.clone()),
+                        false => Stands::Denied,
+                    };
+                    true
+                }
+                _ => false,
+            }),
+            Statement::AskUserQuestion {
+                id,
+                tool_call_id,
+                questions,
+                synthetic,
+            } => {
+                let asks = asked(questions);
+                if asks.is_empty() {
+                    return None;
+                }
+                let call = match tool_call_id.is_empty() {
+                    true => id.clone(),
+                    false => tool_call_id.clone(),
+                };
+                let question = Piece::Question(Question {
+                    call: call.clone(),
+                    asks,
+                    synthetic: *synthetic == Some(true),
+                    answer: None,
+                    expired: false,
+                });
+                // The call that asks is the question itself.
+                if let Some(Place {
+                    turn,
+                    piece,
+                    inside: None,
+                }) = self.calls.get(&call).copied()
+                {
+                    self.turns[turn].pieces[piece] = Arc::new(question);
+                    return Some(turn);
+                }
+                Some(self.adds(said, None, question))
+            }
+            Statement::Result {
+                duration_ms,
+                cost_usd,
+                subtype,
+                result_text,
+                model,
+                stop_reason,
+                error_message,
+                ..
+            } => {
+                let turn = self.speaks(said);
+                let stopped = stop_reason.as_deref() == Some("interrupted");
+                self.ends(turn, at);
+                let it = &mut self.turns[turn];
+                it.end = Some(End {
+                    ms: *duration_ms,
+                    usd: *cost_usd,
+                    model: model.clone(),
+                });
+                let word = match subtype.as_str() {
+                    "error_max_turns" => Some(Word::MaxTurns),
+                    "error_during_execution"
+                        if !stopped && stop_reason.as_deref() != Some("completed") =>
+                    {
+                        let why = error_message.clone().or_else(|| result_text.clone());
+                        Some(Word::Wrong(why.unwrap_or_default()))
+                    }
+                    _ => None,
+                };
+                it.pieces.extend(word.map(|it| Arc::new(Piece::Word(it))));
+                self.kept.clear();
+                Some(turn)
+            }
+            Statement::StreamingStatus { is_streaming } => {
+                self.works = *is_streaming;
+                None
+            }
+            Statement::PendingQueue { messages } => {
+                self.waiting.clone_from(messages);
+                None
+            }
+            Statement::Error { message, .. } => {
+                Some(self.adds(said, None, Piece::Word(Word::Wrong(message.clone()))))
+            }
+            Statement::SessionError { message, .. } => {
+                let turn = self.adds(said, None, Piece::Word(Word::Gone(message.clone())));
+                self.ends(turn, at);
+                self.works = false;
+                Some(turn)
+            }
+            Statement::ModelChanged { model } => {
+                Some(self.adds(said, None, Piece::Word(Word::Model(model.clone()))))
+            }
+            Statement::CompactBoundary { pre_tokens } => {
+                Some(self.adds(said, None, Piece::Word(Word::Compacted(*pre_tokens))))
+            }
+            Statement::Retrying {
+                attempt,
+                max_attempts,
+                error_message,
+            } => Some(self.adds(
+                said,
+                None,
+                Piece::Word(Word::Again {
+                    attempt: *attempt,
+                    of: *max_attempts,
+                    why: error_message.clone(),
+                }),
+            )),
+            Statement::BackgroundOutput {
+                source,
+                content,
+                correlation_id,
+            } => {
+                let line = |call: &mut Call| {
+                    call.lines.push(content.clone());
+                    let more = call.lines.len().saturating_sub(LINES);
+                    call.lines.drain(..more);
+                };
+                let known = correlation_id.as_deref().and_then(|id| self.call(id, line));
+                Some(known.unwrap_or_else(|| {
+                    let word = Word::Beside {
+                        source: source.clone(),
+                        said: content.clone(),
+                    };
+                    self.adds(said, None, Piece::Word(word))
+                }))
+            }
+            Statement::AuthOk
+            | Statement::AuthError
+            | Statement::ReplayComplete
+            | Statement::EventsLagged
+            | Statement::Other => None,
+        }
+    }
+
+    fn name(&mut self, seq: i64) -> i64 {
+        if seq > 0 {
+            return seq;
+        }
+        self.unnamed -= 1;
+        self.unnamed
+    }
+
+    /// The turn of the assistant that is under way: another one begins when there is none.
+    fn speaks(&mut self, said: &HistoryEvent) -> usize {
+        let goes_on = self.turns.last();
+        let goes_on = goes_on.is_some_and(|it| it.voice == Voice::Assistant && it.end.is_none());
+        if !goes_on {
+            let turn = Turn {
+                key: self.name(said.seq),
+                voice: Voice::Assistant,
+                at: ms(said.created_at),
+                pieces: Vec::new(),
+                end: None,
+            };
+            self.turns.push(turn);
+        }
+        self.turns.len() - 1
+    }
+
+    /// Adds a piece to the turn, or to the call whose sub-agent speaks.
+    fn adds(&mut self, said: &HistoryEvent, of: Option<&str>, piece: Piece) -> usize {
+        let call = match &piece {
+            Piece::Call(call) => Some(call.id.clone()),
+            _ => None,
+        };
+        let parent = of.and_then(|of| self.calls.get(of).copied());
+        let place = match parent {
+            // That of a sub-agent of a sub-agent goes with those of the first one.
+            Some(parent) => {
+                let pieces = &mut self.turns[parent.turn].pieces;
+                let Piece::Call(it) = Arc::make_mut(&mut pieces[parent.piece]) else {
+                    return parent.turn;
+                };
+                it.inside.push(Arc::new(piece));
+                Place {
+                    inside: Some(it.inside.len() - 1),
+                    ..parent
+                }
+            }
+            None => {
+                let turn = self.speaks(said);
+                let pieces = &mut self.turns[turn].pieces;
+                pieces.push(Arc::new(piece));
+                Place {
+                    turn,
+                    piece: pieces.len() - 1,
+                    inside: None,
+                }
+            }
+        };
+        if let Some(call) = call {
+            self.calls.insert(call, place);
+        }
+        place.turn
+    }
+
+    fn call(&mut self, id: &str, change: impl FnOnce(&mut Call)) -> Option<usize> {
+        let Place {
+            turn,
+            piece,
+            inside,
+        } = *self.calls.get(id)?;
+        let Piece::Call(it) = Arc::make_mut(self.turns.get_mut(turn)?.pieces.get_mut(piece)?)
+        else {
+            return None;
+        };
+        match inside {
+            None => change(it),
+            Some(rank) => match Arc::make_mut(it.inside.get_mut(rank)?) {
+                Piece::Call(it) => change(it),
+                _ => return None,
+            },
+        }
+        Some(turn)
+    }
+
+    fn question(&mut self, call: &str, change: impl Fn(&mut Question)) -> Option<usize> {
+        self.each(|piece| match piece {
+            Piece::Question(it) if it.call == call && it.answer.is_none() => {
+                change(it);
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// The last piece that `change` knows as its own.
+    fn each(&mut self, mut change: impl FnMut(&mut Piece) -> bool) -> Option<usize> {
+        for (rank, turn) in self.turns.iter_mut().enumerate().rev() {
+            for piece in turn.pieces.iter_mut().rev() {
+                let mut now = (**piece).clone();
+                if matches!(now, Piece::Permission(_) | Piece::Question(_)) && change(&mut now) {
+                    *piece = Arc::new(now);
+                    return Some(rank);
+                }
+            }
+        }
+        None
+    }
+
+    /// The answer to a question that its engine does not have is this message.
+    fn answers(&mut self, message: &str) -> Option<usize> {
+        self.each(|piece| match piece {
+            Piece::Question(it) if it.synthetic && it.answer.is_none() => {
+                it.answer = Some(message.to_string());
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Nothing of a turn that is over still waits.
+    fn ends(&mut self, turn: usize, at: Option<i64>) {
+        fn cut(piece: &mut Arc<Piece>, at: Option<i64>) {
+            let waits = match &**piece {
+                Piece::Text { draft, .. } => *draft,
+                Piece::Call(it) => it.went == Went::Runs || !it.inside.is_empty(),
+                Piece::Permission(it) => it.stands == Stands::Open,
+                Piece::Question(it) => it.answer.is_none() && !it.synthetic,
+                _ => false,
+            };
+            if !waits {
+                return;
+            }
+            match Arc::make_mut(piece) {
+                Piece::Text { draft, .. } => *draft = false,
+                Piece::Call(it) => {
+                    if it.went == Went::Runs {
+                        it.went = Went::Cut;
+                        it.ended = it.ended.or(at);
+                    }
+                    for piece in &mut it.inside {
+                        cut(piece, at);
+                    }
+                }
+                Piece::Permission(it) => it.stands = Stands::Expired,
+                Piece::Question(it) => it.expired = true,
+                _ => {}
+            }
+        }
+        for piece in &mut self.turns[turn].pieces {
+            cut(piece, at);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(mut said: Value, seq: i64) -> HistoryEvent {
+        said["seq"] = json!(seq);
+        serde_json::from_value(said).unwrap()
+    }
+
+    /// Those that are kept, in order.
+    fn kept(all: &[Value]) -> Vec<HistoryEvent> {
+        let ranked = all.iter().cloned().zip(1..);
+        ranked.map(|(said, seq)| event(said, seq)).collect()
+    }
+
+    fn told(said: Value) -> HistoryEvent {
+        event(said, 0)
+    }
+
+    fn again(mut said: Value) -> HistoryEvent {
+        said["replaying"] = json!(true);
+        event(said, 0)
+    }
+
+    fn texts(it: &Transcript) -> Vec<Vec<String>> {
+        let text = |piece: &Arc<Piece>| match &**piece {
+            Piece::Text { said, draft } => format!("{said}{}", if *draft { "…" } else { "" }),
+            Piece::Thought(said) => format!("({said})"),
+            Piece::Call(it) => format!("{} {:?} {}", it.tool, it.went, it.inside.len()),
+            Piece::Permission(it) => format!("{:?}", it.stands),
+            Piece::Question(it) => format!("? {:?} {}", it.answer, it.expired),
+            Piece::Word(it) => format!("{it:?}"),
+        };
+        let turn = |it: &Turn| it.pieces.iter().map(text).collect();
+        it.turns.iter().map(turn).collect()
+    }
+
+    fn changed(it: &mut Transcript, said: Value) -> Vec<usize> {
+        it.hear(&told(said)).collect()
+    }
+
+    fn user(said: &str) -> Value {
+        json!({"type": "user_message", "content": said})
+    }
+    fn says(said: &str) -> Value {
+        json!({"type": "assistant_text", "content": said})
+    }
+    fn delta(said: &str) -> Value {
+        json!({"type": "stream_delta", "text": said})
+    }
+    fn call(id: &str) -> Value {
+        json!({"type": "tool_use", "id": id, "tool": "Bash", "input": {}})
+    }
+    fn result(id: &str) -> Value {
+        json!({"type": "tool_result", "id": id, "result": "ok"})
+    }
+    fn end() -> Value {
+        json!({"type": "result", "session_id": "s", "duration_ms": 1200, "subtype": "success"})
+    }
+
+    #[test]
+    fn the_words_that_come_become_the_text_that_is_kept() {
+        let mut it = Transcript::default();
+        for said in [user("hello"), delta("Let me "), delta("look."), call("a")] {
+            let _ = it.hear(&told(said));
+        }
+        assert_eq!(texts(&it)[1], ["Let me look.…", "Bash Runs 0"]);
+        // The whole text comes after the call that it announced.
+        assert_eq!(changed(&mut it, says("Let me look.")), [1]);
+        for said in [result("a"), delta("Done"), says("Done."), end()] {
+            let _ = it.hear(&told(said));
+        }
+        assert_eq!(
+            texts(&it),
+            [vec!["hello"], vec!["Let me look.", "Bash Well 0", "Done."]]
+        );
+        assert_eq!(it.turns[1].end.as_ref().unwrap().ms, 1200);
+        // The same words again, later in the turn, are said again.
+        let _ = it.hear(&told(says("Done.")));
+        assert_eq!(texts(&it)[2], ["Done."]);
+    }
+
+    #[test]
+    fn who_joins_a_turn_is_not_told_twice_what_is_kept_of_it() {
+        // Kept as it happens by one engine, at the end of the turn by the other: both give the same thing.
+        let of_the_turn = [says("Look:"), call("a"), result("a")];
+        for already in 0..=of_the_turn.len() {
+            let mut all = vec![user("before"), says("Look:"), end(), user("go")];
+            all.extend(of_the_turn[..already].iter().cloned());
+            let mut it = Transcript::of(&kept(&all));
+            for said in &of_the_turn {
+                let _ = it.hear(&again(said.clone()));
+            }
+            let _ = it.hear(&again(json!({"type": "partial_text", "content": "And no"})));
+            let _ = it.hear(&told(delta("w.")));
+            let last = texts(&it).pop().unwrap();
+            assert_eq!(
+                last,
+                ["Look:", "Bash Well 0", "And now.…"],
+                "{already} were kept"
+            );
+            assert_eq!(it.turns.len(), 4);
+        }
+    }
+
+    #[test]
+    fn what_a_turn_leaves_open_is_closed_with_it() {
+        let permission = json!({"type": "permission_request", "id": "p", "tool": "Bash", "input": {"command": "ls"}, "always": true});
+        let question = json!({"type": "ask_user_question", "id": "q", "tool_call_id": "c", "input": {},
+            "questions": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B", "description": "the other"}]}]});
+        let stopped = json!({"type": "result", "session_id": "s", "duration_ms": 1, "subtype": "error_during_execution", "stop_reason": "interrupted"});
+        let mut it = Transcript::of(&kept(&[
+            user("go"),
+            call("a"),
+            permission.clone(),
+            question.clone(),
+        ]));
+        assert_eq!(texts(&it)[1], ["Bash Runs 0", "Open", "? None false"]);
+        let _ = it.hear(&told(stopped));
+        assert_eq!(texts(&it)[1], ["Bash Cut 0", "Expired", "? None true"]);
+
+        let mut it = Transcript::of(&kept(&[user("go"), permission, question]));
+        let _ = it.hear(&told(
+            json!({"type": "permission_decision", "id": "p", "allow": true, "scope": "session"}),
+        ));
+        let _ = it.hear(&told(
+            json!({"type": "tool_result", "id": "c", "result": "B"}),
+        ));
+        let _ = it.hear(&told(end()));
+        assert_eq!(
+            texts(&it)[1],
+            [r#"Allowed(Some("session"))"#, r#"? Some("B") false"#]
+        );
+    }
+
+    #[test]
+    fn a_question_that_its_engine_does_not_have_is_answered_by_the_next_message() {
+        let asks = json!({"type": "tool_use", "id": "c", "tool": "AskUserQuestion", "input": {"questions": []}});
+        let question = json!({"type": "ask_user_question", "id": "q", "tool_call_id": "c", "input": {}, "synthetic": true,
+            "questions": [{"question": "Which?", "options": ["A", "B"], "multiSelect": true}]});
+        let receipt = json!({"type": "tool_result", "id": "c", "result": "The question was shown to the user."});
+        let mut it = Transcript::of(&kept(&[user("go"), asks, question, receipt, end()]));
+        assert_eq!(texts(&it)[1], ["? None false"]);
+        // The turn of the question is not the last one, and it is drawn again too.
+        assert_eq!(changed(&mut it, user("A, B")), [1, 2]);
+        assert_eq!(texts(&it)[1], [r#"? Some("A, B") false"#]);
+        let Piece::Question(it) = &*it.turns[1].pieces[0] else {
+            panic!()
+        };
+        assert!(it.asks[0].several);
+        assert_eq!(it.asks[0].options[1].0, "B");
+    }
+
+    #[test]
+    fn what_a_sub_agent_does_is_inside_the_call_that_started_it() {
+        let of = |mut said: Value, parent: &str| {
+            said["parent_tool_use_id"] = json!(parent);
+            said
+        };
+        let mut it = Transcript::of(&kept(&[
+            user("go"),
+            call("agent"),
+            of(says("I look."), "agent"),
+            of(call("inner"), "agent"),
+            of(call("deeper"), "inner"),
+            result("inner"),
+            json!({"type": "background_output", "source": "Monitor", "content": "tick", "correlation_id": "agent"}),
+            json!({"type": "background_output", "source": "Monitor", "content": "alone"}),
+        ]));
+        assert_eq!(texts(&it)[1][0], "Bash Runs 3");
+        assert_eq!(it.turns[1].pieces.len(), 2);
+        let _ = it.hear(&told(end()));
+        let Piece::Call(agent) = &*it.turns[1].pieces[0] else {
+            panic!()
+        };
+        let went = agent.inside.iter().filter_map(|it| match &**it {
+            Piece::Call(it) => Some(it.went),
+            _ => None,
+        });
+        assert_eq!(went.collect::<Vec<_>>(), [Went::Well, Went::Cut]);
+        assert_eq!(agent.lines, ["tick"]);
+    }
+
+    #[test]
+    fn a_turn_keeps_its_name_and_says_when_it_changes() {
+        let mut it = Transcript::of(&kept(&[user("one"), says("two"), end(), user("three")]));
+        assert_eq!(
+            it.turns.iter().map(|it| it.key).collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+        assert_eq!(
+            changed(
+                &mut it,
+                json!({"type": "streaming_status", "is_streaming": true})
+            ),
+            [0; 0]
+        );
+        assert!(it.works);
+        assert_eq!(changed(&mut it, delta("four")), [3]);
+        assert_eq!(
+            changed(&mut it, json!({"type": "of_a_newer_server", "x": 1})),
+            [0; 0]
+        );
+        assert!(it.turns[3].key < 0);
+        let seen = it.turns[1].pieces[0].clone();
+        let _ = it.hear(&told(delta("!")));
+        assert!(Arc::ptr_eq(&seen, &it.turns[1].pieces[0]));
+    }
+
+    #[test]
+    fn what_was_told_is_remembered_and_gives_the_same_turns() {
+        let status = |works: bool| json!({"type": "streaming_status", "is_streaming": works});
+        let said = [
+            status(true),
+            user("go"),
+            delta("Let "),
+            delta("me."),
+            says("Let me."),
+            call("a"),
+            status(true),
+            result("a"),
+            json!({"type": "pending_queue", "messages": []}),
+            delta("Do"),
+            delta("ne"),
+            json!({"type": "pending_queue", "messages": []}),
+        ];
+        let (mut whole, mut told) = (Transcript::default(), Vec::new());
+        for said in said {
+            let _ = whole.hear(&event(said.clone(), 0));
+            remembers(&mut told, event(said, 0));
+        }
+        assert_eq!(told.len(), 7);
+        let again = Transcript::of(&told);
+        assert_eq!(texts(&again), texts(&whole));
+        assert_eq!(texts(&again)[1], ["Let me.", "Bash Well 0", "Done…"]);
+        assert!(again.works);
+        let keys = |it: &Transcript| it.turns.iter().map(|it| it.key).collect::<Vec<_>>();
+        assert_eq!(keys(&again), keys(&whole));
+    }
+
+    #[test]
+    fn a_result_is_read_whatever_its_form() {
+        assert_eq!(plain(&json!("a")), "a");
+        assert_eq!(
+            plain(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])),
+            "a\nb"
+        );
+        assert_eq!(plain(&json!(null)), "");
+        assert!(plain(&json!({"a": 1})).contains("\"a\": 1"));
+        assert!(plain(&json!([{"type": "image"}])).contains("image"));
+    }
+}

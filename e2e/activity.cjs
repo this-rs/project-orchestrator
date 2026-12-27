@@ -127,22 +127,26 @@ async function qualify(browser) {
     } while (Date.now() < deadline)
     assert.fail('chat did not finish, event types ' + events.map(e => e.type).join(','))
   }
-  async function compare(ranks, turns) {
+  // The turns on the screen come from the stream or from the history: both must
+  // say what is stored, once, and end when the turn does.
+  async function compare(turns) {
     await page.waitForFunction(expected => {
-      const actual = [...document.querySelectorAll('[data-chat-seq]')].map(e => Number(e.dataset.chatSeq))
-      return JSON.stringify(actual) === JSON.stringify(expected)
-    }, ranks)
-    const text = (await page.locator('[data-chat-seq] .po-prose').allTextContents()).join('')
-    for (const prompt of prompts.slice(0, turns)) assert(text.includes(prompt))
+      const said = voice => document.querySelectorAll('[data-chat-voice="' + voice + '"]').length
+      return said('person') === expected && said('assistant') === expected &&
+        !document.querySelector('.po-talk-state')
+    }, turns, { timeout: 90000 })
+    const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
+    for (const prompt of prompts.slice(0, turns)) assert.equal(text.split(prompt).length - 1, 1)
     // Markdown can add a paragraph break between two provider chunks.
     const compact = s => s.replace(/\s+/gu, '')
     assert.equal(compact(text).split(compact(answer)).length - 1, turns)
   }
 
-  await compare(await persisted(1), 1)
+  await persisted(1)
+  await compare(1)
   await submit('reply', prompts[1], path, { content: prompts[1] })
   const ranks = await persisted(2)
-  await compare(ranks, 2)
+  await compare(2)
 
   // A legacy deep link in another workspace must be rejected before the
   // transcript is requested, even for this same signed-in account.
@@ -152,7 +156,7 @@ async function qualify(browser) {
   other.on('request', r => { if (new URL(r.url()).pathname === path) reads.push(r.url()) })
   await other.goto('/workspace/elsewhere/chat/' + id)
   await byHeading(other, 'Conversation not found').waitFor()
-  assert.equal(await other.locator('[data-chat-compose], [data-chat-seq]').count(), 0)
+  assert.equal(await other.locator('[data-chat-compose], [data-chat-voice]').count(), 0)
   assert.deepEqual(reads, [])
   await other.goto('/workspace/elsewhere/activity')
   await other.getByText('No conversations in this workspace', { exact: true }).waitFor()
@@ -168,14 +172,14 @@ async function qualify(browser) {
   await api('PATCH', one, { title })
   await link.filter({ hasText: title }).click()
   await byHeading(page, title).waitFor()
-  await compare(ranks, 2)
+  await compare(2)
   await page.goto(prefix + '/chat/' + id + '/timeline')
   await byHeading(page, title).waitFor()
-  await compare(ranks, 2)
+  await compare(2)
   await page.locator('.po-line--open').waitFor()
   assert.equal((await api('DELETE', one)).deleted, true)
   await byHeading(page, 'Conversation not found').waitFor()
-  assert.equal(await page.locator('[data-chat-compose], [data-chat-seq]').count(), 0)
+  assert.equal(await page.locator('[data-chat-compose], [data-chat-voice]').count(), 0)
   assert.equal((await api('GET', sessions + '?workspace_slug=' + workspace)).total, 0)
   assert.deepEqual(errors, [])
   assert(scripts.size > 0 && [...scripts].every(p => p.startsWith('/next/') && !p.includes('/assets/')))

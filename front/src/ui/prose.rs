@@ -44,3 +44,12 @@ pub fn Prose(#[prop(into)] text: Signal<String>) -> impl IntoView {
         </Show>
     }
 }
+
+/// A text of a conversation: all of it, as it comes.
+#[component]
+pub fn Written(#[prop(into)] text: Signal<String>) -> impl IntoView {
+    view! {
+        <div class="po-prose vw-message-body" inner_html=move || drawn(&text.read())
+            on:click:capture=|event| markdown_click(None, event)></div>
+    }
+}
