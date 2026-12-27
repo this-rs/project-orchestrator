@@ -882,7 +882,9 @@ impl Neo4jClient {
         match (target, project) {
             (_, Some(node)) => Ok(Some(self.node_to_project(&node)?)),
             (Some(_), None) => anyhow::bail!("Task {task_id} has an invalid execution project"),
-            (None, None) if count > 1 => anyhow::bail!("Task {task_id} has no unambiguous default project"),
+            (None, None) if count > 1 => {
+                anyhow::bail!("Task {task_id} has no unambiguous default project")
+            }
             _ => Ok(None),
         }
     }
@@ -895,7 +897,10 @@ impl Neo4jClient {
             anyhow::bail!("Task {task_id} not found");
         };
         let target: Option<String> = row.get("target")?;
-        target.map(|id| Uuid::parse_str(&id)).transpose().map_err(Into::into)
+        target
+            .map(|id| Uuid::parse_str(&id))
+            .transpose()
+            .map_err(Into::into)
     }
 
     pub async fn set_task_execution_project(

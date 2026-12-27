@@ -12171,14 +12171,35 @@ mod tests {
         graph.link_plan_to_project(plan.id, b.id).await.unwrap();
         let task = test_task();
         graph.create_task(plan.id, &task).await.unwrap();
-        graph.set_task_execution_project(task.id, Some(a.id)).await.unwrap();
-        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, Some(&a.slug)).await.is_ok());
-        assert!(runner.check_task_execution_place(plan.id, task.id, &b.root_path, Some(&b.slug)).await.is_err());
-        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, Some(&b.slug)).await.is_err());
+        graph
+            .set_task_execution_project(task.id, Some(a.id))
+            .await
+            .unwrap();
+        let place = runner
+            .check_task_execution_place(plan.id, task.id, &a.root_path, Some(&a.slug))
+            .await;
+        assert!(place.is_ok());
+        let place = runner
+            .check_task_execution_place(plan.id, task.id, &b.root_path, Some(&b.slug))
+            .await;
+        assert!(place.is_err());
+        let place = runner
+            .check_task_execution_place(plan.id, task.id, &a.root_path, Some(&b.slug))
+            .await;
+        assert!(place.is_err());
         // A task without explicit assignment follows the plan's current primary.
-        graph.set_task_execution_project(task.id, None).await.unwrap();
-        assert!(runner.check_task_execution_place(plan.id, task.id, &b.root_path, None).await.is_ok());
-        assert!(runner.check_task_execution_place(plan.id, task.id, &a.root_path, None).await.is_err());
+        graph
+            .set_task_execution_project(task.id, None)
+            .await
+            .unwrap();
+        let place = runner
+            .check_task_execution_place(plan.id, task.id, &b.root_path, None)
+            .await;
+        assert!(place.is_ok());
+        let place = runner
+            .check_task_execution_place(plan.id, task.id, &a.root_path, None)
+            .await;
+        assert!(place.is_err());
     }
 
     // ---------------------------------------------------------------

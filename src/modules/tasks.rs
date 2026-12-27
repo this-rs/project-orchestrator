@@ -22,8 +22,11 @@ use std::sync::Arc;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use po_contract::tasks::{AddDependenciesRequest, ProjectNamed, TaskPlace, TaskExecutionProject, SetTaskExecutionProjectRequest};
 use po_contract::plans::PlanProject;
+use po_contract::tasks::{
+    AddDependenciesRequest, ProjectNamed, SetTaskExecutionProjectRequest, TaskExecutionProject,
+    TaskPlace,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -73,7 +76,9 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let execution_project = Router::new()
         .route(
             "/api/tasks/{task_id}/execution-project",
-            get(read::<ExecutionProject>).put(add::<ExecutionProject>).delete(delete::<ExecutionProject>),
+            get(read::<ExecutionProject>)
+                .put(add::<ExecutionProject>)
+                .delete(delete::<ExecutionProject>),
         )
         .with_state(serve(state, ExecutionProject(store())));
     let dependencies = Router::new()
@@ -420,27 +425,42 @@ impl Resource for ExecutionProject {
     type Id = Uuid;
 }
 
-async fn execution_project_options(store: &dyn GraphStore, task: Uuid) -> Result<TaskExecutionProject> {
+async fn execution_project_options(
+    store: &dyn GraphStore,
+    task: Uuid,
+) -> Result<TaskExecutionProject> {
     named(store, task).await?;
-    let plan_id = store.get_plan_id_for_task(task).await?
+    let plan_id = store
+        .get_plan_id_for_task(task)
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Task {task} belongs to no plan")))?;
-    let plan = store.get_plan(plan_id).await?
+    let plan = store
+        .get_plan(plan_id)
+        .await?
         .ok_or_else(|| AppError::NotFound(format!("Plan {plan_id} not found")))?;
     let project_id = store.get_task_execution_project(task).await?;
     let mut projects = Vec::new();
     for slug in store.list_plan_project_slugs(plan_id).await? {
         if let Some(it) = store.get_project_by_slug(&slug).await? {
-            projects.push(PlanProject { id: it.id, name: it.name, slug: it.slug });
+            projects.push(PlanProject {
+                id: it.id,
+                name: it.name,
+                slug: it.slug,
+            });
         }
     }
     projects.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.id.cmp(&b.id)));
     projects.dedup_by_key(|p| p.id);
     // Keep an invalid explicit target visible for repair, never silently inherit.
-    let target = project_id.or(plan.project_id).or_else(|| {
-        (projects.len() == 1).then(|| projects[0].id)
-    });
+    let target = project_id
+        .or(plan.project_id)
+        .or_else(|| (projects.len() == 1).then(|| projects[0].id));
     let effective_project_id = target.filter(|id| projects.iter().any(|p| p.id == *id));
-    Ok(TaskExecutionProject { project_id, effective_project_id, projects })
+    Ok(TaskExecutionProject {
+        project_id,
+        effective_project_id,
+        projects,
+    })
 }
 
 impl Read for ExecutionProject {
@@ -458,13 +478,19 @@ impl Add for ExecutionProject {
     async fn add(&self, task: Uuid, req: Self::Request) -> Result<Vec<CrudEvent>> {
         let state = execution_project_options(&*self.0, task).await?;
         if !state.projects.iter().any(|p| p.id == req.project_id) {
-            return Err(AppError::BadRequest("Execution project must belong to task plan".into()));
+            return Err(AppError::BadRequest(
+                "Execution project must belong to task plan".into(),
+            ));
         }
         if named(&*self.0, task).await?.status == TaskStatus::InProgress {
             return Err(AppError::BadRequest("Cannot move a running task".into()));
         }
-        self.0.set_task_execution_project(task, Some(req.project_id)).await?;
-        Ok(vec![event(task, CrudAction::Updated).with_payload(json!({"execution_project_id": req.project_id}))])
+        self.0
+            .set_task_execution_project(task, Some(req.project_id))
+            .await?;
+        Ok(vec![event(task, CrudAction::Updated).with_payload(
+            json!({"execution_project_id": req.project_id}),
+        )])
     }
 }
 

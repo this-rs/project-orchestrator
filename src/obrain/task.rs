@@ -1111,7 +1111,10 @@ pub(super) fn projet_de_la_tache(etat: &Etat, tache: Uuid) -> Result<Option<&Pro
         .get(&e.plan)
         .ok_or_else(|| anyhow!("task plan missing"))?;
     let members = plan.projets();
-    let target = e.execution_project_id.clone().map_err(|why| anyhow!("{why}"))?
+    let target = e
+        .execution_project_id
+        .clone()
+        .map_err(|why| anyhow!("{why}"))?
         .or(plan.plan.project_id);
     let target = match target {
         Some(id) => id,
@@ -1411,37 +1414,57 @@ impl ObrainGraphStore {
                 .taches
                 .tache(task_id)?
                 .ok_or_else(|| anyhow!("Task {task_id} not found"))?;
-            e.execution_project_id.clone().map_err(|why| anyhow!("{why}"))
+            e.execution_project_id
+                .clone()
+                .map_err(|why| anyhow!("{why}"))
         })
     }
 
-    pub(super) async fn tache_cible_fixer(&self, task_id: Uuid, project_id: Option<Uuid>) -> Result<()> {
+    pub(super) async fn tache_cible_fixer(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
                 let noeud = {
                     let etat = w.index()?;
-                    let e = etat.taches.tache(task_id)?.ok_or_else(|| anyhow!("Task {task_id} not found"))?;
+                    let e = etat
+                        .taches
+                        .tache(task_id)?
+                        .ok_or_else(|| anyhow!("Task {task_id} not found"))?;
                     if e.tache.status == TaskStatus::InProgress {
                         bail!("Task {task_id} is running");
                     }
                     if let Some(id) = project_id {
-                        let plan = etat.plans.par_id.get(&e.plan).ok_or_else(|| anyhow!("task plan missing"))?;
+                        let plan = etat
+                            .plans
+                            .par_id
+                            .get(&e.plan)
+                            .ok_or_else(|| anyhow!("task plan missing"))?;
                         if !plan.appartient_a(id) || etat.projets.projet(id).is_none() {
                             bail!("Project {id} not in task plan");
                         }
                     }
                     e.noeud
                 };
-                let champs = vec![("execution_project_id", project_id.map(|id| Value::from(id.to_string())))];
+                let champs = vec![(
+                    "execution_project_id",
+                    project_id.map(|id| Value::from(id.to_string())),
+                )];
                 ecritures(w, |w| poser(w, noeud, champs))?;
                 w.rendre_durable()?;
-                w.index_mut()?.taches.taches.get_mut(&task_id)
+                w.index_mut()?
+                    .taches
+                    .taches
+                    .get_mut(&task_id)
                     .ok_or_else(|| anyhow!("task index lost its entry"))?
                     .execution_project_id = Ok(project_id);
                 Ok(())
             },
-        ).await
+        )
+        .await
     }
 
     pub(super) async fn tache_details(&self, task_id: Uuid) -> Result<Option<TaskDetails>> {

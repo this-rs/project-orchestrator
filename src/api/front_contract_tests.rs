@@ -1017,11 +1017,20 @@ async fn multi_project_obrain_process_restart() {
             let place: TaskPlace = screens.reads(&format!("/api/tasks/{task}/plan")).await;
             assert_eq!(place.project.unwrap().id, *project);
         }
-        graph.update_task_status(t.id, TaskStatus::InProgress).await.unwrap();
+        graph
+            .update_task_status(t.id, TaskStatus::InProgress)
+            .await
+            .unwrap();
         let (status, _) = screens.ask("DELETE", &target, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        graph.update_task_status(t.id, TaskStatus::Pending).await.unwrap();
-        assert_eq!(screens.reads::<TaskExecutionProject>(&target).await.project_id, Some(ids[0]));
+        graph
+            .update_task_status(t.id, TaskStatus::Pending)
+            .await
+            .unwrap();
+        assert_eq!(
+            screens.reads::<TaskExecutionProject>(&target).await.project_id,
+            Some(ids[0])
+        );
         let record = json!({
             "plan":p.id,"constraint":c.id,"task":t.id,"tasks":task_ids,
             "projects":ids,"workspaces":[w.slug,other.slug]
@@ -1053,14 +1062,25 @@ async fn multi_project_obrain_process_restart() {
                 assert_eq!(assigned.effective_project_id, Some(*project));
                 let place: TaskPlace = screens.reads(&format!("/api/tasks/{task}/plan")).await;
                 assert_eq!(place.project.unwrap().id, *project);
-                assert_eq!(graph.get_project_for_task(*task).await.unwrap().unwrap().id, *project);
+                assert_eq!(
+                    graph.get_project_for_task(*task).await.unwrap().unwrap().id,
+                    *project
+                );
                 let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
-                assert_eq!(full.depends_on, if i == 0 { vec![] } else { vec![task_ids[i - 1]] });
+                assert_eq!(
+                    full.depends_on,
+                    if i == 0 { vec![] } else { vec![task_ids[i - 1]] }
+                );
             }
             assert_eq!(whole.constraints.len(), 1);
             assert_eq!(whole.constraints[0].enforced_by, None);
             assert_eq!(whole.tasks.len(), 4);
-            assert!(whole.tasks.iter().find(|it| it.task.id == task_ids[0]).unwrap().task.tags.is_empty());
+            let cleared_task = whole
+                .tasks
+                .iter()
+                .find(|it| it.task.id == task_ids[0])
+                .unwrap();
+            assert!(cleared_task.task.tags.is_empty());
             for id in &ids {
                 let listed: Value = screens
                     .reads(&format!("/api/plans?project_id={id}&limit=1&offset=0"))
@@ -1071,7 +1091,10 @@ async fn multi_project_obrain_process_restart() {
             for slug in saved["workspaces"].as_array().unwrap() {
                 let slug = slug.as_str().unwrap();
                 for offset in [0, 1] {
-                    let listed: Value = screens.reads(&format!("/api/plans?workspace_slug={slug}&limit=1&offset={offset}&search=oracle")).await;
+                    let path = format!(
+                        "/api/plans?workspace_slug={slug}&limit=1&offset={offset}&search=oracle"
+                    );
+                    let listed: Value = screens.reads(&path).await;
                     assert_eq!(listed["total"], 1);
                     assert_eq!(
                         listed["items"].as_array().unwrap().len(),
@@ -1106,7 +1129,10 @@ async fn multi_project_obrain_process_restart() {
                 assert_eq!(cleared.effective_project_id, None);
                 assert!(graph.get_project_for_task(*task).await.unwrap().is_none());
                 let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
-                assert_eq!(full.depends_on, if i == 0 { vec![] } else { vec![task_ids[i - 1]] });
+                assert_eq!(
+                    full.depends_on,
+                    if i == 0 { vec![] } else { vec![task_ids[i - 1]] }
+                );
             }
             assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());
             assert_eq!(whole.plan.project_id, None);
