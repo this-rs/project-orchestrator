@@ -193,6 +193,7 @@ Manage releases with tasks and commits.
 | `update` | Update release | `release_id`, `status` (planned/in_progress/released/cancelled), `title`, `description`, `target_date` |
 | `delete` | Delete release | `release_id` |
 | `add_task` | Add task to release | `release_id`, `task_id` |
+| `remove_task` | Remove task from release | `release_id`, `task_id` |
 | `add_commit` | Add commit to release | `release_id`, `commit_sha` |
 | `remove_commit` | Remove commit from release | `release_id`, `commit_sha` |
 
@@ -211,6 +212,7 @@ Manage project milestones.
 | `delete` | Delete milestone | `milestone_id` |
 | `get_progress` | Completion percentage | `milestone_id` |
 | `add_task` | Add task to milestone | `milestone_id`, `task_id` |
+| `remove_task` | Remove task from milestone | `milestone_id`, `task_id` |
 | `link_plan` | Link plan to milestone | `milestone_id`, `plan_id` |
 | `unlink_plan` | Unlink plan from milestone | `milestone_id`, `plan_id` |
 
@@ -225,6 +227,8 @@ Track git commits and link to tasks/plans.
 | `create` | Register a commit | `sha`, `message`, `author`, `files_changed`, `project_id` |
 | `link_to_task` | Link commit → task | `task_id`, `commit_sha` |
 | `link_to_plan` | Link commit → plan | `plan_id`, `commit_sha` |
+| `unlink_from_task` | Unlink commit from task | `task_id`, `commit_sha` |
+| `unlink_from_plan` | Unlink commit from plan | `plan_id`, `commit_sha` |
 | `get_task_commits` | Commits for a task | `task_id` |
 | `get_plan_commits` | Commits for a plan | `plan_id` |
 | `get_commit_files` | Files changed in commit | `sha` |
@@ -298,6 +302,7 @@ Manage cross-project milestones.
 | `update` | Update milestone | `milestone_id`, `title`, `status`, `target_date` |
 | `delete` | Delete milestone | `milestone_id` |
 | `add_task` | Add task from any project | `milestone_id`, `task_id` |
+| `remove_task` | Remove task from milestone | `milestone_id`, `task_id` |
 | `link_plan` | Link plan to milestone | `milestone_id`, `plan_id` |
 | `unlink_plan` | Unlink plan | `milestone_id`, `plan_id` |
 | `get_progress` | Completion percentage | `milestone_id` |
@@ -315,7 +320,8 @@ Manage shared resources (API contracts, schemas).
 | `get` | Get resource details | `id` |
 | `update` | Update resource | `id`, `name`, `description`, `file_path`, `url`, `version` |
 | `delete` | Delete resource | `id` |
-| `link_to_project` | Link resource to project | `resource_id`, `project_id` |
+| `link_to_project` | Link resource to project: it implements it, or uses it | `id`, `project_id`, `relation` |
+| `unlink_from_project` | Unlink resource from project | `id`, `project_id`, `relation` |
 
 **Resource Types:** `api_contract`, `schema`, `config`, `documentation`, `other`
 
@@ -334,7 +340,8 @@ Manage workspace components and service topology.
 | `delete` | Delete component | `id` |
 | `add_dependency` | Add component dependency | `from_id`, `to_id`, `dependency_type` |
 | `remove_dependency` | Remove dependency | `from_id`, `to_id` |
-| `map_to_project` | Map component to project | `component_id`, `project_id` |
+| `map_to_project` | Say which project holds its code: one at most, the former is left | `id`, `project_id` |
+| `unmap_from_project` | Say that no project holds its code | `id` |
 
 **Component Types:** `service`, `library`, `database`, `queue`, `external`
 
@@ -379,6 +386,7 @@ A feature graph is the part of the code that makes a feature. One that was auto-
 | `get` | Get feature graph: each entity with its signature, its file and its line | `id` |
 | `list` | List feature graphs | `project_id` |
 | `add_entity` | Add entity to graph: a file (its path, from the root or from the directory of the project), or a function, a struct, a trait, an enum by its name | `feature_graph_id`, `entity_id`, `entity_type`, `role` |
+| `remove_entity` | Remove entity from graph | `feature_graph_id`, `entity_type`, `entity_id` |
 | `auto_build` | Auto-build from code analysis | `project_id`, `name`, `description`, `entry_function`, `depth`, `include_relations`, `filter_community` |
 | `delete` | Delete feature graph | `id` |
 | `get_statistics` | What it holds, how it holds together, what goes in and out | `id` |

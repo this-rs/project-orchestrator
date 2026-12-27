@@ -1495,6 +1495,13 @@ pub enum MilestoneRef {
     OfWorkspace(Uuid),
 }
 
+/// What works toward a milestone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorksToward {
+    Plan(Uuid),
+    Task(Uuid),
+}
+
 /// A milestone that spans multiple projects in a workspace
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceMilestoneNode {

@@ -54,10 +54,10 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::code::Demande;
-use super::liens::Lie;
+use super::liens::{Coupe, Lie};
 use super::project::CO_CHANGEMENTS_CALCULES;
 use super::vues::voisins;
-use super::{etiquettes, task, trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::{etiquettes, task, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::*;
 use crate::neo4j::traits::CommitStore;
 
@@ -376,6 +376,53 @@ impl ObrainGraphStore {
             .await?;
         }
         Ok(())
+    }
+}
+
+impl ObrainGraphStore {
+    /// A commit is linked to few things: the link is looked for from it.
+    pub(super) async fn delier_tache_commit(&self, tache: Uuid, hash: &str) -> Result<bool> {
+        let (cherche, oublie) = (hash.to_string(), hash.to_string());
+        let trouver = move |etat: &Etat| {
+            let tache = etat.taches.tache(tache)?.map(|e| e.noeud);
+            let ends = etat.commits.noeud_de(&cherche)?.zip(tache);
+            Ok(ends.map(|(pres, loin)| Coupe {
+                pres,
+                sens: Direction::Incoming,
+                relation: RESOUT,
+                loin: Some(loin),
+            }))
+        };
+        self.couper(trouver, move |etat| {
+            let noeud = etat.taches.tache(tache).ok().flatten().map(|e| e.noeud);
+            let siens = noeud.and_then(|noeud| etat.commits.resolutions.get_mut(&noeud));
+            if let Some(siens) = siens {
+                siens.remove(&oublie);
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn delier_plan_commit(&self, plan: Uuid, hash: &str) -> Result<bool> {
+        let (cherche, oublie) = (hash.to_string(), hash.to_string());
+        let trouver = move |etat: &Etat| {
+            let ends = etat.commits.noeud_de(&cherche)?;
+            let ends = ends.zip(etat.plans.noeud_de(plan));
+            Ok(ends.map(|(pres, loin)| Coupe {
+                pres,
+                sens: Direction::Incoming,
+                relation: RESULTAT,
+                loin: Some(loin),
+            }))
+        };
+        self.couper(trouver, move |etat| {
+            let noeud = etat.plans.noeud_de(plan);
+            let siens = noeud.and_then(|noeud| etat.commits.resultats.get_mut(&noeud));
+            if let Some(siens) = siens {
+                siens.remove(&oublie);
+            }
+        })
+        .await
     }
 }
 

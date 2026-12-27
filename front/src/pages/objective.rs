@@ -5,18 +5,18 @@ use leptos_router::hooks::use_navigate;
 use po_contract::events::EntityType;
 use po_contract::objectives::{
     AddPlanRequest, MilestoneStatus, ObjectiveOfProject as OfProject,
-    ObjectiveOfWorkspace as OfWorkspace, ObjectiveSeen, PlanToward,
+    ObjectiveOfWorkspace as OfWorkspace, ObjectiveSeen, PlanToward, TaskToward,
 };
 use po_contract::plans::{PlanSeen, TasksDone};
 use po_contract::tasks::TaskStatus;
 use uuid::Uuid;
 
-use super::notes::with_all;
 use super::objectives::{Write, at, delete, stands};
 use super::one::{One, Without, named_here};
-use super::parts::{AddButton, Due, Nothing, sends};
+use super::parts::{AddButton, Due};
 use super::plans::Done;
 use super::projects::page_of;
+use super::relations::{LinkOne, Linked, unlink};
 use crate::api::{self, encoded};
 use crate::live;
 use crate::moment::{Moment, in_full};
@@ -25,8 +25,8 @@ use crate::reading::{Answer, Known, Reading, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
 use crate::ui::{
-    Action, Choice, Each, Fact, Facts, Form, Prose, RelativeTime, Row, RowMenu, Rows, Section,
-    Select, Status, StatusChoice, copied, icon, shown, use_notices, words,
+    Action, Fact, Facts, Prose, RelativeTime, Row, RowMenu, Section, Status, StatusChoice, copied,
+    icon, shown, use_notices, words,
 };
 
 impl Known for OfProject {
@@ -206,6 +206,13 @@ fn Whole(id: Uuid, it: Memo<Option<OfProject>>, objective: Reading<OfProject>) -
         Some(view! { <Facts items=known.collect() /> })
     };
     let again = Callback::new(move |()| objective.again());
+    let works = move |plan: PlanToward| {
+        let at = format!("{}/plans/{}", place.read_value(), plan.id);
+        row_of(
+            plan,
+            unlink(at, tr!("front.objectives.planUnlinked"), again),
+        )
+    };
     view! {
         <article class="po-page">
             <header class="po-thing">
@@ -219,7 +226,11 @@ fn Whole(id: Uuid, it: Memo<Option<OfProject>>, objective: Reading<OfProject>) -
             <Show when=move || !description.read().trim().is_empty()>
                 <section class="po-card po-said" aria-label=tr!("forms.field.description")><Prose text=description /></section>
             </Show>
-            <Plans of=place plans=plans again=again on_link=Callback::new(move |()| doing.set(Some(Doing::APlan))) />
+            <Linked title=Concept::Plans.name() of=Signal::derive(move || Answer::Ready(plans.get())) again=again
+                nothing=tr!("milestones.detail.noPlansBody") row=works
+                action=ViewFnOnce::from(move || view! {
+                    <AddButton says=tr!("milestones.detail.linkPlan") on_press=move || doing.set(Some(Doing::APlan)) />
+                }) />
             <Section title=tr!("planDetail.details.title")>{details}</Section>
         </article>
         {move || doing.get().map(|what| {
@@ -237,58 +248,26 @@ fn Whole(id: Uuid, it: Memo<Option<OfProject>>, objective: Reading<OfProject>) -
     }
 }
 
-/// The plans that work toward it, each with how far those of its tasks that count are.
-#[component]
-fn Plans(
-    /// The address of the objective.
-    of: StoredValue<String>,
-    plans: Memo<Vec<PlanToward>>,
-    again: Callback<()>,
-    on_link: Callback<()>,
-) -> impl IntoView {
-    let (here, notices) = (Here::using(), use_notices());
-    let row = move |plan: PlanToward| {
-        let id = plan.id;
-        let over = |it: &&po_contract::objectives::TaskToward| it.status == TaskStatus::Completed;
-        let done = TasksDone {
-            total: plan.tasks.len() as u32,
-            completed: plan.tasks.iter().filter(over).count() as u32,
-        };
-        // One whose tasks were put there one by one has no link to take off.
-        let unlink = plan.linked.then(|| {
-            let run = move || {
-                let at = format!("{}/plans/{id}", of.read_value());
-                leptos::task::spawn_local(async move {
-                    match api::change(Method::DELETE, &at, None::<&()>).await {
-                        Ok(()) => notices.done(tr!("front.objectives.planUnlinked")),
-                        Err(why) => notices.failed(why.said()),
-                    }
-                    again.try_run(());
-                });
-            };
-            Action::new(tr!("taskDetail.dependencies.unlink"), lu::LuUnlink, run)
-        });
-        let (menu_of, status) = (plan.title.clone(), plan.status);
-        let is_over = status.as_ref().is_some_and(|it| it.is_over());
-        view! {
-            <Row title=plan.title href=here.one(Concept::Plans, id) over=Signal::stored(is_over)
-                facts=ViewFnOnce::from(move || view! {
-                    {status.map(|status| shown(&status))}
-                    <Done of=Signal::stored(Some(done)) />
-                    {(!plan.linked).then(|| view! { <Fact says=tr!("front.objectives.someTasks") /> })}
-                })
-                menu=ViewFnOnce::from(move || unlink.map(|unlink| view! { <RowMenu of=menu_of actions=vec![unlink] /> })) />
-        }
+/// A plan that works toward it, with how far those of its tasks that count are.
+fn row_of(plan: PlanToward, unlink: Action) -> impl IntoView {
+    let here = Here::using();
+    let over = |it: &&TaskToward| it.status == TaskStatus::Completed;
+    let done = TasksDone {
+        total: plan.tasks.len() as u32,
+        completed: plan.tasks.iter().filter(over).count() as u32,
     };
+    // One whose tasks were put there one by one has no link to take off.
+    let unlink = plan.linked.then_some(unlink);
+    let (menu_of, status) = (plan.title.clone(), plan.status);
+    let is_over = status.as_ref().is_some_and(|it| it.is_over());
     view! {
-        <Section title=Concept::Plans.name() count=Signal::derive(move || plans.read().len())
-            action=ViewFnOnce::from(move || view! {
-                <AddButton says=tr!("milestones.detail.linkPlan") on_press=move || on_link.run(()) />
-            })>
-            <Show when=move || !plans.read().is_empty() fallback=|| view! { <Nothing says=tr!("milestones.detail.noPlansBody") /> }>
-                <Rows label=Concept::Plans.name()><Each of=plans row=row /></Rows>
-            </Show>
-        </Section>
+        <Row title=plan.title href=here.one(Concept::Plans, plan.id) over=Signal::stored(is_over)
+            facts=ViewFnOnce::from(move || view! {
+                {status.map(|status| shown(&status))}
+                <Done of=Signal::stored(Some(done)) />
+                {(!plan.linked).then(|| view! { <Fact says=tr!("front.objectives.someTasks") /> })}
+            })
+            menu=ViewFnOnce::from(move || unlink.map(|unlink| view! { <RowMenu of=menu_of actions=vec![unlink] /> })) />
     }
 }
 
@@ -302,53 +281,20 @@ fn LinkPlan(
     open: RwSignal<bool>,
     on_done: Callback<()>,
 ) -> impl IntoView {
-    let (here, notices) = (Here::using(), use_notices());
+    let here = Here::using();
     let plans = reading(move || {
         let slug = here.slug.get();
         async move { all_of::<PlanSeen>("/api/plans", &[("workspace_slug", Some(&*slug))]).await }
     });
-    let chosen = RwSignal::new(String::new());
-    let choices = Signal::derive(move || {
-        let all = plans.ready().unwrap_or_default().into_iter();
-        let others = all.filter(|it| !linked.contains(&it.id));
-        let named = |it: PlanSeen| {
-            Choice::new(
-                it.id.to_string(),
-                format!("{} — {}", it.title, it.status.word()),
-            )
-        };
-        with_all("–".to_string(), others.map(named))
-    });
-    let (wrong, busy) = (RwSignal::new(None), RwSignal::new(false));
-    let save = move || {
-        let plan_id = chosen.get_untracked();
-        if plan_id.is_empty() {
-            return wrong.set(Some(tr!("forms.error.required")));
-        }
+    let named = |it: &PlanSeen| format!("{} — {}", it.title, it.status.word());
+    let asks = move |it: &PlanSeen| {
+        let plan_id = it.id.to_string();
         let at = format!("{}/plans", to.read_value());
-        sends(
-            AddPlanRequest { plan_id },
-            Method::POST,
-            at,
-            open,
-            busy,
-            wrong,
-            move || {
-                on_done.try_run(());
-                notices.done(tr!("milestones.toast.planLinked"));
-            },
-        );
+        (at, AddPlanRequest { plan_id })
     };
     view! {
-        <Form title=tr!("milestones.detail.linkPlan") save=tr!("taskDetail.dialog.link") open=open busy=busy on_save=save>
-            <Select label=tr!("nomenclature.plans.singular") choices=choices value=chosen titled=true />
-            {move || {
-                let unread = match plans.get() {
-                    Answer::Failed(why) => Some(why.said()),
-                    _ => None,
-                };
-                wrong.get().or(unread).map(|says| view! { <p class="vw-champ-erreur" role="alert">{says}</p> })
-            }}
-        </Form>
+        <LinkOne title=tr!("milestones.detail.linkPlan") save=tr!("taskDetail.dialog.link")
+            label=tr!("nomenclature.plans.singular") among=plans known=linked named=named asks=asks
+            done=tr!("milestones.toast.planLinked") open=open on_done=on_done />
     }
 }

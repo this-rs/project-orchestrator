@@ -9,20 +9,23 @@ use po_contract::objectives::{
     CreateMilestoneRequest, CreateWorkspaceMilestoneRequest, MilestoneStatus, ObjectiveSeen,
     UpdateMilestoneRequest,
 };
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::notes::{tags_in, with_all};
 use super::parts::{AddButton, Due, Nothing, a_day, day_of, filled, sends, the_day_said};
 use super::plans::{Counted, Done, how_far, of_it};
+use super::relations::LinkOne;
 use crate::address::{keep, settle};
 use crate::api::{self, encoded};
 use crate::nav::Concept;
-use crate::reading::{Answer, Known, Paged, Shape};
-use crate::shell::{Here, listed_at};
+use crate::reading::{Answer, Known, Paged, Shape, reading};
+use crate::shell::{Here, all_of, listed_at};
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, Field, FilterBar, Form, ListOrBoard, Listing,
     Notices, OnBoard, Page, RemoveAll, Row, RowMenu, Rows, RowsToCome, Section, Select, Selection,
-    Status, StatusChoice, TextArea, Tick, TryAgain, board, icon, on_the_board, use_notices, words,
+    Status, StatusChoice, TextArea, Tick, TryAgain, board, icon, on_the_board, shown, use_notices,
+    words,
 };
 use crate::{tr, trn};
 
@@ -53,6 +56,44 @@ pub fn kind_of(it: &ObjectiveSeen) -> &'static str {
     match it.project_id {
         Some(_) => "milestone",
         None => "workspace_milestone",
+    }
+}
+
+/// An objective that a plan or a task works toward.
+pub fn objective(it: ObjectiveSeen, unlink: Action) -> impl IntoView {
+    let href = Here::using().leads_to(kind_of(&it), &it.id.to_string());
+    let (over, menu_of) = (it.status.is_over(), it.title.clone());
+    let (status, due) = (it.status, it.target_date);
+    view! {
+        <Row title=it.title href=href over=Signal::stored(over)
+            facts=ViewFnOnce::from(move || view! {
+                {shown(&status)}
+                {due.map(|due| view! { <Due at=due over=over /> })}
+            })
+            menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=vec![unlink] /> }) />
+    }
+}
+
+/// An objective of the workspace, that a plan or a task will work toward.
+#[component]
+pub fn LinkObjective<B: Serialize + 'static>(
+    /// Those that it already works toward.
+    linked: Vec<Uuid>,
+    /// Where the link is asked for, and how.
+    asks: impl Fn(&ObjectiveSeen) -> (String, B) + Copy + Send + Sync + 'static,
+    open: RwSignal<bool>,
+    on_done: Callback<()>,
+) -> impl IntoView {
+    let here = Here::using();
+    let all = reading(move || {
+        let at = format!("/api/workspaces/{}/objectives", encoded(&here.slug.read()));
+        async move { all_of::<ObjectiveSeen>(&at, &[]).await }
+    });
+    let named = |it: &ObjectiveSeen| format!("{} — {}", it.title, it.status.word());
+    view! {
+        <LinkOne title=tr!("front.links.linkObjective") save=tr!("taskDetail.dialog.link")
+            label=tr!("front.links.objective") among=all known=linked named=named asks=asks
+            done=tr!("front.links.objectiveLinked") open=open on_done=on_done />
     }
 }
 

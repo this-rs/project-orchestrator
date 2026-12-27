@@ -5,6 +5,7 @@
 //! - `GET         /api/feature-graphs/compare`
 //! - `GET/DELETE  /api/feature-graphs/{id}`
 //! - `POST        /api/feature-graphs/{id}/entities`
+//! - `DELETE      /api/feature-graphs/{id}/entities/{entity_type}/{entity_id}`
 //! - `GET         /api/feature-graphs/{id}/statistics`
 //! - `GET         /api/feature-graphs/{id}/overlapping`
 #[allow(unused_imports)]
@@ -18,10 +19,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{act, create, in_a_project, list, read, said, serve};
-use super::{Act, Create, Domain, Entity, List, NoFilter, Read, Resource, Result, Written};
+use super::{act, create, delete, in_a_project, list, read, said, serve};
+use super::{Act, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written};
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::events::CrudAction;
+use crate::events::{CrudAction, CrudEvent};
 use crate::neo4j::models::{
     FeatureGraphComparison, FeatureGraphDetail, FeatureGraphNode, FeatureGraphStatistics,
 };
@@ -56,6 +57,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .route(
             "/api/feature-graphs/{id}/entities",
             post(create::<Included>),
+        )
+        .route(
+            "/api/feature-graphs/{id}/entities/{entity_type}/{entity_id}",
+            axum::routing::delete(delete::<Included>),
         )
         .with_state(serve(state, Included(state.orchestrator.clone())));
     let measured = Router::new()
@@ -239,7 +244,39 @@ struct Included(Arc<Orchestrator>);
 
 impl Resource for Included {
     type Parent = Uuid;
-    type Id = ();
+    /// A feature, what is included of the code, and its name.
+    type Id = (Uuid, String, String);
+}
+
+impl Included {
+    /// The feature, what is asked in lower case, and how the graph names it.
+    async fn read(
+        &self,
+        id: Uuid,
+        kind: &str,
+        entity: &str,
+    ) -> Result<(FeatureGraphNode, String, String)> {
+        let store = self.0.neo4j();
+        let feature = store.get_feature_graph(id).await?;
+        let feature = feature.ok_or_else(|| missing(id))?;
+        let (said, kind, project) = (kind, kind.to_lowercase(), feature.project_id);
+        const KINDS: [&str; 5] = ["file", "function", "struct", "trait", "enum"];
+        if !KINDS.contains(&kind.as_str()) {
+            let kinds = KINDS.join(", ");
+            let why = format!("A feature includes no '{said}': it is one of {kinds}");
+            return Err(AppError::BadRequest(why));
+        }
+        let entity = match kind.as_str() {
+            "file" => {
+                let of = store.get_project(project).await?;
+                let root = of.and_then(|project| project.expanded_root_path());
+                let policy = self.0.path_policy(project).await?;
+                graph_file_path(entity, root.as_deref(), &policy)
+            }
+            _ => entity.to_string(),
+        };
+        Ok((feature, kind, entity))
+    }
 }
 
 #[derive(Deserialize)]
@@ -258,24 +295,9 @@ impl Create for Included {
 
     async fn create(&self, id: Uuid, asked: NewEntity) -> Result<Written<Value>> {
         let store = self.0.neo4j();
-        let feature = store.get_feature_graph(id).await?;
-        let feature = feature.ok_or_else(|| missing(id))?;
-        let (kind, project) = (asked.entity_type.to_lowercase(), feature.project_id);
-        const KINDS: [&str; 5] = ["file", "function", "struct", "trait", "enum"];
-        if !KINDS.contains(&kind.as_str()) {
-            let (said, kinds) = (&asked.entity_type, KINDS.join(", "));
-            let why = format!("A feature includes no '{said}': it is one of {kinds}");
-            return Err(AppError::BadRequest(why));
-        }
-        let entity = match kind.as_str() {
-            "file" => {
-                let of = store.get_project(project).await?;
-                let root = of.and_then(|project| project.expanded_root_path());
-                let policy = self.0.path_policy(project).await?;
-                graph_file_path(&asked.entity_id, root.as_deref(), &policy)
-            }
-            _ => asked.entity_id.clone(),
-        };
+        let asked_for = (&asked.entity_type, &asked.entity_id);
+        let (feature, kind, entity) = self.read(id, asked_for.0, asked_for.1).await?;
+        let project = feature.project_id;
         let role = asked.role.as_deref();
         let added = store.add_entity_to_feature_graph(id, &kind, &entity, role, Some(project));
         if !added.await? {
@@ -292,6 +314,21 @@ impl Create for Included {
                 "role": asked.role,
             }),
         })
+    }
+}
+
+impl Delete for Included {
+    async fn delete(&self, (id, kind, entity): (Uuid, String, String)) -> Result<CrudEvent> {
+        let (feature, kind, entity) = self.read(id, &kind, &entity).await?;
+        let store = self.0.neo4j();
+        let removed = store.remove_entity_from_feature_graph(id, &kind, &entity);
+        match removed.await? {
+            true => Ok(event(&feature, CrudAction::Updated)),
+            false => {
+                let why = format!("Feature graph {id} does not include the {kind} '{entity}'");
+                Err(AppError::NotFound(why))
+            }
+        }
     }
 }
 

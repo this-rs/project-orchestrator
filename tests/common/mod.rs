@@ -11,6 +11,7 @@ pub mod code_vectors;
 pub mod conversations;
 pub mod documents;
 pub mod feature_graphs;
+pub mod hand_links;
 pub mod harness;
 pub mod knowledge;
 pub mod linked_entities;

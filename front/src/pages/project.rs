@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::objectives::ObjectivesOf;
 use super::one::{One, Without, named_here};
-use super::parts::{AddButton, Due, Nothing, a_day, filled, sends};
+use super::parts::{AddButton, Due, Nothing, a_day, filled, sends, takes_away};
 use super::plans::{Done, PlansOf, how_far, of_it};
 use super::projects::{Read, Write, at, delete, drawing_of, folder, word_of};
 use crate::api::{self, encoded, with_query};
@@ -373,15 +373,13 @@ fn ReleaseRow(it: ReleaseSeen, among: Reading<Vec<ReleaseSeen>>) -> impl IntoVie
         });
     });
     let remove = move || {
-        leptos::task::spawn_local(async move {
-            match api::change(Method::DELETE, &release_at(id), None::<&()>).await {
-                Ok(()) => {
-                    among.again();
-                    notices.done(tr!("front.releases.deleted"));
-                }
-                Err(why) => notices.failed(why.said()),
-            }
-        });
+        let again = Callback::new(move |()| among.again());
+        takes_away(
+            notices,
+            release_at(id),
+            tr!("front.releases.deleted"),
+            again,
+        );
     };
     let actions = vec![
         Action::new(tr!("tasks.actions.delete"), lu::LuTrash2, remove).once_sure(

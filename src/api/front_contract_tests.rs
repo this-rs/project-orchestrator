@@ -21,8 +21,9 @@ use po_contract::notes::{
     NoteWritten, NotesAround,
 };
 use po_contract::objectives::{
-    AddPlanRequest, CreateMilestoneRequest, CreateWorkspaceMilestoneRequest, MilestoneStatus,
-    ObjectiveOfProject, ObjectiveOfWorkspace, ObjectiveSeen, UpdateMilestoneRequest,
+    AddPlanRequest, AddTaskRequest, CreateMilestoneRequest, CreateWorkspaceMilestoneRequest,
+    MilestoneStatus, ObjectiveOfProject, ObjectiveOfWorkspace, ObjectiveSeen,
+    UpdateMilestoneRequest,
 };
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreatePlanRequest, CreateTaskRequest,
@@ -251,6 +252,11 @@ async fn the_notes_are_read_and_written_as_the_screens_do() {
         let page: Counted<NoteSeen> = screens.reads(&format!("{list}{more}")).await;
         assert_eq!((page.items.len(), page.total), (found, found), "{more}");
     }
+    // A provider without a snapshot witness leaves the old JSON unchanged.
+    let old: serde_json::Value = screens.reads(&list).await;
+    let opted: serde_json::Value = screens.reads(&format!("{list}&snapshot=true")).await;
+    assert!(old.get("revision").is_none());
+    assert_eq!(old, opted);
     let alike = format!(
         "/api/notes/search-semantic?query=lock&workspace_slug={}&limit=20",
         workspace.slug
@@ -676,7 +682,8 @@ async fn the_objectives_are_read_and_changed_as_the_screens_do() {
         .await
         .unwrap();
     graph.create_plan(&plan).await.unwrap();
-    graph.create_task(plan.id, &test_task()).await.unwrap();
+    let task = test_task();
+    graph.create_task(plan.id, &task).await.unwrap();
     let screens = Screens(router_with_auth(graph.clone()).await);
 
     // One for the whole workspace, one for a project.
@@ -738,6 +745,23 @@ async fn the_objectives_are_read_and_changed_as_the_screens_do() {
     screens.changes("DELETE", &unlink, None).await;
     let page: ObjectiveOfWorkspace = screens.reads(&at_shared).await;
     assert_eq!(page.plans, []);
+
+    // The page of a task: the objectives where it was put by itself, and not those of its plan.
+    let toward = format!("/api/tasks/{}/objectives", task.id);
+    assert_eq!(screens.reads::<Vec<ObjectiveSeen>>(&toward).await, []);
+    let put = AddTaskRequest {
+        task_id: task.id.to_string(),
+    };
+    for (at, id) in [(&at_own, own.id), (&at_shared, shared.id)] {
+        screens
+            .changes("POST", &format!("{at}/tasks"), sent(&put))
+            .await;
+        let its: Vec<ObjectiveSeen> = screens.reads(&toward).await;
+        assert_eq!(its.iter().map(|it| it.id).collect::<Vec<_>>(), [id]);
+        let one_less = format!("{at}/tasks/{}", task.id);
+        screens.changes("DELETE", &one_less, None).await;
+        assert_eq!(screens.reads::<Vec<ObjectiveSeen>>(&toward).await, []);
+    }
 
     // One that ends is dated. It goes on again, and nobody waits for a day any more.
     for (id, at) in [(own.id, &at_own), (shared.id, &at_shared)] {

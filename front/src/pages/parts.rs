@@ -8,12 +8,13 @@ use po_contract::dates::DateChange;
 use po_contract::tasks::{CommitSeen, LinkCommitRequest};
 use serde::Serialize;
 
-use crate::api;
+use super::relations::{Linked, unlink};
+use crate::api::{self, encoded};
 use crate::moment::{self, Moment};
 use crate::reading::Reading;
 use crate::tr;
 use crate::ui::{
-    Action, Fact, Field, Form, RelativeTime, Row, RowMenu, Rows, Section, Tone, copied, icon,
+    Action, Fact, Field, Form, Notices, RelativeTime, Row, RowMenu, Tone, copied, icon,
     use_notices, words,
 };
 
@@ -61,46 +62,61 @@ pub fn sends(
     });
 }
 
+/// Takes away what is at this address, and says how it went.
+pub fn takes_away(notices: Notices, at: String, done: String, again: Callback<()>) {
+    leptos::task::spawn_local(async move {
+        match api::change(Method::DELETE, &at, None::<&()>).await {
+            Ok(()) => notices.done(done),
+            Err(why) => notices.failed(why.said()),
+        }
+        // When it could not be, it may be that somebody took it away before.
+        again.try_run(());
+    });
+}
+
 /// What was typed in a field, when something was.
 pub fn filled(value: RwSignal<String>) -> Option<String> {
     let value = value.read_untracked().trim().to_string();
     Some(value).filter(|it| !it.is_empty())
 }
 
+/// The commits that a plan or a task led to.
 #[component]
 pub fn Commits(
+    /// The address of what they are linked to.
+    #[prop(into)]
+    of: String,
     commits: Reading<Vec<CommitSeen>>,
     #[prop(into)] nothing: String,
     on_link: Callback<()>,
 ) -> impl IntoView {
-    let notices = use_notices();
+    let (notices, of) = (use_notices(), StoredValue::new(of));
+    let again = Callback::new(move |()| commits.again());
     let row = move |it: CommitSeen| {
         let short: String = it.hash.chars().take(7).collect();
         let title = words::title(&it.message).unwrap_or_else(|| short.clone());
+        let one_less = format!("{}/commits/{}", of.read_value(), encoded(&it.hash));
+        let done = tr!("front.links.commitUnlinked", sha = short);
         let (hash, menu_of) = (it.hash, title.clone());
         let copy = {
             let short = short.clone();
             move || copied(notices, hash.clone(), tr!("commits.copied", sha = short))
         };
         let copy = Action::new(tr!("commits.copy", sha = short), lu::LuCopy, copy);
+        let actions = vec![copy, unlink(one_less, done, again)];
         let when = it.timestamp.timestamp_millis();
         view! {
             <Row title=title leading=ViewFnOnce::from(|| icon(lu::LuGitCommitHorizontal))
                 trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=when /> })
                 facts=ViewFnOnce::from(move || view! { <code>{short}</code><Fact says=it.author /> })
-                menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=vec![copy] /> }) />
+                menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=actions /> }) />
         }
     };
-    let all = move || commits.ready().unwrap_or_default();
     view! {
-        <Section title=tr!("taskDetail.commits.title") count=Signal::derive(move || commits.ready().map(|all| all.len()))
+        <Linked title=tr!("taskDetail.commits.title") of=commits.state again=again nothing=nothing row=row
             action=ViewFnOnce::from(move || view! {
                 <AddButton says=tr!("taskDetail.commits.link") on_press=move || on_link.run(()) />
-            })>
-            <Show when=move || !all().is_empty() fallback=move || view! { <Nothing says=nothing.clone() /> }>
-                <Rows label=tr!("taskDetail.commits.title")>{move || all().into_iter().map(row).collect_view()}</Rows>
-            </Show>
-        </Section>
+            }) />
     }
 }
 

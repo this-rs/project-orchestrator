@@ -5,6 +5,7 @@ use leptos_router::hooks::use_navigate;
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
+use po_contract::objectives::{AddTaskRequest, ObjectiveSeen};
 use po_contract::tasks::{
     AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, ModelAlias,
     StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
@@ -14,21 +15,22 @@ use uuid::Uuid;
 
 use super::conversations::Conversations;
 use super::notes::with_all;
+use super::objectives::{LinkObjective, objective};
 use super::one::{One, Without, named_here};
 use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
 use super::projects::page_of;
+use super::relations::{LinkOne, Linked, unlink};
 use super::tasks::{Assigned, Edit, at, change, title_of, to_status};
 use crate::api::{self, encoded};
 use crate::live;
 use crate::moment::{Moment, in_full};
 use crate::nav::{self, Concept};
-use crate::reading::{Answer, Known, Reading, reading};
+use crate::reading::{Known, Reading, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
 use crate::ui::{
     Action, Choice, Fact, Facts, Field, Form, Priority, Prose, RelativeTime, Row, RowMenu, Rows,
-    RowsToCome, Section, Select, Status, StatusChoice, TextArea, Tone, TryAgain, copied, icon,
-    shown, use_notices, words,
+    Section, Select, Status, StatusChoice, TextArea, Tone, copied, icon, shown, use_notices, words,
 };
 
 impl Known for TaskWhole {
@@ -67,6 +69,7 @@ enum Doing {
     ADecision,
     ADependency,
     ACommit,
+    AnObjective,
 }
 
 #[component]
@@ -91,6 +94,12 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
     let commits = reading(move || {
         live.follow(EntityType::Commit);
         async move { api::get::<Vec<CommitSeen>>(&format!("{}/commits", at(id))).await }
+    });
+
+    let toward = reading(move || {
+        live.follow(EntityType::Milestone);
+        live.follow(EntityType::WorkspaceMilestone);
+        async move { api::get::<Vec<ObjectiveSeen>>(&format!("{}/objectives", at(id))).await }
     });
 
     let title = Signal::derive(move || its.read().as_ref().map(title_of).unwrap_or_default());
@@ -221,6 +230,24 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
     let files = Memo::new(move |_| its.get().map(|it| it.affected_files).unwrap_or_default());
     let decisions = Memo::new(move |_| it.get().map(|it| it.decisions).unwrap_or_default());
     let again = Callback::new(move |()| task.again());
+    let look_again = Callback::new(move |()| {
+        waits.again();
+        task.again();
+    });
+    let waits_for = move |it: TaskSeen| {
+        let one_less = format!("{}/dependencies/{}", at(id), it.id);
+        let sure = tr!("taskDetail.dependencies.unlinkBody", title = title_of(&it));
+        let done = tr!("taskDetail.toast.dependencyRemoved");
+        let unlink = unlink(one_less, done, look_again);
+        let unlink = unlink.once_sure(tr!("taskDetail.dependencies.unlinkTitle"), sure);
+        other(it, Some(unlink))
+    };
+    let works_again = Callback::new(move |()| toward.again());
+    let works_toward = move |it: ObjectiveSeen| {
+        let one_less = format!("{}/tasks/{id}", super::objectives::at(&it));
+        let done = tr!("front.links.objectiveUnlinked");
+        objective(it, unlink(one_less, done, works_again))
+    };
     view! {
         <article class="po-page">
             <header class="po-thing">
@@ -255,13 +282,20 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                     </Rows>
                 </Section>
             </Show>
-            <Others of=waits title=tr!("taskDetail.dependencies.blockedBy") nothing=tr!("taskDetail.dependencies.noBlockers")
-                waits=id action=ViewFnOnce::from(move || view! {
+            <Linked title=tr!("taskDetail.dependencies.blockedBy") of=waits.state again=look_again
+                nothing=tr!("taskDetail.dependencies.noBlockers") row=waits_for
+                action=ViewFnOnce::from(move || view! {
                     <AddButton says=tr!("taskDetail.dependencies.addDependency") on_press=move || doing.set(Some(Doing::ADependency)) />
                 }) />
-            <Others of=waited title=tr!("taskDetail.dependencies.blocking") nothing=tr!("taskDetail.dependencies.notBlocking") />
+            <Linked title=tr!("taskDetail.dependencies.blocking") of=waited.state again=Callback::new(move |()| waited.again())
+                nothing=tr!("taskDetail.dependencies.notBlocking") row=|it| other(it, None) />
             <Decisions decisions=decisions on_add=Callback::new(move |()| doing.set(Some(Doing::ADecision))) />
-            <Commits commits=commits nothing=tr!("taskDetail.commits.none") on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
+            <Commits of=at(id) commits=commits nothing=tr!("taskDetail.commits.none") on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
+            <Linked title=Concept::Objectives.name() of=toward.state again=works_again
+                nothing=tr!("front.links.taskAlone") row=works_toward
+                action=ViewFnOnce::from(move || view! {
+                    <AddButton says=tr!("front.links.linkObjective") on_press=move || doing.set(Some(Doing::AnObjective)) />
+                }) />
             <Talks id=id />
             <Conversations of="task" id=id />
             <Section title=tr!("taskDetail.details.title")>
@@ -281,13 +315,22 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                     let done = Callback::new(move |()| commits.again());
                     view! { <LinkCommit to=at(id) open=open on_done=done /> }.into_any()
                 }
+                Doing::AnObjective => {
+                    let linked = toward.ready().unwrap_or_default();
+                    let linked = linked.iter().map(|it| it.id).collect();
+                    let asks = move |it: &ObjectiveSeen| {
+                        let task_id = id.to_string();
+                        (format!("{}/tasks", super::objectives::at(it)), AddTaskRequest { task_id })
+                    };
+                    view! { <LinkObjective linked=linked asks=asks open=open on_done=works_again /> }.into_any()
+                }
                 Doing::ADependency => {
                     // Neither those that it waits for already, nor those that wait for it.
                     let mut known = it.get_untracked().map(|it| it.depends_on).unwrap_or_default();
                     known.extend(waited.ready().unwrap_or_default().iter().map(|other| other.id));
                     let plan = place.ready().map(|it| it.plan_id);
-                    let done = Callback::new(move |()| { waits.again(); task.again(); });
-                    view! { <WaitFor task=id plan=plan known=known open=open on_done=done /> }.into_any()
+                    known.push(id);
+                    view! { <WaitFor task=id plan=plan known=known open=open on_done=look_again /> }.into_any()
                 }
             }
         })}
@@ -569,62 +612,15 @@ fn WriteStep(
 // What it waits for, and what waits for it
 // ============================================================================
 
-#[component]
-fn Others(
-    of: Reading<Vec<TaskSeen>>,
-    #[prop(into)] title: String,
-    #[prop(into)] nothing: String,
-    /// The task that waits for them: it can stop.
-    #[prop(optional)]
-    waits: Option<Uuid>,
-    #[prop(optional, into)] action: ViewFnOnce,
-) -> impl IntoView {
-    let (here, notices) = (Here::using(), use_notices());
-    let row = move |other: TaskSeen| {
-        let title = title_of(&other);
-        let unlink = waits.map(|task| {
-            let at = format!("{}/dependencies/{}", at(task), other.id);
-            let run = move || {
-                let at = at.clone();
-                leptos::task::spawn_local(async move {
-                    match api::change(Method::DELETE, &at, None::<&()>).await {
-                        Ok(()) => {
-                            of.again();
-                            notices.done(tr!("taskDetail.toast.dependencyRemoved"));
-                        }
-                        Err(why) => notices.failed(why.said()),
-                    }
-                });
-            };
-            Action::new(tr!("taskDetail.dependencies.unlink"), lu::LuUnlink, run).once_sure(
-                tr!("taskDetail.dependencies.unlinkTitle"),
-                tr!("taskDetail.dependencies.unlinkBody", title = title),
-            )
-        });
-        let menu_of = title.clone();
-        view! {
-            <Row title=title href=here.one(Concept::Tasks, other.id) over=Signal::stored(other.status == TaskStatus::Completed)
-                facts=ViewFnOnce::from(move || view! { {shown(&other.status)}<Priority of=other.priority /> })
-                menu=ViewFnOnce::from(move || unlink.map(|unlink| view! { <RowMenu of=menu_of actions=vec![unlink] /> })) />
-        }
-    };
-    let label = title.clone();
-    let list = move || match of.get() {
-        Answer::Waiting => view! { <RowsToCome rows=1 /> }.into_any(),
-        Answer::Failed(why) => {
-            let again = Callback::new(move |()| of.again());
-            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
-        }
-        Answer::Ready(all) if all.is_empty() => {
-            view! { <Nothing says=nothing.clone() /> }.into_any()
-        }
-        Answer::Ready(all) => {
-            view! { <Rows label=label.clone()>{all.into_iter().map(row).collect_view()}</Rows> }
-                .into_any()
-        }
-    };
+/// Another task, that this one waits for, or that waits for it.
+fn other(other: TaskSeen, unlink: Option<Action>) -> impl IntoView {
+    let here = Here::using();
+    let title = title_of(&other);
+    let menu_of = title.clone();
     view! {
-        <Section title=title count=Signal::derive(move || of.ready().map(|all| all.len())) action=action>{list}</Section>
+        <Row title=title href=here.one(Concept::Tasks, other.id) over=Signal::stored(other.status == TaskStatus::Completed)
+            facts=ViewFnOnce::from(move || view! { {shown(&other.status)}<Priority of=other.priority /> })
+            menu=ViewFnOnce::from(move || unlink.map(|unlink| view! { <RowMenu of=menu_of actions=vec![unlink] /> })) />
     }
 }
 
@@ -638,46 +634,20 @@ fn WaitFor(
     open: RwSignal<bool>,
     on_done: Callback<()>,
 ) -> impl IntoView {
-    let notices = use_notices();
     let others = reading(move || {
         let plan = plan.map(|it| it.to_string());
         async move { all_of::<TaskListed>("/api/tasks", &[("plan_id", plan.as_deref())]).await }
     });
-    let chosen = RwSignal::new(String::new());
-    let choices = Signal::derive(move || {
-        let all = others.ready().unwrap_or_default().into_iter();
-        let others = all.filter(|it| it.task.id != task && !known.contains(&it.task.id));
-        let named = |it: TaskListed| {
-            let says = format!("{} — {}", title_of(&it.task), it.task.status.word());
-            Choice::new(it.task.id.to_string(), says)
-        };
-        with_all("–".to_string(), others.map(named))
-    });
-    let (wrong, busy) = (RwSignal::new(None), RwSignal::new(false));
-    let save = move || {
-        let Ok(other) = chosen.read_untracked().parse::<Uuid>() else {
-            return wrong.set(Some(tr!("forms.error.required")));
-        };
-        let with = AddDependenciesRequest {
-            depends_on: vec![other],
-        };
+    let named = |it: &TaskListed| format!("{} — {}", title_of(&it.task), it.task.status.word());
+    let asks = move |it: &TaskListed| {
+        let depends_on = vec![it.task.id];
         let at = format!("{}/dependencies", at(task));
-        sends(with, Method::POST, at, open, busy, wrong, move || {
-            on_done.try_run(());
-            notices.done(tr!("taskDetail.toast.dependencyAdded"));
-        });
+        (at, AddDependenciesRequest { depends_on })
     };
     view! {
-        <Form title=tr!("taskDetail.dialog.addDependency") save=tr!("taskDetail.dialog.add") open=open busy=busy on_save=save>
-            <Select label=tr!("nomenclature.tasks.singular") choices=choices value=chosen titled=true />
-            {move || {
-                let unread = match others.get() {
-                    Answer::Failed(why) => Some(why.said()),
-                    _ => None,
-                };
-                wrong.get().or(unread).map(|says| view! { <p class="vw-champ-erreur" role="alert">{says}</p> })
-            }}
-        </Form>
+        <LinkOne title=tr!("taskDetail.dialog.addDependency") save=tr!("taskDetail.dialog.add")
+            label=tr!("nomenclature.tasks.singular") among=others known=known named=named asks=asks
+            done=tr!("taskDetail.toast.dependencyAdded") open=open on_done=on_done />
     }
 }
 

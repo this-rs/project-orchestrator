@@ -16,6 +16,7 @@ use super::notes::{
     Invalidate, Kind, Rewrite, Write, at, change, confirm, page_of, place_of, title_of,
 };
 use super::one::{One, Without, named_here};
+use super::relations::{Linked, unlink};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
@@ -302,7 +303,8 @@ fn About(
     it: Memo<Option<NoteSeen>>,
     on_link: Callback<()>,
 ) -> impl IntoView {
-    let (here, notices) = (Here::using(), use_notices());
+    let here = Here::using();
+    let again = Callback::new(move |()| note.again());
     let anchors = Memo::new(move |_| {
         it.read()
             .as_ref()
@@ -325,22 +327,8 @@ fn About(
         } = anchor;
         let name = short(&kind, &thing);
         let href = here.leads_to(&kind, &thing);
-        let unlink = {
-            let at = format!("{}/links/{}/{}", at(id), encoded(&kind), encoded(&thing));
-            move || {
-                let at = at.clone();
-                leptos::task::spawn_local(async move {
-                    match api::change(Method::DELETE, &at, None::<&()>).await {
-                        Ok(()) => {
-                            note.again();
-                            notices.done(tr!("siteKnowledge.note.linkRemoved"));
-                        }
-                        Err(why) => notices.failed(why.said()),
-                    }
-                });
-            }
-        };
-        let unlink = Action::new(tr!("siteKnowledge.note.unlink"), lu::LuUnlink, unlink).once_sure(
+        let one_less = format!("{}/links/{}/{}", at(id), encoded(&kind), encoded(&thing));
+        let unlink = unlink(one_less, tr!("siteKnowledge.note.linkRemoved"), again).once_sure(
             tr!("siteKnowledge.note.unlinkTitle"),
             tr!("siteKnowledge.note.unlinkDescription", name = name),
         );
@@ -365,24 +353,16 @@ fn About(
         }
     };
     view! {
-        <Section title=tr!("siteKnowledge.note.linkedTo") says=tr!("siteKnowledge.note.linkedDescription")
-            count=Signal::derive(move || Some(anchors.read().len())) action=ViewFnOnce::from(link)>
-            {move || {
-                let anchors = anchors.get();
-                if anchors.is_empty() {
-                    return view! {
-                        <Empty title=tr!("siteKnowledge.note.notLinked") says=tr!("siteKnowledge.note.notLinkedDescription") />
-                    }.into_any();
-                }
-                view! { <Rows label=tr!("siteKnowledge.note.linkedAria")>{anchors.into_iter().map(row).collect_view()}</Rows> }.into_any()
-            }}
-        </Section>
+        <Linked title=tr!("siteKnowledge.note.linkedTo") says=tr!("siteKnowledge.note.linkedDescription")
+            of=Signal::derive(move || Answer::Ready(anchors.get())) again=again
+            nothing=tr!("siteKnowledge.note.notLinked") hint=tr!("siteKnowledge.note.notLinkedDescription")
+            row=row action=ViewFnOnce::from(link) />
     }
 }
 
 /// What a note is linked to, as it is asked for.
 #[derive(Serialize)]
-struct Linked {
+struct ToLink {
     entity_type: String,
     entity_id: String,
 }
@@ -402,7 +382,7 @@ fn Link(id: Uuid, open: RwSignal<bool>, on_done: Callback<()>) -> impl IntoView 
             return wrong.set(Some(tr!("forms.error.required")));
         }
         busy.set(true);
-        let linked = Linked {
+        let linked = ToLink {
             entity_type: kind.get_untracked(),
             entity_id,
         };

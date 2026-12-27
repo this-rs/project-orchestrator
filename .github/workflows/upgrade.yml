@@ -3,7 +3,7 @@ name: Upgrade from PO v0.0.20 and v0.0.21
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/leptos-workspace, feat/leptos-native-upgrade, feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
+    branches: ["consolidation/**", main]
     paths:
       - .github/workflows/upgrade.yml
       - tests/parite/**
