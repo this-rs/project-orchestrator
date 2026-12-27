@@ -376,7 +376,29 @@ impl Transcript {
         if last == Some(&word) || (tools.is_empty() && servers.is_empty()) {
             return None;
         }
-        Some(self.adds(said, None, Piece::Word(word)))
+        let (rank, ended) = match self.turns.last() {
+            Some(turn) if turn.end.is_some() => (self.turns.len() - 1, turn),
+            _ => return Some(self.adds(said, None, Piece::Word(word))),
+        };
+        // An answer can be over before the program that gives it says so. It is the start of this turn, and no other one.
+        let is_first = |it: &Arc<Piece>| matches!(**it, Piece::Word(Word::Begins { .. }));
+        let pieces = match ended.pieces.iter().any(is_first) {
+            true => ended.pieces.len(),
+            false => 0,
+        };
+        self.turns[rank]
+            .pieces
+            .insert(pieces, Arc::new(Piece::Word(word)));
+        let calls = self.calls.values_mut();
+        let calls = calls.map(|it| (it.turn, &mut it.piece));
+        let alone = self.alone.values_mut();
+        let alone = alone.map(|(turn, piece)| (*turn, piece));
+        for (turn, piece) in calls.chain(alone) {
+            if turn == rank && *piece >= pieces {
+                *piece += 1;
+            }
+        }
+        Some(rank)
     }
 
     fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
@@ -1213,6 +1235,34 @@ mod tests {
             said[2].starts_with("Effort { effort: Some(\"high\"), requested: Some(\"max\")"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn a_program_that_says_late_that_it_starts_begins_no_turn() {
+        let starts = |tools: &[&str]| json!({"type": "system_init", "model": "m", "tools": tools});
+        let goes =
+            || json!({"type": "workflow", "subtype": "task_progress", "data": {"task_id": "t"}});
+        let mut it = Transcript::of(&kept(&[
+            user("go"),
+            call("a"),
+            says("Done."),
+            goes(),
+            end(),
+            starts(&["Bash"]),
+        ]));
+        assert_eq!(it.turns.len(), 2);
+        let is_a_start = |it: &Transcript, rank: usize| {
+            matches!(&*it.turns[1].pieces[rank], Piece::Word(Word::Begins { .. }))
+        };
+        assert!(is_a_start(&it, 0) && it.turns[1].end.is_some());
+        // Its calls are still found where they are.
+        assert_eq!(it.hear(&told(result("a"))).collect::<Vec<_>>(), [1]);
+        let _ = it.hear(&told(goes()));
+        assert_eq!(texts(&it)[1][1..], ["Bash Well 0", "Done.", "beside 2"]);
+        // Another one, since: it comes after.
+        let _ = it.hear(&told(starts(&["Bash", "Read"])));
+        assert!(is_a_start(&it, 4), "{:?}", texts(&it));
+        assert_eq!(it.turns.len(), 2);
     }
 
     #[test]
