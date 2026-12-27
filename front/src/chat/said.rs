@@ -222,7 +222,7 @@ fn Said(
         open.try_set(None);
     });
     provide_context(tool::whole::Of(id));
-    watches(heard.end, heard.follows);
+    watches(heard);
     heard.to_the_end();
     let notices = use_notices();
     // Somebody looked for a message of it: it is shown, and not its end.

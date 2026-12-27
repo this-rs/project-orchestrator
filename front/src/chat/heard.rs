@@ -307,9 +307,10 @@ impl Heard {
         };
         let from = to.saturating_sub(AT_ONCE);
         let before = between(from, to, read(self.id)).await?;
+        // The first one can be the end of a turn whose start comes now: it is another one then.
         let first_shown = self
             .turns
-            .try_with_untracked(|all| all.first().map(|it| it.0));
+            .try_with_untracked(|all| all.get(1).or(all.first()).map(|it| it.0));
         let Some(first_shown) = first_shown else {
             return Ok(());
         };
@@ -399,6 +400,8 @@ impl Heard {
         self.follows.set(false);
         if !self.holds(to.at) {
             let mut before = around(self.id, to.at).await?;
+            // The end was on the screen until now.
+            self.follows.set(false);
             let met = self.kept.try_update_value(|kept| joins(&mut before, kept));
             match met {
                 None => return Ok(()),
@@ -533,8 +536,9 @@ impl Listens for Heard {
     }
 }
 
-/// Whether the end of the page is on the screen.
-pub fn watches(end: NodeRef<html::Div>, near: RwSignal<bool>) {
+/// What comes is followed for as long as the end of the page is on the screen. That of a passage is the end of nothing.
+pub fn watches(heard: Heard) {
+    let end = heard.end;
     type Watch = (IntersectionObserver, Closure<dyn FnMut(js_sys::Array)>);
     let watch = StoredValue::new_local(None::<Watch>);
     Effect::new(move |_| {
@@ -545,8 +549,10 @@ pub fn watches(end: NodeRef<html::Div>, near: RwSignal<bool>) {
                 it.unchecked_into::<IntersectionObserverEntry>()
                     .is_intersecting()
             });
-            if let Some(is_near) = is_near {
-                near.try_set(is_near);
+            if let Some(is_near) = is_near
+                && let Some(away) = heard.away.try_get_untracked()
+            {
+                heard.follows.set(is_near && !away);
             }
         });
         let options = IntersectionObserverInit::new();

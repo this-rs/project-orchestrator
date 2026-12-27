@@ -289,7 +289,8 @@ pub fn Text(
         }
         .into_any();
     }
-    let whole = RwSignal::new(false);
+    let asked = use_context::<whole::Whole>().is_some_and(whole::Whole::is_read);
+    let whole = RwSignal::new(asked);
     let more = said.chars().count().saturating_sub(named::FOLDED);
     let said = StoredValue::new(said);
     let drawn = move || {

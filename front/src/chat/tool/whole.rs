@@ -49,6 +49,11 @@ impl Whole {
         call
     }
 
+    /// Somebody asked for it: it is not folded again.
+    pub fn is_read(self) -> bool {
+        self.text.with_untracked(Option::is_some)
+    }
+
     fn asks(self) {
         let said = self.call.with_untracked(|it| {
             let it = it.as_ref()?;

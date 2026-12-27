@@ -209,7 +209,7 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 
 /* 5. What was said goes under where one writes. -------------------------------------------------- */
 .po-chat-talk { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
-.po-chat-said { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px calc(var(--po-dock, 96px) + 12px);
+.po-chat-said { flex: 1; min-height: 0; scroll-padding: 12px 0 calc(var(--po-dock, 96px) + 12px); overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px calc(var(--po-dock, 96px) + 12px);
   scroll-padding-bottom: var(--po-dock, 96px); }
 .po-chat-said:focus-visible { outline: 2px solid var(--po-accent); outline-offset: -2px; }
 .po-chat-measure, .po-dock > * { width: 100%; max-width: 860px; margin-inline: auto; }
