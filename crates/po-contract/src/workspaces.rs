@@ -78,3 +78,55 @@ pub struct ProjectSeen {
     #[serde(default)]
     pub last_synced: Option<DateTime<Utc>>,
 }
+
+/// Request to create a workspace
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub name: String,
+    /// That of the name, when nothing is said.
+    pub slug: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
+/// Request to update a workspace
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateWorkspaceRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    pub slug: Option<String>,
+}
+
+/// Projection of GET /api/workspaces/{slug}/overview. A project summary
+/// doesn't carry its profile. Don't infer software just because it's absent.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct WorkspaceOverview {
+    pub workspace: WorkspaceNode,
+    pub projects: Vec<OverviewProject>,
+    pub milestones: Vec<crate::objectives::ObjectiveSeen>,
+    pub resources: Vec<OverviewResource>,
+    pub components: Vec<OverviewComponent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OverviewProject {
+    pub name: String,
+    pub slug: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OverviewResource {
+    pub name: String,
+    pub resource_type: String,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct OverviewComponent {
+    pub name: String,
+    pub component_type: String,
+    pub description: Option<String>,
+}

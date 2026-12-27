@@ -98,7 +98,7 @@ def marker(base, forward):
 
 
 @contextmanager
-def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None):
+def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None, browser=None):
     """Run each phase in a fresh process, with migration.from present for one boot only."""
     base = root / "obrain"
     with socket.socket() as sock:
@@ -106,14 +106,19 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
         port = sock.getsockname()[1]
     url = f"http://{LOCAL}:{port}"
     env = {"HOME": str(root / "home"), "PATH": os.environ["PATH"], "RUST_LOG": "info",
+           "LD_LIBRARY_PATH": str(binary.parent),
            "PO_UPDATE_CHECK": "off", "SERVER_BIND_ADDR": LOCAL, "EMBEDDING_PROVIDER": "disabled",
            "STORAGE_BACKEND": backend, "STORAGE_OBRAIN_PATH": str(base),
            "STORAGE_OBRAIN_CREATE": "0", **pair}
     if source:
         env["STORAGE_MIGRATION_FROM"] = source
+    flags = ["--no-frontend"]
+    if browser:
+        dist, state = browser
+        flags = ["--leptos-only", "--frontend-path", str(dist.resolve())]
     log = root / (phase + ".log")
     with log.open("wb") as stream:
-        process = subprocess.Popen([binary, "serve", "--port", str(port), "--no-frontend"],
+        process = subprocess.Popen([binary, "serve", "--port", str(port), *flags],
                                    cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
     try:
         if refusal:
@@ -153,6 +158,17 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
             return data
 
         yield request
+        if browser:
+            # Compare the real legacy links and the rendered rows after the
+            # authenticated checks, on the very same reopened Obrain process.
+            listing = request(NOTES + "?workspace_slug=upgrade&limit=50&offset=0&snapshot=true")
+            ordered = [note["id"] for note in listing["items"]]
+            require(len(ordered) == len(state["notes"]) and set(ordered) == state["notes"].keys(),
+                    "wrong browser reference page")
+            payload = dict(url=url, credentials=po.COMPTE, state=state, ordered=ordered)
+            script = Path(__file__).resolve().parents[2] / "e2e/upgrade.cjs"
+            subprocess.run(["node", str(script)], input=json.dumps(payload), text=True,
+                           check=True, timeout=240)
         require(process.poll() is None, f"{phase}: unexpected process exit")
     except Exception:
         for line in log.read_text(errors="replace").splitlines()[-30:]:
@@ -162,7 +178,9 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
         if process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=60)
+                status = process.wait(timeout=60)
+                require(status in (0, -signal.SIGTERM, 128 + signal.SIGTERM),
+                        f"{phase}: abnormal shutdown ({status})")
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -201,10 +219,11 @@ def seed(read, root):
         "project_id": project, "title": "Passage", "description": "Données antérieures", "priority": 2}))
     task = identifier(read(f"/api/plans/{plan}/tasks", "POST", {
         "title": "Vérifier", "description": "Vérifier la reprise", "steps": [{"description": "Relire"}]}))
+    step = identifier(read(f"/api/tasks/{task}")["steps"][0])
     decision = identifier(read(f"/api/tasks/{task}/decisions", "POST", {
         "description": "Conserver les UUID", "rationale": "Références durables",
         "alternatives": ["Recréer les liens"]}))
-    state = dict(workspace=workspace, project=project, plan=plan, task=task, decision=decision,
+    state = dict(workspace=workspace, project=project, plan=plan, task=task, step=step, decision=decision,
                  notes={}, deleted=[], search={})
     for n in range(26):
         add(read, state, n, f"Note du dépôt {n} — déjà écrite\nLigne 2")
@@ -248,14 +267,17 @@ def verify(read, state, phase, snapshot=False):
     require([p["id"] for p in read(SPACE + "/projects")] == [state["project"]], "lost membership")
     require(read("/api/projects/fixture")["id"] == state["project"], "project changed")
     plan = read("/api/plans/" + state["plan"])
-    require(plan["plan"]["title"] == "Passage" and [t["task"]["id"] for t in plan["tasks"]]
+    require(plan["plan"]["id"] == state["plan"] and plan["plan"]["title"] == "Passage"
+            and [t["task"]["id"] for t in plan["tasks"]]
             == [state["task"]], "plan or task link changed")
     task = read("/api/tasks/" + state["task"])
-    require(task["task"]["title"] == "Vérifier" and [s["description"] for s in task["steps"]]
-            == ["Relire"], "task or steps changed")
+    require(task["task"]["id"] == state["task"] and task["task"]["title"] == "Vérifier"
+            and [(s["id"], s["description"]) for s in task["steps"]] == [(state["step"], "Relire")],
+            "task or steps changed")
     require([d["id"] for d in task["decisions"]] == [state["decision"]], "lost decision link")
     decision = read("/api/decisions/" + state["decision"])
-    require(decision["description"] == "Conserver les UUID" and decision["rationale"] == "Références durables"
+    require(decision["id"] == state["decision"] and decision["description"] == "Conserver les UUID"
+            and decision["rationale"] == "Références durables"
             and decision["alternatives"] == ["Recréer les liens"], "decision changed")
     for kind in ("", "tip"):
         check_pages(read, state["notes"], kind, snapshot)
@@ -273,7 +295,7 @@ def verify(read, state, phase, snapshot=False):
            task=state["task"], decision=state["decision"], verified_sha256=digest)
 
 
-def run(old, candidate):
+def run(old, candidate, browser_dist=None):
     require(not old.samefile(candidate), "expected two distinct binaries")
     with tempfile.TemporaryDirectory(prefix="po-upgrade-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -302,7 +324,8 @@ auth:
             verify(read, state, "upgrade", snapshot=True)
             change(read, state)
             verify(read, state, "obrain-writes", snapshot=True)
-        with server(root, "reopen", candidate, isolated, backend="obrain") as read:
+        browser = (browser_dist, state) if browser_dist else None
+        with server(root, "reopen", candidate, isolated, backend="obrain", browser=browser) as read:
             verify(read, state, "reopen", snapshot=True)
         with server(root, "stale-source", candidate, before, refusal="storage rollback refused"):
             pass
@@ -324,5 +347,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--browser-dist", type=Path, help="check the migrated data in dist/next with Chromium")
     args = parser.parse_args()
-    run(args.old.resolve(), args.candidate.resolve())
+    run(args.old.resolve(), args.candidate.resolve(), args.browser_dist)

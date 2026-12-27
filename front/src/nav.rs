@@ -6,8 +6,57 @@ use po_contract::workspaces::ProjectProfile;
 
 use crate::tr;
 
-/// Under which the server serves these screens. The React ones have everything else.
+/// The package can also be installed alone. Both variants use this base.
 pub const BASE: &str = "/next";
+
+thread_local! {
+    static STANDALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only advertise the legacy application when the server explicitly
+/// confirms that this is a mixed package. A failed fetch, missing marker
+/// or malformed response must leave navigation inside Leptos.
+pub async fn detect_mode() {
+    #[derive(serde::Deserialize)]
+    struct Mode {
+        leptos_only: bool,
+    }
+    let mode = crate::api::open::<Mode>(
+        gloo_net::http::Method::GET,
+        "/next/po-mode.json",
+        None::<&()>,
+    )
+    .await;
+    STANDALONE.set(match mode {
+        Ok(mode) => mode.leptos_only,
+        Err(_) => true,
+    });
+}
+
+pub fn standalone() -> bool {
+    STANDALONE.get()
+}
+
+/// Legacy unscoped links ask the person to choose their workspace first.
+/// The query can select a known concept, never an arbitrary return URL.
+pub fn landing() -> Concept {
+    let desired = leptos_router::hooks::use_query_map();
+    use leptos::prelude::GetUntracked;
+    let desired = desired.get_untracked().get("open");
+    landing_for(desired.as_deref(), standalone())
+}
+
+fn landing_for(desired: Option<&str>, standalone: bool) -> Concept {
+    match desired {
+        Some("projects") => Projects,
+        Some("plans") => Plans,
+        Some("tasks") => Tasks,
+        Some("notes") => Notes,
+        Some("milestones") => Objectives,
+        _ if standalone => Overview,
+        _ => Decisions,
+    }
+}
 
 /// What a workspace has a screen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +141,15 @@ impl Concept {
     pub const fn is_here(self) -> bool {
         matches!(
             self,
-            Decisions | Notes | Proposals | Documents | Tasks | Plans | Projects | Objectives
+            Overview
+                | Decisions
+                | Notes
+                | Proposals
+                | Documents
+                | Tasks
+                | Plans
+                | Projects
+                | Objectives
         )
     }
 
@@ -219,7 +276,10 @@ pub fn in_workspace(here: bool, workspace: &str, rest: &str) -> String {
 pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept> {
     let code = profiles.is_none_or(|all| all.contains(&ProjectProfile::Software));
     let items = group.items.iter().copied();
-    items.filter(|it| code || !it.is_about_code()).collect()
+    items
+        .filter(|it| !standalone() || it.is_here())
+        .filter(|it| code || !it.is_about_code())
+        .collect()
 }
 
 /// The objectives of the projects have an address of their own, as in React.
@@ -252,6 +312,7 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
             let one = format!("{OF_A_PROJECT}/{}", crate::api::encoded(id));
             return Some(in_workspace(Objectives.is_here(), workspace, &one));
         }
+        _ if standalone() => return None,
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
@@ -325,6 +386,26 @@ mod tests {
         );
         assert_eq!(of("Skill", "s").as_deref(), Some("/workspace/w/skills/s"));
         assert_eq!(of("Function", "main"), None);
+    }
+
+    #[test]
+    fn unscoped_bookmarks_never_choose_an_arbitrary_address() {
+        assert_eq!(landing_for(Some("tasks"), true), Tasks);
+        assert_eq!(landing_for(Some("//example.org"), true), Overview);
+        assert_eq!(landing_for(None, false), Decisions);
+        assert_eq!(landing_for(None, true), Overview);
+    }
+
+    #[test]
+    fn standalone_does_not_offer_links_to_the_other_client() {
+        STANDALONE.set(true);
+        let all: Vec<_> = GROUPS.iter().flat_map(|group| shown(group, None)).collect();
+        let other = of_entity("w", "file", "src/lib.rs");
+        STANDALONE.set(false);
+        assert!(all.contains(&Overview));
+        assert!(all.contains(&Notes));
+        assert!(all.iter().all(|it| it.is_here()));
+        assert!(other.is_none());
     }
 
     #[test]

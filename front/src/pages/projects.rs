@@ -224,7 +224,7 @@ fn ProjectRow(
 }
 
 /// The part of an address that a name gives, until somebody writes another.
-fn slug_of(name: &str) -> String {
+pub(super) fn slug_of(name: &str) -> String {
     let kept = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
     let name: String = name.to_lowercase().chars().map(plain).map(kept).collect();
     let words: Vec<&str> = name.split('-').filter(|word| !word.is_empty()).collect();

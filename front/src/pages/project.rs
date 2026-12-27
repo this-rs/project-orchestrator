@@ -552,10 +552,12 @@ fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
         in_workspace(false, &here.slug.read(), &rest)
     };
     view! {
-        <Section title=tr!("projects.common.health") action=ViewFnOnce::from(move || view! {
-            <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers rel="external">
-                {icon(lu::LuBrain)}{tr!("front.projects.layers")}
-            </a>
+        <Section title=tr!("projects.common.health") action=ViewFnOnce::from(move || {
+            (!nav::standalone()).then(|| view! {
+                <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers rel="external">
+                    {icon(lu::LuBrain)}{tr!("front.projects.layers")}
+                </a>
+            })
         })>{body}</Section>
     }
 }

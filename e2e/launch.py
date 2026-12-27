@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the browser suite against a fresh native PO + Obrain, with both SPAs.
+"""Run the browser suite against a fresh native PO + Obrain, in mixed or Leptos-only mode.
 
 python3 e2e/launch.py node e2e/convergence.cjs
 """
@@ -29,6 +29,7 @@ def parse_args():
     parser.add_argument("--po", type=Path, default=HERE.parent,
                         help="PO checkout including tests/parite")
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
+    parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
     parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -40,7 +41,7 @@ def parse_args():
     if not args.command:
         parser.error("missing browser test command")
     for path in (args.binary, args.po / "tests/parite/serveur_po.py",
-                 args.react / "index.html", args.next / "index.html"):
+                 args.next / "index.html", *([] if args.leptos_only else [args.react / "index.html"])):
         if not path.is_file():
             parser.error(f"missing {path}")
     return args
@@ -99,9 +100,10 @@ def run(args, work, embedding_env):
     home, project, dist = work / "home", work / "project", work / "dist"
     for folder in (home, project, dist):
         folder.mkdir()
-    for asset in args.react.resolve().iterdir():
-        if asset.name != "next":
-            (dist / asset.name).symlink_to(asset)
+    if not args.leptos_only:
+        for asset in args.react.resolve().iterdir():
+            if asset.name != "next":
+                (dist / asset.name).symlink_to(asset)
     (dist / "next").symlink_to(args.next.resolve())
     (work / ".env").touch()  # do not import a developer's .env
     (work / "config.yaml").write_text(f"""
@@ -135,8 +137,12 @@ auth:
 
     def start(create):
         with log.open("wb") as out:
+            command = [args.binary, "serve", "--port", str(port)]
+            if args.leptos_only and create:
+                command.append("--leptos-only")
+            # After restart the package alone must select Leptos.
             server = subprocess.Popen(
-                [args.binary, "serve", "--port", str(port)], cwd=work, stdout=out,
+                command, cwd=work, stdout=out,
                 stderr=subprocess.STDOUT, start_new_session=True,
                 env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
         try:
@@ -159,10 +165,12 @@ auth:
             for prefix in ("", "next/"):
                 route = f"/{prefix}workspace/{SLUG}/notes"
                 with urlopen(url + route, timeout=5) as response:
-                    if response.read() != (dist / prefix / "index.html").read_bytes():
+                    entry = "next" if args.leptos_only else prefix
+                    if response.read() != (dist / entry / "index.html").read_bytes():
                         raise RuntimeError(f"wrong frontend at {route}")
+            ui = "Leptos only" if args.leptos_only else "React=/ Leptos=/next/"
             print(f"PO pid={server.pid} {url} backend=obrain create={create} "
-                  "auth=on React=/ Leptos=/next/", file=sys.stderr, flush=True)
+                  f"auth=on {ui}", file=sys.stderr, flush=True)
             return server
         except BaseException:
             stop(server)
@@ -188,6 +196,7 @@ auth:
         check_project()
         env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
                    PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
+                   PO_LEPTOS_ONLY=str(int(args.leptos_only)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
         suite = subprocess.Popen(args.command, env=env)

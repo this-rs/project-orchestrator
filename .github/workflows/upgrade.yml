@@ -3,7 +3,7 @@ name: Upgrade from PO v0.0.21
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/continuity-notes-obrain, "consolidation/**", main]
+    branches: [feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
     paths:
       - .github/workflows/upgrade.yml
       - tests/parite/**
@@ -12,6 +12,11 @@ on:
       - src/modules/**
       - src/lib.rs
       - src/main.rs
+      - front/**
+      - e2e/**
+      - crates/po-contract/**
+      - src/api/**
+      - scripts/build-obrain-leptos.sh
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
@@ -27,7 +32,7 @@ concurrency:
 jobs:
   round-trip:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -46,8 +51,17 @@ jobs:
           save-if: false
           cache-workspace-crates: false
       # Keep the database containers out of the compiler's peak memory use.
-      - name: Compile the candidate
-        run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - uses: ./.github/actions/trunk
+      - name: Build a fresh Leptos-only distribution
+        run: bash scripts/build-obrain-leptos.sh "$RUNNER_TEMP/candidate" debug
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Chromium for test code only
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
+          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
       - name: Verify the published Linux x86_64 archive before extraction
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,10 +83,33 @@ jobs:
           set -o pipefail
           python3 tests/parite/upgrade.py \
             "$RUNNER_TEMP/orchestrator-0.0.21-linux-x86_64/orchestrator" \
-            target/debug/orchestrator | tee "$RUNNER_TEMP/upgrade.jsonl"
+            "$RUNNER_TEMP/candidate/orchestrator" --browser-dist "$RUNNER_TEMP/candidate/dist" | tee "$RUNNER_TEMP/upgrade.jsonl"
+      - name: Sign in, write, reopen and read through old bookmarks
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/leptos.cjs > "$RUNNER_TEMP/leptos.json"
+          cat "$RUNNER_TEMP/leptos.json"
+      - name: Check two independent Leptos tabs after repeated WebSocket loss
+        if: success() || failure()
+        env:
+          PO_TEST_DIAGNOSTICS: 1
+          PO_TEST_SEMANTIC: 1
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/leptos-loss.json"
+          python3 - "$RUNNER_TEMP/leptos-loss.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report["passed"]) >= 15 and not report["skipped"]
+          assert any(p.get("clients") == ["leptos", "leptos"] for p in report["passed"])
+          assert any(p.get("dropped") == [1500, 1500] for p in report["passed"])
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: upgrade-v21-results
-          path: ${{ runner.temp }}/upgrade.jsonl
+          path: |
+            ${{ runner.temp }}/upgrade.jsonl
+            ${{ runner.temp }}/leptos*.json
           if-no-files-found: warn

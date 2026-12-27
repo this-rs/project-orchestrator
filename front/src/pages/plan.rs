@@ -225,7 +225,7 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
                 <div class="po-parents">{parents}</div>
                 <div>
                     <h1><bdi>{title}</bdi></h1>
-                    <div class="po-thing-does">{runs}<RowMenu of=title actions=actions /></div>
+                    <div class="po-thing-does">{(!crate::nav::standalone()).then_some(runs)}<RowMenu of=title actions=actions /></div>
                 </div>
                 <div class="po-row-facts"><StatusChoice status=status on_choice=choose />{facts}</div>
             </header>
@@ -345,8 +345,10 @@ fn Tasks(
             <div class="po-section-does">
                 <Show when=move || total.get() != 0>
                     <ListOrBoard view=view />
-                    <a class="po-icon-button" href=drawn rel="external" title=tr!("planDetail.tabs.graph")
-                        aria-label=tr!("planDetail.tabs.graph")>{icon(lu::LuGitFork)}</a>
+                    {(!crate::nav::standalone()).then(|| view! {
+                        <a class="po-icon-button" href=drawn rel="external" title=tr!("planDetail.tabs.graph")
+                            aria-label=tr!("planDetail.tabs.graph")>{icon(lu::LuGitFork)}</a>
+                    })}
                 </Show>
                 <AddButton says=tr!("planDetail.dialog.addTask") on_press=move || on_add.run(()) />
             </div>

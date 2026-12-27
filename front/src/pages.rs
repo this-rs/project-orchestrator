@@ -39,4 +39,4 @@ pub use proposals::Proposals;
 pub use sign_in::SignIn;
 pub use task::Task;
 pub use tasks::Tasks;
-pub use workspaces::Workspaces;
+pub use workspaces::{Overview, Workspaces};

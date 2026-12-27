@@ -95,6 +95,24 @@ pub(crate) fn create_router_with_gate_configured(
     gate: crate::storage::migrate::ReadOnlyGate,
     this_mount_enabled: bool,
 ) -> Router {
+    configured(state, gate, this_mount_enabled, false)
+}
+
+pub(crate) fn create_router_for_ui(state: OrchestratorState, leptos_only: bool) -> Router {
+    configured(
+        state,
+        crate::storage::migrate::process_gate().clone(),
+        crate::api::this_mount::enabled(),
+        leptos_only,
+    )
+}
+
+fn configured(
+    state: OrchestratorState,
+    gate: crate::storage::migrate::ReadOnlyGate,
+    this_mount_enabled: bool,
+    leptos_only: bool,
+) -> Router {
     let cors = build_cors(&state);
 
     // What is off by default is not mounted, and answers like an unknown path: the tools over
@@ -167,7 +185,8 @@ pub(crate) fn create_router_with_gate_configured(
     let router =
         crate::api::this_mount::mount_if_enabled_with_state(router, this_mount_enabled, &state);
 
-    attach_frontend(router, &state)
+    let mode = super::screens::Mode::detect(&state.frontend_path, leptos_only);
+    attach_frontend(router, &state, mode)
 }
 
 /// Attach frontend serving to the router.
@@ -175,17 +194,26 @@ pub(crate) fn create_router_with_gate_configured(
 /// When the `embedded-frontend` feature is active, the SPA is served from
 /// memory (rust-embed). Otherwise, it's served from the filesystem via ServeDir.
 #[cfg(feature = "embedded-frontend")]
-fn attach_frontend(router: Router, _state: &OrchestratorState) -> Router {
+fn attach_frontend(
+    router: Router,
+    _state: &OrchestratorState,
+    mode: super::screens::Mode,
+) -> Router {
     tracing::info!("Frontend serving: embedded (rust-embed, compiled into binary)");
     use axum::handler::HandlerWithoutStateExt;
     super::screens::attach(
         router,
         super::embedded_frontend::serve_embedded.into_service(),
+        mode,
     )
 }
 
 #[cfg(not(feature = "embedded-frontend"))]
-fn attach_frontend(router: Router, state: &OrchestratorState) -> Router {
+fn attach_frontend(
+    router: Router,
+    state: &OrchestratorState,
+    mode: super::screens::Mode,
+) -> Router {
     if state.serve_frontend {
         // Uses `fallback()` (not `not_found_service()`) to preserve 200 status
         // on SPA routes — `not_found_service` would force 404 on every fallback.
@@ -222,7 +250,7 @@ fn attach_frontend(router: Router, state: &OrchestratorState) -> Router {
 
         let serve_dir = ServeDir::new(&state.frontend_path).fallback(fallback);
 
-        super::screens::attach(router, serve_dir)
+        super::screens::attach(router, serve_dir, mode)
     } else {
         router
     }

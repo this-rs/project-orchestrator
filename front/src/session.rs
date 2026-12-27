@@ -67,6 +67,13 @@ pub fn using() -> RwSignal<Session> {
 /// Who it is, from the cookie.
 pub async fn open() {
     becomes(Session::Opening);
+    if window().location().pathname().ok().as_deref() == Some("/auth/callback") {
+        if complete_oidc().await.is_err() {
+            CALLBACK_FAILED.set(true);
+            becomes(Session::Out);
+        }
+        return;
+    }
     becomes(match who().await {
         Ok(session) => session,
         Err(Failure::Refused { .. }) => Session::Out,
@@ -95,6 +102,77 @@ pub async fn sign_in(with: Credentials) -> Asked<()> {
     });
     let who = signed.await?;
     becomes(Session::In(Some(who)));
+    Ok(())
+}
+
+// A browser login keeps the existing server-side provider, cookie and
+// one-use code exchange. The SPA remembers only the local path of the tab.
+const RETURN_PATH: &str = "po.leptos.oidc-return";
+thread_local! {
+    static CALLBACK_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn take_callback_failure() -> bool {
+    CALLBACK_FAILED.replace(false)
+}
+
+fn return_path(value: &str) -> &str {
+    if value.starts_with("/next/workspace/") || value.starts_with("/next/?") {
+        value
+    } else {
+        "/next/"
+    }
+}
+
+pub async fn begin_oidc() -> Asked<()> {
+    #[derive(serde::Deserialize)]
+    struct Offered {
+        auth_url: String,
+    }
+    let provider: Offered = api::open(Method::GET, "/auth/oidc", None::<&()>).await?;
+    let url = web_sys::Url::new(&provider.auth_url).map_err(|_| Failure::Unreachable)?;
+    if !matches!(url.protocol().as_str(), "https:" | "http:") {
+        return Err(Failure::Unreachable);
+    }
+    let win = web_sys::window().ok_or(Failure::Unreachable)?;
+    let here = win.location();
+    let mut at = here.pathname().unwrap_or_default();
+    at.push_str(&here.search().unwrap_or_default());
+    at.push_str(&here.hash().unwrap_or_default());
+    if let Ok(Some(store)) = win.session_storage() {
+        let _ = store.set_item(RETURN_PATH, return_path(&at));
+    }
+    here.assign(&url.href()).map_err(|_| Failure::Unreachable)
+}
+
+async fn complete_oidc() -> Asked<()> {
+    let win = web_sys::window().ok_or(Failure::Unreachable)?;
+    let params =
+        web_sys::UrlSearchParams::new_with_str(&win.location().search().unwrap_or_default())
+            .map_err(|_| Failure::Unreachable)?;
+    let back = win.session_storage().ok().flatten().and_then(|store| {
+        let at = store.get_item(RETURN_PATH).ok().flatten();
+        let _ = store.remove_item(RETURN_PATH);
+        at
+    });
+    let back = return_path(back.as_deref().unwrap_or_default()).to_string();
+    // Remove the code from browser history before any new request. An
+    // interrupted exchange starts afresh and never replays a consumed code.
+    win.history()
+        .and_then(|history| history.replace_state_with_url(&JsValue::NULL, "", Some(&back)))
+        .map_err(|_| Failure::Unreachable)?;
+    let code = params
+        .get("code")
+        .filter(|code| !code.is_empty() && !params.has("error"))
+        .ok_or(Failure::Unreachable)?;
+    let account = alone(async move {
+        let with = serde_json::json!({"code": code});
+        let signed: SignedIn = api::open(Method::POST, "/auth/oidc/callback", Some(&with)).await?;
+        keep(Some(signed.token));
+        Ok(signed.user)
+    })
+    .await?;
+    becomes(Session::In(Some(account)));
     Ok(())
 }
 
@@ -159,4 +237,25 @@ fn locks() -> Option<(JsValue, js_sys::Function)> {
     let locks = js_sys::Reflect::get(&navigator, &"locks".into()).ok()?;
     let request = js_sys::Reflect::get(&locks, &"request".into()).ok()?;
     Some((locks, request.dyn_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::return_path;
+
+    #[test]
+    fn provider_returns_only_to_a_local_leptos_route() {
+        for path in ["/next/workspace/ws/notes?q=hello#pic", "/next/?open=tasks"] {
+            assert_eq!(return_path(path), path);
+        }
+        for path in [
+            "/auth/callback",
+            "/login",
+            "//another.site",
+            "https://another.site",
+            "",
+        ] {
+            assert_eq!(return_path(path), "/next/");
+        }
+    }
 }

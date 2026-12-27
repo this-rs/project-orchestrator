@@ -2000,6 +2000,8 @@ impl EngineRouter {
 /// How [`start_engine`] exposes the engine.
 #[derive(Default)]
 pub struct EngineOptions {
+    /// Serve only the Trunk application from dist/next, even with a mixed package.
+    pub leptos_only: bool,
     /// Interface of the HTTP listener on `server_port`. `None` opens no socket
     /// at all: the engine is then reachable only through [`Self::publish`].
     pub listen: Option<std::net::IpAddr>,
@@ -2019,7 +2021,17 @@ pub async fn start_server(
     config: Config,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
+    start_server_with_ui(config, stop, false).await
+}
+
+/// As [`start_server`], optionally restricting all browser entry points to Leptos.
+pub async fn start_server_with_ui(
+    config: Config,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+    leptos_only: bool,
+) -> Result<()> {
     let options = EngineOptions {
+        leptos_only,
         listen: Some(config.server_bind_addr),
         stop: Some(Box::pin(stop)),
         ..Default::default()
@@ -2104,7 +2116,15 @@ pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Res
     // This avoids connecting to Neo4j/MeiliSearch (which are likely not
     // configured yet) and lets the frontend show the setup wizard.
     // ────────────────────────────────────────────────────────────────────
+    if options.leptos_only && !api::screens::has_file(&config.frontend_path, "next/index.html") {
+        anyhow::bail!(
+            "--leptos-only requires a built next/index.html in the frontend distribution"
+        );
+    }
     if !config.setup_completed {
+        if options.leptos_only {
+            anyhow::bail!("--leptos-only requires a configured server (setup_completed: true)");
+        }
         tracing::info!(
             "Setup not completed — starting minimal setup-only server on port {}",
             config.server_port
@@ -3316,7 +3336,7 @@ pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Res
         tracing::warn!("Read-only server: writes are refused, and nothing runs on its own");
     }
     let store = server_state.orchestrator.neo4j_arc();
-    let app = api::create_router(server_state);
+    let app = api::routes::create_router_for_ui(server_state, options.leptos_only);
 
     if let Some(warning) = addr
         .as_ref()
@@ -5388,6 +5408,7 @@ mod engine_exposure_tests {
                 instance_lock: None,
                 publish: Some(tx),
                 stop: Some(Box::pin(async { asked.await.unwrap() })),
+                ..Default::default()
             },
         ));
         let engine_router = published(rx).await;

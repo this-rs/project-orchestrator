@@ -147,10 +147,11 @@ pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
             live.follow(EntityType::Workspace);
         }
         async {
-            let at = "/api/workspaces?limit=100&sort_by=name&sort_order=asc";
-            api::get::<PageOf<WorkspaceNode>>(at)
-                .await
-                .map(|page| page.items)
+            all_of(
+                "/api/workspaces",
+                &[("sort_by", Some("name")), ("sort_order", Some("asc"))],
+            )
+            .await
         }
     })
 }
@@ -244,7 +245,11 @@ fn WhereOneIs() -> impl IntoView {
     let steps = move || nav::shown_at(&path.read());
     view! {
         <nav class="po-where">
-            <a href=move || nav::in_workspace(false, &here.slug.read(), "today")>{move || here.name()}</a>
+            <a href=move || if nav::standalone() {
+                Concept::Overview.at(&here.slug.read())
+            } else {
+                nav::in_workspace(false, &here.slug.read(), "today")
+            }>{move || here.name()}</a>
             {move || {
                 let (concept, in_one) = steps();
                 concept.map(|concept| view! {
@@ -268,7 +273,7 @@ fn Aside() -> impl IntoView {
             <nav class="po-nav" aria-label=tr!("nav.aria.workspace")>
                 {GROUPS.iter().map(|group| view! { <NavGroup group=group /> }).collect_view()}
             </nav>
-            <p class="po-partly">{tr!("front.partly")}</p>
+            {(!nav::standalone()).then(|| view! { <p class="po-partly">{tr!("front.partly")}</p> })}
             <footer class="po-aside-foot"><Person /><LanguageChoice /></footer>
         </aside>
     }
@@ -288,14 +293,16 @@ fn WorkspaceChoice() -> impl IntoView {
     let go = StoredValue::new_local(go);
     view! {
         <div class="po-workspace">
-            <a href="/today" aria-label=tr!("nomenclature.today.plural")>
+            <a href=if nav::standalone() { "/next/" } else { "/today" }
+                aria-label=if nav::standalone() { tr!("nav.workspaces") } else { tr!("nomenclature.today.plural") }>
                 <img src=format!("{BASE}/logo-192.png") alt="" width="28" height="28" />
             </a>
             <Menu label=Signal::derive(|| tr!("shell.switchWorkspace")) class="po-workspace-choice"
                 face=move || view! { <span>{move || here.name()}</span>{icon(lu::LuChevronDown)} }>
                 <For each=others key=|it| it.id let(it)>
                     <MenuItem on_choice={
-                        let to = format!("/workspace/{}/decisions", encoded(&it.slug));
+                        let page = if nav::standalone() { "overview" } else { "decisions" };
+                        let to = format!("/workspace/{}/{page}", encoded(&it.slug));
                         move || go.with_value(|go| go(&to, Default::default()))
                     }>{it.name.clone()}</MenuItem>
                 </For>
