@@ -40,9 +40,13 @@ pub(crate) const DEFAULT_BUDGET_BYTES: usize = 16 * 1024;
 pub(crate) const DEFAULT_HEAD_BYTES: usize = 1024;
 /// Bytes kept from the tail of a spilled result's preview.
 pub(crate) const DEFAULT_TAIL_BYTES: usize = 1024;
-/// Cap on how many transcript events the accessor scans for one spill key.
-#[cfg(test)]
-const SPILL_SCAN_LIMIT: i64 = 1_000_000;
+/// A spilled text is kept just before the result it was taken from: of the calls that end together, it is that many events
+/// before it at most.
+const JUST_BEFORE: i64 = 64;
+/// When nobody says where the result is, the text is looked for from the end, that many events at once, so many times: what
+/// one asks for is what one just saw.
+const AT_ONCE: i64 = 200;
+const TIMES: i64 = 10;
 
 /// When a tool result's text is spilled.
 #[derive(Debug, Clone, Copy)]
@@ -217,30 +221,51 @@ async fn persist_spill(
     graph.store_chat_events(uuid, vec![record]).await
 }
 
-/// The full text spilled under `key`, if a record for it is in the transcript.
-///
-/// Test-only for now: nothing in production reads a spilled result back yet
-/// (the model-facing copy is the preview). Wired to a caller when a read-back
-/// path (e.g. a tool) exists; kept behind `cfg(test)` so the lib stays warning-free.
-#[cfg(test)]
+/// What a client is told of a spilled text: its name and its length. The text itself is read on demand ([`read_spill`]):
+/// a page of history that held it would weigh megabytes.
+pub(crate) fn told(event: &ChatEventRecord) -> Option<serde_json::Value> {
+    if event.event_type != SPILL_EVENT_TYPE {
+        return None;
+    }
+    let record: Option<SpillRecord> = serde_json::from_str(&event.data).ok();
+    let mut told = serde_json::json!({ "type": SPILL_EVENT_TYPE });
+    if let Some(record) = record {
+        told["key"] = record.key.into();
+        told["tool_result_id"] = record.tool_result_id.into();
+        told["bytes"] = record.full_text.len().into();
+    }
+    Some(told)
+}
+
+/// The full text spilled under `key`. `result_seq`: the rank of the result it was taken from, when it is known. What is
+/// read does not depend on how long the conversation is.
 pub(crate) async fn read_spill(
-    graph: &Arc<dyn GraphStore>,
+    graph: &dyn GraphStore,
     session_uuid: Uuid,
     key: &str,
+    result_seq: Option<i64>,
 ) -> Result<Option<String>> {
-    // `after_seq = -1` reads every event of the session, in sequence order.
-    let events = graph
-        .get_chat_events(session_uuid, -1, SPILL_SCAN_LIMIT)
-        .await?;
-    for event in events {
-        if event.event_type != SPILL_EVENT_TYPE {
-            continue;
+    let in_window = |after: i64, many: i64| async move {
+        let events = graph.get_chat_events(session_uuid, after, many).await?;
+        let spilled = events
+            .iter()
+            .filter(|event| event.event_type == SPILL_EVENT_TYPE);
+        let mut records = spilled
+            .filter_map(|event| serde_json::from_str::<SpillRecord>(&event.data).ok())
+            .filter(|record| record.key == key);
+        anyhow::Ok(records.next().map(|record| record.full_text))
+    };
+    if let Some(seq) = result_seq {
+        return in_window(seq.saturating_sub(JUST_BEFORE + 1), JUST_BEFORE).await;
+    }
+    let mut after = graph.get_latest_chat_event_seq(session_uuid).await?;
+    for _ in 0..TIMES {
+        after -= AT_ONCE;
+        if let Some(text) = in_window(after, AT_ONCE).await? {
+            return Ok(Some(text));
         }
-        let Ok(record) = serde_json::from_str::<SpillRecord>(&event.data) else {
-            continue;
-        };
-        if record.key == key {
-            return Ok(Some(record.full_text));
+        if after < 0 {
+            break;
         }
     }
     Ok(None)
@@ -405,12 +430,27 @@ mod tests {
 
         let preview = result.as_str().unwrap();
         let key = spill_key_from_preview(preview).expect("a spill key in the preview");
-        let stored = read_spill(&graph, uuid, key).await.unwrap();
+        // The result comes right after it; and nobody has to say where it is.
+        for result_seq in [Some(2), None] {
+            let stored = read_spill(graph.as_ref(), uuid, key, result_seq).await;
+            assert_eq!(
+                stored.unwrap().as_deref(),
+                Some(full.as_str()),
+                "the full text is intact"
+            );
+        }
+        // It is not looked for far from its result, nor under another name.
+        for (key, result_seq) in [(key, Some(JUST_BEFORE + 2)), ("another", None)] {
+            let stored = read_spill(graph.as_ref(), uuid, key, result_seq).await;
+            assert_eq!(stored.unwrap(), None);
+        }
+        let kept = graph.get_chat_events(uuid, 0, 10).await.unwrap();
+        let told = told(&kept[0]).unwrap();
         assert_eq!(
-            stored.as_deref(),
-            Some(full.as_str()),
-            "the full text is intact"
+            (&told["key"], &told["bytes"]),
+            (&key.into(), &full.len().into())
         );
+        assert!(told.get("full_text").is_none(), "{told}");
     }
 
     #[tokio::test]

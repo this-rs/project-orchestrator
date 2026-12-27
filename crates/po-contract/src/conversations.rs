@@ -169,6 +169,17 @@ pub struct HistoryPage {
     pub messages: Vec<HistoryEvent>,
 }
 
+/// A part of an answer that was too long to be said to a model: `GET /api/chat/sessions/{id}/spilled/{key}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spilled {
+    pub text: String,
+    /// How long all of it is.
+    pub bytes: u64,
+    /// Where the rest begins. None: this is the end.
+    #[serde(default)]
+    pub next: Option<u64>,
+}
+
 /// What was said or done, as it is kept, and as `/ws/chat/{id}` tells it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct HistoryEvent {

@@ -6,6 +6,7 @@ use po_contract::events::EntityType;
 use uuid::Uuid;
 
 use super::doing::{self, Now};
+use super::heard::Sought;
 use super::row::{Providers, Row};
 use super::{Chat, SESSIONS, storage};
 use crate::address::settle;
@@ -14,6 +15,7 @@ use crate::moment::{Moment, Recency, by_recency};
 use crate::nav::Concept;
 use crate::reading::{Answer, Known, Shape, reading};
 use crate::shell::{Here, listed_at};
+use crate::talk::transcript::Voice;
 use crate::ui::{Choice, Empty, FilterBar, More, RelativeTime, RowsToCome, Select, TryAgain, icon};
 use crate::{tr, trn};
 
@@ -251,9 +253,14 @@ fn Said(words: RwSignal<String>, project: RwSignal<String>) -> impl IntoView {
             } else {
                 tr!("front.chat.assistant")
             };
+            let to = Sought {
+                at: hit.created_at * 1_000,
+                voice: if person { Voice::Person } else { Voice::Assistant },
+                words: hit.content_snippet.clone(),
+            };
             view! {
                 <li>
-                    <button type="button" class="po-found-hit" on:click=move |_| chat.opens(id)>
+                    <button type="button" class="po-found-hit" on:click=move |_| chat.opens_at(id, to.clone())>
                         <span dir="auto">{hit.content_snippet}</span>
                         <small>
                             <b class:po-found-mine=person>{who}</b>

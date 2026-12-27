@@ -112,6 +112,8 @@ pub struct Call {
     pub began: Option<i64>,
     pub ended: Option<i64>,
     pub result: Option<String>,
+    /// The rank of its result, among all that is kept.
+    pub rank: Option<i64>,
     /// What the sub-agent that it started says and does.
     pub inside: Vec<Arc<Piece>>,
     /// What it says after its result, when it goes on beside the turn.
@@ -484,6 +486,7 @@ impl Transcript {
                     began: at,
                     ended: None,
                     result: None,
+                    rank: None,
                     inside: Vec::new(),
                     lines: Vec::new(),
                 });
@@ -507,6 +510,7 @@ impl Transcript {
                 let went = if *is_error { Went::Wrong } else { Went::Well };
                 let called = self.call(id, |call| {
                     (call.went, call.result) = (went, Some(result.clone()));
+                    call.rank = Some(said.seq).filter(|it| *it > 0);
                     call.ended = call.ended.or(at);
                 });
                 called.or(answered)

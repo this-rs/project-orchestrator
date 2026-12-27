@@ -7,6 +7,7 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 
 use super::piece::{Same, lasts};
+use super::tool::whole::{Rest, Whole};
 use super::tool::{self, Tool, tool_of};
 use crate::talk::transcript::{Call, Piece, Turn, Went};
 use crate::ui::{Written, icon};
@@ -59,12 +60,13 @@ fn took(call: &Call, now: i64) -> Option<String> {
 #[component]
 pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
     let unfolded = RwSignal::new(false);
+    let whole = Whole::provide(call);
     // What it says beside, and what is called inside, come many at a time: the line and the drawing do not change with them.
     let one = Memo::new(move |_| {
         let mut call = call.get()?;
         call.lines.clear();
         call.inside.clear();
-        Some(call)
+        Some(whole.of(call))
     });
     let runs = Memo::new(move |_| one.read().as_ref().is_some_and(|it| it.went == Went::Runs));
     let now = while_it_runs(runs);
@@ -99,6 +101,7 @@ pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
             <Show when=move || unfolded.get()>
                 <div class="po-call-whole">
                     {move || one.get().map(|it| tool_of(&it).whole(&it))}
+                    <Rest whole=whole />
                     <Beside call=call />
                     {move || one.get().and_then(|it| tool_of(&it).end(&it))}
                 </div>

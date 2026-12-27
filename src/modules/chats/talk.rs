@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use nexus_claude::agent::SubagentRequest;
+use po_contract::conversations::Spilled;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -30,6 +31,7 @@ use crate::chat::manager::{
 use crate::chat::mirror::MirrorReadOnly;
 use crate::chat::provenance::TurnAttribution;
 use crate::chat::provider::errors::{classify_open_error, OpenFailure};
+use crate::chat::spill;
 use crate::chat::types::{
     ChatRequest, ChatSession, CreateSessionResponse, PermissionAnswerScope, SessionRoutingError,
     SessionRoutingRequest, SwitchProviderError, SwitchProviderResponse,
@@ -41,6 +43,7 @@ use crate::modules::{said as says_something, Result};
 use crate::neo4j::models::ChatEventRecord;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
+use crate::neo4j::GraphStore;
 use crate::refs::compose::compose_user_message;
 
 // ============================================================================
@@ -188,6 +191,29 @@ pub(super) struct Page {
     limit: Option<usize>,
     #[serde(default)]
     offset: usize,
+    /// A time, in seconds since the epoch: the page is the one that has it in its middle, and says where it is.
+    around: Option<f64>,
+}
+
+/// Where a page of `limit` events begins for `at` to be in its middle. The events are in order: each step of the search
+/// reads one of them.
+async fn around(store: &dyn GraphStore, id: Uuid, at: f64, limit: usize) -> Result<usize> {
+    let total = store.count_chat_events(id).await?;
+    let (mut from, mut to) = (0, total);
+    while from < to {
+        let middle = from + (to - from) / 2;
+        let one = store.get_chat_events_paginated(id, middle, 1).await?;
+        let is_before = one
+            .first()
+            .is_some_and(|it| wire_seconds(it.created_at) < at);
+        match is_before {
+            true => from = middle + 1,
+            false => to = middle,
+        }
+    }
+    let limit = limit as i64;
+    let first = (from - limit / 2).min(total - limit);
+    Ok(first.max(0) as usize)
 }
 
 /// What was said and done, in order: each event as the stream gave it, with its rank and its time (seconds since the
@@ -200,7 +226,11 @@ pub(super) async fn said(
     session(state.orchestrator.neo4j(), id).await?;
     let limit = asked.limit.unwrap_or(50).min(1000);
     let (named, chat) = (id.to_string(), state.chat()?);
-    let page = chat.get_session_messages(&named, Some(limit), Some(asked.offset));
+    let offset = match asked.around {
+        Some(at) => around(state.orchestrator.neo4j(), id, at, limit).await?,
+        None => asked.offset,
+    };
+    let page = chat.get_session_messages(&named, Some(limit), Some(offset));
     let page = page.await?;
     let messages: Vec<Value> = page.events.iter().map(event).collect();
     Ok(Json(json!({
@@ -212,7 +242,11 @@ pub(super) async fn said(
 /// The old ones do not say what they are. The `id` of a tool stays: it is what its result answers to.
 fn event(kept: &ChatEventRecord) -> Value {
     let kind = &kept.event_type;
-    let read = serde_json::from_str(&kept.data);
+    // The text that was taken out of an answer is asked for by its name (`spilled`).
+    let read = match spill::told(kept) {
+        Some(told) => Ok(told),
+        None => serde_json::from_str(&kept.data),
+    };
     let mut event = read.unwrap_or_else(|_| json!({"type": kind, "raw": kept.data}));
     if let Some(event) = event.as_object_mut() {
         event.entry("type").or_insert_with(|| json!(kind));
@@ -222,6 +256,47 @@ fn event(kept: &ChatEventRecord) -> Value {
         event.insert("created_at".into(), at);
     }
     event
+}
+
+/// So much of a text is given at once.
+const PART: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+pub(super) struct Part {
+    /// The rank of the result that it was taken from, when the client knows it.
+    seq: Option<i64>,
+    /// Where it begins, in bytes.
+    #[serde(default)]
+    from: usize,
+}
+
+/// An answer that was too long for a model, whole: the conversation has its start and its end, and this has all of it, a
+/// part at a time.
+pub(super) async fn spilled(
+    State(state): Server,
+    Path((id, key)): Path<(Uuid, Uuid)>,
+    Query(part): Query<Part>,
+) -> Answer<Spilled> {
+    let store = state.orchestrator.neo4j();
+    session(store, id).await?;
+    let text = spill::read_spill(store, id, &key.to_string(), part.seq).await?;
+    let nothing = || AppError::NotFound(format!("No result is kept under {key} in this session"));
+    let text = text.ok_or_else(nothing)?;
+    if !text.is_char_boundary(part.from) {
+        let why = format!("`from` is not the start of a character: {}", part.from);
+        return Err(AppError::BadRequest(why));
+    }
+    let rest = &text[part.from..];
+    let mut end = rest.len().min(PART);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    let next = part.from + end;
+    Ok(Json(Spilled {
+        text: rest[..end].to_string(),
+        bytes: text.len() as u64,
+        next: (next < text.len()).then_some(next as u64),
+    }))
 }
 
 #[derive(Deserialize)]

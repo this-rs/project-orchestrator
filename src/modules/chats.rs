@@ -1,7 +1,7 @@
 //! The conversations: opening one and talking in it, those that there are, what each is about, and how the chat is set.
 //!
-//! - `talk`: `POST /api/chat/sessions`, and under `/api/chat/sessions/{id}`: `messages`, `permissions/{request_id}`,
-//!   `interrupt`, `cancel-tools`, `cancel-task/{task_id}`, `background-tasks`, `routing`, `effort`, `switch-provider`;
+//! - `talk`: `POST /api/chat/sessions`, and under `/api/chat/sessions/{id}`: `messages`, `spilled/{key}`,
+//!   `permissions/{request_id}`, `interrupt`, `cancel-tools`, `cancel-task/{task_id}`, `background-tasks`, `routing`, `effort`, `switch-provider`;
 //!   `POST /api/chat/subagents`
 //! - `sessions`: `/api/chat/sessions` and `/api/chat/sessions/{id}`, its `children`, its `tree`, its `usage`, what it
 //!   `discussed`; those of a run, of a plan and of a task; `/api/chat/search`, `/api/chat/live-activity`
@@ -111,6 +111,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
             "/api/chat/sessions/{id}/background-tasks",
             get(talk::background_tasks),
         )
+        .route("/api/chat/sessions/{id}/spilled/{key}", get(talk::spilled))
         .route("/api/chat/sessions/{id}/routing", put(talk::set_routing))
         .route("/api/chat/sessions/{id}/effort", put(talk::set_effort))
         .route(

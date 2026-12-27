@@ -489,7 +489,8 @@ Conversational interface with Claude Code CLI via Nexus SDK. Uses WebSocket for 
 **Session management:**
 - `GET /api/chat/sessions` — List sessions (pagination, `project_slug` filter)
 - `GET /api/chat/sessions/{id}` — Get session details
-- `GET /api/chat/sessions/{id}/messages` — List message history
+- `GET /api/chat/sessions/{id}/messages` — List message history (`offset`, or `around` a time)
+- `GET /api/chat/sessions/{id}/spilled/{key}` — A tool result that was too long for a model, whole
 - `DELETE /api/chat/sessions/{id}` — Delete session (closes active process)
 
 **WebSocket Event types:**

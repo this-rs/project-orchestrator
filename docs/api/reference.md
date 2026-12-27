@@ -418,11 +418,21 @@ List what was said and done in a session: each event as the stream gave it, with
 |-----------|------|-------------|
 | `limit` | integer | Max items (default 50, at most 1000) |
 | `offset` | integer | Items to skip |
+| `around` | number | A time, in seconds since the epoch: the page that has it in its middle. `offset` is then in the answer |
+
+A tool result that was too long for a model is kept apart: the `tool_result` has its start and its end, around
+`...(result spilled: <key>, <N> bytes)...`, and a `tool_result_spill` event says `{key, tool_result_id, bytes}`.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/chat/sessions/{id}/messages?limit=50&offset=0"
 ```
+
+### GET /api/chat/sessions/{id}/spilled/{key} -- Protected
+
+All of such a result: `{text, bytes, next}`, 256 KiB at most at once. `next` is the `from` of the rest, and is not there at
+the end. `seq`: the rank of the `tool_result`, when it is known; without it, the text is looked for among the last 2 000
+events. 404 when there is none, 400 when `from` is in the middle of a character.
 
 ### GET /api/chat/search -- Protected
 

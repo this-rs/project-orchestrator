@@ -15,7 +15,7 @@ use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObser
 use super::at;
 use crate::api::{self, Asked, Failure};
 use crate::talk::line::Listens;
-use crate::talk::transcript::{Question, Standing, Transcript, Turn, remembers};
+use crate::talk::transcript::{Piece, Question, Standing, Transcript, Turn, Voice, remembers};
 
 /// So many events are read at once, from the end. One of them is a word, a call, or what it gave.
 pub const AT_ONCE: usize = 200;
@@ -53,6 +53,49 @@ async fn between<F: Future<Output = Asked<HistoryPage>>>(
     }
 }
 
+/// A message that somebody looked for, as the search says it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sought {
+    /// Milliseconds since the epoch.
+    pub at: i64,
+    pub voice: Voice,
+    /// Some of its words, cut at both ends.
+    pub words: String,
+}
+
+impl Sought {
+    /// Its turn: the one that has these words, the nearest in time when several have them, or when none has.
+    fn turn<'a>(&self, turns: &'a [Turn]) -> Option<&'a Turn> {
+        let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut = |it: char| it == '…' || it == '.' || it.is_whitespace();
+        let words = plain(self.words.trim_matches(cut));
+        let has_them = |turn: &&Turn| {
+            !words.is_empty()
+                && turn.pieces.iter().any(|it| match &**it {
+                    Piece::Text { said, .. } => plain(said).contains(&words),
+                    _ => false,
+                })
+        };
+        let far = |turn: &&Turn| turn.at.map_or(i64::MAX, |at| (at - self.at).abs());
+        let mine = || turns.iter().filter(|it| it.voice == self.voice);
+        let known = mine().filter(has_them).min_by_key(far);
+        known
+            .or_else(|| mine().min_by_key(far))
+            .or_else(|| turns.iter().min_by_key(far))
+    }
+}
+
+/// Those around a time: the server finds where they are.
+async fn around(id: Uuid, at_ms: i64) -> Asked<Kept> {
+    let seconds = at_ms as f64 / 1_000.0;
+    let path = format!("{}/messages?around={seconds}&limit={AT_ONCE}", at(id));
+    let page = api::get::<HistoryPage>(&path).await?;
+    Ok(Kept {
+        first: page.offset,
+        events: page.messages,
+    })
+}
+
 /// The last ones. How many there are is asked first: they are counted from the oldest.
 pub async fn the_last<F: Future<Output = Asked<HistoryPage>>>(
     many: usize,
@@ -81,6 +124,11 @@ pub struct Heard {
     /// What was told since the line opened, and whose rank is not known.
     told: StoredValue<Vec<HistoryEvent>>,
     said: StoredValue<Transcript>,
+    /// A part of it that is far from its end, while one reads there. The rest goes on, and is not drawn.
+    passage: StoredValue<Option<Kept>>,
+    pub away: RwSignal<bool>,
+    /// The turn that one came for.
+    pub found: RwSignal<Option<i64>>,
     /// The line says what was before: it is drawn once it is all there.
     joins: StoredValue<bool>,
     pub turns: RwSignal<Vec<(i64, ArcRwSignal<Turn>)>>,
@@ -109,6 +157,9 @@ impl Heard {
             said: StoredValue::new(Transcript::of(&kept.events)),
             kept: StoredValue::new(kept),
             told: StoredValue::new(Vec::new()),
+            passage: StoredValue::new(None),
+            away: RwSignal::new(false),
+            found: RwSignal::new(None),
             joins: StoredValue::new(false),
             turns: RwSignal::new(Vec::new()),
             works: RwSignal::new(false),
@@ -130,7 +181,11 @@ impl Heard {
         let known: HashMap<i64, ArcRwSignal<Turn>> = self
             .turns
             .with_untracked(|all| all.iter().cloned().collect());
-        let now = self.said.with_value(|said| {
+        let passage = self.passage.with_value(|it| {
+            let it = it.as_ref()?;
+            Some((it.first, Transcript::of(&it.events)))
+        });
+        let drawn = |said: &Transcript| {
             let one = |turn: &Turn| {
                 let known = known.get(&turn.key).cloned();
                 if let Some(known) = &known {
@@ -142,9 +197,21 @@ impl Heard {
                 )
             };
             said.turns.iter().map(one).collect::<Vec<_>>()
-        });
+        };
+        let now = match &passage {
+            Some((_, passage)) => drawn(passage),
+            None => self.said.with_value(drawn),
+        };
+        let first = match &passage {
+            Some((first, _)) => *first,
+            None => self.kept.with_value(|kept| kept.first),
+        };
         self.changed.update_value(BTreeSet::clear);
         self.turns.set(now);
+        self.earlier.set(first > 0);
+        if self.away.get_untracked() != passage.is_some() {
+            self.away.set(passage.is_some());
+        }
         self.tells_state();
     }
 
@@ -171,6 +238,10 @@ impl Heard {
             .changed
             .try_update_value(std::mem::take)
             .unwrap_or_default();
+        // One reads something else: all of it is drawn when one comes back.
+        if self.away.get_untracked() {
+            return self.tells_state();
+        }
         let follows = self.follows.get_untracked();
         self.said.with_value(|said| {
             let mut new = Vec::new();
@@ -227,9 +298,13 @@ impl Heard {
         Ok(Transcript::of(&all))
     }
 
-    /// What was said before the first event that is known.
+    /// What was said before the first event that is shown.
     pub async fn more(self) -> Asked<()> {
-        let to = self.kept.with_value(|kept| kept.first);
+        let away = self.away.get_untracked();
+        let to = match self.passage.with_value(|it| it.as_ref().map(|it| it.first)) {
+            Some(first) => first,
+            None => self.kept.with_value(|kept| kept.first),
+        };
         let from = to.saturating_sub(AT_ONCE);
         let before = between(from, to, read(self.id)).await?;
         let first_shown = self
@@ -238,12 +313,25 @@ impl Heard {
         let Some(first_shown) = first_shown else {
             return Ok(());
         };
-        self.kept.update_value(|kept| {
+        // One went somewhere else meanwhile.
+        if self.away.get_untracked() != away {
+            return Ok(());
+        }
+        let grows = |kept: &mut Kept| {
             kept.first = from;
             kept.events.splice(0..0, before);
-        });
-        self.puts_together();
-        self.earlier.set(from > 0);
+        };
+        match away {
+            true => self.passage.update_value(|it| {
+                if let Some(it) = it.as_mut().filter(|it| it.first == to) {
+                    grows(it);
+                }
+            }),
+            false => {
+                self.kept.update_value(grows);
+                self.puts_together();
+            }
+        }
         stays(first_shown.map(|key| format!("turn-{key}")), || {
             self.draws_all()
         });
@@ -265,6 +353,124 @@ fn stays(what: Option<String>, draws: impl FnOnce()) {
             content.set_scroll_top(content.scroll_top() + moved.round() as i32);
         }
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meets {
+    /// There is something between them.
+    Not,
+    Now,
+}
+
+/// Puts what was read before what is kept, when nothing is between them: what is in both is there once.
+fn joins(before: &mut Kept, kept: &mut Kept) -> Meets {
+    if before.first + before.events.len() < kept.first {
+        return Meets::Not;
+    }
+    before
+        .events
+        .truncate(kept.first.saturating_sub(before.first));
+    if before.first < kept.first {
+        kept.first = before.first;
+        kept.events.splice(0..0, std::mem::take(&mut before.events));
+    }
+    Meets::Now
+}
+
+impl Heard {
+    /// What is on the screen has this time.
+    fn holds(self, at_ms: i64) -> bool {
+        let has = |kept: &Kept, to_the_end: bool| {
+            let ms = |it: &HistoryEvent| it.created_at.map(|it| (it * 1_000.0) as i64);
+            let first = kept.events.first().and_then(ms);
+            let last = kept.events.last().and_then(ms);
+            first.is_some_and(|it| it <= at_ms)
+                && (to_the_end || last.is_some_and(|it| at_ms <= it))
+        };
+        self.passage.with_value(|it| match it {
+            Some(passage) => has(passage, false),
+            None => self.kept.with_value(|kept| has(kept, true)),
+        })
+    }
+
+    /// Shows a message, wherever it is. One that is far from the end is shown with what is around it, and what is told
+    /// meanwhile waits: the end is there again as soon as one asks for it, or gets to it.
+    pub async fn goes_to(self, to: Sought) -> Asked<()> {
+        self.follows.set(false);
+        if !self.holds(to.at) {
+            let mut before = around(self.id, to.at).await?;
+            let met = self.kept.try_update_value(|kept| joins(&mut before, kept));
+            match met {
+                None => return Ok(()),
+                Some(Meets::Now) => {
+                    self.passage.set_value(None);
+                    self.puts_together();
+                }
+                Some(Meets::Not) => self.passage.set_value(Some(before)),
+            }
+            self.draws_all();
+        }
+        let turn = self.turns.with_untracked(|all| {
+            let turns: Vec<Turn> = all.iter().map(|it| it.1.get_untracked()).collect();
+            to.turn(&turns).map(|it| it.key)
+        });
+        self.found.set(turn);
+        if let Some(turn) = turn {
+            // It is drawn after this, and then what it holds.
+            request_animation_frame(move || {
+                request_animation_frame(move || {
+                    let it = document().get_element_by_id(&format!("turn-{turn}"));
+                    if let Some(it) = it {
+                        it.scroll_into_view();
+                    }
+                });
+            });
+        }
+        Ok(())
+    }
+
+    /// What comes after the passage that one reads.
+    pub async fn later(self) -> Asked<()> {
+        let from = self.passage.with_value(|it| {
+            let it = it.as_ref()?;
+            Some(it.first + it.events.len())
+        });
+        let Some(from) = from else { return Ok(()) };
+        let to = self.kept.with_value(|kept| kept.first).min(from + AT_ONCE);
+        let next = between(from, to, read(self.id)).await?;
+        let last_shown = self
+            .turns
+            .try_with_untracked(|all| all.last().map(|it| it.0));
+        let Some(last_shown) = last_shown else {
+            return Ok(());
+        };
+        let passage = self.passage.try_update_value(|it| {
+            it.as_mut()?.events.extend(next);
+            it.take()
+        });
+        let Some(mut passage) = passage.flatten() else {
+            return Ok(());
+        };
+        let met = self.kept.try_update_value(|kept| joins(&mut passage, kept));
+        match met {
+            Some(Meets::Now) => self.puts_together(),
+            _ => self.passage.set_value(Some(passage)),
+        }
+        stays(last_shown.map(|key| format!("turn-{key}")), || {
+            self.draws_all()
+        });
+        Ok(())
+    }
+
+    /// Back to what is said now.
+    pub fn goes_to_the_end(self) {
+        if self.away.get_untracked() {
+            self.passage.set_value(None);
+            self.draws_all();
+        }
+        self.found.set(None);
+        self.to_the_end();
+    }
 }
 
 impl Listens for Heard {
@@ -428,5 +634,65 @@ mod tests {
         // One that gives nothing where there is something is not asked for ever.
         let read = between(0, 5, |offset, _| std::future::ready(Ok(page(offset, 0, 5))));
         assert!(matches!(ready(read), Err(Failure::Inconsistent)));
+    }
+
+    #[test]
+    fn a_passage_meets_what_is_kept_when_nothing_is_between_them() {
+        let kept = |first: usize, to: usize| Kept {
+            first,
+            events: page(first, to - first, to).messages,
+        };
+        let ranks = |it: &Kept| it.events.iter().map(|it| it.seq).collect::<Vec<_>>();
+        // Far from it.
+        let (mut before, mut last) = (kept(10, 20), kept(30, 40));
+        assert_eq!(joins(&mut before, &mut last), Meets::Not);
+        assert_eq!((last.first, before.events.len()), (30, 10));
+        // Next to it, over it, and in it.
+        for (from, to) in [(20, 30), (20, 35), (32, 38)] {
+            let (mut before, mut last) = (kept(from, to), kept(30, 40));
+            assert_eq!(joins(&mut before, &mut last), Meets::Now);
+            assert_eq!(last.first, from.min(30));
+            let all: Vec<i64> = (last.first as i64 + 1..=40).collect();
+            assert_eq!(ranks(&last), all);
+        }
+    }
+
+    #[test]
+    fn the_message_that_one_looked_for_is_the_one_with_its_words() {
+        let said = |key: i64, voice: Voice, at: i64, said: &str| Turn {
+            key,
+            voice,
+            at: Some(at),
+            pieces: vec![std::sync::Arc::new(Piece::Text {
+                said: said.into(),
+                draft: false,
+            })],
+            known: vec![],
+            end: None,
+        };
+        let turns = [
+            said(1, Voice::Person, 1_000, "the plan\n of the week"),
+            said(2, Voice::Assistant, 2_000, "the plan is there"),
+            said(3, Voice::Person, 9_000, "the plan again"),
+        ];
+        let key = |at: i64, voice: Voice, words: &str| {
+            let to = Sought {
+                at,
+                voice,
+                words: words.into(),
+            };
+            to.turn(&turns).map(|it| it.key)
+        };
+        assert_eq!(key(8_000, Voice::Person, "…plan of the…"), Some(1));
+        assert_eq!(key(1_000, Voice::Assistant, "the plan"), Some(2));
+        assert_eq!(key(8_000, Voice::Person, "the plan"), Some(3));
+        // Its words are not there: the nearest one of the same voice.
+        assert_eq!(key(1_500, Voice::Person, "nothing like it"), Some(1));
+        let none = Sought {
+            at: 0,
+            voice: Voice::Person,
+            words: String::new(),
+        };
+        assert!(none.turn(&[]).is_none());
     }
 }

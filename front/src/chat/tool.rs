@@ -9,16 +9,18 @@ mod search;
 mod shell;
 mod tasks;
 mod web;
+pub mod whole;
 
 use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use serde_json::Value;
 
+use self::whole::Middle;
 use super::call as named;
 use crate::talk::transcript::{Call, Went};
 use crate::talk::{code, compact};
-use crate::ui::{size, things};
+use crate::ui::things;
 use crate::{tr, trn};
 
 pub use ours::Ours;
@@ -279,11 +281,11 @@ pub fn Text(
     kind: String,
     #[prop(optional)] wrong: bool,
 ) -> impl IntoView {
-    if let Some((start, bytes, end)) = compact::cut(&said) {
+    if let Some((start, (_, bytes), end)) = compact::cut(&said) {
         let part =
             |said: &str| view! { <Text said=said kind=kind.clone() wrong=wrong /> }.into_any();
         return view! {
-            {part(start)}<p class="po-tool-more">{middle(bytes)}</p>{part(end)}
+            {part(start)}<Middle bytes=bytes />{part(end)}
         }
         .into_any();
     }
@@ -305,11 +307,6 @@ pub fn Text(
         </Show>
     }
     .into_any()
-}
-
-/// What is said in the place of the middle of an answer that the server kept for itself.
-fn middle(bytes: u64) -> String {
-    tr!("front.chat.middle", size = size(bytes))
 }
 
 /// So many of a long list, and how many are not said. `None`: they are all there.

@@ -400,6 +400,10 @@ pub fn Reply(id: Uuid, heard: Heard, talk: Talk, seen: Reading<ConversationSeen>
             return;
         }
         let (files, points) = (goes.files.ids(), goes.namer.points());
+        // What one says is said at the end.
+        if heard.away.get_untracked() {
+            heard.goes_to_the_end();
+        }
         heard.follows.set(true);
         // It goes on somewhere else: this message goes there, and the next ones too.
         if let Some(to) = target.moves.get_untracked() {

@@ -27,6 +27,7 @@ use crate::test_helpers::{
 
 mod anchors;
 mod effort;
+mod history;
 mod mirrors;
 mod permissions;
 mod refs;

@@ -23,7 +23,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
 | Aujourd'hui, Hier, 7 jours, 30 jours, Plus ancien ; page par page | `SessionList`, `sessionListUtils` | fait |
-| Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | partiel : l'extrait ouvre la conversation, pas encore le message |
+| Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | fait : le message est mis en évidence, avec ce qui l'entoure ; on lit la suite, ou l'on retourne à la fin. React ne le trouve que parmi les derniers messages lus |
 | Filtres : projet, fournisseur, celles des agents | `SessionList` | partiel : sans le fournisseur ; « celles des agents » agit, alors que dans React rien ne les demandait au serveur |
 | Une ligne : titre, heure, ce qu'elle fait (travaille, surveille, attend une réponse, au repos), portée, nombre de messages, fournisseur, modèle, coût, dossier, plans, RFC et tâches liés | `SessionRow`, `sessionActivity` | fait |
 | Ses sous-conversations se déplient ; d'où elle vient (agent, plan, déclencheur) | `ChildrenIndicator`, `spawnLabel` | fait : leur nombre vient avec la liste, elles sont lues quand on les déplie (React les demandait pour chaque ligne) |
@@ -68,7 +68,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Arbre de raisonnement, graphe d'impact, avancement, radar, fiche, protocole envoyés par le serveur | `viz/**`, `viz_block` | rien à porter : le serveur n'envoie jamais ces blocs |
 | Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
 | Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | partiel : les références mènent à leur page, les fichiers n'ont que leur nom |
-| Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | partiel : on dit combien il y en a en tout, le milieu ne se lit pas encore |
+| Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | fait : le milieu se lit d'un geste, par morceaux de 256 Kio, et tout outil dessine alors sa réponse entière |
 | Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
 | Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
 | Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans le fournisseur |

@@ -81,6 +81,8 @@ pub struct Chat {
     lists: RwSignal<bool>,
     /// Where one that begins opens: a project, by its id, `none`, or all of the workspace when it is empty.
     scope: RwSignal<String>,
+    /// The message that one looked for in it, until it is there.
+    sought: RwSignal<Option<(Uuid, heard::Sought)>>,
     /// What the one that begins runs on.
     wants: RwSignal<engine::Wants>,
     /// Something wrote in the place of whoever writes: the cursor goes there.
@@ -101,6 +103,7 @@ impl Chat {
             width: RwSignal::new(width.clamp(WIDTHS.0, WIDTHS.1)),
             lists: RwSignal::new(false),
             scope: RwSignal::new(String::new()),
+            sought: RwSignal::new(None),
             wants: RwSignal::new(engine::Wants::default()),
             writes: Trigger::new(),
         };
@@ -123,6 +126,12 @@ impl Chat {
     }
 
     pub fn opens(&self, id: Uuid) {
+        self.shows(Some(id));
+    }
+
+    /// On a message of it.
+    fn opens_at(&self, id: Uuid, to: heard::Sought) {
+        self.sought.set(Some((id, to)));
         self.shows(Some(id));
     }
 

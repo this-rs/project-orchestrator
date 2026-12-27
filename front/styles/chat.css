@@ -605,6 +605,10 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   color: var(--po-ink-2); font-size: 12.5px; line-height: 18px; }
 .po-composer-off > .po-icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--po-warning); }
 
+/* The message that one looked for. */
+.po-turn--found { border-radius: 12px; animation: po-found 2.4s ease-out; }
+@keyframes po-found { from { background: var(--po-accent-soft); box-shadow: 0 0 0 8px var(--po-accent-soft); } }
+
 /* The files: how far each went is the line under it. */
 .po-attachments, .po-pointing { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 3px 3px 5px; list-style: none; }
 .po-attachments { max-height: 132px; overflow-y: auto; }
@@ -711,4 +715,5 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
 @media (prefers-reduced-motion: reduce) {
   .po-chat, .po-main { transition: none; }
   .po-welcome > *, .po-pulse::after, .po-dot--works, .po-works > i, .po-rail--runs, .po-send--waits > .po-icon { animation: none; }
+  .po-turn--found { animation: none; outline: 2px solid var(--po-accent); outline-offset: 6px; }
 }

@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=511 module_routes=511 operations=660 mcp_tools=34 mcp_actions=453 naive_route_occurrences=511
+# counts routes=512 module_routes=512 operations=661 mcp_tools=34 mcp_actions=453 naive_route_occurrences=512
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:867	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:858	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:859	internal=audit_gaps
@@ -509,25 +509,25 @@ R	/api/analysis-profiles	POST	src/modules/analysis_profiles.rs:33	tier=protected
 R	/api/analysis-profiles/{profile_id}	DELETE	src/modules/analysis_profiles.rs:37	tier=protected	h=delete::<Profiles>
 R	/api/analysis-profiles/{profile_id}	GET	src/modules/analysis_profiles.rs:37	tier=protected	h=read::<Profiles>
 R	/api/attention	GET	src/modules/cockpit.rs:41	tier=protected	h=attention
-R	/api/chat/anchored-sessions	GET	src/modules/chats.rs:131	tier=protected	h=anchors::on_a_target
+R	/api/chat/anchored-sessions	GET	src/modules/chats.rs:132	tier=protected	h=anchors::on_a_target
 R	/api/chat/auto-models	GET	src/modules/routing.rs:71	tier=protected	h=my_models
 R	/api/chat/auto-models	PUT	src/modules/routing.rs:71	tier=protected	h=set_my_models
-R	/api/chat/cli/auth-status	GET	src/modules/chats.rs:150	tier=protected	h=setup::cli_account
-R	/api/chat/cli/install	POST	src/modules/chats.rs:151	tier=protected	h=setup::install_cli
-R	/api/chat/cli/status	GET	src/modules/chats.rs:149	tier=protected	h=setup::cli
-R	/api/chat/config	GET	src/modules/chats.rs:134	tier=protected	h=setup::config
-R	/api/chat/config	PATCH	src/modules/chats.rs:134	tier=protected	h=setup::set_config
-R	/api/chat/config/permissions	GET	src/modules/chats.rs:138	tier=protected	h=setup::permissions
-R	/api/chat/config/permissions	PUT	src/modules/chats.rs:138	tier=protected	h=setup::set_permissions
+R	/api/chat/cli/auth-status	GET	src/modules/chats.rs:151	tier=protected	h=setup::cli_account
+R	/api/chat/cli/install	POST	src/modules/chats.rs:152	tier=protected	h=setup::install_cli
+R	/api/chat/cli/status	GET	src/modules/chats.rs:150	tier=protected	h=setup::cli
+R	/api/chat/config	GET	src/modules/chats.rs:135	tier=protected	h=setup::config
+R	/api/chat/config	PATCH	src/modules/chats.rs:135	tier=protected	h=setup::set_config
+R	/api/chat/config/permissions	GET	src/modules/chats.rs:139	tier=protected	h=setup::permissions
+R	/api/chat/config/permissions	PUT	src/modules/chats.rs:139	tier=protected	h=setup::set_permissions
 R	/api/chat/deferred-tools	DELETE	src/modules/routing.rs:80	tier=protected	h=reset_deferred
 R	/api/chat/deferred-tools	GET	src/modules/routing.rs:80	tier=protected	h=deferred
 R	/api/chat/deferred-tools	PUT	src/modules/routing.rs:80	tier=protected	h=set_deferred
 R	/api/chat/delegation-limits	DELETE	src/modules/routing.rs:74	tier=protected	h=reset_most_agents
 R	/api/chat/delegation-limits	GET	src/modules/routing.rs:74	tier=protected	h=most_agents
 R	/api/chat/delegation-limits	PUT	src/modules/routing.rs:74	tier=protected	h=set_most_agents
-R	/api/chat/detect-path	GET	src/modules/chats.rs:148	tier=protected	h=setup::shell_path
+R	/api/chat/detect-path	GET	src/modules/chats.rs:149	tier=protected	h=setup::shell_path
 R	/api/chat/effective-capabilities/preview	POST	src/modules/routing.rs:68	tier=protected	h=preview
-R	/api/chat/effort/stalls	GET	src/modules/chats.rs:147	tier=protected	h=setup::stalls
+R	/api/chat/effort/stalls	GET	src/modules/chats.rs:148	tier=protected	h=setup::stalls
 R	/api/chat/live-activity	GET	src/modules/chats.rs:86	tier=protected	h=sessions::at_work
 R	/api/chat/llm-consents	GET	src/modules/providers.rs:86	tier=protected	h=c::outside_projects
 R	/api/chat/llm-consents	PUT	src/modules/providers.rs:86	tier=protected	h=c::allow_outside_projects
@@ -538,8 +538,8 @@ R	/api/chat/model-aliases	PUT	src/modules/providers.rs:121	tier=protected	h=role
 R	/api/chat/model-policy	GET	src/modules/providers.rs:125	tier=protected	h=roles::policy
 R	/api/chat/model-policy	PUT	src/modules/providers.rs:125	tier=protected	h=roles::set_policy
 R	/api/chat/models	GET	src/modules/chats.rs:48	tier=public	h=setup::models
-R	/api/chat/permission-rules	GET	src/modules/chats.rs:142	tier=protected	h=setup::lasting_rules
-R	/api/chat/permission-rules/{id}	DELETE	src/modules/chats.rs:143	tier=protected	h=setup::revoke_rule
+R	/api/chat/permission-rules	GET	src/modules/chats.rs:143	tier=protected	h=setup::lasting_rules
+R	/api/chat/permission-rules/{id}	DELETE	src/modules/chats.rs:144	tier=protected	h=setup::revoke_rule
 R	/api/chat/provider-quotas	GET	src/modules/providers.rs:79	tier=protected	h=quotas::all
 R	/api/chat/providers	GET	src/modules/providers.rs:45	tier=protected	h=i::listing
 R	/api/chat/providers	POST	src/modules/providers.rs:45	tier=protected	h=i::create
@@ -575,10 +575,10 @@ R	/api/chat/sessions/backfill-previews	POST	src/modules/chats.rs:87	tier=protect
 R	/api/chat/sessions/{id}	DELETE	src/modules/chats.rs:56	tier=protected	h=sessions::delete
 R	/api/chat/sessions/{id}	GET	src/modules/chats.rs:56	tier=protected	h=sessions::one
 R	/api/chat/sessions/{id}	PATCH	src/modules/chats.rs:56	tier=protected	h=sessions::rename
-R	/api/chat/sessions/{id}/anchors	GET	src/modules/chats.rs:123	tier=protected	h=anchors::all
-R	/api/chat/sessions/{id}/anchors	POST	src/modules/chats.rs:123	tier=protected	h=anchors::add
-R	/api/chat/sessions/{id}/anchors/{anchor_id}	DELETE	src/modules/chats.rs:127	tier=protected	h=anchors::remove
-R	/api/chat/sessions/{id}/anchors/{anchor_id}	PATCH	src/modules/chats.rs:127	tier=protected	h=anchors::change
+R	/api/chat/sessions/{id}/anchors	GET	src/modules/chats.rs:124	tier=protected	h=anchors::all
+R	/api/chat/sessions/{id}/anchors	POST	src/modules/chats.rs:124	tier=protected	h=anchors::add
+R	/api/chat/sessions/{id}/anchors/{anchor_id}	DELETE	src/modules/chats.rs:128	tier=protected	h=anchors::remove
+R	/api/chat/sessions/{id}/anchors/{anchor_id}	PATCH	src/modules/chats.rs:128	tier=protected	h=anchors::change
 R	/api/chat/sessions/{id}/associate	POST	src/modules/chats.rs:70	tier=protected	h=sessions::associate
 R	/api/chat/sessions/{id}/associate/{entity_type}/{entity_id}	DELETE	src/modules/chats.rs:74	tier=protected	h=sessions::dissociate
 R	/api/chat/sessions/{id}/background-tasks	GET	src/modules/chats.rs:110	tier=protected	h=talk::background_tasks
@@ -588,16 +588,17 @@ R	/api/chat/sessions/{id}/children	GET	src/modules/chats.rs:63	tier=protected	h=
 R	/api/chat/sessions/{id}/close	POST	src/modules/chats.rs:62	tier=protected	h=sessions::close
 R	/api/chat/sessions/{id}/discussed	GET	src/modules/chats.rs:66	tier=protected	h=sessions::discussed
 R	/api/chat/sessions/{id}/discussed	POST	src/modules/chats.rs:66	tier=protected	h=sessions::discuss
-R	/api/chat/sessions/{id}/effort	PUT	src/modules/chats.rs:115	tier=protected	h=talk::set_effort
+R	/api/chat/sessions/{id}/effort	PUT	src/modules/chats.rs:116	tier=protected	h=talk::set_effort
 R	/api/chat/sessions/{id}/interrupt	POST	src/modules/chats.rs:101	tier=protected	h=talk::interrupt
 R	/api/chat/sessions/{id}/messages	GET	src/modules/chats.rs:93	tier=protected	h=talk::said
 R	/api/chat/sessions/{id}/messages	POST	src/modules/chats.rs:93	tier=protected	h=talk::say
 R	/api/chat/sessions/{id}/permissions/{request_id}	POST	src/modules/chats.rs:97	tier=protected	h=talk::answer
-R	/api/chat/sessions/{id}/routing	PUT	src/modules/chats.rs:114	tier=protected	h=talk::set_routing
-R	/api/chat/sessions/{id}/switch-provider	POST	src/modules/chats.rs:116	tier=protected	h=talk::switch_provider
+R	/api/chat/sessions/{id}/routing	PUT	src/modules/chats.rs:115	tier=protected	h=talk::set_routing
+R	/api/chat/sessions/{id}/spilled/{key}	GET	src/modules/chats.rs:114	tier=protected	h=talk::spilled
+R	/api/chat/sessions/{id}/switch-provider	POST	src/modules/chats.rs:117	tier=protected	h=talk::switch_provider
 R	/api/chat/sessions/{id}/tree	GET	src/modules/chats.rs:64	tier=protected	h=sessions::tree
 R	/api/chat/sessions/{id}/usage	GET	src/modules/chats.rs:65	tier=protected	h=sessions::usage
-R	/api/chat/subagents	POST	src/modules/chats.rs:120	tier=protected	h=talk::run_subagent
+R	/api/chat/subagents	POST	src/modules/chats.rs:121	tier=protected	h=talk::run_subagent
 R	/api/chat/team	GET	src/modules/team.rs:37	tier=protected	h=team
 R	/api/chat/team/message	POST	src/modules/team.rs:38	tier=protected	h=write
 R	/api/code/architecture	GET	src/modules/code.rs:77	tier=protected	h=architecture
