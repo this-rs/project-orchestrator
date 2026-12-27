@@ -13,7 +13,7 @@ function installGate(page) {
   for (const event of ['requestfailed', 'requestfinished']) {
     page.on(event, request => pending.delete(request))
   }
-  gate.idle = () => gate.checkpoints > 0 && pending.size === 0
+  gate.idle = () => !gate.lose && gate.checkpoints > 0 && pending.size === 0
   // A read already in flight at auth_ok could otherwise deliver the new
   // contents without recovery. Check when the read starts AND what it returns.
   gate.recover = async (slug, id, content) => {

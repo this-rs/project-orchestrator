@@ -38,12 +38,24 @@ function setup(content) {
 
 test('do not start the write while a login snapshot can still arrive', async () => {
   const { page, gate, read } = setup('new')
+  gate.lose = false
   const old = read()
   page.emit('request', old)
   assert(!gate.idle())
   page.emit('requestfinished', old)
   assert(gate.idle())
+  gate.lose = true
   assert.equal(await gate.recover('w', 'n', 'new'), '9')
+})
+
+test('end HTTP-only recovery even when the first ordinary checkpoint has not arrived', async () => {
+  const { gate } = setup('new')
+  gate.checkpoints = 0
+  assert(!gate.idle())
+  assert.equal(await gate.recover('w', 'n', 'new'), '9')
+  assert(gate.idle())
+  assert.equal(gate.lose, false)
+  assert.equal(gate.signals, 0)
 })
 
 test('a late successful HTTP response with the previous content fails', async () => {

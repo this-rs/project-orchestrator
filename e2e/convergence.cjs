@@ -351,6 +351,12 @@ async function runTests(){
     assert.equal(p.gate.auth,p.gate.epoch)
   })
   record({case:'equal count / different revisions / HTTP-only restart',offsets:lists.map((p,i)=>p.windows.slice(starts[i]).map(w=>w.offset))})
+  // HTTP alone repaired the rows, but the relay is still withholding the
+  // previous sequence. Deliver its real checkpoint and wait for the fresh
+  // first window before isolating the next, single-frame loss.
+  const prior = oracle.rows.find(n=>n.id===first.id)
+  await Promise.all(lists.map(p=>p.gate.recover(slug,first.id,prior.content)))
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   // Drop a final update, then forward only the real checkpoint. No missed
   // message, socket reopen, extra CRUD, reload, or user action may help.
   await eventually('settled reads before silent tail',async()=>assert(lists.every(p=>p.gate.idle())))
@@ -358,6 +364,7 @@ async function runTests(){
   const silent=oracle.rows[0]
   const changedTail=await change(silent,{content:run+' silent tail\ncheckpoint witness'})
   await observedLoss(lists,silent.id)
+  for (const {gate} of lists) assert.equal(gate.dropped,1,'expected one missing final note event')
   const controls=lists.map(({gate})=>({auth:gate.auth,delivered:gate.delivered,signals:gate.signals,checkpoints:gate.checkpoints,last:[...gate.connections][0].last}))
   for(const p of lists) {
     assert.equal((await dom(p)).find(row=>row.id===silent.id).title,silent.content.split('\n')[0])
