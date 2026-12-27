@@ -146,12 +146,14 @@ The conversation case checks both directions of the link in one session.
 
 | Historical operation | Browser action | Independent check |
 | --- | --- | --- |
+| [1–2](../../e2e/watch-upgrade.cjs) | Sync and start or stop file watching | Check indexed symbols in the browser after editing a disposable Rust source file. |
 | [9–11 and 43–45](../../e2e/neural-upgrade.cjs) | Recompute note energy, reinforce a pair and decay synapses | The six service calls share three routes. Compare weights and archived links with a control project. |
 | [12](../../e2e/activity.cjs) | Link a task, change focus to mention, unlink | Compare the forward and reverse indexes and four successive conditional writes with a loopback provider. |
 | [27–30](../../e2e/environment-records.cjs) | Add and edit an environment and one history entry | Compare typed request fields, environment, record and project matrix by ID. No execution or rollout. |
 | [32](../../e2e/features-upgrade.cjs) | Build feature graphs from indexed functions | Reject a foreign symbol and compare entity roles after restart. |
 | [35–36](../../e2e/protocols-upgrade.cjs) | Compose a protocol and simulate matching and opposite contexts | Check both state IDs, the transition, the linked skill and activation scores. No protocol execution. |
 | [46–51](../../e2e/personas-upgrade.cjs) | Create manually and from code, import, edit and remove file and function links | Inspect the graph, note copy, untouched links and both project scopes. |
+| [72–73](../../e2e/rfc-upgrade.cjs) | Create and edit proposals, transition status | Read note tags before the RFC endpoint can repair them. Check scope and sections. |
 | [87–88](../../e2e/triggers-upgrade.cjs) | Add and edit a disabled trigger with a project scope | Inspect the persisted configuration and filter by project. No scheduled action. |
 | [89](../../e2e/vault-upgrade.cjs) | Read metadata and lock the disposable local vault | Create, update, grant, revoke and delete via API only. The vault is a local file outside Obrain. This case does not establish parity for the historical write forms. |
 
@@ -176,3 +178,38 @@ files byte by byte over HTTP before and after restart, including old paths
 and missing assets. It rejects a second index, extra loaders and duplicate
 or altered entries. This does not inspect OCI layers or the signed installer.
 The workflow keeps the evidence and never publishes the test archive.
+
+
+## Starting the Linux standalone package
+
+Extract into an empty, versioned directory, keeping the old installation in
+place. The package's `serve-leptos` launcher selects its own absolute
+`dist` directory and leaves the working directory intact for configuration
+and data. A leftover root SPA, a second directory in `dist`, or a symlink
+at the entry point causes startup to fail without deleting anything.
+Run database conversion and recovery separately. The launcher never chooses
+a database, authorizes a cutover or modifies a service definition.
+
+The ordinary `orchestrator serve` command still supports explicit mixed or
+API-only installations. Do not copy the candidate over the contents of a
+legacy installation. The [first boot case](../../e2e/firstboot.cjs)
+starts from an older working directory with conflicting environment and YAML
+settings and checks the byte content served by the packaged launcher.
+
+## Receiver saturation
+
+The [native harness](../../src/modules/live/tests/browser_lag.rs) opens one
+Obrain store for graph and search and serves the same Axum router on two
+loopback listeners. It stops polling only the browser listener. The second
+listener handles six parallel note writes. A witness receiver checks their
+IDs on the native bus. 1,500 unrelated plan notifications displace those
+changes from the 1,024-entry channel before the browser listener resumes.
+
+[Chromium](../../e2e/server-lag.cjs) observes frames on the existing sockets.
+No proxy, synthetic loss frame or production test endpoint is involved.
+Each of three rounds requires a server loss notification in each tab, zero
+note frames, a fresh snapshot after the loss and exact ordered rows at the
+previously requested depth. Test setup uses a temporary account, a fixture
+configuration and the compiled Leptos distribution. This exercises the
+receiver path independently of the release binary tests. Run the named
+ignored test explicitly as in the `persistence` job in `upgrade.yml`.

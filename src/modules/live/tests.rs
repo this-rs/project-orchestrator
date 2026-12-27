@@ -145,3 +145,6 @@ async fn an_execution(graph: &MockGraphStore, project: Option<Uuid>) -> Uuid {
     graph.create_plan_run(&run).await.unwrap();
     run.run_id
 }
+
+#[cfg(feature = "obrain-backend")]
+mod browser_lag;

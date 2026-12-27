@@ -2,7 +2,7 @@ name: Upgrade from PO v0.0.20 and v0.0.21
 
 on:
   push:
-    branches: [feat/qualify-leptos-integrated]
+    branches: [feat/qualify-leptos-server-lag]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: ["consolidation/**", main]
@@ -113,6 +113,7 @@ jobs:
         if: success() || failure()
         run: |
           set -o pipefail
+          test -x "$RUNNER_TEMP/candidate/serve-leptos"
           node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
             | tee "$RUNNER_TEMP/leptos-firstboot.json"
       - name: Compare the standalone archive and the HTTP responses before and after restart
@@ -162,6 +163,18 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/relations.cjs > "$RUNNER_TEMP/leptos-relations.json"
           cat "$RUNNER_TEMP/leptos-relations.json"
+      - name: Sync the isolated source and observe changes with a real watcher
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/watch-upgrade.cjs > "$RUNNER_TEMP/leptos-watch-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-watch-upgrade.json"
+      - name: Reopen scoped proposals and check the backing notes before reading the RFCs
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/rfc-upgrade.cjs > "$RUNNER_TEMP/leptos-rfc-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-rfc-upgrade.json"
       - name: Compare two paged objective lists after reordering and deletion
         if: success() || failure()
         run: |
@@ -330,7 +343,34 @@ jobs:
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
           grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
+      - uses: ./.github/actions/trunk
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build the Leptos client and install test-only Chromium
+        run: |
+          (cd front && trunk build --locked --release --dist "$RUNNER_TEMP/lag-dist/next")
+          npm install --prefix "$RUNNER_TEMP/lag-browser" --no-save playwright@1.62.1
+          echo "NODE_PATH=$RUNNER_TEMP/lag-browser/node_modules" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/lag-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Saturate native receivers and verify both Chromium tabs without a relay
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          export PO_LAG_DIST="$RUNNER_TEMP/lag-dist"
+          export PO_LAG_REPORT="$RUNNER_TEMP/receiver-lag.json"
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            --ignored chromium_recovers_after_real_receiver_lag --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/receiver-lag.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/receiver-lag.log"
+          test -s "$PO_LAG_REPORT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-receiver-lag
+          path: ${{ runner.temp }}/receiver-lag.json
+          if-no-files-found: error
       - name: Distinguish invalid requests from missing targets on both stores
+        if: success() || failure()
         run: |
           set -o pipefail
           cargo test --locked --no-default-features --features obrain-backend --test api_contract -- \
