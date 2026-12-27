@@ -18,7 +18,7 @@ async fn long(h: &ActionHarness, many: i64, full_text: &str) -> (Uuid, Uuid) {
         data: data.to_string(),
         created_at: from + Duration::minutes(seq - 1),
     };
-    let said = |seq| {
+    let said = |seq: i64| {
         let data = json!({"type": "user_message", "content": seq.to_string()});
         event(seq, "user_message", data)
     };
