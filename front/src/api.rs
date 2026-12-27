@@ -99,10 +99,19 @@ impl Body {
 
 /// One round trip, as whoever is signed in. A token that is past its time is renewed, once.
 async fn ask(method: Method, at: &str, body: Body) -> Asked<Response> {
-    let mut answer = send(&method, at, &body).await?;
+    ask_at_version(method, at, body, None).await
+}
+
+async fn ask_at_version(
+    method: Method,
+    at: &str,
+    body: Body,
+    version: Option<u64>,
+) -> Asked<Response> {
+    let mut answer = send(&method, at, &body, version).await?;
     if answer.status() == 401 {
         match session::renew().await {
-            Ok(()) => answer = send(&method, at, &body).await?,
+            Ok(()) => answer = send(&method, at, &body, version).await?,
             Err(Failure::Refused { .. }) => {}
             // Nobody said that the session is over.
             Err(away) => return Err(away),
@@ -114,12 +123,15 @@ async fn ask(method: Method, at: &str, body: Body) -> Asked<Response> {
     refused(answer).await
 }
 
-async fn send(method: &Method, at: &str, body: &Body) -> Asked<Response> {
+async fn send(method: &Method, at: &str, body: &Body, version: Option<u64>) -> Asked<Response> {
     let mut asked = RequestBuilder::new(at)
         .method(method.clone())
         .credentials(RequestCredentials::Include);
     if let Some(token) = session::token() {
         asked = asked.header("Authorization", &format!("Bearer {token}"));
+    }
+    if let Some(version) = version {
+        asked = asked.header("If-Match", &format!(r#""{version}""#));
     }
     let ready = match body {
         Body::Nothing if method == Method::GET => {
@@ -201,6 +213,18 @@ pub async fn write<T: DeserializeOwned>(
     read(ask(method, at, Body::of(Some(with))).await?, at).await
 }
 
+/// Write against a numeric ETag. Renewal keeps the same precondition.
+/// A conflict goes back to the caller without retrying the mutation.
+pub async fn write_if_match<T: DeserializeOwned>(
+    method: Method,
+    at: &str,
+    with: Option<&impl Serialize>,
+    version: u64,
+) -> Asked<T> {
+    let response = ask_at_version(method, at, Body::of(with), Some(version)).await?;
+    read(response, at).await
+}
+
 /// The same, for the routes that open a session: with no token, and nothing to renew.
 pub(crate) async fn open<T: DeserializeOwned>(
     method: Method,
@@ -208,7 +232,7 @@ pub(crate) async fn open<T: DeserializeOwned>(
     with: Option<&impl Serialize>,
 ) -> Asked<T> {
     let body = Body::of(with);
-    read(refused(send(&method, at, &body).await?).await?, at).await
+    read(refused(send(&method, at, &body, None).await?).await?, at).await
 }
 
 /// `path?name=value&…`, without what is not there.

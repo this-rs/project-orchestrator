@@ -8,8 +8,8 @@ use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
 use po_contract::objectives::{AddTaskRequest, ObjectiveSeen};
 use po_contract::tasks::{
     AddDependenciesRequest, AddStepRequest, CommitSeen, CreateDecisionRequest, ModelAlias,
-    StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
-    UpdateStepRequest, UpdateTaskRequest, WorkedOn,
+    SetTaskExecutionProjectRequest, StepSeen, StepStatus, TaskExecutionProject, TaskListed,
+    TaskPlace, TaskSeen, TaskStatus, TaskWhole, UpdateStepRequest, UpdateTaskRequest, WorkedOn,
 };
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ use crate::api::{self, encoded};
 use crate::live;
 use crate::moment::{Moment, in_full};
 use crate::nav::{self, Concept};
-use crate::reading::{Known, Reading, reading};
+use crate::reading::{Answer, Known, Reading, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
 use crate::ui::{
@@ -81,8 +81,11 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
         steps.sort_by_key(|step| step.order);
         steps
     });
-    let place =
-        reading(move || async move { api::get::<TaskPlace>(&format!("{}/plan", at(id))).await });
+    let place = reading(move || {
+        live.follow(EntityType::Task);
+        live.follow(EntityType::Plan);
+        async move { api::get::<TaskPlace>(&format!("{}/plan", at(id))).await }
+    });
     let waits = reading(move || {
         live.follow(EntityType::Task);
         async move { api::get::<Vec<TaskSeen>>(&format!("{}/blockers", at(id))).await }
@@ -263,7 +266,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                 <section class="po-card po-said" aria-label=tr!("forms.field.description")><Prose text=description /></section>
             </Show>
 
-            <Show when=move || status.read() == TaskStatus::Completed><Verdict id=id place=place /></Show>
+            <Show when=move || status.read() == TaskStatus::Completed><Verdict id=id /></Show>
             <Steps steps=steps task=task doing=doing />
             <Show when=move || !criteria.read().is_empty()>
                 <Section title=tr!("taskDetail.acceptance") count=Signal::derive(move || Some(criteria.read().len()))>
@@ -300,6 +303,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
             <Conversations of="task" id=id />
             <Section title=tr!("taskDetail.details.title")>
                 {move || its.get().map(|its| view! { <Facts items=details(its) /> })}
+                <ExecutionProject id=id status=status on_done=Callback::new(move |()| place.again()) />
                 <Model id=id its=its />
             </Section>
         </article>
@@ -400,22 +404,42 @@ fn details(its: TaskSeen) -> Vec<(String, AnyView)> {
         .collect()
 }
 
+/// A stale override is not a request to submit a global verdict.
+fn valid_for_feedback(target: &TaskExecutionProject) -> bool {
+    match target.effective_project_id {
+        Some(id) => {
+            target.project_id.is_none_or(|explicit| explicit == id)
+                && target.projects.iter().any(|project| project.id == id)
+        }
+        None => target.project_id.is_none() && target.projects.is_empty(),
+    }
+}
+
 /// Whether it delivered. It is for a person to say: that whoever did it calls it done teaches nothing.
 #[component]
-fn Verdict(id: Uuid, place: Reading<TaskPlace>) -> impl IntoView {
+fn Verdict(id: Uuid) -> impl IntoView {
     let notices = use_notices();
     let (busy, said) = (RwSignal::new(false), RwSignal::new(false));
     let says = move |score: f64| {
         busy.set(true);
-        let opinion = CreateFeedbackRequest {
-            target_type: FeedbackTarget::Task,
-            target_id: id,
-            score,
-            comment: None,
-            project_id: place.ready().and_then(|it| it.project).map(|it| it.id),
-            session_id: None,
-        };
         leptos::task::spawn_local(async move {
+            let path = format!("{}/execution-project", at(id));
+            let target = match api::get::<TaskExecutionProject>(&path).await {
+                Ok(target) if valid_for_feedback(&target) => target,
+                _ => {
+                    busy.try_set(false);
+                    notices.failed(tr!("tasks.verdict.failed"));
+                    return;
+                }
+            };
+            let opinion = CreateFeedbackRequest {
+                target_type: FeedbackTarget::Task,
+                target_id: id,
+                score,
+                comment: None,
+                project_id: target.effective_project_id,
+                session_id: None,
+            };
             match api::change(Method::POST, "/api/feedback", Some(&opinion)).await {
                 Ok(()) => {
                     said.try_set(true);
@@ -812,5 +836,146 @@ fn Model(id: Uuid, its: Memo<Option<TaskSeen>>) -> impl IntoView {
                 <Select label=tr!("providers.run.modelAlias") choices=choices value=chosen titled=true />
             </div>
         </Show>
+    }
+}
+
+/// Explicit task project choice. Re-read the same contract after a write.
+#[component]
+fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>) -> impl IntoView {
+    let (live, notices) = (live::using(), use_notices());
+    let state = reading(move || {
+        live.follow(EntityType::Task);
+        live.follow(EntityType::Plan);
+        async move { api::get::<TaskExecutionProject>(&format!("{}/execution-project", at(id))).await }
+    });
+    let chosen = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    Effect::new(move |_| {
+        if let Some(value) = state.ready() {
+            chosen.set(
+                value
+                    .project_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+            );
+        }
+    });
+    let choices = Signal::derive(move || {
+        let value = state.ready();
+        let mut options = Vec::new();
+        if let Some(value) = value {
+            if let Some(old) = value
+                .project_id
+                .filter(|id| !value.projects.iter().any(|p| p.id == *id))
+            {
+                options.push(Choice::new(
+                    old.to_string(),
+                    tr!("forms.invalidExecutionProject"),
+                ));
+            }
+            options.extend(
+                value
+                    .projects
+                    .into_iter()
+                    .map(|p| Choice::new(p.id.to_string(), p.name)),
+            );
+        }
+        with_all(tr!("forms.inheritExecutionProject"), options)
+    });
+    let save = move |_| {
+        if busy.get_untracked() || status.get_untracked() == TaskStatus::InProgress {
+            return;
+        }
+        let Some(value) = state.ready() else {
+            return;
+        };
+        let selected = chosen.get_untracked();
+        if value
+            .project_id
+            .map(|id| id.to_string())
+            .unwrap_or_default()
+            == selected
+        {
+            return;
+        }
+        let path = format!("{}/execution-project", at(id));
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            let result = if selected.is_empty() {
+                api::change(Method::DELETE, &path, None::<&()>).await
+            } else if let Ok(project_id) = selected.parse::<Uuid>() {
+                api::change(
+                    Method::PUT,
+                    &path,
+                    Some(&SetTaskExecutionProjectRequest { project_id }),
+                )
+                .await
+            } else {
+                busy.set(false);
+                return;
+            };
+            match result {
+                Ok(()) => {
+                    let expected = selected.parse::<Uuid>().ok();
+                    match api::get::<TaskExecutionProject>(&path).await {
+                        Ok(current) if current.project_id == expected => on_done.run(()),
+                        Ok(_) => notices.failed(tr!("forms.executionProjectNotSaved")),
+                        Err(why) => notices.failed(why.said()),
+                    }
+                    state.again();
+                }
+                Err(why) => notices.failed(why.said()),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <div class="po-form po-model">
+            <Show when=move || state.ready().is_some()>
+                <Select label=tr!("forms.executionProject") choices=choices value=chosen titled=true />
+                <p>{move || state.ready().and_then(|it| it.projects.into_iter().find(|p| Some(p.id) == it.effective_project_id)).map(|p| p.name).unwrap_or_else(|| tr!("forms.invalidExecutionProject"))}</p>
+                <button type="button" class="vw-bouton" on:click=save
+                    disabled=move || busy.get() || status.get() == TaskStatus::InProgress || state.ready().is_none_or(|it| it.project_id.map(|id| id.to_string()).unwrap_or_default() == chosen.get())>
+                    {tr!("forms.saveExecutionProject")}
+                </button>
+            </Show>
+            {move || match state.get() {
+                Answer::Failed(why) => Some(view! { <p class="vw-champ-erreur" role="alert">{why.said()}</p> }),
+                _ => None,
+            }}
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod feedback_scope {
+    use super::*;
+    use po_contract::plans::PlanProject;
+
+    #[test]
+    fn only_a_member_or_a_truly_global_task_can_receive_feedback() {
+        let id = Uuid::from_u128(1);
+        let mut target = TaskExecutionProject {
+            project_id: None,
+            effective_project_id: None,
+            projects: vec![],
+        };
+        assert!(valid_for_feedback(&target));
+        target.project_id = Some(id);
+        assert!(!valid_for_feedback(&target));
+        target.effective_project_id = Some(id);
+        assert!(!valid_for_feedback(&target));
+        target.projects.push(PlanProject {
+            id,
+            name: "This".into(),
+            slug: "this".into(),
+        });
+        assert!(valid_for_feedback(&target));
+        target.project_id = Some(Uuid::from_u128(2));
+        assert!(!valid_for_feedback(&target));
+        target.project_id = None;
+        assert!(valid_for_feedback(&target));
+        target.effective_project_id = None;
+        assert!(!valid_for_feedback(&target));
     }
 }

@@ -279,27 +279,11 @@ fn project_page(page: Concept, render: fn(ProjectSeen) -> AnyView) -> impl IntoV
     view! { <Page title=page.name()>{body}</Page> }
 }
 
+mod records;
+
 #[component]
 pub fn Deployments() -> impl IntoView {
-    project_page(Concept::Deployments, |p| {
-        let at = format!("/api/projects/{}/deployment-matrix", p.id);
-        let read =
-            load::<Vec<op::MatrixEntry>>(at, &[EntityType::Environment, EntityType::Deployment]);
-        let body = show(read, |entries| {
-            rows(entries, |entry| {
-                let env = entry.environment;
-                let name = format!("{} · {}", env.name, env.kind);
-                let latest=entry.latest_deployment.map(|d|{
-                let what=d.version.or(d.commit_sha).unwrap_or_default();
-                view!{ <span>{d.status}" "{what}</span><RelativeTime ms=d.started_at.timestamp_millis() /> }
-            });
-                view! {<Row title=name says=env.description.unwrap_or_default() facts=ViewFnOnce::from(move ||view!{
-                    {latest} <span>{entry.recent_statuses.join(" · ")}</span>
-                }) />}
-            })
-        });
-        view! { {refresh(read)} {body} }.into_any()
-    })
+    project_page(Concept::Deployments, |p| records::matrix(p.id))
 }
 
 fn on(enabled: bool) -> String {
@@ -364,7 +348,11 @@ pub fn Triggers() -> impl IntoView {
                 }) /> }
             })
         });
-        view! {{refresh(read)} {body}}.into_any()
+        let here = Here::using();
+        view! {
+            <a class="vw-bouton" href=move || format!("{}/manage", Concept::Triggers.at(&here.slug.read()))>{tr!("front.catalog.manage")}</a>
+            {refresh(read)} {body}
+        }.into_any()
     })
 }
 
