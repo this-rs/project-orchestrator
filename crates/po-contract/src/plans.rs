@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::tasks::{AddStepRequest, TaskWhole};
+use crate::tasks::{AddStepRequest, TaskStatus, TaskWhole};
 
 /// Status of a plan
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,6 +136,26 @@ pub struct PlanWhole {
     pub plan: PlanSeen,
     pub tasks: Vec<TaskWhole>,
     pub constraints: Vec<ConstraintSeen>,
+}
+
+/// The approved execution scope reviewed before an explicit plan start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedPlan {
+    pub primary_project_id: Uuid,
+    pub multi_project: bool,
+    pub tasks: Vec<ExpectedPlanTask>,
+}
+
+/// Include every task, even one the runner will skip. Its project is the
+/// effective target, including an inherited primary project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedPlanTask {
+    pub task_id: Uuid,
+    pub project_id: Uuid,
+    pub status: TaskStatus,
+    pub depends_on: Vec<Uuid>,
 }
 
 /// How many tasks something has, and how many of them are done.

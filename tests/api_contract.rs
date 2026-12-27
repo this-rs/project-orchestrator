@@ -6744,7 +6744,7 @@ async fn plan_run_http_survives_obrain_restart() {
     state.neo4j = graph.clone();
     let api = Api::on(router_running(state).await);
     let receipt = root.join("run.json");
-    let (plan, task, id): (Uuid, Uuid, Uuid) = if posting {
+    let (plan, task, id, request): (Uuid, Uuid, Uuid, Value) = if posting {
         fs::create_dir(&cwd).unwrap();
         assert!(Command::new("git")
             .current_dir(&cwd)
@@ -6757,6 +6757,7 @@ async fn plan_run_http_survives_obrain_restart() {
         graph.create_project(&project).await.unwrap();
         let mut plan = test_plan();
         plan.project_id = Some(project.id);
+        plan.status = PlanStatus::Approved;
         graph.create_plan(&plan).await.unwrap();
         let mut task = test_task();
         task.status = TaskStatus::Completed;
@@ -6767,8 +6768,29 @@ async fn plan_run_http_survives_obrain_restart() {
         assert_eq!(rows[0].id, task.id);
         assert_eq!(rows[0].status, TaskStatus::Completed);
         let path = format!("/api/plans/{}/run", plan.id);
-        let request =
-            json!({"cwd": cwd, "max_cost_usd": 2.5, "max_tokens": 44, "triggered_by": "manual"});
+        // Confirm the exact review state exposed to a client. Completing
+        // a task here must not have changed the plan's explicit approval.
+        let (status, shown) = api.get(&format!("/api/plans/{}", plan.id)).await;
+        assert_eq!(status, 200);
+        assert_eq!(shown["plan"]["status"], "approved");
+        assert_eq!(shown["plan"]["project_id"], json!(project.id));
+        assert_eq!(shown["tasks"][0]["task"]["id"], json!(task.id));
+        assert_eq!(shown["tasks"][0]["task"]["status"], "completed");
+        assert_eq!(shown["tasks"][0]["depends_on"], json!([]));
+        let (status, target) = api
+            .get(&format!("/api/tasks/{}/execution-project", task.id))
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(target["effective_project_id"], json!(project.id));
+        let request = json!({
+            "cwd": cwd, "project_slug": project.slug, "triggered_by": "manual",
+            "max_cost_usd": 2.5, "max_tokens": 44,
+            "expected_plan": {
+                "primary_project_id": project.id, "multi_project": false,
+                "tasks": [{"task_id": task.id, "project_id": target["effective_project_id"],
+                    "status": "completed", "depends_on": []}]
+            }
+        });
         let mut stale = request.clone();
         stale["expected_multi_project_scope"] = json!({"primary_project_id": project.id,
             "tasks": [{"task_id": task.id, "project_id": project.id}]});
@@ -6779,7 +6801,37 @@ async fn plan_run_http_survives_obrain_restart() {
             .unwrap()
             .contains("expected a multi-project run"));
         assert_eq!(api.get(&format!("{path}s")).await, (200, json!([])));
-        let (status, start) = api.ask("POST", &path, Some(request)).await;
+        let reviewed = &request["expected_plan"]["tasks"][0];
+        for (field, value) in [
+            ("/cwd", json!(".")),
+            ("/project_slug", json!("other")),
+            ("/max_cost_usd", json!(0)),
+            ("/max_cost_usd", json!(-1)),
+            ("/max_cost_usd", Value::Null),
+            ("/max_tokens", json!(0)),
+            ("/max_tokens", Value::Null),
+            ("/expected_plan/primary_project_id", json!(Uuid::nil())),
+            ("/expected_plan/multi_project", json!(true)),
+            ("/expected_plan/tasks", json!([])),
+            ("/expected_plan/tasks", json!([reviewed, reviewed])),
+            ("/expected_plan/tasks/0/task_id", json!(Uuid::nil())),
+            ("/expected_plan/tasks/0/project_id", json!(Uuid::nil())),
+            ("/expected_plan/tasks/0/status", json!("pending")),
+            ("/expected_plan/tasks/0/depends_on", json!([Uuid::nil()])),
+        ] {
+            let mut changed = request.clone();
+            *changed.pointer_mut(field).unwrap() = value;
+            let (status, reason) = api.ask("POST", &path, Some(changed)).await;
+            assert_eq!(status, 400, "{field}: {reason}");
+            assert!(reason["error"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(runner::RUNNER_STATE.read().await.is_none());
+            assert_eq!(
+                graph.get_plan(plan.id).await.unwrap().unwrap().status,
+                PlanStatus::Approved
+            );
+            assert_eq!(api.get(&format!("{path}s")).await, (200, json!([])));
+        }
+        let (status, start) = api.ask("POST", &path, Some(request.clone())).await;
         assert_eq!(status, 202, "{start}");
         let id: Uuid = serde_json::from_value(start["run_id"].clone()).unwrap();
         assert_eq!(
@@ -6793,7 +6845,7 @@ async fn plan_run_http_survives_obrain_restart() {
         })
         .await
         .unwrap();
-        let ids = (plan.id, task.id, id);
+        let ids = (plan.id, task.id, id, request);
         fs::write(&receipt, serde_json::to_vec(&ids).unwrap()).unwrap();
         ids
     } else {
@@ -6801,6 +6853,19 @@ async fn plan_run_http_survives_obrain_restart() {
         assert!(runner::RUNNER_STATE.read().await.is_none());
         serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap()
     };
+    // A replay of the exact accepted body must now fail, including in
+    // the fresh process where the runner has no in-memory state.
+    let (status, reason) = api
+        .ask("POST", &format!("/api/plans/{plan}/run"), Some(request))
+        .await;
+    assert_eq!(status, 400, "{reason}");
+    assert!(reason["error"]
+        .as_str()
+        .unwrap()
+        .contains("plan is not approved"));
+    if !posting {
+        assert!(runner::RUNNER_STATE.read().await.is_none());
+    }
     let path = format!("/api/runs/{id}");
     let (status, saved) = api.get(&path).await;
     assert_eq!(status, 200);
@@ -6918,9 +6983,12 @@ async fn a_plan_runs() {
         "triggered_by",
         "cwd",
     ];
+    // The runner persists the canonical checkout, including on macOS
+    // where the temporary directory can use the /var -> /private/var alias.
+    let saved_cwd = dir.path().canonicalize().unwrap();
     assert_eq!(
         json!(said.map(|f| ended[0][f].clone())),
-        json!([run, plan, "completed", 1, [done], [], "manual", cwd])
+        json!([run, plan, "completed", 1, [done], [], "manual", saved_cwd])
     );
     let one = format!("/api/runs/{}", run.as_str().unwrap());
     let (status, read) = api.get(&one).await;

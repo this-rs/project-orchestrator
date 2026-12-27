@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
+use po_contract::plans::{ExpectedPlan, PlanStatus};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -88,6 +89,115 @@ impl ExpectedMultiProjectScope {
         routes.check_scope(Some(self.primary_project_id), tasks)?;
         // The persisted manifest already contains exactly the confirmed map.
         routes.scope_confirmed = true;
+        Ok(())
+    }
+}
+
+/// A start from the review form must carry both limits explicitly. Keep the
+/// submitted values separate from the server defaults until admission.
+pub(crate) struct PlanApproval {
+    pub expected: ExpectedPlan,
+    pub max_cost_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+
+impl PlanApproval {
+    /// Compare the actual waves and prepared checkouts under RUNNER_START_LOCK,
+    /// before the runner persists the run or starts any work.
+    pub(super) async fn require(
+        self,
+        graph: &dyn GraphStore,
+        state: &mut super::RunnerState,
+        waves: &[Wave],
+        cwd: &str,
+        slug: Option<&str>,
+    ) -> Result<()> {
+        let limits = state.limits.context("missing run limits")?;
+        ensure!(
+            self.max_cost_usd
+                .is_some_and(|usd| usd.is_finite() && usd > 0.0)
+                && self.max_cost_usd == Some(limits.budget.max_cost_usd)
+                && self.max_tokens.is_some_and(|tokens| tokens > 0)
+                && self.max_tokens == limits.session_max_tokens,
+            "reviewed start requires positive USD and per-session token limits"
+        );
+        let expected = self.expected;
+        let primary = expected.primary_project_id;
+        let plan = graph
+            .get_plan(state.plan_id)
+            .await?
+            .context("missing plan")?;
+        ensure!(plan.status == PlanStatus::Approved, "plan is not approved");
+        ensure!(
+            plan.project_id == Some(primary) && state.project_id == Some(primary),
+            "primary project changed"
+        );
+        let slug = slug
+            .filter(|s| !s.trim().is_empty())
+            .context("missing primary slug")?;
+        let project = graph
+            .get_project_by_slug(slug)
+            .await?
+            .context("missing primary project")?;
+        ensure!(
+            project.id == primary
+                && project.slug == slug
+                && project.root_path == cwd
+                && Path::new(cwd).is_absolute()
+                && Path::new(cwd).is_dir(),
+            "primary project slug or root changed"
+        );
+        let members = graph.list_plan_project_slugs(state.plan_id).await?;
+        ensure!(
+            members.contains(&project.slug)
+                && (members.len() > 1) == expected.multi_project
+                && state.repositories.is_some() == expected.multi_project,
+            "plan project mode changed"
+        );
+
+        let mut remaining = BTreeMap::new();
+        for task in &expected.tasks {
+            ensure!(
+                remaining.insert(task.task_id, task).is_none(),
+                "duplicate reviewed task"
+            );
+        }
+        ensure!(
+            !remaining.is_empty() && remaining.len() == state.total_tasks,
+            "task set changed"
+        );
+        for task in waves.iter().flat_map(|w| &w.tasks) {
+            let reviewed = remaining
+                .remove(&task.id)
+                .context("unexpected or duplicate wave task")?;
+            ensure!(task.status == reviewed.status, "task status changed");
+            let deps: BTreeSet<_> = task.depends_on.iter().copied().collect();
+            ensure!(
+                deps.len() == task.depends_on.len()
+                    && deps.len() == reviewed.depends_on.len()
+                    && deps == reviewed.depends_on.iter().copied().collect(),
+                "task dependencies changed or duplicated"
+            );
+            // An invalid explicit assignment is an error. Only the store
+            // resolves inheritance and validates the effective target.
+            let target = graph
+                .get_project_for_task(task.id)
+                .await?
+                .context("missing task target")?;
+            ensure!(
+                target.id == reviewed.project_id
+                    && (expected.multi_project || target.id == primary),
+                "task project changed"
+            );
+        }
+        ensure!(remaining.is_empty(), "task removed from waves");
+        if let Some(routes) = state.repositories.as_mut() {
+            routes.check_scope(
+                Some(primary),
+                expected.tasks.iter().map(|t| (t.task_id, t.project_id)),
+            )?;
+            routes.scope_confirmed = true;
+        }
         Ok(())
     }
 }

@@ -414,6 +414,7 @@ pub fn McpFederation() -> impl IntoView {
 mod backfill;
 mod code_analysis;
 mod federation;
+mod run;
 mod search_settings;
 mod upkeep;
 
@@ -453,10 +454,21 @@ fn run_rows(here: Here, runs: Vec<op::Run>) -> AnyView {
             tr!("ui.status.failed")
         );
         let when = run.started_at.timestamp_millis();
+        let limits = run.limits.map(|limits| {
+            let session = limits.session_max_tokens.map(|cap| view! {
+                <span data-run-session-limit="">{tr!("front.runForm.tokens")}" "{cap}</span>
+            });
+            view! {
+                <span data-run-usd-limit="">{tr!("front.catalogPolicy.runUsd")}" "{limits.budget.max_cost_usd}</span>
+                " "{session}
+            }
+        });
         view! {
             <Row title=run.plan_title href=here.one(Concept::Plans,run.plan_id) says=run.current_task_title.unwrap_or_default()
             trailing=ViewFnOnce::from(move ||view!{ <RelativeTime ms=when /> })
-            facts=ViewFnOnce::from(move ||view!{<span>{progress}</span>}) />
+            facts=ViewFnOnce::from(move ||view!{
+                <span data-run-id=run.run_id.to_string()>{progress}" "{limits}</span>
+            }) />
         }
     })
 }
@@ -466,17 +478,24 @@ pub fn Runner() -> impl IntoView {
     let here = Here::using();
     let id = super::one::named_here();
     let live = live::using();
+    // A live update can replace the rows while the POST is still in flight.
+    let sending = RwSignal::new(false);
     let read = reading(move || {
         live.follow(EntityType::Plan);
         live.follow(EntityType::Runner);
+        live.follow(EntityType::Task);
         let wanted = id.get();
         async move {
-            let plan =
+            let whole =
                 match api::get::<PlanWhole>(&format!("/api/plans/{}", encoded(&wanted))).await {
-                    Ok(whole) => whole.plan,
+                    Ok(whole) => whole,
                     Err(why) if why.is_not_there() => return Ok(None),
                     Err(why) => return Err(why),
                 };
+            let plan = &whole.plan;
+            if wanted.parse::<uuid::Uuid>().ok() != Some(plan.id) {
+                return Err(api::Failure::Inconsistent);
+            }
             let at = format!("/api/plans/{}/runs?limit=200", plan.id);
             let mut runs = api::get::<Vec<op::Run>>(&at).await?;
             if runs.iter().any(|it| it.plan_id != plan.id) {
@@ -485,19 +504,28 @@ pub fn Runner() -> impl IntoView {
             for run in &mut runs {
                 run.plan_title.clone_from(&plan.title);
             }
-            Ok(Some((wanted, plan, runs)))
+            Ok(Some((wanted, whole, runs)))
         }
     });
+    let reload = Callback::new(move |()| read.again());
     let body = show(read, move |answer| {
-        let Some((wanted, plan, runs)) = answer else {
+        let Some((wanted, whole, runs)) = answer else {
             return view! {<Empty title=tr!("planDetail.loadFailed") />}.into_any();
         };
         if id.get() != wanted {
             return view! {<RowsToCome rows=2 />}.into_any();
         }
         let href = Concept::Plans.one_at(&here.slug.read(), &wanted);
+        let title = whole.plan.title.clone();
+        let start = (whole.plan.status == po_contract::plans::PlanStatus::Approved
+            && !whole.tasks.is_empty())
+        .then(move || {
+            view! {
+                <run::Start whole=whole sending=sending refresh=reload />
+            }
+        });
         let history = run_rows(here, runs);
-        view! { <a class="po-parent" href=href>{plan.title}</a>{history} }.into_any()
+        view! { <a class="po-parent" href=href>{title}</a>{start}{history} }.into_any()
     });
     view! { <Page title=Concept::Automation.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
 }

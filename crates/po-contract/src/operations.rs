@@ -58,6 +58,20 @@ pub struct Run {
     pub status: String,
     pub started_at: DateTime<Utc>,
     pub current_task_title: Option<String>,
+    /// Earlier histories have no persisted limits.
+    #[serde(default)]
+    pub limits: Option<RunLimits>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RunLimits {
+    pub budget: RunBudget,
+    pub session_max_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RunBudget {
+    pub max_cost_usd: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

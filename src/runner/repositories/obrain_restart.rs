@@ -3,7 +3,7 @@
 
 use super::{ephemeral_worktree, Claims, RepositoryRun};
 use crate::modules::plan_runs::scope_tests::restart_request;
-use crate::neo4j::models::TaskStatus;
+use crate::neo4j::models::{PlanStatus, TaskStatus};
 use crate::neo4j::traits::*;
 use crate::obrain::{Creation, ObrainGraphStore};
 use crate::runner::eligibility::resume_breakdown;
@@ -128,10 +128,16 @@ async fn seed(store: &ObrainGraphStore, root: &Path) -> Result<RunnerState> {
     let targets: Vec<_> = (0..NAMES.len())
         .map(|i| json!({"task_id": task(i), "project_id": project(i)}))
         .collect();
-    let (scope, limits) = restart_request(json!({
+    // Review in reverse order. Admission depends on the graph, never row order.
+    let reviewed: Vec<_> = (0..NAMES.len()).rev().map(|i| {
+        let deps: Vec<_> = i.checked_sub(1).map(task).into_iter().collect();
+        json!({"task_id":task(i), "project_id":project(i), "status":"pending", "depends_on":deps})
+    }).collect();
+    let (scope, approval, limits) = restart_request(json!({
         "cwd": root.join(NAMES[0]), "project_slug": NAMES[0], "triggered_by": "manual",
         "max_cost_usd": 1.0, "max_tokens": 44,
-        "expected_multi_project_scope": {"primary_project_id": project(0), "tasks": targets}
+        "expected_multi_project_scope": {"primary_project_id": project(0), "tasks": targets},
+        "expected_plan": {"primary_project_id":project(0), "multi_project":true, "tasks":reviewed}
     }));
     let mut user = test_user();
     user.id = OWNER;
@@ -140,6 +146,7 @@ async fn seed(store: &ObrainGraphStore, root: &Path) -> Result<RunnerState> {
     let claims = Claims::person(&user.id.to_string(), &user.email, &user.name);
     let mut plan = test_plan();
     plan.id = PLAN;
+    plan.status = PlanStatus::Approved;
     store.create_plan(&plan).await?;
     // The last link sets the primary. Keep all four memberships.
     for (i, &name) in NAMES.iter().enumerate().rev() {
@@ -182,6 +189,26 @@ async fn seed(store: &ObrainGraphStore, root: &Path) -> Result<RunnerState> {
         &waves.waves,
     )
     .await?;
+    let cwd = path.to_str().context("primary")?;
+    for dependencies in [vec![], vec![task(0)], vec![task(2), task(2)]] {
+        let mut stale = super::PlanApproval {
+            expected: approval.expected.clone(),
+            max_cost_usd: approval.max_cost_usd,
+            max_tokens: approval.max_tokens,
+        };
+        stale.expected.tasks[0].depends_on = dependencies;
+        let error = stale
+            .require(store, &mut state, &waves.waves, cwd, Some(NAMES[0]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dependencies"), "{error}");
+        assert!(!state.repositories.as_ref().unwrap().scope_confirmed);
+        assert!(store.get_plan_run(RUN).await?.is_none());
+    }
+    approval
+        .require(store, &mut state, &waves.waves, cwd, Some(NAMES[0]))
+        .await?;
+    assert!(state.repositories.as_ref().unwrap().scope_confirmed);
     scope.require(state.repositories.as_mut())?;
     store.create_plan_run(&state).await?;
     Ok(state)

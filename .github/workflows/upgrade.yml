@@ -164,6 +164,13 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/operations.cjs > "$RUNNER_TEMP/leptos-operations.json"
           cat "$RUNNER_TEMP/leptos-operations.json"
+      - name: Confirm one completed plan in Leptos and reopen its history without agent executions
+        if: success() || failure()
+        run: |
+          node --test e2e/plan-run-upgrade.test.cjs
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/plan-run-upgrade.cjs > "$RUNNER_TEMP/leptos-plan-run-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-plan-run-upgrade.json"
       - name: Reopen project writes and membership across two restarts
         if: success() || failure()
         run: |

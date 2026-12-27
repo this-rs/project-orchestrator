@@ -28,7 +28,7 @@ use crate::runner::persona::{
 #[cfg(test)]
 use crate::runner::prompt::{build_runner_constraints, RunnerPromptContext};
 use crate::runner::pull_request;
-use crate::runner::repositories::{ExpectedMultiProjectScope, RepositoryRun};
+use crate::runner::repositories::{ExpectedMultiProjectScope, PlanApproval, RepositoryRun};
 use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunLimits, RunnerState};
 use crate::runner::vector::VectorCollector;
 use crate::runner::verifier::TaskVerifier;
@@ -1481,7 +1481,7 @@ impl PlanRunner {
         cwd: String,
         project_slug: Option<String>,
     ) -> Result<StartResult> {
-        self.start_with_scope(plan_id, trigger, cwd, project_slug, None)
+        self.start_with_scope(plan_id, trigger, cwd, project_slug, None, None)
             .await
     }
 
@@ -1492,6 +1492,7 @@ impl PlanRunner {
         cwd: String,
         project_slug: Option<String>,
         expected: Option<ExpectedMultiProjectScope>,
+        approval: Option<PlanApproval>,
     ) -> Result<StartResult> {
         // 0. One run at a time in this process: held until the new run is in
         //    the globals, so two starts cannot both pass the check.
@@ -1546,6 +1547,18 @@ impl PlanRunner {
         if let Some(expected) = expected {
             expected
                 .require(state.repositories.as_mut())
+                .map_err(|error| RunRefused::Unfit(error.to_string()))?;
+        }
+        if let Some(approval) = approval {
+            approval
+                .require(
+                    self.graph.as_ref(),
+                    &mut state,
+                    &waves_result.waves,
+                    &cwd,
+                    project_slug.as_deref(),
+                )
+                .await
                 .map_err(|error| RunRefused::Unfit(error.to_string()))?;
         }
         self.goes_with(state.project_id);
