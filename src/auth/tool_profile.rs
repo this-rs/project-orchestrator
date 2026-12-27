@@ -1492,6 +1492,7 @@ mod tests {
             "/api/documents",
             "/api/epistemic",
             "/api/feedback",
+            "/api/figures",
             "/api/graph",
             "/api/hooks",
             "/api/progress",
