@@ -67,12 +67,19 @@ fn Sessions(workspace: String) -> impl IntoView {
         let id = it.id().to_string();
         let ms = it.session.updated_at.timestamp_millis();
         let active = streaming(&it);
+        let session_id = it.id();
+        let own =
+            it.mirror_of.is_none() && it.workspace_slug.as_deref() == Some(workspace.as_str());
+        let slug = workspace.clone();
         view! {
             <Row title=title(&it) href=href says=it.preview.unwrap_or_default()
                 leading=ViewFnOnce::from(move || view! {
                     <span data-chat-session=id>{icon(lu::LuMessageSquare)}</span>
                 })
                 trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
+                menu=ViewFnOnce::from(move || (own && !active).then(|| view! {
+                    <super::session_actions::Actions id=session_id workspace=slug done=Callback::new(move |()| list.again()) />
+                }))
                 facts=ViewFnOnce::from(move || view! {
                     {active.then(|| view! { <Fact says=tr!("anchors.linked.active") /> })}
                     {it.project_slug.map(|slug| view! { <Fact says=slug /> })}

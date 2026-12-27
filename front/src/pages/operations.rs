@@ -406,11 +406,14 @@ pub fn McpFederation() -> impl IntoView {
             view! { <Row title=server.display_name says=info /> }
         })
     });
-    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
+    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}
+        {super::settings::administrator().then(move ||view!{<federation::Connect read=read />})}
+    </Page> }
 }
 
 mod backfill;
 mod code_analysis;
+mod federation;
 mod search_settings;
 mod upkeep;
 
@@ -426,7 +429,7 @@ pub fn Admin() -> impl IntoView {
             let href = Signal::derive(move || super::projects::page_of(&here.slug.read(), &its));
             view! { <Row title=p.name href=href facts=ViewFnOnce::from(move ||view!{
                 {super::settings::administrator().then(||view!{<upkeep::Upkeep project=p.id />})}
-                {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug on_done=again />
+                {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug directory_of=p.id on_done=again />
                     {super::settings::administrator().then(||view!{<code_analysis::CodeAnalysis slug=slug />})}})}
             }) /> }
         })

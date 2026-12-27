@@ -26,6 +26,7 @@ mod proposal;
 mod proposals;
 mod protocols;
 mod relations;
+mod session_actions;
 mod settings;
 mod sharing;
 mod sign_in;

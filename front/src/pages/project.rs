@@ -222,14 +222,30 @@ impl WholeSeen {
 
 /// Reads its code now.
 #[component]
-pub(super) fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
+pub(super) fn Sync(
+    slug: StoredValue<String>,
+    on_done: Callback<()>,
+    #[prop(optional)] directory_of: Option<Uuid>,
+) -> impl IntoView {
     let notices = use_notices();
     let busy = RwSignal::new(false);
     let reads = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
         busy.set(true);
-        let at = format!("{}/sync", at(&slug.read_value()));
+        let slug = slug.get_value();
         leptos::task::spawn_local(async move {
-            match api::write::<Synced>(Method::POST, &at, &()).await {
+            let result = if let Some(project_id) = directory_of {
+                // In Admin use the scoped directory command. An empty path
+                // asks PO to resolve this project's current root on the server.
+                let body = serde_json::json!({"project_id":project_id,"path":""});
+                api::write::<Synced>(Method::POST, "/api/sync", &body).await
+            } else {
+                let path = format!("{}/sync", at(&slug));
+                api::write::<Synced>(Method::POST, &path, &()).await
+            };
+            match result {
                 Ok(Synced::Read(read)) => match read.skipped_reason {
                     Some(why) => notices.failed(why),
                     None => notices.done(tr!("projects.detail.codebaseSynced")),

@@ -17,6 +17,7 @@ use crate::tr;
 use crate::ui::{Choice, Fact, Facts, Field, Form, Page, Row, Section, Select, use_notices};
 
 mod catalog_policy;
+mod chat_policy;
 mod checks;
 mod desktop;
 mod routing;
@@ -61,6 +62,7 @@ pub fn Settings() -> impl IntoView {
                 <a class="po-link" href="/next/providers">{tr!("front.settings.providers")}</a>
                 {(admin && desktop::available()).then(|| view! { <desktop::Preferences /> })}
                 {personal.then(|| view! { <MyModels /> })}
+                {admin.then(|| view! { <chat_policy::ChatPolicy /> })}
                 {show(limits, move |data| {
                     let edit = RwSignal::new(false);
                     let done = Callback::new(move |()| limits.again());
