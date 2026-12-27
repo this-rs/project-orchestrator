@@ -133,6 +133,40 @@ async fn a_link_goes_the_way_it_came(graph: Arc<dyn GraphStore>) {
     let asked = json!({ "name": "linked", "project_id": project.id });
     let feature = server.made("/api/feature-graphs", asked).await;
 
+    // Resetting this property is idempotent. The plan's project remains
+    // effective even after the explicit task override has disappeared.
+    let target = LINKS
+        .iter()
+        .find(|link| link.set.1 == "/api/tasks/{task_id}/execution-project")
+        .unwrap();
+    let names = [task.id.to_string()];
+    let path = at(target.set.1, &names);
+    let reset = at(target.unset.1, &names);
+    let inherited = server.reads(&path).await;
+    assert_eq!(inherited.get("project_id"), Some(&Value::Null));
+    assert_eq!(inherited["effective_project_id"], json!(project.id));
+    for _ in 0..2 {
+        let body = json!({ "project_id": project.id });
+        let (status, said) = server.ask((target.set.0, &path), body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+        let explicit = server.reads(&path).await;
+        assert_eq!(explicit["project_id"], json!(project.id));
+        assert_eq!(explicit["effective_project_id"], json!(project.id));
+        assert_eq!(
+            graph.get_task_execution_project(task.id).await.unwrap(),
+            Some(project.id)
+        );
+        for _ in 0..2 {
+            let (status, said) = server.ask((target.unset.0, &reset), Value::Null).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{said}");
+            assert_eq!(server.reads(&path).await, inherited);
+            assert_eq!(
+                graph.get_task_execution_project(task.id).await.unwrap(),
+                None
+            );
+        }
+    }
+
     let id = |id: Uuid| id.to_string();
     let task_id = json!({ "task_id": task.id });
     let hash = json!({ "commit_hash": commit.hash });

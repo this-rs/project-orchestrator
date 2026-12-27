@@ -462,11 +462,13 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --no-default-features --features obrain-backend --lib -- \
-            routing_forms_obrain_process_restart modules::backfills::tests:: runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
+            routing_forms_obrain_process_restart modules::backfills::tests:: runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: api::links_tests:: \
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
           grep -F 'stale_cancel_does_not_stop_the_next_batch ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'a_disappearing_local_package_never_triggers_a_remote_import ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'every_link_that_is_set_by_hand_can_be_taken_away ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'a_link_goes_the_way_it_came_on_obrain ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
       - uses: ./.github/actions/trunk
       - uses: actions/setup-node@v7
