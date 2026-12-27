@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::conversations::Conversations;
 use super::decisions::{change_status, title_of};
 use super::one::{One, Without, named_here};
+use super::relations::{Linked, unlink};
 use crate::api::{self, encoded, with_query};
 use crate::live;
 use crate::moment::{Moment, in_full};
@@ -234,7 +235,8 @@ fn Changes(
     affects: Reading<Vec<AffectsRelation>>,
     on_add: Callback<()>,
 ) -> impl IntoView {
-    let (here, notices) = (Here::using(), use_notices());
+    let here = Here::using();
+    let again = Callback::new(move |()| affects.again());
     let add = move || {
         view! {
             <button type="button" class="vw-bouton vw-bouton--fantome vw-bouton--petit" on:click=move |_| on_add.run(())>
@@ -247,28 +249,16 @@ fn Changes(
             .entity_name
             .clone()
             .unwrap_or_else(|| it.entity_id.clone());
-        let (kind, thing) = (it.entity_type.clone(), it.entity_id.clone());
-        let unlink = move || {
-            let at = format!("/api/decisions/{id}/affects");
-            let at = with_query(
-                &at,
-                &[("entity_type", Some(&kind)), ("entity_id", Some(&thing))],
-            );
-            leptos::task::spawn_local(async move {
-                match api::change(Method::DELETE, &at, None::<&()>).await {
-                    Ok(()) => {
-                        affects.again();
-                        notices.done(tr!("siteKnowledge.decision.linkRemoved"));
-                    }
-                    Err(why) => notices.failed(why.said()),
-                }
-            });
-        };
-        let unlink = Action::new(tr!("siteKnowledge.decision.unlink"), lu::LuUnlink, unlink)
-            .once_sure(
-                tr!("siteKnowledge.decision.unlinkTitle"),
-                tr!("siteKnowledge.decision.unlinkDescription", name = name),
-            );
+        let which = [
+            ("entity_type", Some(&*it.entity_type)),
+            ("entity_id", Some(&*it.entity_id)),
+        ];
+        let one_less = with_query(&format!("/api/decisions/{id}/affects"), &which);
+        let done = tr!("siteKnowledge.decision.linkRemoved");
+        let unlink = unlink(one_less, done, again).once_sure(
+            tr!("siteKnowledge.decision.unlinkTitle"),
+            tr!("siteKnowledge.decision.unlinkDescription", name = name),
+        );
         let (drawing, href) = (
             drawing_of(&it.entity_type),
             here.leads_to(&it.entity_type, &it.entity_id),
@@ -288,22 +278,10 @@ fn Changes(
         }
     };
     view! {
-        <Section title=tr!("siteKnowledge.decision.affects") says=tr!("siteKnowledge.decision.affectsDescription")
-            count=Signal::derive(move || affects.ready().map(|all| all.len())) action=ViewFnOnce::from(add)>
-            {move || match affects.get() {
-                Answer::Waiting => view! { <RowsToCome rows=1 /> }.into_any(),
-                Answer::Failed(why) => {
-                    let again = Callback::new(move |()| affects.again());
-                    view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
-                }
-                Answer::Ready(all) if all.is_empty() => view! {
-                    <Empty title=tr!("siteKnowledge.decision.noAffects") says=tr!("siteKnowledge.decision.noAffectsDescription") />
-                }.into_any(),
-                Answer::Ready(all) => view! {
-                    <Rows label=tr!("siteKnowledge.decision.affectsAria")>{all.into_iter().map(row).collect_view()}</Rows>
-                }.into_any(),
-            }}
-        </Section>
+        <Linked title=tr!("siteKnowledge.decision.affects") says=tr!("siteKnowledge.decision.affectsDescription")
+            of=affects.state again=again
+            nothing=tr!("siteKnowledge.decision.noAffects") hint=tr!("siteKnowledge.decision.noAffectsDescription")
+            row=row action=ViewFnOnce::from(add) />
     }
 }
 

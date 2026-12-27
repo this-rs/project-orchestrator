@@ -4,6 +4,7 @@
 //! - `GET/PATCH/DELETE  /api/milestones/{milestone_id}`
 //! - `GET               /api/milestones/{milestone_id}/progress`
 //! - `POST              /api/milestones/{milestone_id}/tasks`
+//! - `DELETE            /api/milestones/{milestone_id}/tasks/{task_id}`
 //! - `POST              /api/milestones/{milestone_id}/plans`
 //! - `DELETE            /api/milestones/{milestone_id}/plans/{plan_id}`
 //!
@@ -23,13 +24,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, serve, there, Thing};
+use super::{add, change, create, delete, list, read, serve, there, untie, Thing};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::HandLink;
 use crate::neo4j::models::{
     MilestoneNode, MilestoneRef, MilestoneStatus, PlanNode, StepNode, StepStatus, TaskNode,
     TaskStatus, TaskWithPlan,
@@ -65,6 +67,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .with_state(serve(state, Progress(store())));
     let tasks = Router::new()
         .route("/api/milestones/{milestone_id}/tasks", post(add::<Tasks>))
+        .route(
+            "/api/milestones/{milestone_id}/tasks/{task_id}",
+            axum::routing::delete(delete::<Tasks>),
+        )
         .with_state(serve(state, Tasks(store())));
     let plans = Router::new()
         .route("/api/milestones/{milestone_id}/plans", post(add::<Plans>))
@@ -385,7 +391,8 @@ struct Tasks(Arc<dyn GraphStore>);
 impl Resource for Tasks {
     /// A milestone.
     type Parent = Uuid;
-    type Id = Uuid;
+    /// A milestone, and a task.
+    type Id = (Uuid, Uuid);
 }
 
 /// Request to add a task to a milestone
@@ -403,6 +410,13 @@ impl Add for Tasks {
         self.0.add_task_to_milestone(milestone, req.task_id).await?;
         Ok(vec![event(milestone, CrudAction::Linked)
             .with_related(EntityType::Task, req.task_id.to_string())])
+    }
+}
+
+impl Delete for Tasks {
+    async fn delete(&self, (milestone, task): (Uuid, Uuid)) -> Result<CrudEvent> {
+        untie(&*self.0, HandLink::MilestoneTask { milestone, task }).await?;
+        Ok(event(milestone, CrudAction::Unlinked).with_related(EntityType::Task, task.to_string()))
     }
 }
 

@@ -810,6 +810,7 @@ Manage releases.
 | update | `release_id` (req), `status` (planned/in_progress/released/cancelled), `title`, `description`, `target_date` | Update release |
 | delete | `release_id` (req) | Delete a release |
 | add_task | `release_id` (req), `task_id` (req) | Add task to release |
+| remove_task | `release_id` (req), `task_id` (req) | Remove task from release |
 | add_commit | `release_id` (req), `commit_sha` (req) | Add commit to release |
 | remove_commit | `release_id` (req), `commit_sha` (req) | Remove commit from release |
 
@@ -875,6 +876,7 @@ Manage project milestones.
 | delete | `milestone_id` (req) | Delete milestone |
 | get_progress | `milestone_id` (req) | Get completion progress |
 | add_task | `milestone_id` (req), `task_id` (req) | Add task to milestone |
+| remove_task | `milestone_id` (req), `task_id` (req) | Remove task from milestone |
 | link_plan | `milestone_id` (req), `plan_id` (req) | Link plan to milestone |
 | unlink_plan | `milestone_id` (req), `plan_id` (req) | Unlink plan from milestone |
 
@@ -886,6 +888,8 @@ Register and link git commits.
 | create | `sha` (req), `message` (req), `author`, `files_changed`, `project_id` | Register a commit |
 | link_to_task | `commit_sha` (req), `task_id` (req) | Link commit to task |
 | link_to_plan | `commit_sha` (req), `plan_id` (req) | Link commit to plan |
+| unlink_from_task | `commit_sha` (req), `task_id` (req) | Unlink commit from task |
+| unlink_from_plan | `commit_sha` (req), `plan_id` (req) | Unlink commit from plan |
 | get_task_commits | `task_id` (req) | Get commits for task |
 | get_plan_commits | `plan_id` (req) | Get commits for plan |
 | get_commit_files | `sha` (req) | Get files changed in commit |
@@ -956,6 +960,7 @@ Manage workspace milestones.
 | update | `milestone_id` (req), `title`, `description`, `status`, `target_date` | Update milestone |
 | delete | `milestone_id` (req) | Delete milestone |
 | add_task | `milestone_id` (req), `task_id` (req) | Add task to milestone |
+| remove_task | `milestone_id` (req), `task_id` (req) | Remove task from milestone |
 | link_plan | `milestone_id` (req), `plan_id` (req) | Link plan |
 | unlink_plan | `milestone_id` (req), `plan_id` (req) | Unlink plan |
 | get_progress | `milestone_id` (req) | Get completion progress |
@@ -971,6 +976,7 @@ Manage workspace resources (API contracts, schemas).
 | update | `id` (req), `name`, `description`, `file_path`, `url`, `version` | Update resource |
 | delete | `id` (req) | Delete resource |
 | link_to_project | `id` (req), `project_id` (req), `relation` (req: implements/uses) | Link resource to project |
+| unlink_from_project | `id` (req), `project_id` (req), `relation` (req: implements/uses) | Unlink resource from project |
 
 ## component
 Manage workspace components (services, modules).
@@ -984,7 +990,8 @@ Manage workspace components (services, modules).
 | delete | `id` (req) | Delete component |
 | add_dependency | `id` (req), `depends_on_id` (req), `protocol`, `required` | `id` depends on `depends_on_id` |
 | remove_dependency | `id` (req), `dep_id` (req) | Remove dependency |
-| map_to_project | `component_id` (req), `project_id` (req) | Map component to project |
+| map_to_project | `id` (req), `project_id` (req) | Say which project holds its code: one at most, the former is left |
+| unmap_from_project | `id` (req) | Say that no project holds its code |
 
 ## chat
 Manage chat sessions.
@@ -1008,6 +1015,7 @@ Manage chat sessions.
 | team_status | — | Your parent and children, and who is working right now |
 | run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, on the model that Auto picks. Returns `child_session_id`, `provider`, `model` at once; its report comes later as a `<task-notification>` |
 | associate_with | `entity_type` (req: `Plan`/`Task`), `entity_id` (req), `source` | Link the session to a plan or a task |
+| dissociate_from | `entity_type` (req: `Plan`/`Task`), `entity_id` (req) | Take that link away |
 | list_anchors | | The typed context anchors of this session, with the version of the set |
 | add_anchor | `target_type` (req), `target_id` (req), `roles` (default: mention), `snapshot_name`, `snapshot_path`, `snapshot_type`, `rev` | Anchor this conversation on an entity. An agent may only add a mention |
 | update_anchor | `anchor_id` (req), `operation` (promote/demote), `role`, `version` | Promote or demote one role of an anchor |
@@ -1023,6 +1031,7 @@ Manage feature graphs.
 | get | `id` (req) | Get feature graph |
 | list | `project_id` (req) | List feature graphs |
 | add_entity | `feature_graph_id` (req), `entity_type` (req), `entity_id` (req), `role` | Add entity to graph |
+| remove_entity | `feature_graph_id` (req), `entity_type` (req), `entity_id` (req) | Remove entity from graph |
 | auto_build | `project_id` (req), `name` (req), `description`, `entry_function`, `depth`, `include_relations`, `filter_community` | Auto-build graph from code |
 | delete | `id` (req) | Delete feature graph |
 | get_statistics | `id` (req) | Get feature graph statistics (node/edge counts, density) |
@@ -1197,6 +1206,7 @@ Manage Protocol FSMs (Pattern Federation).
 | delete_transition | `protocol_id` (req), `transition_id` (req) | Delete a transition |
 | list_transitions | `protocol_id` (req) | List transitions for protocol |
 | link_to_skill | `protocol_id` (req), `skill_id` (req) | Link protocol to a skill |
+| unlink_from_skill | `protocol_id` (req) | Unlink protocol from its skill |
 | start_run | `protocol_id` (req), `plan_id`, `task_id` | Start a new protocol run (creates ProtocolRun in entry state) |
 | transition | `run_id` (req), `trigger` (req) | Fire a transition on a running protocol (evaluates guards, advances state) |
 | get_run | `run_id` (req) | Get a protocol run with current state, states_visited history, status |
@@ -1522,7 +1532,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
         keywords: &["commit", "git", "branch", "branche", "sha", "push", "history", "historique", "co-change"],
         tools: &[ToolRef {
             name: "commit",
-            description: "Register and link commits (create/link_to_task/link_to_plan/get_task_commits/get_plan_commits/get_commit_files/get_file_history) — create with files_changed triggers TOUCHES relations + incremental sync",
+            description: "Register and link commits (create/link_to_task/unlink_from_task/link_to_plan/unlink_from_plan/get_task_commits/get_plan_commits/get_commit_files/get_file_history) — create with files_changed triggers TOUCHES relations + incremental sync",
         }],
     },
     // ── Releases & Milestones ───────────────────────────────────────
@@ -1533,11 +1543,11 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
         tools: &[
             ToolRef {
                 name: "release",
-                description: "Manage releases (list/create/get/update/delete/add_task/add_commit/remove_commit)",
+                description: "Manage releases (list/create/get/update/delete/add_task/remove_task/add_commit/remove_commit)",
             },
             ToolRef {
                 name: "milestone",
-                description: "Manage milestones (list/create/get/update/delete/get_progress/add_task/link_plan/unlink_plan)",
+                description: "Manage milestones (list/create/get/update/delete/get_progress/add_task/remove_task/link_plan/unlink_plan)",
             },
             ToolRef {
                 name: "environment",
@@ -1588,15 +1598,15 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
             },
             ToolRef {
                 name: "workspace_milestone",
-                description: "Manage workspace milestones (list_all/list/create/get/update/delete/add_task/link_plan/unlink_plan/get_progress)",
+                description: "Manage workspace milestones (list_all/list/create/get/update/delete/add_task/remove_task/link_plan/unlink_plan/get_progress)",
             },
             ToolRef {
                 name: "resource",
-                description: "Manage resources (list/create/get/update/delete/link_to_project)",
+                description: "Manage resources (list/create/get/update/delete/link_to_project/unlink_from_project)",
             },
             ToolRef {
                 name: "component",
-                description: "Manage components (list/create/get/update/delete/add_dependency/remove_dependency/map_to_project)",
+                description: "Manage components (list/create/get/update/delete/add_dependency/remove_dependency/map_to_project/unmap_from_project)",
             },
         ],
     },
@@ -1616,7 +1626,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
             },
             ToolRef {
                 name: "feature_graph",
-                description: "Manage feature graphs (create/get/list/add_entity/auto_build/delete)",
+                description: "Manage feature graphs (create/get/list/add_entity/remove_entity/auto_build/delete)",
             },
         ],
     },
@@ -1660,7 +1670,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
         ],
         tools: &[ToolRef {
             name: "protocol",
-            description: "Manage protocols & runs (list/create/get/update/delete/add_state/delete_state/list_states/add_transition/delete_transition/list_transitions/link_to_skill/start_run/transition/get_run/list_runs/cancel_run/fail_run/report_progress/delete_run/route/compose/simulate/get_run_tree/get_run_children)",
+            description: "Manage protocols & runs (list/create/get/update/delete/add_state/delete_state/list_states/add_transition/delete_transition/list_transitions/link_to_skill/unlink_from_skill/start_run/transition/get_run/list_runs/cancel_run/fail_run/report_progress/delete_run/route/compose/simulate/get_run_tree/get_run_children)",
         }],
     },
     // ── Living Personas ─────────────────────────────────────────────

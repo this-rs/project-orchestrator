@@ -142,27 +142,27 @@ Project Orchestrator uses a **mega-tool architecture**: 22 tools, each with an `
 
 | Mega-Tool | Actions | Description |
 |-----------|---------|-------------|
-| `project` | 8 | Project CRUD, sync, roadmap |
-| `plan` | 10 | Plans, status, dependencies, critical path |
-| `task` | 13 | Tasks, dependencies, blockers, context, prompt |
+| `project` | 15 | Project CRUD, sync, roadmap |
+| `plan` | 27 | Plans, status, dependencies, critical path |
+| `task` | 16 | Tasks, dependencies, blockers, context, prompt |
 | `step` | 6 | Sub-steps within tasks |
 | `decision` | 12 | Architectural decisions, semantic search, affects |
 | `constraint` | 5 | Plan constraints (performance, security, style) |
-| `release` | 8 | Release management with tasks and commits |
-| `milestone` | 9 | Milestones with progress tracking |
-| `commit` | 7 | Git commit tracking, file history |
-| `note` | 20 | Knowledge notes, semantic search, propagation |
-| `workspace` | 10 | Multi-project workspaces, topology |
-| `workspace_milestone` | 10 | Cross-project milestones |
-| `resource` | 6 | API contracts, schemas, shared resources |
-| `component` | 8 | Service architecture, dependencies |
-| `chat` | 7 | Chat sessions, sub-agent delegation |
-| `feature_graph` | 6 | Feature dependency graphs |
-| `code` | 30 | Code search, impact analysis, call graphs, health metrics |
-| `admin` | 23 | Sync, watch, Knowledge Fabric, neural maintenance |
-| `skill` | 12 | Neural skills: emergent knowledge clusters |
+| `release` | 9 | Release management with tasks and commits |
+| `milestone` | 10 | Milestones with progress tracking |
+| `commit` | 9 | Git commit tracking, file history |
+| `note` | 29 | Knowledge notes, semantic search, propagation |
+| `workspace` | 12 | Multi-project workspaces, topology |
+| `workspace_milestone` | 11 | Cross-project milestones |
+| `resource` | 7 | API contracts, schemas, shared resources |
+| `component` | 9 | Service architecture, dependencies |
+| `chat` | 23 | Chat sessions, sub-agent delegation |
+| `feature_graph` | 10 | Feature dependency graphs |
+| `code` | 54 | Code search, impact analysis, call graphs, health metrics |
+| `admin` | 44 | Sync, watch, Knowledge Fabric, neural maintenance |
+| `skill` | 15 | Neural skills: emergent knowledge clusters |
 | `analysis_profile` | 4 | Edge/fusion weight presets for analysis |
-| `protocol` | 20 | Protocol FSM: compose, simulate, run, route |
+| `protocol` | 27 | Protocol FSM: compose, simulate, run, route |
 | `reasoning` | 2 | Reasoning trees from knowledge graph |
 
 For detailed documentation of every action and parameter, see the [MCP Tools Reference](../api/mcp-tools.md).

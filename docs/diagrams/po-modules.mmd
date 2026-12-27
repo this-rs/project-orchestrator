@@ -1,5 +1,5 @@
 %% name: po-modules
-%% covers: backend:src/modules/** backend:src/graph/{drawing,impact,likeness,overview,projection}.rs backend:src/cockpit/{mod,agents,aggregate,alerts,attention}.rs
+%% covers: backend:src/modules/** backend:src/graph/{drawing,impact,likeness,links,overview,projection}.rs backend:src/cockpit/{mod,agents,aggregate,alerts,attention}.rs
 %% verified: d09ea9e
 %% ---
 %% PROUVE : comment un domaine de PO est servi par this-rs sans que l'API de PO change (O-THISRS-2).
@@ -12,6 +12,7 @@
 %%   Written, Served), src/modules/{environments,constraints,lifecycle_hooks,analysis_profiles,releases,milestones,
 %%   workspace_milestones,resources,components,workspaces,commits}.rs,
 %%   src/graph/{drawing,impact,likeness,overview,projection}.rs (ce que les domaines du code et des graphes calculent),
+%%   src/graph/links.rs (LINKS : les liens que l'on pose à la main), src/api/links_tests.rs,
 %%   src/api/routes.rs (create_router_with_gate_configured), xtask/src/parity.rs (MODULES_SOURCE) ;
 %%   this-rs au pin : src/server/entity_registry.rs (EntityRegistry::build_routes_with),
 %%   src/server/builder.rs (register_module, build_host).
@@ -45,5 +46,7 @@ flowchart TD
     DOM --> STORE["Arc&lt;dyn GraphStore&gt;<br/>Neo4j ou Obrain, choisi par la fabrique"]
     DOM -- "ce qu'il a lu" --> CALCUL["ce qu'il en conclut, hors du serveur et avec ses essais<br/>src/graph/{drawing,impact,likeness,overview,projection}.rs"]
     HTTP -- "après l'écriture" --> BUS["bus d'événements de PO<br/>/ws/events"]
+
+    LIENS["src/graph/links.rs : les 28 liens que l'on pose à la main<br/>la route qui pose chacun, et celle qui le retire<br/>test: every_link_that_is_set_by_hand_can_be_taken_away"] -.-> DOM
 
     INV["cargo xtask parity : l'inventaire lit aussi ces fichiers<br/>une route perdue en route rend la CI rouge"] -.-> MOD

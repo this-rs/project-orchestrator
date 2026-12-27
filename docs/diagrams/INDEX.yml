@@ -501,7 +501,7 @@ diagrams:
     # Et ce qu'un domaine conclut de ce qu'il a lu, calcule hors du serveur.
     covers:
       - "backend:src/modules/**"
-      - "backend:src/graph/{drawing,impact,likeness,overview,projection}.rs"
+      - "backend:src/graph/{drawing,impact,likeness,links,overview,projection}.rs"
       - "backend:src/cockpit/{mod,agents,aggregate,alerts,attention}.rs"
   - name: po-supervision
     owner: theotime

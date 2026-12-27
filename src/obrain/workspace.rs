@@ -97,12 +97,15 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
-use super::liens::{self, Lie, Porteur};
+use super::liens::{self, Coupe, Lie, Porteur};
 use super::project::{self, IndexProjets};
-use super::{date_changee, etiquettes, task, Ecriture, ObrainGraphStore, RapportOuverture};
+use super::vues::aretes_de_type;
+use super::{date_changee, etiquettes, task, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
+use crate::graph::links::ResourceRelation;
 use crate::neo4j::client::{pascal_to_snake_case, status_variants};
 use crate::neo4j::models::{
     ComponentDependency, ComponentNode, ComponentType, ComponentUpdate, CouplingMatrix, DateChange,
@@ -1376,15 +1379,6 @@ impl WorkspaceStore for ObrainGraphStore {
             .await
     }
 
-    async fn remove_task_from_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<()> {
-        self.lien_retirer(Porteur::JalonEspace(milestone_id), Lie::Tache(task_id))
-            .await
-    }
-
     async fn link_plan_to_workspace_milestone(
         &self,
         plan_id: Uuid,
@@ -1400,7 +1394,8 @@ impl WorkspaceStore for ObrainGraphStore {
         milestone_id: Uuid,
     ) -> Result<()> {
         self.lien_retirer(Porteur::JalonEspace(milestone_id), Lie::Plan(plan_id))
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn get_workspace_milestone_progress(
@@ -1961,24 +1956,27 @@ impl WorkspaceStore for ObrainGraphStore {
                     ) else {
                         return Ok(());
                     };
-                    if etat
-                        .espaces
-                        .projets_du_composant
-                        .get(&component_id)
-                        .is_some_and(|s| s.contains(&project_id))
-                    {
+                    let siens = etat.espaces.projets_du_composant.get(&component_id);
+                    if siens.is_some_and(|s| s.len() == 1 && s.contains(&project_id)) {
                         return Ok(());
                     }
                     (c, p)
                 };
-                let _ = w.db.create_edge(cn, pn, MAPPE);
+                // The new one first: a stop in between leaves the component mapped.
+                let siens = aretes_de_type(w.db, cn, Direction::Outgoing, MAPPE);
+                let deja = siens.iter().any(|(projet, _)| *projet == pn);
+                task::ecritures(w, |w| {
+                    if !deja {
+                        w.etape()?;
+                        w.db.create_edge(cn, pn, MAPPE);
+                    }
+                    let autres = siens.into_iter().filter(|(projet, _)| *projet != pn);
+                    liens::couper_les_aretes(w, autres.map(|(_, arete)| arete))
+                })?;
                 w.rendre_durable()?;
-                w.index_mut()?
-                    .espaces
-                    .projets_du_composant
-                    .entry(component_id)
-                    .or_default()
-                    .insert(project_id);
+                let mut etat = w.index_mut()?;
+                let sien = BTreeSet::from([project_id]);
+                etat.espaces.projets_du_composant.insert(component_id, sien);
                 Ok(())
             },
         )
@@ -2039,6 +2037,53 @@ impl WorkspaceStore for ObrainGraphStore {
 }
 
 /// `MERGE (p)-[:IMPLEMENTS_RESOURCE|USES_RESOURCE]->(r)` when both exist.
+impl ObrainGraphStore {
+    /// A resource has few edges, a project has those of all that is in it: the link is looked for from the resource.
+    pub(super) async fn delier_ressource(
+        &self,
+        projet: Uuid,
+        ressource: Uuid,
+        relation: ResourceRelation,
+    ) -> Result<bool> {
+        let trouver = move |etat: &Etat| {
+            let pres = etat.espaces.ressources.get(&ressource).map(|f| f.noeud);
+            let ends = pres.zip(etat.projets.noeud_de(projet));
+            Ok(ends.map(|(pres, loin)| Coupe {
+                pres,
+                sens: Direction::Incoming,
+                relation: relation.edge(),
+                loin: Some(loin),
+            }))
+        };
+        self.couper(trouver, move |etat| {
+            let carte = match relation {
+                ResourceRelation::Implements => &mut etat.espaces.implementeurs,
+                ResourceRelation::Uses => &mut etat.espaces.consommateurs,
+            };
+            if let Some(projets) = carte.get_mut(&ressource) {
+                projets.remove(&projet);
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn delier_composant(&self, composant: Uuid) -> Result<bool> {
+        let trouver = move |etat: &Etat| {
+            let pres = etat.espaces.composants.get(&composant).map(|f| f.noeud);
+            Ok(pres.map(|pres| Coupe {
+                pres,
+                sens: Direction::Outgoing,
+                relation: MAPPE,
+                loin: None,
+            }))
+        };
+        self.couper(trouver, move |etat| {
+            etat.espaces.projets_du_composant.remove(&composant);
+        })
+        .await
+    }
+}
+
 async fn lier_projet_ressource(
     store: &ObrainGraphStore,
     project_id: Uuid,

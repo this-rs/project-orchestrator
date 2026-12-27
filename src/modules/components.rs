@@ -5,7 +5,7 @@
 //! - `GET/PATCH/DELETE  /api/components/{id}`
 //! - `POST              /api/components/{id}/dependencies`
 //! - `DELETE            /api/components/{id}/dependencies/{dep_id}`
-//! - `PUT               /api/components/{id}/project`
+//! - `PUT/DELETE        /api/components/{id}/project`
 //! - `GET               /api/workspaces/{slug}/topology`
 //! - `POST              /api/workspaces/{slug}/topology/derive`
 #[allow(unused_imports)]
@@ -22,7 +22,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    add, change, create, delete, list, read, read_id, run, serve, there, workspace, Thing,
+    add, change, create, delete, list, read, read_id, run, serve, there, untie, workspace, Thing,
 };
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Run,
@@ -31,6 +31,7 @@ use super::{
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::architecture::sync::{derive_and_store_workspace, DerivationOutcome};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::HandLink;
 use crate::neo4j::models::{ComponentDependency, ComponentNode, ComponentType, ComponentUpdate};
 use crate::neo4j::GraphStore;
 
@@ -66,7 +67,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         )
         .with_state(serve(state, Dependencies(store())));
     let project = Router::new()
-        .route("/api/components/{id}/project", put(add::<Project>))
+        .route(
+            "/api/components/{id}/project",
+            put(add::<Project>).delete(delete::<Project>),
+        )
         .with_state(serve(state, Project(store())));
     let topology = Router::new()
         .route("/api/workspaces/{slug}/topology", get(list::<Topology>))
@@ -324,6 +328,14 @@ impl Add for Project {
         Ok(vec![
             event(component, CrudAction::Linked).with_payload(json!({ "project_id": project }))
         ])
+    }
+}
+
+impl Delete for Project {
+    async fn delete(&self, component: String) -> Result<CrudEvent> {
+        let component = read_id(&component, "component")?;
+        untie(&*self.0, HandLink::ComponentProject { component }).await?;
+        Ok(event(component, CrudAction::Unlinked))
     }
 }
 

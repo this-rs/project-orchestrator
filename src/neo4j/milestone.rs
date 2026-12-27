@@ -285,15 +285,27 @@ impl Neo4jClient {
     }
 
     /// The milestones that a plan is linked to: those of its project first
-    pub async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
-        let q = query(
-            r#"
-            MATCH (p:Plan {id: $id})-[:TARGETS_MILESTONE]->(m)
-            WITH DISTINCT m, m:WorkspaceMilestone AS of_workspace
-            RETURN m.id AS id, of_workspace ORDER BY of_workspace, id
-            "#,
-        )
-        .param("id", plan_id.to_string());
+    pub async fn list_milestones_of(&self, of: WorksToward) -> Result<Vec<MilestoneRef>> {
+        let (id, cypher) = match of {
+            WorksToward::Plan(id) => (
+                id,
+                r#"
+                MATCH (:Plan {id: $id})-[:TARGETS_MILESTONE]->(m)
+                WITH DISTINCT m, m:WorkspaceMilestone AS of_workspace
+                RETURN m.id AS id, of_workspace ORDER BY of_workspace, id
+                "#,
+            ),
+            // A release includes tasks too.
+            WorksToward::Task(id) => (
+                id,
+                r#"
+                MATCH (:Task {id: $id})<-[:INCLUDES_TASK]-(m) WHERE m:Milestone OR m:WorkspaceMilestone
+                WITH DISTINCT m, m:WorkspaceMilestone AS of_workspace
+                RETURN m.id AS id, of_workspace ORDER BY of_workspace, id
+                "#,
+            ),
+        };
+        let q = query(cypher).param("id", id.to_string());
         let mut result = self.graph.execute(q).await?;
         let mut milestones = Vec::new();
         while let Some(row) = result.next().await? {

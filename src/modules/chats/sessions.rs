@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use serde::Deserialize;
@@ -22,8 +23,9 @@ use crate::chat::types::{
     ChatLinkedPlan, ChatLinkedRfc, ChatLinkedTask, ChatSession, MessageSearchResult,
 };
 use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
+use crate::graph::links::HandLink;
 use crate::modules::code::{Answer, Server};
-use crate::modules::{said, Result};
+use crate::modules::{said, untie, Result};
 use crate::neo4j::models::{
     ChatSessionNode, DiscussedEntity, LinkedSessionInfo, SessionInfo, SessionTreeNode,
     SessionWithLinks,
@@ -403,11 +405,7 @@ pub(super) async fn associate(
     Path(id): Path<Uuid>,
     Json(to): Json<Linked>,
 ) -> Answer<Value> {
-    if !["Plan", "Task"].contains(&to.entity_type.as_str()) {
-        let kind = &to.entity_type;
-        let why = format!("Invalid entity_type '{kind}', must be 'Plan' or 'Task'");
-        return Err(AppError::BadRequest(why));
-    }
+    associable(&to.entity_type, id, to.entity_id)?;
     let store = state.orchestrator.neo4j();
     session(store, id).await?;
     let (kind, of) = (&to.entity_type, to.entity_id);
@@ -420,6 +418,30 @@ pub(super) async fn associate(
     Ok(Json(json!({
         "created": true, "session_id": id, "entity_type": kind, "entity_id": of, "source": to.source,
     })))
+}
+
+/// The link between a conversation and a plan or a task.
+fn associable(kind: &str, session: Uuid, of: Uuid) -> Result<HandLink> {
+    match kind {
+        "Plan" => Ok(HandLink::SessionPlan { session, plan: of }),
+        "Task" => Ok(HandLink::SessionTask { session, task: of }),
+        _ => {
+            let why = format!("Invalid entity_type '{kind}', must be 'Plan' or 'Task'");
+            Err(AppError::BadRequest(why))
+        }
+    }
+}
+
+/// Says that it is not about a plan or a task any more.
+pub(super) async fn dissociate(
+    State(state): Server,
+    Path((id, kind, of)): Path<(Uuid, String, Uuid)>,
+) -> Result<StatusCode> {
+    let link = associable(&kind, id, of)?;
+    let store = state.orchestrator.neo4j();
+    session(store, id).await?;
+    untie(store, link).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
