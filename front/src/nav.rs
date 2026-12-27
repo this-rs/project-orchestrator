@@ -1,4 +1,4 @@
-//! The screens, what they are called, and where each is: here, or still in the React front end.
+//! Addresses in the standalone package and the transitional two-client build.
 
 use icondata_core::Icon;
 use icondata_lu as lu;
@@ -48,6 +48,8 @@ pub fn landing() -> Concept {
 
 fn landing_for(desired: Option<&str>, standalone: bool) -> Concept {
     match desired {
+        Some("code") => Code,
+        Some("today") => Today,
         Some("projects") => Projects,
         Some("plans") => Plans,
         Some("tasks") => Tasks,
@@ -62,6 +64,7 @@ fn landing_for(desired: Option<&str>, standalone: bool) -> Concept {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Concept {
     Overview,
+    Today,
     Trajectory,
     Projects,
     Objectives,
@@ -99,7 +102,9 @@ pub struct Group {
 pub const GROUPS: [Group; 5] = [
     Group {
         id: "work",
-        items: &[Overview, Trajectory, Projects, Objectives, Plans, Tasks],
+        items: &[
+            Overview, Today, Trajectory, Projects, Objectives, Plans, Tasks,
+        ],
         folded: false,
     },
     Group {
@@ -137,8 +142,12 @@ impl Group {
 }
 
 impl Concept {
-    /// The screens that came here. The others open in the React front end.
-    pub const fn is_here(self) -> bool {
+    /// Preserve access to the full legacy tools in installations that
+    /// still ship both clients while standalone coverage is qualified.
+    pub fn is_here(self) -> bool {
+        if standalone() {
+            return true;
+        }
         matches!(
             self,
             Overview
@@ -156,6 +165,7 @@ impl Concept {
     pub const fn segment(self) -> &'static str {
         match self {
             Overview => "overview",
+            Today => "today",
             Trajectory => "trajectory",
             Projects => "projects",
             Objectives => "milestones",
@@ -185,6 +195,7 @@ impl Concept {
     pub fn icon(self) -> Icon {
         match self {
             Overview => lu::LuHouse,
+            Today => lu::LuCalendar,
             Trajectory => lu::LuGitBranch,
             Projects => lu::LuBox,
             Objectives => lu::LuFlag,
@@ -214,6 +225,7 @@ impl Concept {
     pub fn name(self) -> String {
         match self {
             Overview => tr!("nav.concepts.overview"),
+            Today => tr!("nomenclature.today.plural"),
             Trajectory => tr!("nav.concepts.trajectory"),
             Projects => tr!("nav.concepts.projects"),
             Objectives => tr!("nav.concepts.objectives"),
@@ -277,7 +289,7 @@ pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept>
     let code = profiles.is_none_or(|all| all.contains(&ProjectProfile::Software));
     let items = group.items.iter().copied();
     items
-        .filter(|it| !standalone() || it.is_here())
+        .filter(|it| standalone() || *it != Today)
         .filter(|it| code || !it.is_about_code())
         .collect()
 }
@@ -291,6 +303,7 @@ pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
     let mut parts = rest.split('/').filter(|part| !part.is_empty()).skip(1);
     let list = match parts.next() {
         Some(OF_A_PROJECT) => Objectives.segment(),
+        Some("chat") => Activity.segment(),
         Some(list) => list,
         None => Decisions.segment(),
     };
@@ -312,11 +325,14 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
             let one = format!("{OF_A_PROJECT}/{}", crate::api::encoded(id));
             return Some(in_workspace(Objectives.is_here(), workspace, &one));
         }
-        _ if standalone() => return None,
+        "chat_session" | "conversation" if standalone() => {
+            return Some(Activity.one_at(workspace, id));
+        }
+        "persona" if standalone() => return Some(Personas.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
-            return Some(in_workspace(false, workspace, &file));
+            return Some(in_workspace(Code.is_here(), workspace, &file));
         }
         "skill" => "skills",
         "protocol" => "protocols",
@@ -325,7 +341,7 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         _ => return None,
     };
     let one = format!("{segment}/{}", crate::api::encoded(id));
-    Some(in_workspace(false, workspace, &one))
+    Some(in_workspace(standalone(), workspace, &one))
 }
 
 #[cfg(test)]
@@ -400,12 +416,22 @@ mod tests {
     fn standalone_does_not_offer_links_to_the_other_client() {
         STANDALONE.set(true);
         let all: Vec<_> = GROUPS.iter().flat_map(|group| shown(group, None)).collect();
-        let other = of_entity("w", "file", "src/lib.rs");
+        assert_eq!(
+            of_entity("w", "file", "src/lib.rs").as_deref(),
+            Some("/next/workspace/w/code?file=src%2Flib.rs")
+        );
+        assert_eq!(
+            of_entity("w", "chat_session", "c").as_deref(),
+            Some("/next/workspace/w/activity/c")
+        );
+        for concept in &all {
+            assert!(concept.at("w").starts_with("/next/workspace/w/"));
+            assert_eq!(shown_at(&concept.at("w")), (Some(*concept), false));
+        }
         STANDALONE.set(false);
         assert!(all.contains(&Overview));
         assert!(all.contains(&Notes));
-        assert!(all.iter().all(|it| it.is_here()));
-        assert!(other.is_none());
+        assert_eq!(all.len(), 25);
     }
 
     #[test]
@@ -415,6 +441,6 @@ mod tests {
             assert!(!seen.contains(concept), "{concept:?}");
             seen.push(*concept);
         }
-        assert_eq!(seen.len(), 24);
+        assert_eq!(seen.len(), 25);
     }
 }

@@ -1,5 +1,8 @@
 //! The screens that came.
 
+mod activity;
+mod agenda;
+mod catalog;
 mod conversations;
 mod decision;
 mod decisions;
@@ -10,6 +13,7 @@ mod notes;
 mod objective;
 mod objectives;
 mod one;
+mod operations;
 mod parts;
 mod plan;
 mod plans;
@@ -22,6 +26,11 @@ mod task;
 mod tasks;
 mod workspaces;
 
+pub use activity::{Activity, Conversation};
+pub use agenda::Today;
+pub use catalog::{
+    FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols, Skill, Skills,
+};
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -30,6 +39,10 @@ pub use note::Note;
 pub use notes::Notes;
 pub use objective::{ObjectiveOfProject, ObjectiveOfWorkspace};
 pub use objectives::Objectives;
+pub use operations::{
+    Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Runner,
+    Sharing, Trajectory, Triggers,
+};
 pub use plan::Plan;
 pub use plans::Plans;
 pub use project::Project;

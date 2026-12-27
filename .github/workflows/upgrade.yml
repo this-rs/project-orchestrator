@@ -3,7 +3,7 @@ name: Upgrade from PO v0.0.21
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
+    branches: [feat/leptos-native-upgrade, feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
     paths:
       - .github/workflows/upgrade.yml
       - tests/parite/**
@@ -105,6 +105,33 @@ jobs:
           assert any(p.get("clients") == ["leptos", "leptos"] for p in report["passed"])
           assert any(p.get("dropped") == [1500, 1500] for p in report["passed"])
           PY
+      - name: Compare workspace reads and trigger commands with native Obrain
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/operations.cjs > "$RUNNER_TEMP/leptos-operations.json"
+          cat "$RUNNER_TEMP/leptos-operations.json"
+      - name: Exercise scoped catalog editors and reload their records
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/catalog.cjs > "$RUNNER_TEMP/leptos-catalog.json"
+          cat "$RUNNER_TEMP/leptos-catalog.json"
+      - name: Exercise conversations with the loopback test provider
+        if: success() || failure()
+        env:
+          PO_TEST_CHAT: "1"
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/activity.cjs > "$RUNNER_TEMP/leptos-activity.json"
+          cat "$RUNNER_TEMP/leptos-activity.json"
+      - name: Verify the workspace views and all locales
+        if: success() || failure()
+        working-directory: front
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
       - uses: actions/upload-artifact@v7
         if: always()
         with:

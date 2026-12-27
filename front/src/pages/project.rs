@@ -221,7 +221,7 @@ impl WholeSeen {
 
 /// Reads its code now.
 #[component]
-fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
+pub(super) fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
     let notices = use_notices();
     let busy = RwSignal::new(false);
     let reads = move |_| {
@@ -253,7 +253,7 @@ fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
 
 /// Whether its code is read again when it changes.
 #[component]
-fn Watch(project: Uuid) -> impl IntoView {
+pub(super) fn Watch(project: Uuid) -> impl IntoView {
     let notices = use_notices();
     let status = reading(|| async { api::get::<WatchStatus>("/api/watch").await });
     let busy = RwSignal::new(false);

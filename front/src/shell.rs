@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::api::{self, encoded, with_query};
 use crate::live::{self, Line};
 use crate::nav::{self, BASE, Concept, GROUPS, Group};
-use crate::reading::{Answer, Known, Paged, Reading, paged, reading};
+use crate::reading::{Answer, Known, Paged, Pages, Reading, paged, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
 use crate::tr;
@@ -121,23 +121,44 @@ where
     })
 }
 
-/// All those of a list, one page after the other: to choose among them.
-pub async fn all_of<T: DeserializeOwned>(
+impl Known for WorkspaceNode {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
+impl Known for po_contract::catalog::SkillSeen {
+    fn id(&self) -> Uuid {
+        self.heading.id
+    }
+}
+
+impl Known for po_contract::catalog::PersonaSeen {
+    fn id(&self) -> Uuid {
+        self.heading.id
+    }
+}
+
+impl Known for po_contract::catalog::ProtocolSeen {
+    fn id(&self) -> Uuid {
+        self.heading.id
+    }
+}
+
+/// Read the whole list with the same consistency checks as a visible prefix.
+/// Older endpoints supply no revision, but still have offsets, totals and unique IDs.
+pub async fn all_of<T: Known + DeserializeOwned>(
     at: &str,
     query: &[(&str, Option<&str>)],
 ) -> api::Asked<Vec<T>> {
-    let mut all = Vec::new();
-    loop {
-        let after = all.len().to_string();
-        let page = [("offset", Some(&*after)), ("limit", Some("100"))];
+    let ask = |offset: usize, limit: usize| {
+        let (after, limit) = (offset.to_string(), limit.to_string());
+        let page = [("offset", Some(&*after)), ("limit", Some(&*limit))];
         let at = with_query(at, &[query, &page].concat());
-        let page: PageOf<T> = api::get(&at).await?;
-        let is_last = page.items.is_empty() || all.len() + page.items.len() >= page.total;
-        all.extend(page.items);
-        if is_last {
-            return Ok(all);
-        }
-    }
+        async move { api::get::<Pages<T>>(&at).await }
+    };
+    let all = crate::reading::until(usize::MAX, ask, || true).await?;
+    Ok(all.items)
 }
 
 pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
@@ -178,9 +199,21 @@ pub fn Splash(#[prop(optional, into)] failed: String) -> impl IntoView {
 
 #[component]
 pub fn Workspace() -> impl IntoView {
-    let live = live::provide();
     let params = use_params_map();
     let slug = Memo::new(move |_| params.read().get("slug").unwrap_or_default());
+    // The parent route survives a change of workspace. Keep its child owner only for
+    // this slug: previous readings, editors and the socket must all end together.
+    view! {
+        <For each=move || [slug.get()] key=String::clone let(workspace)>
+            <WorkspaceContent workspace=workspace />
+        </For>
+    }
+}
+
+#[component]
+fn WorkspaceContent(workspace: String) -> impl IntoView {
+    let live = live::provide();
+    let slug = Memo::new(move |_| workspace.clone());
     let projects = reading(move || {
         live.follow(EntityType::Project);
         live.follow(EntityType::Workspace);

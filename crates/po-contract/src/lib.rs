@@ -8,6 +8,7 @@
 //! else moves.
 
 pub mod accounts;
+pub mod catalog;
 pub mod consent;
 pub mod conversations;
 pub mod dates;
@@ -17,6 +18,7 @@ pub mod events;
 pub mod feedback;
 pub mod notes;
 pub mod objectives;
+pub mod operations;
 pub mod plans;
 pub mod projects;
 pub mod rfcs;

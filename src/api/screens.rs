@@ -72,7 +72,7 @@ fn legacy(path: &str) -> Option<String> {
         | "/workspaces"
         | "/next"
         | "/next/index.html" => Some("/next/".to_owned()),
-        "/projects" | "/plans" | "/tasks" | "/notes" | "/milestones" => {
+        "/projects" | "/plans" | "/tasks" | "/notes" | "/milestones" | "/code" | "/today" => {
             Some(format!("/next/?open={}", &path[1..]))
         }
         _ => {

@@ -2,11 +2,7 @@ use leptos::prelude::*;
 use leptos_router::components::{ParentRoute, Route, Router, Routes};
 use leptos_router::path;
 
-use crate::pages::{
-    Decision, Decisions, Documents, Elsewhere, Note, Notes, ObjectiveOfProject,
-    ObjectiveOfWorkspace, Objectives, Overview, Plan, Plans, Project, Projects, Proposal,
-    Proposals, SignIn, Task, Tasks, Workspaces,
-};
+use crate::pages::*;
 use crate::session::{self, Session};
 use crate::shell::{Splash, Workspace};
 use crate::tr;
@@ -52,6 +48,7 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/rfcs/:id") view=Proposal />
                     <Route path=path!("/documents") view=Documents />
                     <Route path=path!("/plans") view=Plans />
+                    <Route path=path!("/plans/:id/runner") view=Runner />
                     <Route path=path!("/plans/:id") view=Plan />
                     <Route path=path!("/milestones") view=Objectives />
                     <Route path=path!("/milestones/:id") view=ObjectiveOfWorkspace />
@@ -60,6 +57,30 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/projects/:id") view=Project />
                     <Route path=path!("/tasks") view=Tasks />
                     <Route path=path!("/tasks/:id") view=Task />
+                    <Route path=path!("/activity") view=Activity />
+                    <Route path=path!("/activity/:id") view=Conversation />
+                    <Route path=path!("/chat") view=Activity />
+                    <Route path=path!("/chat/:id") view=Conversation />
+                    <Route path=path!("/chat/:id/timeline") view=Conversation />
+                    <Route path=path!("/skills") view=Skills />
+                    <Route path=path!("/skills/:id") view=Skill />
+                    <Route path=path!("/personas") view=Personas />
+                    <Route path=path!("/personas/:id") view=Persona />
+                    <Route path=path!("/protocols") view=Protocols />
+                    <Route path=path!("/protocols/:id") view=Protocol />
+                    <Route path=path!("/feature-graphs") view=FeatureGraphs />
+                    <Route path=path!("/feature-graphs/:id") view=FeatureGraph />
+                    <Route path=path!("/today") view=Today />
+                    <Route path=path!("/trajectory") view=Trajectory />
+                    <Route path=path!("/pipelines") view=Automation />
+                    <Route path=path!("/triggers") view=Triggers />
+                    <Route path=path!("/code") view=Code />
+                    <Route path=path!("/architecture") view=Architecture />
+                    <Route path=path!("/deployments") view=Deployments />
+                    <Route path=path!("/sharing") view=Sharing />
+                    <Route path=path!("/mcp-federation") view=McpFederation />
+                    <Route path=path!("/neural-routing") view=NeuralRouting />
+                    <Route path=path!("/admin") view=Admin />
                     <Route path=path!("/*rest") view=Elsewhere />
                 </ParentRoute>
             </Routes>

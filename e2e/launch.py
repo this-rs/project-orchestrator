@@ -2,6 +2,7 @@
 """Run the browser suite against a fresh native PO + Obrain, in mixed or Leptos-only mode.
 
 python3 e2e/launch.py node e2e/convergence.cjs
+PO_TEST_CHAT=1 python3 e2e/launch.py --leptos-only node e2e/activity.cjs
 """
 import argparse
 from contextlib import contextmanager
@@ -89,7 +90,39 @@ def embeddings():
             worker.join()
 
 
-def run(args, work, embedding_env):
+@contextmanager
+def chat_provider():
+    """Only the model is deterministic. The PO APIs, events and storage are real."""
+    if os.getenv("PO_TEST_CHAT") != "1":
+        yield {}
+        return
+
+    from http.server import ThreadingHTTPServer
+    import modele_d_essai as model
+
+    # Keep the existing provider's capability probes. For the transcript
+    # itself answer in text only, so no tool or permission is needed.
+    tool = model.outil
+
+    def when_required(request):
+        if isinstance(request.get("tool_choice"), dict) or len(request.get("tools") or []) == 1:
+            return tool(request)
+        return None, None
+
+    with ThreadingHTTPServer((HOST, 0), model.Service) as server:
+        model.outil = when_required
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield {"PO_TEST_CHAT_ORIGIN": f"http://{HOST}:{server.server_port}",
+                   "PO_TEST_CHAT_ANSWER": model.REPONSE}
+        finally:
+            server.shutdown()
+            worker.join()
+            model.outil = tool
+
+
+def run(args, work, embedding_env, chat_env):
     # Use the same REST client, account shape and config as tests/parite/parite.sh.
     import serveur_po as po
     po.COMPTE["password"] = secrets.token_hex(16)
@@ -199,6 +232,7 @@ auth:
                    PO_LEPTOS_ONLY=str(int(args.leptos_only)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
+        env.update(chat_env)
         suite = subprocess.Popen(args.command, env=env)
         try:
             while suite.poll() is None:
@@ -226,11 +260,12 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.po / "tests/parite"))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    with tempfile.TemporaryDirectory(prefix="po-ws-") as directory, embeddings() as embedding_env:
+    with (tempfile.TemporaryDirectory(prefix="po-ws-") as directory,
+          embeddings() as embedding_env, chat_provider() as chat_env):
         work = Path(directory).resolve()
         result = 1
         try:
-            result = run(args, work, embedding_env)
+            result = run(args, work, embedding_env, chat_env)
             return result
         finally:
             log = work / "po.log"

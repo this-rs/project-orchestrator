@@ -164,13 +164,17 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         });
         (project, toward.collect_view())
     };
-    // What launches it, and follows it, is still in React.
+    // The standalone runner opens the persisted history. It never starts a run by navigation.
     let runs = move || {
         let (says, at) = match status.get() {
-            PlanStatus::Approved => (tr!("planDetail.header.run"), "#runner"),
+            PlanStatus::Approved if !nav::standalone() => (tr!("planDetail.header.run"), "#runner"),
             _ => (tr!("planDetail.header.openRunner"), "/runner"),
         };
-        let at = in_workspace(false, &here.slug.read(), &format!("plans/{id}{at}"));
+        let at = in_workspace(
+            nav::standalone(),
+            &here.slug.read(),
+            &format!("plans/{id}{at}"),
+        );
         view! { <a class="vw-bouton vw-bouton--petit" href=at rel="external">{icon(lu::LuPlay)}{says}</a> }
     };
     let done = Signal::derive(move || {
@@ -225,7 +229,7 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
                 <div class="po-parents">{parents}</div>
                 <div>
                     <h1><bdi>{title}</bdi></h1>
-                    <div class="po-thing-does">{(!crate::nav::standalone()).then_some(runs)}<RowMenu of=title actions=actions /></div>
+                    <div class="po-thing-does">{runs}<RowMenu of=title actions=actions /></div>
                 </div>
                 <div class="po-row-facts"><StatusChoice status=status on_choice=choose />{facts}</div>
             </header>

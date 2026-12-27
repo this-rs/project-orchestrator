@@ -18,7 +18,8 @@ test -s "$out/dist/next/index.html"
 test ! -e "$out/dist/index.html"
 test ! -e "$out/dist/assets"
 # The test build uses the HTTP embedding provider. No local model downloads.
-cargo build --locked --no-default-features --features obrain-backend --bin orchestrator "${args[@]}"
+cargo build --locked --no-default-features --features obrain-backend --bin orchestrator --bin mcp_server "${args[@]}"
 cp "${CARGO_TARGET_DIR:-target}/$profile/orchestrator" "$out/"
+cp "${CARGO_TARGET_DIR:-target}/$profile/mcp_server" "$out/"
 cp LICENSE LICENSE-MIT LICENSE-EE "$out/"
 "$out/orchestrator" serve --help | grep -F -- --leptos-only
