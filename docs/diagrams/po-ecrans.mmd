@@ -11,7 +11,8 @@
 %%   src/api/routes.rs (attach_frontend), src/lib.rs (start_setup_server), src/api/embedded_frontend.rs ;
 %%   crates/po-contract/src/** ; src/api/front_contract_tests.rs ;
 %%   front/src/{app,shell,session,live,reading,api,nav}.rs, front/src/pages/** ;
-%%   src/modules/live/changes.rs (le flux numéroté), src/modules/notes.rs (la révision d'une liste)
+%%   src/modules/live/changes.rs (le flux numéroté), src/modules/notes.rs (la révision d'une liste),
+%%   src/chat/event_stream.rs (catch_up : ce qui est gardé, puis ce qui se dit), front/src/talk/**
 %% ---
 %% NON ETABLI :
 %%   les écrans ne sont pas encore au détail de ceux de React : docs/migration/LEPTOS-ROUTES.md dit lesquels,
@@ -46,3 +47,7 @@ flowchart TD
     VIVANT -- "un changement de ce genre-là" --> LIT
     VIVANT -- "un numéro manque, la ligne a coupé, ou la page était trop lente" --> TOUT["tout ce qui est à l'écran est relu"]
     TOUT --> LIT
+
+    PAGE -- "une conversation" --> PAROLE["front/src/talk/ : ce qui est gardé se lit par la fin, la suite vient par /ws/chat/{id}<br/>transcript.rs dit quels tours changent, et la page ne redessine qu'eux<br/>test: who_joins_a_turn_is_not_told_twice_what_is_kept_of_it"]
+    PAROLE --> CONTRAT
+    ESSAI2["src/modules/chats/tests/screens.rs : chaque événement est lu comme l'écran le lit,<br/>chaque demande de l'écran est comprise"] -.-> CONTRAT

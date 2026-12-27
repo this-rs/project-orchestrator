@@ -30,6 +30,7 @@ mod effort;
 mod mirrors;
 mod permissions;
 mod refs;
+mod screens;
 mod sessions;
 mod setup;
 mod talk;

@@ -56,8 +56,8 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `projects/:projectSlug/intelligence` | Intelligence | #1616 project membership check and code, knowledge, neural and skill summaries. |
 | `projects/:projectSlug/intelligence/graph` | Graph | #1616 filterable nodes and edges. Requests `limit=20000` and rejects missing endpoints. Test truncation on large projects. |
 | `projects/:projectSlug/intelligence/vector-space` | Vectors | #1616 two-dimensional projection and synapses. Three-dimensional interactions remain unverified. |
-| `activity` | Activity | Session list and conversation creation. #1615 uses a deterministic local provider. |
-| `chat/:sessionId`, `chat/:sessionId/timeline` | Conversation | Both open a message transcript. Other timeline events are omitted. #1615 checks two turns, cross-workspace rejection and API rename and deletion. |
+| `activity` | Activity | The conversations of the workspace, and the first message of another one. Missing: search, filters, the tree of the sub-agents, the choice of a project, a model or a place. |
+| `chat/:sessionId`, `chat/:sessionId/timeline` | Conversation | Followed as it happens (`/ws/chat/{id}`): the words of the answer, the tools with what they were given and gave, what a sub-agent does, reasoning, permissions and questions with their answers, the messages that wait, stopping, renaming, deleting. The history is read from its end, a page at a time. Missing: attachments and references in the composer, the choice of a model, an effort or a permission mode, the background tasks one by one, drawings (`viz_block`), the timeline as a view of its own. |
 | `pipelines` | Automation | Paged workspace runs. #1615 covers an empty list. |
 | `triggers` | Triggers | Project enable and disable controls. Rule editing remains unverified. |
 | `sharing` | Sharing | Project status and policy. Publication and retraction remain unverified. |

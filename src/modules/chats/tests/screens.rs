@@ -1,0 +1,254 @@
+//! What the screens in Leptos read of a conversation is what it says, and what they say in it is understood.
+
+use po_contract::conversations::{
+    Ask, HistoryEvent, Permit, QueueChange, Rename, Statement, Waiting,
+};
+
+use super::*;
+use crate::modules::live::conversation::Asks;
+
+/// As a socket tells it.
+fn read(event: &ChatEvent) -> Statement {
+    let mut said = serde_json::to_value(event).unwrap();
+    said["seq"] = json!(0);
+    said["created_at"] = json!(1_798_373_675.914);
+    let read = serde_json::from_value::<HistoryEvent>(said.clone());
+    let read = read.unwrap_or_else(|why| panic!("{why}: {said}"));
+    assert_eq!((read.seq, read.created_at), (0, Some(1_798_373_675.914)));
+    read.event
+}
+
+fn made(said: Value) -> ChatEvent {
+    serde_json::from_value(said).unwrap()
+}
+
+#[test]
+fn the_screens_read_each_event_that_they_show() {
+    let input = json!({"command": "ls"});
+    let some = |it: &str| Some(it.to_string());
+    let pairs = [
+        (
+            json!({"type": "user_message", "content": "hi"}),
+            Statement::UserMessage {
+                content: "hi".into(),
+            },
+        ),
+        (
+            json!({"type": "assistant_text", "content": "hello", "parent_tool_use_id": "p"}),
+            Statement::AssistantText {
+                content: "hello".into(),
+                parent_tool_use_id: some("p"),
+            },
+        ),
+        (
+            json!({"type": "thinking", "content": "hm"}),
+            Statement::Thinking {
+                content: "hm".into(),
+                parent_tool_use_id: None,
+            },
+        ),
+        (
+            json!({"type": "stream_delta", "text": "w"}),
+            Statement::StreamDelta {
+                text: "w".into(),
+                parent_tool_use_id: None,
+            },
+        ),
+        (
+            json!({"type": "tool_use", "id": "t", "tool": "Bash", "input": input, "category": "command"}),
+            Statement::ToolUse {
+                id: "t".into(),
+                tool: "Bash".into(),
+                input: input.clone(),
+                category: some("command"),
+                parent_tool_use_id: None,
+            },
+        ),
+        (
+            json!({"type": "tool_use_input_resolved", "id": "t", "input": input}),
+            Statement::ToolUseInputResolved {
+                id: "t".into(),
+                input: input.clone(),
+            },
+        ),
+        (
+            json!({"type": "tool_result", "id": "t", "result": "a", "is_error": true}),
+            Statement::ToolResult {
+                id: "t".into(),
+                result: json!("a"),
+                is_error: true,
+            },
+        ),
+        (
+            json!({"type": "tool_cancelled", "id": "t"}),
+            Statement::ToolCancelled { id: "t".into() },
+        ),
+        (
+            json!({"type": "tool_timing", "id": "t", "run_started_at": 1.5, "ended_at": 2.5}),
+            Statement::ToolTiming {
+                id: "t".into(),
+                run_started_at: Some(1.5),
+                ended_at: 2.5,
+            },
+        ),
+        (
+            json!({"type": "permission_request", "id": "p", "tool": "Bash", "input": input, "tool_use_id": "t", "always": true}),
+            Statement::PermissionRequest {
+                id: "p".into(),
+                tool: "Bash".into(),
+                input: input.clone(),
+                category: None,
+                tool_use_id: some("t"),
+                always: Some(true),
+            },
+        ),
+        (
+            json!({"type": "permission_decision", "id": "p", "allow": true, "scope": "session"}),
+            Statement::PermissionDecision {
+                id: "p".into(),
+                allow: true,
+                scope: some("session"),
+            },
+        ),
+        (
+            json!({"type": "ask_user_question", "id": "q", "tool_call_id": "t", "questions": [], "input": {}, "synthetic": true}),
+            Statement::AskUserQuestion {
+                id: "q".into(),
+                tool_call_id: "t".into(),
+                questions: json!([]),
+                synthetic: Some(true),
+            },
+        ),
+        (
+            json!({"type": "result", "session_id": "s", "duration_ms": 12, "cost_usd": 0.5, "subtype": "success", "is_error": false,
+                "model": "m", "stop_reason": "completed"}),
+            Statement::Result {
+                duration_ms: 12,
+                cost_usd: Some(0.5),
+                subtype: "success".into(),
+                is_error: false,
+                result_text: None,
+                model: some("m"),
+                stop_reason: some("completed"),
+                error_message: None,
+            },
+        ),
+        (
+            json!({"type": "streaming_status", "is_streaming": true}),
+            Statement::StreamingStatus { is_streaming: true },
+        ),
+        (
+            json!({"type": "error", "message": "no", "code": "refs_invalid", "request_id": "p"}),
+            Statement::Error {
+                message: "no".into(),
+                code: some("refs_invalid"),
+                request_id: some("p"),
+            },
+        ),
+        (
+            json!({"type": "session_error", "reason": "subprocess_exited", "message": "gone", "received_at": "2026-12-27T00:00:00Z"}),
+            Statement::SessionError {
+                reason: "subprocess_exited".into(),
+                message: "gone".into(),
+            },
+        ),
+        (
+            json!({"type": "model_changed", "model": "m"}),
+            Statement::ModelChanged { model: "m".into() },
+        ),
+        (
+            json!({"type": "compact_boundary", "trigger": "auto", "pre_tokens": 9}),
+            Statement::CompactBoundary {
+                pre_tokens: Some(9),
+            },
+        ),
+        (
+            json!({"type": "retrying", "attempt": 1, "max_attempts": 3, "delay_ms": 5, "error_message": "busy"}),
+            Statement::Retrying {
+                attempt: 1,
+                max_attempts: 3,
+                error_message: "busy".into(),
+            },
+        ),
+        (
+            json!({"type": "background_output", "source": "Monitor", "content": "tick", "received_at": "2026-12-27T00:00:00Z", "correlation_id": "t"}),
+            Statement::BackgroundOutput {
+                source: "Monitor".into(),
+                content: "tick".into(),
+                correlation_id: some("t"),
+            },
+        ),
+        // One that they do not show.
+        (
+            json!({"type": "system_hint", "content": "x"}),
+            Statement::Other,
+        ),
+    ];
+    for (said, expected) in pairs {
+        assert_eq!(read(&made(said)), expected);
+    }
+    let id = Uuid::new_v4();
+    let waits = json!({"type": "pending_queue", "messages": [{"id": id, "content": "next", "queued_at": "2026-12-27T00:00:00Z"}]});
+    let waiting = Waiting {
+        id,
+        content: "next".into(),
+        prioritized: false,
+    };
+    assert_eq!(
+        read(&made(waits)),
+        Statement::PendingQueue {
+            messages: vec![waiting]
+        }
+    );
+    // What the line says of itself is no event of the conversation.
+    for (said, expected) in [
+        ("auth_ok", Statement::AuthOk),
+        ("replay_complete", Statement::ReplayComplete),
+        ("events_lagged", Statement::EventsLagged),
+    ] {
+        let said = json!({"type": said, "skipped": 3, "user": {"id": "u"}});
+        let said: HistoryEvent = serde_json::from_value(said).unwrap();
+        assert_eq!((said.seq, said.event), (0, expected));
+    }
+}
+
+#[test]
+fn what_the_screens_say_in_a_conversation_is_understood() {
+    let id = Uuid::new_v4();
+    let understood = |ask: Ask| {
+        let said = serde_json::to_string(&ask).unwrap();
+        serde_json::from_str::<Asks>(&said).unwrap_or_else(|why| panic!("{why}: {said}"))
+    };
+    let queued = understood(Ask::UserMessage {
+        content: "hi",
+        queue: true,
+    });
+    assert!(matches!(queued, Asks::UserMessage { content, queue: true, .. } if content == "hi"));
+    let answer = understood(Ask::InputResponse {
+        id: "t",
+        content: "B",
+    });
+    assert!(
+        matches!(answer, Asks::InputResponse { id: Some(id), content } if id == "t" && content == "B")
+    );
+    use crate::chat::pending_queue::QueueOp;
+    for (op, expected) in [
+        (QueueChange::Remove { id }, QueueOp::Remove { id }),
+        (QueueChange::Prioritize { id }, QueueOp::Prioritize { id }),
+        (QueueChange::SendNow { id }, QueueOp::SendNow { id }),
+    ] {
+        assert!(matches!(understood(Ask::QueueOp { op }), Asks::QueueOp { op } if op == expected));
+    }
+    assert_eq!(
+        serde_json::to_value(Permit {
+            allow: true,
+            scope: "session"
+        })
+        .unwrap(),
+        json!({"allow": true, "scope": "session"})
+    );
+    assert_eq!(
+        serde_json::to_value(Rename { title: "a" }).unwrap(),
+        json!({"title": "a"})
+    );
+}

@@ -162,17 +162,20 @@ fn open(live: Live, wire: Shared) {
 }
 
 fn address(ticket: Option<&str>) -> Option<String> {
+    let query = [("ticket", ticket), ("continuity", Some("1"))];
+    socket_at("/ws/events", &query)
+}
+
+/// The address of a socket of the server that gave this page.
+pub fn socket_at(path: &str, query: &[(&str, Option<&str>)]) -> Option<String> {
     let location = web_sys::window()?.location();
     let scheme = if location.protocol().ok()? == "https:" {
         "wss"
     } else {
         "ws"
     };
-    let at = format!("{scheme}://{}/ws/events", location.host().ok()?);
-    Some(crate::api::with_query(
-        &at,
-        &[("ticket", ticket), ("continuity", Some("1"))],
-    ))
+    let at = format!("{scheme}://{}{path}", location.host().ok()?);
+    Some(crate::api::with_query(&at, query))
 }
 
 /// What is not a change: `{"type": "auth_ok"}`, `{"kind": "missed"}`.

@@ -57,6 +57,9 @@
     return new Response(empty ? null : content, { status: reply.status, headers: reply.headers })
   }
 
+  // The two streams that the screens listen to: what changes, and one conversation.
+  const streams = /^\/ws\/(events|chat\/[0-9a-f-]{36})$/i
+
   // po_ws_open can deliver frames to its Channel before resolving the ID.
   // Emit 'open' only when send("ready") can use that ID, then drain in order.
   class Events extends EventTarget {
@@ -69,8 +72,8 @@
     constructor(address) {
       super()
       const url = new URL(address)
-      if (url.host !== host || url.pathname !== '/ws/events' || !['ws:', 'wss:'].includes(url.protocol)) {
-        throw new TypeError('Expected the local PO event stream')
+      if (url.host !== host || !streams.test(url.pathname) || !['ws:', 'wss:'].includes(url.protocol)) {
+        throw new TypeError('Expected a local PO stream')
       }
       const pending = []
       const onEvent = new Channel()

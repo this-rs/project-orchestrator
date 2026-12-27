@@ -23,7 +23,7 @@ use crate::chat::event_stream::{follow, Said};
 mod activity;
 mod beat;
 mod changes;
-mod conversation;
+pub(super) mod conversation;
 mod execution;
 mod line;
 

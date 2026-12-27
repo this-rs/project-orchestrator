@@ -313,11 +313,16 @@ pub(crate) async fn catch_up<S: FrameSink>(
     // history via REST and only needs the live streaming snapshot).
     const SKIP_REPLAY_THRESHOLD: i64 = 1_000_000_000_000;
 
-    if last_event < SKIP_REPLAY_THRESHOLD {
+    // The last event that the client has.
+    let mut known = last_event;
+    let mut given = HashSet::new();
+    let journal = transport.and_then(|transport| transport.as_journal());
+    let replays = last_event < SKIP_REPLAY_THRESHOLD;
+    if replays {
         // The journal has its own durable cursor space. A reconnect on that
         // transport never falls back to the graph's unrelated event sequence.
-        if let Some(journal) = transport.and_then(|transport| transport.as_journal()) {
-            replay_journal(sink, journal, session_id, last_event).await?;
+        if let Some(journal) = journal {
+            known = replay_journal(sink, journal, session_id, known, &mut given).await?;
         } else {
             let events = chat_manager
                 .get_events_since(session_id, last_event)
@@ -325,13 +330,7 @@ pub(crate) async fn catch_up<S: FrameSink>(
                 .unwrap_or_default();
 
             if !events.is_empty() {
-                for event in events {
-                    if let Some(msg) = replayed_frame(&event) {
-                        if !sink.send_frame(msg).await {
-                            return Err(Disconnected);
-                        }
-                    }
-                }
+                known = replay(sink, &events, known, &mut given).await?;
             } else if last_event == 0 {
                 // Fallback: load from Nexus SDK for pre-migration sessions.
                 match chat_manager
@@ -339,13 +338,8 @@ pub(crate) async fn catch_up<S: FrameSink>(
                     .await
                 {
                     Ok(loaded) => {
-                        for event in &loaded.events {
-                            if let Some(msg) = replayed_frame(event) {
-                                if !sink.send_frame(msg).await {
-                                    return Err(Disconnected);
-                                }
-                            }
-                        }
+                        // They are of the old program: what is kept from now on has ranks of its own.
+                        replay(sink, &loaded.events, known, &mut given).await?;
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -357,6 +351,8 @@ pub(crate) async fn catch_up<S: FrameSink>(
                 }
             }
         }
+        // What was said while it was read is told by the subscription, or by the second reading.
+        given.clear();
     }
 
     // ====================================================================
@@ -387,6 +383,18 @@ pub(crate) async fn catch_up<S: FrameSink>(
                 partial_text = snapshot.partial_text;
                 streaming_events = snapshot.events;
             }
+        }
+    }
+
+    // What was kept since the replay began, and that nobody heard here: the
+    // subscription began after it was said. It is read after the snapshot: a turn
+    // that was over by then is all kept, and one that was not is all in the snapshot.
+    if replays {
+        if let Some(journal) = journal {
+            replay_journal(sink, journal, session_id, known, &mut given).await?;
+        } else {
+            let late = chat_manager.get_events_since(session_id, known).await;
+            replay(sink, &late.unwrap_or_default(), known, &mut given).await?;
         }
     }
 
@@ -450,15 +458,11 @@ pub(crate) async fn catch_up<S: FrameSink>(
         }
     }
 
-    // Fingerprint dedup for the subscribe→snapshot micro-window.
-    let given: HashSet<String> = if is_currently_streaming {
-        streaming_events
-            .iter()
-            .filter_map(|e| e.fingerprint())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    // Fingerprint dedup for the subscribe→snapshot micro-window: what the second
+    // reading and the snapshot gave can still come by the subscription.
+    if is_currently_streaming {
+        given.extend(streaming_events.iter().filter_map(ChatEvent::fingerprint));
+    }
 
     let replay_complete = serde_json::json!({ "type": "replay_complete" });
     if !sink.send_frame(replay_complete).await {
@@ -473,6 +477,26 @@ pub(crate) async fn catch_up<S: FrameSink>(
     })
 }
 
+/// Sends what is kept, in order, and answers the rank of the last one. `given` gets the marks of what was sent.
+async fn replay<S: FrameSink>(
+    sink: &mut S,
+    events: &[ChatEventRecord],
+    known: i64,
+    given: &mut HashSet<String>,
+) -> Result<i64, Disconnected> {
+    for event in events {
+        let Some(frame) = replayed_frame(event) else {
+            continue;
+        };
+        if !sink.send_frame(frame).await {
+            return Err(Disconnected);
+        }
+        let said = serde_json::from_str::<ChatEvent>(&event.data).ok();
+        given.extend(said.and_then(|said| said.fingerprint()));
+    }
+    Ok(events.iter().map(|event| event.seq).fold(known, i64::max))
+}
+
 /// Replay only this session from the journal's shared cursor space. Report
 /// an expired cursor explicitly before continuing into live catch-up.
 async fn replay_journal<S: FrameSink>(
@@ -480,7 +504,9 @@ async fn replay_journal<S: FrameSink>(
     journal: &JournalTransport,
     session_id: &str,
     since: i64,
-) -> Result<(), Disconnected> {
+    given: &mut HashSet<String>,
+) -> Result<i64, Disconnected> {
+    let mut known = since;
     match journal.replay(since.max(0) as u64) {
         Ok(events) => {
             for entry in events
@@ -497,6 +523,8 @@ async fn replay_journal<S: FrameSink>(
                 if !sink.send_frame(frame).await {
                     return Err(Disconnected);
                 }
+                given.extend(entry.event.fingerprint());
+                known = known.max(entry.cursor as i64);
             }
         }
         Err(ReplayError::CursorTooOld { oldest, requested }) => {
@@ -513,9 +541,13 @@ async fn replay_journal<S: FrameSink>(
             if !sink.send_frame(frame).await {
                 return Err(Disconnected);
             }
+            // It is said once: from here, only what comes is told.
+            let retained = journal.replay(oldest.saturating_sub(1)).unwrap_or_default();
+            let last = retained.last().map_or(oldest, |entry| entry.cursor);
+            known = known.max(last as i64);
         }
     }
-    Ok(())
+    Ok(known)
 }
 
 #[cfg(test)]
@@ -719,6 +751,79 @@ mod tests {
         assert_eq!(expired.0[0]["requested"], 0);
         assert!(expired.0.iter().all(|f| f["type"] != "user_message"));
         assert!(expired.0.iter().any(|f| f["type"] == "replay_complete"));
+    }
+
+    /// A turn that ends while its beginning is sent.
+    struct EndsMeanwhile {
+        sent: Vec<Value>,
+        store: Arc<dyn crate::neo4j::GraphStore>,
+        late: Vec<ChatEventRecord>,
+    }
+
+    #[async_trait::async_trait]
+    impl FrameSink for EndsMeanwhile {
+        async fn send_frame(&mut self, frame: Value) -> bool {
+            self.sent.push(frame);
+            let late = std::mem::take(&mut self.late);
+            if let Some(first) = late.first() {
+                let session = first.session_id;
+                self.store.store_chat_events(session, late).await.unwrap();
+            }
+            true
+        }
+    }
+
+    /// Nothing runs it any more when the client listens, and the end was kept after the replay was read: it is told all the
+    /// same, once, and in order.
+    #[tokio::test]
+    async fn what_ends_while_the_beginning_is_sent_is_told_too() {
+        let state = mock_app_state();
+        let store = state.neo4j.clone();
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, test_support::chat_config());
+        let session = crate::test_helpers::test_chat_session(None);
+        store.create_chat_session(&session).await.unwrap();
+        let record = |seq: i64, event: ChatEvent| ChatEventRecord {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            seq,
+            event_type: event.event_type().to_string(),
+            data: serde_json::to_string(&event).unwrap(),
+            created_at: Utc::now(),
+        };
+        let text = |content: &str| ChatEvent::AssistantText {
+            content: content.to_string(),
+            parent_tool_use_id: None,
+        };
+        let begins = vec![
+            record(
+                1,
+                ChatEvent::UserMessage {
+                    content: "go".into(),
+                },
+            ),
+            record(2, text("I look.")),
+        ];
+        store.store_chat_events(session.id, begins).await.unwrap();
+
+        let mut sink = EndsMeanwhile {
+            sent: Vec::new(),
+            store,
+            late: vec![record(3, text("Done."))],
+        };
+        let sid = session.id.to_string();
+        let mut followed = catch_up(&manager, None, &sid, 0, &mut sink).await.unwrap();
+        let ranks: Vec<_> = sink
+            .sent
+            .iter()
+            .filter_map(|it| it["seq"].as_i64())
+            .collect();
+        assert_eq!(ranks, [1, 2, 3]);
+        assert_eq!(sink.sent.last().unwrap()["type"], "replay_complete");
+        // The subscription gives it once more: it is not said again, and the next one like it is.
+        assert!(followed.was_given(&text("Done.")));
+        assert!(!followed.was_given(&text("Done.")));
+        assert!(!followed.was_given(&text("I look.")));
     }
 
     #[tokio::test]
