@@ -923,6 +923,7 @@ mod tests {
             project_id: None,
             lifecycle_run_id: None,
             cwd: None,
+            repositories: None,
         }
     }
 

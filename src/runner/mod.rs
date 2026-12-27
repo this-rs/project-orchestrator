@@ -33,6 +33,7 @@ pub mod persona;
 pub mod prompt;
 pub mod providers;
 pub mod pull_request;
+pub mod repositories;
 pub mod routing;
 #[allow(clippy::module_inception)]
 pub mod runner;

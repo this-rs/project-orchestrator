@@ -19,6 +19,38 @@ pub struct WorkspaceNode {
     pub metadata: serde_json::Value,
 }
 
+/// A missing slug uses the name. Metadata defaults to JSON null on the server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub metadata: serde_json::Value,
+}
+
+/// Omit unchanged fields. An empty description explicitly removes the text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateWorkspaceRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+}
+
+/// The slug that a name gives: it may not be one (the server checks the result).
+pub fn slug_of(name: &str) -> String {
+    let name = name.to_lowercase().replace(' ', "-");
+    let kept = |c: &char| c.is_alphanumeric() || *c == '-';
+    name.chars().filter(kept).collect()
+}
+
 /// What kind of work a project holds.
 ///
 /// Drives which parts of the product are relevant, not what is possible: a
@@ -77,26 +109,6 @@ pub struct ProjectSeen {
     /// When its code was read last.
     #[serde(default)]
     pub last_synced: Option<DateTime<Utc>>,
-}
-
-/// Request to create a workspace
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateWorkspaceRequest {
-    pub name: String,
-    /// That of the name, when nothing is said.
-    pub slug: Option<String>,
-    pub description: Option<String>,
-    #[serde(default)]
-    pub metadata: serde_json::Value,
-}
-
-/// Request to update a workspace
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UpdateWorkspaceRequest {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub metadata: Option<serde_json::Value>,
-    pub slug: Option<String>,
 }
 
 /// Projection of GET /api/workspaces/{slug}/overview. A project summary
