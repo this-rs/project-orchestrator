@@ -33,6 +33,10 @@ enum Commands {
         #[arg(long)]
         no_frontend: bool,
 
+        /// Serve only dist/next (Leptos). A package with only that index selects it automatically.
+        #[arg(long, conflicts_with = "no_frontend")]
+        leptos_only: bool,
+
         /// Path to the frontend dist/ directory (overrides config.yaml)
         #[arg(long)]
         frontend_path: Option<String>,
@@ -107,6 +111,22 @@ enum SecretCommand {
     Get { name: String },
 }
 
+#[cfg(test)]
+#[test]
+fn serving_only_leptos_is_an_explicit_alternative_to_no_frontend() {
+    let args = ["orchestrator", "serve", "--leptos-only"];
+    let cli = Cli::try_parse_from(args).unwrap();
+    assert!(matches!(
+        cli.command,
+        Commands::Serve {
+            leptos_only: true,
+            no_frontend: false,
+            ..
+        }
+    ));
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--no-frontend"])).is_err());
+}
+
 use project_orchestrator::runtime::build_runtime;
 
 fn main() -> Result<()> {
@@ -148,6 +168,7 @@ async fn run() -> Result<()> {
         Commands::Serve {
             port,
             no_frontend,
+            leptos_only,
             frontend_path,
             read_only,
         } => {
@@ -160,6 +181,8 @@ async fn run() -> Result<()> {
             }
             if no_frontend {
                 config.serve_frontend = false;
+            } else if leptos_only {
+                config.serve_frontend = true;
             }
             if let Some(path) = frontend_path {
                 config.frontend_path = path;
@@ -167,7 +190,8 @@ async fn run() -> Result<()> {
             // Dates every (re)start in the log file.
             project_orchestrator::logging::log_startup(&config.log, &log_guard);
             let stop = project_orchestrator::stop::asked();
-            let outcome = project_orchestrator::start_server(config, stop).await;
+            let outcome =
+                project_orchestrator::start_server_with_ui(config, stop, leptos_only).await;
             // A duplicate that found the port already served by a LIVE
             // orchestrator is not a failure: it must exit SUCCESSFULLY, or its
             // supervisor (launchd `KeepAlive { SuccessfulExit = false }`,

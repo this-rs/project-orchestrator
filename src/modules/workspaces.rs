@@ -17,8 +17,9 @@ use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
 use po_contract::projects::AddProjectRequest;
+use po_contract::workspaces::{CreateWorkspaceRequest, UpdateWorkspaceRequest};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -155,17 +156,6 @@ impl Read for Workspaces {
     }
 }
 
-/// Request to create a workspace
-#[derive(Deserialize)]
-struct CreateWorkspaceRequest {
-    name: String,
-    /// That of the name, when nothing is said.
-    slug: Option<String>,
-    description: Option<String>,
-    #[serde(default)]
-    metadata: Value,
-}
-
 impl Create for Workspaces {
     type Request = CreateWorkspaceRequest;
     type Answer = WorkspaceResponse;
@@ -195,15 +185,6 @@ impl Create for Workspaces {
             answer: workspace.into(),
         })
     }
-}
-
-/// Request to update a workspace
-#[derive(Deserialize)]
-struct UpdateWorkspaceRequest {
-    name: Option<String>,
-    description: Option<String>,
-    metadata: Option<Value>,
-    slug: Option<String>,
 }
 
 impl Update for Workspaces {

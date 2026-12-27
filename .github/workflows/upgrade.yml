@@ -1,6 +1,8 @@
-name: Upgrade from PO v0.0.21
+name: Upgrade from PO v0.0.20 and v0.0.21
 
 on:
+  push:
+    branches: [feat/qualify-leptos-obrain-stack]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: ["consolidation/**", main]
@@ -8,10 +10,16 @@ on:
       - .github/workflows/upgrade.yml
       - tests/parite/**
       - src/storage/**
+      - src/meilisearch/**
       - src/obrain/**
       - src/modules/**
       - src/lib.rs
       - src/main.rs
+      - front/**
+      - e2e/**
+      - crates/po-contract/**
+      - src/api/**
+      - scripts/build-obrain-leptos.sh
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
@@ -21,13 +29,13 @@ permissions:
   packages: read
 
 concurrency:
-  group: upgrade-v21-${{ github.event.pull_request.number || github.run_id }}
+  group: upgrade-recovery-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   round-trip:
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -46,8 +54,19 @@ jobs:
           save-if: false
           cache-workspace-crates: false
       # Keep the database containers out of the compiler's peak memory use.
-      - name: Compile the candidate
-        run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - uses: ./.github/actions/trunk
+      - name: Build a fresh Leptos-only distribution
+        run: bash scripts/build-obrain-leptos.sh "$RUNNER_TEMP/candidate" debug
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check that the loss oracle rejects stale responses
+        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs
+      - name: Install Chromium for test code only
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
+          echo "NODE_PATH=$RUNNER_TEMP/browser/node_modules" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps chromium
       - name: Verify the published Linux x86_64 archive before extraction
         env:
           GH_TOKEN: ${{ github.token }}
@@ -60,6 +79,7 @@ jobs:
           tar -xzf v21.tar.gz
           test -x orchestrator-0.0.21-linux-x86_64/orchestrator
       - uses: docker/login-action@v3
+        id: registry
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -69,10 +89,108 @@ jobs:
           set -o pipefail
           python3 tests/parite/upgrade.py \
             "$RUNNER_TEMP/orchestrator-0.0.21-linux-x86_64/orchestrator" \
-            target/debug/orchestrator | tee "$RUNNER_TEMP/upgrade.jsonl"
+            "$RUNNER_TEMP/candidate/orchestrator" --browser-dist "$RUNNER_TEMP/candidate/dist" | tee "$RUNNER_TEMP/upgrade.jsonl"
+      - name: Verify the earlier published archive and repeat with v0.0.20
+        if: "!cancelled() && steps.registry.outcome == 'success'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          (
+            cd "$RUNNER_TEMP"
+            gh api -H 'Accept: application/octet-stream' \
+              repos/this-rs/project-orchestrator/releases/assets/794043477 > v20.tar.gz
+            echo '06d5696b8a91c9e918e708da110aa324123608fdc956784f1a4095bf02acd9d8  v20.tar.gz' | sha256sum --check
+            tar -xzf v20.tar.gz
+          )
+          unset GH_TOKEN
+          python3 tests/parite/upgrade.py --version v0.0.20 \
+            "$RUNNER_TEMP/orchestrator-0.0.20-linux-x86_64/orchestrator" \
+            "$RUNNER_TEMP/candidate/orchestrator" --browser-dist "$RUNNER_TEMP/candidate/dist" \
+            | tee "$RUNNER_TEMP/upgrade-v20.jsonl"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upgrade-v20-results
+          path: ${{ runner.temp }}/upgrade-v20.jsonl
+          if-no-files-found: warn
+      - name: Check an unconfigured server in automatic, forced, mixed and API-only modes
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
+            | tee "$RUNNER_TEMP/leptos-firstboot.json"
+      - name: Sign in, write, reopen and read through old bookmarks
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/leptos.cjs > "$RUNNER_TEMP/leptos.json"
+          cat "$RUNNER_TEMP/leptos.json"
+      - name: Check two independent Leptos tabs after repeated WebSocket loss
+        if: success() || failure()
+        env:
+          PO_TEST_DIAGNOSTICS: 1
+          PO_TEST_SEMANTIC: 1
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/leptos-loss.json"
+          python3 - "$RUNNER_TEMP/leptos-loss.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report["passed"]) >= 15 and not report["skipped"]
+          assert any(p.get("clients") == ["leptos", "leptos"] for p in report["passed"])
+          assert any(p.get("dropped") == [1500, 1500] for p in report["passed"])
+          PY
+      - name: Compare workspace reads and trigger commands with native Obrain
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/operations.cjs > "$RUNNER_TEMP/leptos-operations.json"
+          cat "$RUNNER_TEMP/leptos-operations.json"
+      - name: Reopen project writes and membership across two restarts
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/projects-upgrade.cjs > "$RUNNER_TEMP/leptos-projects-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-projects-upgrade.json"
+      - name: Attach and detach tasks and plans through repeated socket loss
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/relations.cjs > "$RUNNER_TEMP/leptos-relations.json"
+          cat "$RUNNER_TEMP/leptos-relations.json"
+      - name: Exercise scoped catalog editors and reload their records
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/catalog.cjs > "$RUNNER_TEMP/leptos-catalog.json"
+          cat "$RUNNER_TEMP/leptos-catalog.json"
+      - name: Exercise conversations with the loopback test provider
+        if: success() || failure()
+        env:
+          PO_TEST_CHAT: "1"
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/activity.cjs > "$RUNNER_TEMP/leptos-activity.json"
+          cat "$RUNNER_TEMP/leptos-activity.json"
+      - name: Reopen personal defaults and loopback provider without grants
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/settings.cjs > "$RUNNER_TEMP/leptos-settings.json"
+          cat "$RUNNER_TEMP/leptos-settings.json"
+      - name: Verify the workspace views and all locales
+        if: success() || failure()
+        working-directory: front
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: upgrade-v21-results
-          path: ${{ runner.temp }}/upgrade.jsonl
+          path: |
+            ${{ runner.temp }}/upgrade.jsonl
+            ${{ runner.temp }}/leptos*.json
           if-no-files-found: warn

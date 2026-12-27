@@ -40,7 +40,7 @@ use po_contract::tasks::{
     ModelAlias, StepSeen, StepStatus, TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole,
     UpdateStepRequest, UpdateTaskRequest, WorkedOn,
 };
-use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode};
+use po_contract::workspaces::{ProjectProfile, ProjectSeen, WorkspaceNode, WorkspaceOverview};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -136,6 +136,12 @@ async fn the_screens_read_what_the_server_answers() {
         (projects[0].id, projects[0].profile),
         (project.id, ProjectProfile::Work)
     );
+
+    let overview: WorkspaceOverview = screens
+        .reads(&format!("/api/workspaces/{}/overview", workspace.slug))
+        .await;
+    assert_eq!(overview.workspace.id, workspace.id);
+    assert_eq!(overview.projects[0].slug, project.slug);
 
     // A decision, from the list to its page.
     let says = json!({"description": "One index for each domain", "rationale": "reads stay out of the engine",

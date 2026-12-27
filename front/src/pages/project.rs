@@ -221,7 +221,7 @@ impl WholeSeen {
 
 /// Reads its code now.
 #[component]
-fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
+pub(super) fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
     let notices = use_notices();
     let busy = RwSignal::new(false);
     let reads = move |_| {
@@ -253,7 +253,7 @@ fn Sync(slug: StoredValue<String>, on_done: Callback<()>) -> impl IntoView {
 
 /// Whether its code is read again when it changes.
 #[component]
-fn Watch(project: Uuid) -> impl IntoView {
+pub(super) fn Watch(project: Uuid) -> impl IntoView {
     let notices = use_notices();
     let status = reading(|| async { api::get::<WatchStatus>("/api/watch").await });
     let busy = RwSignal::new(false);
@@ -456,9 +456,9 @@ fn WriteRelease(
 // What is known of it
 // ============================================================================
 
-/// How much of it is known, and what is to be looked at. What it means layer by layer is still in React.
+/// Project health and access to its graph.
 #[component]
-fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
+pub(super) fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
     let (here, live) = (Here::using(), live::using());
     let known = reading(move || {
         live.follow(EntityType::Project);
@@ -547,13 +547,15 @@ fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
     };
     let layers = move || {
         let rest = format!("projects/{}/intelligence", encoded(&slug.read_value()));
-        in_workspace(false, &here.slug.read(), &rest)
+        in_workspace(nav::standalone(), &here.slug.read(), &rest)
     };
     view! {
-        <Section title=tr!("projects.common.health") action=ViewFnOnce::from(move || view! {
-            <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers rel="external">
-                {icon(lu::LuBrain)}{tr!("front.projects.layers")}
-            </a>
+        <Section title=tr!("projects.common.health") action=ViewFnOnce::from(move || {
+            view! {
+                <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers>
+                    {icon(lu::LuBrain)}{tr!("front.projects.layers")}
+                </a>
+            }
         })>{body}</Section>
     }
 }

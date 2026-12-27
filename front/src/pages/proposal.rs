@@ -340,9 +340,13 @@ fn details(it: RfcSeen, workspace: &str) -> Vec<(String, AnyView)> {
     let run = match it.protocol_run_id {
         Some(run) => {
             let short: String = run.chars().take(8).collect();
-            let protocols = in_workspace(false, workspace, Concept::Protocols.segment());
-            view! { <a class="po-link" href=protocols rel="external"><code>{short}</code></a> }
-                .into_any()
+            if crate::nav::standalone() {
+                view! { <code>{short}</code> }.into_any()
+            } else {
+                let protocols = in_workspace(false, workspace, Concept::Protocols.segment());
+                view! { <a class="po-link" href=protocols rel="external"><code>{short}</code></a> }
+                    .into_any()
+            }
         }
         None => tr!("siteKnowledge.rfc.notLinked").into_any(),
     };

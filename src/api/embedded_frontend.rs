@@ -1,6 +1,6 @@
 //! Embedded frontend serving via rust-embed.
 //!
-//! When compiled with `--features embedded-frontend`, the React SPA's dist/
+//! When compiled with `--features embedded-frontend`, the application's dist/
 //! directory is baked into the binary at compile time. This module provides
 //! an Axum handler that serves those embedded assets with correct Content-Type
 //! and SPA fallback (index.html for unmatched routes).
@@ -8,8 +8,8 @@
 //! # Build requirements
 //!
 //! The `dist/` directory must exist at compile time (can be empty — a `.gitkeep`
-//! is sufficient). For a functional build, run `npm run build` in the frontend
-//! project first, then copy the output to `dist/` before `cargo build`.
+//! is sufficient). For a functional build, run `trunk build --release` in `front/`
+//! before `cargo build`. The resulting `dist/next` works without a React build.
 //!
 //! # Usage
 //!
@@ -35,6 +35,10 @@ use rust_embed::RustEmbed;
 #[derive(RustEmbed)]
 #[folder = "dist/"]
 struct FrontendAssets;
+
+pub(crate) fn contains(path: &str) -> bool {
+    FrontendAssets::get(path).is_some()
+}
 
 /// Axum handler that serves embedded frontend assets.
 ///
