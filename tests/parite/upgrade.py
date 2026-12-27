@@ -266,9 +266,11 @@ def fields(note):
 def add(read, state, number, text):
     payload = {"project_id": state["project"], "note_type": "tip" if number % 2 else "gotcha",
                "content": text, "tags": ["upgrade", f"case-{number}"]}
-    # Give every note a real target before the background orphan sweep can
-    # add a fallback project link. Keep a multi-target witness on both sides.
-    kinds = ("task", "plan") if number in (27, 29) else ("task" if number % 2 else "plan",)
+    # In the published servers the note and its initial links are separate
+    # transactions. The orphan sweep can link the project between them.
+    # Declare that same link first. Neo4j MERGE makes either ordering identical.
+    kinds = ("project", "task", "plan") if number in (27, 29) else (
+        "project", "task" if number % 2 else "plan")
     anchors = [dict(entity_type=kind, entity_id=state[kind]) for kind in kinds]
     note_id = identifier(read(NOTES, "POST", dict(payload, anchors=anchors)))
     state["anchors"][note_id] = anchors

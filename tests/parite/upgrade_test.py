@@ -7,7 +7,35 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+from upgrade import add, loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class InitialLinks(unittest.TestCase):
+    def test_project_link_is_deterministic_with_or_without_the_legacy_sweep(self):
+        for number, kinds in [(0, ["project", "plan"]), (1, ["project", "task"]),
+                              (27, ["project", "task", "plan"]), (29, ["project", "task", "plan"])]:
+            for sweep in (False, True):
+                with self.subTest(number=number, sweep=sweep):
+                    state = dict(project="p", plan="a", task="b", notes={}, anchors={})
+                    project = dict(entity_type="project", entity_id="p")
+                    actual = [project] if sweep else []
+
+                    def write(path, method, data):
+                        self.assertEqual((method, path), ("POST", "/api/notes"))
+                        self.assertEqual([a["entity_type"] for a in data["anchors"]], kinds)
+                        for anchor in data["anchors"]:
+                            if anchor not in actual:
+                                actual.append(anchor)
+                        return {"id": "00000000-0000-4000-8000-000000000001"}
+
+                    note_id = add(write, state, number, "fixture")
+                    wanted = [dict(entity_type=k, entity_id=state[k]) for k in kinds]
+                    self.assertEqual(state["anchors"][note_id], wanted)
+                    check_anchors(dict(id=note_id, anchors=actual), wanted)
+                    for wrong in (actual[1:], actual + [project],
+                                  [dict(project, entity_id="elsewhere")] + actual[1:]):
+                        with self.assertRaises(AssertionError):
+                            check_anchors(dict(id=note_id, anchors=wrong), wanted)
 
 
 class Interruption(unittest.TestCase):

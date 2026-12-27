@@ -72,7 +72,17 @@ Leptos also accepts `activity/:id` and `chat` inside a workspace. React's two wi
 
 ## What the stronger migration check requires
 
-An unlinked note can receive a background project anchor. Earlier v0.0.21 runs differed in their count of `LINKED_TO` edges. These totals alone cannot show whether a particular link survived. The [driver](../../tests/parite/upgrade.py) now writes plan and task links explicitly. It compares all 28 target pairs before changes and 29 after changes, including two dual-target notes, by entity type and UUID with multiplicity. The [browser](../../e2e/upgrade.cjs) compares the graph of active notes to this same independent manifest. The note awaiting review belongs in the detail and list checks only.
+The v0.0.20 and v0.0.21 servers create a note before adding its first links.
+The orphan sweep can run between those transactions. In [run 52102443254](https://github.com/this-rs/project-orchestrator/actions/runs/52102443254)
+both sources already had a project link in addition to the requested task link.
+The [fixture](../../tests/parite/upgrade.py) now declares the owning project
+first on every note. The historical Neo4j MERGE converges to the same set
+whether or not the sweep ran. The independent manifest requires 55 links
+before changes and 56 afterwards. It checks the exact type and UUID with
+multiplicity on every detail, including the note awaiting review. Missing,
+foreign or duplicate project links fail. The [drawing](../../e2e/upgrade.cjs)
+covers active notes and edges between vertices. A project that only scopes the
+drawing has no rendered vertex. Its links are still mandatory on the API.
 
 In an isolated directory the driver kills its own candidate while bytes are present in the staging copy, before the completion marker. Opening the unfinished store directly must fail. A configured migration must still serve the original database. The test stops all PO processes, preserves the partial directory under a separate name and retries the copy. The harness must fail if it misses the interruption window. This does not model power failure of the underlying storage.
 
