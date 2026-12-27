@@ -6694,6 +6694,141 @@ async fn under_way(run: Option<RunnerState>) {
     runner::runner::RUNNER_BUDGET.store(0, Ordering::Relaxed);
 }
 
+// A live router and real Obrain, without a listener or a provider. The
+// completed task is intentional: no attempt must run, even on a restart.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn plan_run_http_survives_obrain_restart() {
+    use project_orchestrator::obrain::{Creation, ObrainGraphStore};
+    use std::{env, fs, process::Command};
+    const ROOT: &str = "PO_TEST_PLAN_HTTP_DIR";
+    const NAME: &str = "plan_run_http_survives_obrain_restart";
+    let Some(root) = env::var_os(ROOT) else {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().canonicalize().unwrap();
+        for phase in ["post", "read"] {
+            let child = Command::new(env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env_clear()
+                .env("PATH", env::var_os("PATH").unwrap())
+                .env("HOME", &dir_path)
+                .env("TMPDIR", &dir_path)
+                .env("XDG_CONFIG_HOME", &dir_path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env(ROOT, &dir_path)
+                .env("PO_TEST_PLAN_HTTP_PHASE", phase)
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{phase}: {}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(dir_path.join(phase).is_file(), "missing {phase} receipt");
+        }
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let phase = env::var("PO_TEST_PLAN_HTTP_PHASE").unwrap();
+    let posting = phase == "post";
+    let mode = if posting {
+        Creation::Permise
+    } else {
+        Creation::Interdite
+    };
+    let graph = Arc::new(ObrainGraphStore::open(root.join("base"), mode).unwrap());
+    assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+    let cwd = root.join("checkout");
+    let mut state = test_helpers::mock_app_state();
+    state.neo4j = graph.clone();
+    let api = Api::on(router_running(state).await);
+    let receipt = root.join("run.json");
+    let (plan, task, id): (Uuid, Uuid, Uuid) = if posting {
+        fs::create_dir(&cwd).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&cwd)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success());
+        let mut project = test_project();
+        project.root_path = cwd.to_str().unwrap().to_owned();
+        graph.create_project(&project).await.unwrap();
+        let mut plan = test_plan();
+        plan.project_id = Some(project.id);
+        graph.create_plan(&plan).await.unwrap();
+        let mut task = test_task();
+        task.status = TaskStatus::Completed;
+        graph.create_task(plan.id, &task).await.unwrap();
+        let waves = graph.compute_waves(plan.id).await.unwrap();
+        let rows: Vec<_> = waves.waves.iter().flat_map(|w| &w.tasks).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, task.id);
+        assert_eq!(rows[0].status, TaskStatus::Completed);
+        let path = format!("/api/plans/{}/run", plan.id);
+        let request =
+            json!({"cwd": cwd, "max_cost_usd": 2.5, "max_tokens": 44, "triggered_by": "manual"});
+        let mut stale = request.clone();
+        stale["expected_multi_project_scope"] = json!({"primary_project_id": project.id,
+            "tasks": [{"task_id": task.id, "project_id": project.id}]});
+        let (status, reason) = api.ask("POST", &path, Some(stale)).await;
+        assert_eq!(status, 400, "{reason}");
+        assert!(reason["error"]
+            .as_str()
+            .unwrap()
+            .contains("expected a multi-project run"));
+        assert_eq!(api.get(&format!("{path}s")).await, (200, json!([])));
+        let (status, start) = api.ask("POST", &path, Some(request)).await;
+        assert_eq!(status, 202, "{start}");
+        let id: Uuid = serde_json::from_value(start["run_id"].clone()).unwrap();
+        assert_eq!(
+            start,
+            json!({"run_id": id, "plan_id": plan.id, "total_waves": 1, "total_tasks": 1})
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runner::is_plan_run_live(id).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let ids = (plan.id, task.id, id);
+        fs::write(&receipt, serde_json::to_vec(&ids).unwrap()).unwrap();
+        ids
+    } else {
+        assert_eq!(phase, "read");
+        assert!(runner::RUNNER_STATE.read().await.is_none());
+        serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap()
+    };
+    let path = format!("/api/runs/{id}");
+    let (status, saved) = api.get(&path).await;
+    assert_eq!(status, 200);
+    assert_eq!(saved["run_id"], json!(id));
+    assert_eq!(saved["plan_id"], json!(plan));
+    assert_eq!(saved["status"], "completed", "{saved}");
+    assert_eq!(saved["completed_tasks"], json!([task]));
+    assert_eq!(saved["cwd"], json!(cwd));
+    assert_eq!(saved["limits"]["budget"]["max_cost_usd"], 2.5);
+    assert_eq!(saved["limits"]["budget"]["max_tokens"], Value::Null);
+    assert_eq!(saved["limits"]["session_max_tokens"], 44);
+    assert_eq!(
+        api.get(&format!("/api/plans/{plan}/runs")).await,
+        (200, json!([saved]))
+    );
+    assert_eq!(
+        api.get(&format!("{path}/agent-executions")).await,
+        (200, json!([]))
+    );
+    assert_eq!(
+        graph.get_plan(plan).await.unwrap().unwrap().status,
+        PlanStatus::Completed
+    );
+    drop(api);
+    graph.close().await.unwrap();
+    fs::write(root.join(phase), b"ok").unwrap();
+}
+
 #[tokio::test]
 async fn a_plan_runs() {
     let _alone = alone_with_the_runner().await;
@@ -6856,6 +6991,9 @@ async fn a_plan_runs() {
             .await,
         (200, changed)
     );
+    let saved = graph.get_plan_run(going.run_id).await.unwrap().unwrap();
+    assert_eq!(saved.limits.unwrap().budget.max_cost_usd, 3.5);
+    assert_eq!(saved.cost_usd, going.cost_usd);
     let (_, now) = api.get(&of(other.id, "run/status")).await;
     let said = [
         "running",

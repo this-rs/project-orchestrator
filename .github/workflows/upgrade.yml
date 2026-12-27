@@ -463,6 +463,7 @@ jobs:
           set -o pipefail
           cargo test --locked --no-default-features --features obrain-backend --lib -- \
             routing_forms_obrain_process_restart modules::backfills::tests:: runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: api::links_tests:: \
+            runner::runner::tests::run_limits_ runner::runner::tests::recovery_ignores_stale_snapshots_of_live_and_finished_runs \
             chat::event_stream::tests::a_native_join_only_replays_the_unfinished_part_as_a_draft \
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
           grep -F 'stale_cancel_does_not_stop_the_next_batch ... ok' "$RUNNER_TEMP/forms-tests.log"
@@ -471,6 +472,10 @@ jobs:
           grep -F 'every_link_that_is_set_by_hand_can_be_taken_away ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'a_link_goes_the_way_it_came_on_obrain ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_follow_the_checkpoint_and_keep_session_tokens_separate ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_failed_checkpoint_does_not_change_live_budget ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_stop_before_the_first_agent_after_recovery ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::recovery_ignores_stale_snapshots_of_live_and_finished_runs ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -Fx 'test api::front_contract_tests::settings::sync_and_watch_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -Fx 'test api::front_contract_tests::settings::registry_publication_and_import_survive_two_reopens ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -Fx 'test chat::event_stream::tests::a_native_join_only_replays_the_unfinished_part_as_a_draft ... ok' "$RUNNER_TEMP/forms-tests.log"
@@ -525,6 +530,8 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/forms-preview.log"
           grep -F 'a_human_http_preview_uses_the_cached_current_non_default_model ... ok' "$RUNNER_TEMP/forms-preview.log"
           cases=(
+            a_plan_runs
+            plan_run_http_survives_obrain_restart
             the_code_of_a_project_is_read
             the_code_that_is_watched
             what_is_computed_behind_the_answer
