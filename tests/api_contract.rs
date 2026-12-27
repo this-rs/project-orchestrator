@@ -5676,13 +5676,9 @@ async fn a_protocol_is_made_at_once_and_ranked() {
             Some(json!({"protocol_id": made["protocol_id"]})),
         )
         .await;
-    assert_eq!(
-        (
-            &usual["score"],
-            &usual["dimensions"].as_array().unwrap().len()
-        ),
-        (&json!(0.95), &5)
-    );
+    // As it goes on the wire: `0.9500000000000001`, which is read as such.
+    assert!((usual["score"].as_f64().unwrap() - 0.95).abs() < 1e-9);
+    assert_eq!(usual["dimensions"].as_array().unwrap().len(), 5);
     let lost = error(
         StatusCode::NOT_FOUND,
         &format!("Protocol {nobody} not found"),
