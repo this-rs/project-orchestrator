@@ -92,7 +92,17 @@ impl Concept {
     pub const fn is_here(self) -> bool {
         matches!(
             self,
-            Decisions | Notes | Proposals | Documents | Tasks | Plans
+            Decisions
+                | Notes
+                | Proposals
+                | Documents
+                | Tasks
+                | Plans
+                | Skills
+                | Personas
+                | FeatureGraphs
+                | Protocols
+                | Triggers
         )
     }
 
@@ -197,7 +207,12 @@ impl Concept {
     pub fn one_at(self, workspace: &str, id: &str) -> String {
         let id = crate::api::encoded(id);
         in_workspace(
-            self.is_here(),
+            // These lists own their editors. A standalone detail still has its original URL.
+            self.is_here()
+                && !matches!(
+                    self,
+                    Skills | Personas | FeatureGraphs | Protocols | Triggers
+                ),
             workspace,
             &format!("{}/{id}", self.segment()),
         )
@@ -255,6 +270,23 @@ mod tests {
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
         assert_eq!(Projects.at("atelier"), "/workspace/atelier/projects");
+        assert_eq!(Skills.at("atelier"), "/next/workspace/atelier/skills");
+        assert_eq!(Personas.at("a b"), "/next/workspace/a%20b/personas");
+        assert_eq!(Skills.one_at("atelier", "s"), "/workspace/atelier/skills/s");
+        assert_eq!(
+            Personas.one_at("atelier", "p"),
+            "/workspace/atelier/personas/p"
+        );
+        assert_eq!(
+            FeatureGraphs.at("atelier"),
+            "/next/workspace/atelier/feature-graphs"
+        );
+        assert_eq!(Protocols.at("atelier"), "/next/workspace/atelier/protocols");
+        assert_eq!(Triggers.at("atelier"), "/next/workspace/atelier/triggers");
+        assert_eq!(
+            Protocols.one_at("atelier", "p"),
+            "/workspace/atelier/protocols/p"
+        );
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"

@@ -158,6 +158,8 @@ auth:
                        PO_TEST_PROJECTS=json.dumps(projects), PO_ISOLATED_OBRAIN="1",
                        PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                        PO_PROOF_DIR=str(work), TMPDIR=str(work), PO_CORE_ONLY=str(int(core_only)))
+            if not core_only and os.environ.get("PO_TEST_SPACES") == "1":
+                env["PO_TEST_SPACES"] = "1"
             # Each phase creates a new browser and performs a new login. No page,
             # service worker, credentials or application cache survives a restart.
             suite = subprocess.run(
@@ -166,6 +168,8 @@ auth:
             result = json.loads(suite.stdout)
             if result["phase"] != phase or result["checked_tasks"] != 4:
                 raise RuntimeError("incomplete browser proof")
+            if "PO_TEST_SPACES" in env and not result.get("spaces"):
+                raise RuntimeError("missing workspace browser proof")
             report["phases"].append(result)
         finally:
             code = stop(server, mode if phase != "read-deleted" else "term")

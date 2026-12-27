@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
+use po_contract::workspaces::{slug_of, CreateWorkspaceRequest, UpdateWorkspaceRequest};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -154,17 +155,6 @@ impl Read for Workspaces {
     }
 }
 
-/// Request to create a workspace
-#[derive(Deserialize)]
-struct CreateWorkspaceRequest {
-    name: String,
-    /// That of the name, when nothing is said.
-    slug: Option<String>,
-    description: Option<String>,
-    #[serde(default)]
-    metadata: Value,
-}
-
 impl Create for Workspaces {
     type Request = CreateWorkspaceRequest;
     type Answer = WorkspaceResponse;
@@ -194,15 +184,6 @@ impl Create for Workspaces {
             answer: workspace.into(),
         })
     }
-}
-
-/// Request to update a workspace
-#[derive(Deserialize)]
-struct UpdateWorkspaceRequest {
-    name: Option<String>,
-    description: Option<String>,
-    metadata: Option<Value>,
-    slug: Option<String>,
 }
 
 impl Update for Workspaces {
@@ -237,13 +218,6 @@ impl Delete for Workspaces {
         self.0.delete_workspace(id).await?;
         Ok(event(id, CrudAction::Deleted))
     }
-}
-
-/// The slug that a name gives: it may not be one ([`validate_slug`]).
-fn slug_of(name: &str) -> String {
-    let name = name.to_lowercase().replace(' ', "-");
-    let kept = |c: &char| c.is_alphanumeric() || *c == '-';
-    name.chars().filter(kept).collect()
 }
 
 /// From 2 to 64 lowercase letters, digits and hyphens; it begins and ends with a letter or a digit.

@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      EXPECTED_REACT_SHA: 8a3745222a577e14bd208804be34ef735e84ff73
+      EXPECTED_REACT_SHA: b7c2480c1afe05d9cb0bca062e839d302386b9b9
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -66,6 +66,20 @@ jobs:
           path: ${{ runner.temp }}/forms.json
           if-no-files-found: error
 
+      - name: Exercise workspace and asset forms in both clients
+        env:
+          PO_TEST_SPACES: '1'
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          python3 -m unittest discover -s e2e -p 'test_verify_spaces.py'
+          python3 e2e/form_runner.py > "$RUNNER_TEMP/expanded.json"
+          python3 e2e/verify_spaces.py "$RUNNER_TEMP/expanded.json" --po-sha "$GITHUB_SHA" --react-sha "$EXPECTED_REACT_SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spaces-obrain
+          path: ${{ runner.temp }}/expanded.json
+          if-no-files-found: error
+
   persistence:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -82,8 +96,9 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --no-default-features --features obrain-backend --lib -- \
-            runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
+            routing_forms_obrain_process_restart runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
       - name: Distinguish invalid requests from missing targets on both stores
         run: |

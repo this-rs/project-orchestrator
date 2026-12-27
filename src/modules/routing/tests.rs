@@ -1378,3 +1378,171 @@ async fn a_human_http_preview_settles_ticks_and_uses_the_warm_auto_image_fallbac
     assert_eq!(fixture.preview_call_count(), 6);
     fixture.assert_read_only(before).await;
 }
+
+/// Form entries 74 and 75. A new process opens the same store for every
+/// phase. GET and the raw documents must independently agree about scope.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn routing_forms_obrain_process_restart() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::router_over;
+    use std::{fs, path::PathBuf, process::Command};
+
+    const ALL: &str = "/api/chat/routing";
+    const LOCAL: &str = "/api/projects/route-a/routing";
+    const OTHER: &str = "/api/projects/route-b/routing";
+    const PHASES: [&str; 4] = ["create", "edit", "remove", "read"];
+
+    async fn stored(graph: &ObrainGraphStore, scope: &str) -> Option<Value> {
+        graph
+            .get_llm_setting(scope, "routing")
+            .await
+            .unwrap()
+            .map(|s| serde_json::from_str(&s).unwrap())
+    }
+
+    async fn check(app: &axum::Router, uri: &str, body: &Value, scope: &str) {
+        let (status, found) = call(app, human("GET", uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+        let mut expected = body.clone();
+        expected["scope"] = json!(scope);
+        assert_eq!(found, expected, "{uri}");
+    }
+
+    async fn put(app: &axum::Router, uri: &str, body: &Value, scope: &str) {
+        let (status, found) = call(app, human("PUT", uri, Some(body.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+        let mut expected = body.clone();
+        expected["scope"] = json!(scope);
+        assert_eq!(found, expected, "{uri}");
+        check(app, uri, body, scope).await;
+    }
+
+    let Ok(phase) = std::env::var("PO_ROUTING_FORM_PHASE") else {
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::routing_forms_obrain_process_restart");
+        for mode in ["close", "abrupt"] {
+            let tmp = tempfile::tempdir().unwrap();
+            for step in PHASES {
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name, "--nocapture"])
+                    .env("PO_ROUTING_FORM_PHASE", step)
+                    .env("PO_ROUTING_FORM_DIR", tmp.path())
+                    .env("PO_ROUTING_FORM_STOP", mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    child.status.success(),
+                    "{mode}/{step}: {}\n{}",
+                    String::from_utf8_lossy(&child.stdout),
+                    String::from_utf8_lossy(&child.stderr)
+                );
+                assert!(tmp.path().join(step).is_file(), "{mode}/{step} not executed");
+            }
+        }
+        return;
+    };
+    assert!(PHASES.contains(&phase.as_str()));
+    let dir = PathBuf::from(std::env::var_os("PO_ROUTING_FORM_DIR").unwrap());
+    let first = phase == "create";
+    let creation = if first { Creation::Permise } else { Creation::Interdite };
+    let graph = Arc::new(ObrainGraphStore::open(dir.join("base"), creation).unwrap());
+    assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+    if first {
+        for slug in ["route-a", "route-b"] {
+            let mut project = test_project_named(slug);
+            project.watch_enabled = false;
+            project.root_path = dir.join(slug).to_string_lossy().into_owned();
+            graph.create_project(&project).await.unwrap();
+        }
+    }
+
+    let global = json!({
+        "mode": "primary", "stage": "shadow", "primary": {"provider": "fixture", "alias": "m"},
+        "exploration_epsilon": 0.05, "cost_weight": 0.3, "latency_weight": 0.1,
+        "quota_weight": 0.37, "demote_after": 20
+    });
+    let local = json!({
+        "mode": "executors_only", "stage": "advisory",
+        "primary": {"provider": "fixture", "model": "small"},
+        "exploration_epsilon": 0.25, "cost_weight": 0.0, "latency_weight": 1.0,
+        "quota_weight": 0.0, "demote_after": 5
+    });
+    let mut newer = global.clone();
+    newer["mode"] = json!("full");
+    newer["exploration_epsilon"] = json!(0.1);
+
+    // Check the persisted documents before starting the HTTP router.
+    let all = match phase.as_str() {
+        "create" => None,
+        "edit" => Some(global.clone()),
+        _ => Some(newer.clone()),
+    };
+    let own = matches!(phase.as_str(), "edit" | "remove").then(|| local.clone());
+    assert_eq!(stored(&graph, "global").await, all);
+    assert_eq!(stored(&graph, "project:route-a").await, own);
+    assert_eq!(stored(&graph, "project:route-b").await, None);
+
+    let mut state = mock_app_state();
+    state.neo4j = graph.clone();
+    let app = router_over(state).await.0;
+    if let Some(in_force) = &all {
+        check(&app, ALL, in_force, "global").await;
+        check(&app, OTHER, in_force, "global").await;
+        if let Some(override_) = &own {
+            check(&app, LOCAL, override_, "project").await;
+        } else {
+            check(&app, LOCAL, in_force, "global").await;
+        }
+    }
+    match phase.as_str() {
+        "create" => {
+            for uri in [ALL, LOCAL, OTHER] {
+                let (status, seen) = call(&app, human("GET", uri, None)).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_default(&seen, "default");
+                assert_eq!(seen["quota_weight"], 0.2);
+            }
+            put(&app, ALL, &global, "global").await;
+            check(&app, LOCAL, &global, "global").await;
+            put(&app, LOCAL, &local, "project").await;
+            check(&app, OTHER, &global, "global").await;
+        }
+        "edit" => {
+            put(&app, ALL, &newer, "global").await;
+            for uri in [LOCAL, ALL] {
+                for invalid in [json!({"quota_weight": 1.1}), json!({"demote_after": 4}),
+                    json!({"primary":{"provider":"fixture","model":"small","alias":"m"}})]
+                {
+                    let (status, _) = call(&app, human("PUT", uri, Some(invalid))).await;
+                    assert_eq!(status, StatusCode::BAD_REQUEST);
+                }
+            }
+            check(&app, ALL, &newer, "global").await;
+            check(&app, LOCAL, &local, "project").await;
+            check(&app, OTHER, &newer, "global").await;
+        }
+        "remove" => {
+            let (status, _) = call(&app, human("DELETE", LOCAL, None)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(stored(&graph, "project:route-a").await, None);
+            check(&app, LOCAL, &newer, "global").await;
+        }
+        "read" => {
+            let (status, _) = call(&app, human("DELETE", LOCAL, None)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            check(&app, LOCAL, &newer, "global").await;
+        }
+        _ => unreachable!(),
+    }
+    let abrupt = std::env::var("PO_ROUTING_FORM_STOP").unwrap() == "abrupt" && phase != "read";
+    if !abrupt {
+        drop(app);
+        graph.close().await.unwrap();
+    }
+    fs::write(dir.join(&phase), b"checked").unwrap();
+    if abrupt {
+        // No Rust destructors or explicit graph close on a writing process.
+        std::process::exit(0);
+    }
+}

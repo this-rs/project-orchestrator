@@ -3,8 +3,9 @@ use leptos_router::components::{ParentRoute, Route, Router, Routes};
 use leptos_router::path;
 
 use crate::pages::{
-    Decision, Decisions, Documents, Elsewhere, Note, Notes, Plan, Plans, Proposal, Proposals,
-    SignIn, Task, Tasks, Workspaces,
+    Decision, Decisions, Documents, Elsewhere, Features, Note, Notes, Personas, Plan, Plans,
+    Proposal, Proposals, Protocols, SignIn, Skills, Task, Tasks, Triggers, WorkspaceSettings,
+    Workspaces,
 };
 use crate::session::{self, Session};
 use crate::shell::{Splash, Workspace};
@@ -42,6 +43,12 @@ fn Screens() -> impl IntoView {
                 <Route path=path!("/") view=Workspaces />
                 <ParentRoute path=path!("/workspace/:slug") view=Workspace>
                     <Route path=path!("/") view=Decisions />
+                    <Route path=path!("/triggers") view=Triggers />
+                    <Route path=path!("/protocols") view=Protocols />
+                    <Route path=path!("/feature-graphs") view=Features />
+                    <Route path=path!("/personas") view=Personas />
+                    <Route path=path!("/skills") view=Skills />
+                    <Route path=path!("/manage") view=WorkspaceSettings />
                     <Route path=path!("/decisions") view=Decisions />
                     <Route path=path!("/decisions/:id") view=Decision />
                     <Route path=path!("/notes") view=Notes />

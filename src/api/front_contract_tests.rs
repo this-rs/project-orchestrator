@@ -2861,11 +2861,13 @@ mod persona_form_contract_on_obrain {
             let at = format!("{ALL}/{id}/subgraph");
             let api: PersonaSubgraph = self.screens.reads(&at).await;
             let stored = self.graph.get_persona_subgraph(id).await.unwrap();
+            // Links accept a name, but a subgraph carries the full symbol id.
+            let symbol = format!("{FILE}:{ENTRY}:1");
             for graph in [stored, api] {
                 assert_eq!(graph.persona_id, id);
                 for (edges, present, key) in [
                     (&graph.files, file, FILE),
-                    (&graph.functions, function, ENTRY),
+                    (&graph.functions, function, symbol.as_str()),
                 ] {
                     assert_eq!(edges.len(), usize::from(present), "{key} on {id}");
                     if present {
@@ -2960,8 +2962,13 @@ mod persona_form_contract_on_obrain {
                 .await;
             let id = id_of(&made, "id");
             ids.push(id);
+            let files = format!("{ALL}/{id}/files");
+            site.send("POST", &files, json!({"file_path":"ode #1.rs"}), 404)
+                .await;
+            site.relations(id, false, false).await;
             for (part, data) in [
                 ("files", json!({"file_path":FILE})),
+                ("files", json!({"file_path":"code #1.rs"})),
                 ("functions", json!({"function_name":ENTRY})),
             ] {
                 // A repeated link must still identify exactly one relation.

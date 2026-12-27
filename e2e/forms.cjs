@@ -290,6 +290,11 @@ async function main() {
       phase, plan, projects, report, read, api, call, screen, clients, button, field, exact,
       directory: env.PO_PROOF_DIR,
     })
+    if (extended && env.PO_TEST_SPACES === '1') {
+      report.spaces = await require('./spaces.cjs')({
+        phase, context, api, directory: env.PO_PROOF_DIR, url,
+      })
+    }
     report.checked_tasks = plan.tasks.length
     report.plan = plan
     console.log(JSON.stringify(report))

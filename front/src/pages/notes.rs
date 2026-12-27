@@ -27,6 +27,9 @@ use crate::ui::{
 };
 use crate::{tr, trn};
 
+mod neural;
+use neural::Maintenance;
+
 /// How many are read at once.
 const AT_ONCE: usize = 50;
 /// The filter that keeps everything.
@@ -235,6 +238,8 @@ pub fn Notes() -> impl IntoView {
     let ticked = Selection::default();
     // What one looks at changed: what was ticked before is not in sight.
     Effect::new(move |_| {
+        here.slug.track();
+        how.track();
         kind.track();
         status.track();
         looked_for.track();
@@ -407,6 +412,22 @@ pub fn Notes() -> impl IntoView {
     };
     let (kinds, statuses) = (StoredValue::new(kinds), StoredValue::new(statuses));
     let remove = Callback::new(move |()| removes.set(ticked.among(&ids.run(()))));
+    let selected = Signal::derive(move || {
+        // Semantic results do not have checkboxes. Never act on hidden rows.
+        if looks.get() {
+            return Vec::new();
+        }
+        in_sight
+            .read()
+            .iter()
+            .filter(|note| ticked.has(note.id))
+            .map(|note| (note.id, note.project_id))
+            .collect::<Vec<_>>()
+    });
+    let refresh = Callback::new(move |()| {
+        notes.again();
+        found.again();
+    });
     view! {
         <Page title=Concept::Notes.name() says=tr!("nomenclature.notes.description") count=count
             action=ViewFnOnce::from(write)
@@ -418,6 +439,7 @@ pub fn Notes() -> impl IntoView {
                     <Select label=tr!("siteKnowledge.shared.allStatuses") choices=statuses.get_value() value=status />
                 </FilterBar>
                 {hint}
+                <Maintenance selected=selected refresh=refresh />
             })>
             {list}
         </Page>

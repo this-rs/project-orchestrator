@@ -105,18 +105,39 @@ where
     })
 }
 
+/// Collect every page before displaying the choices of an editor.
+pub async fn all_of<T: DeserializeOwned>(
+    path: &str,
+    filters: &[(&str, Option<&str>)],
+) -> api::Asked<Vec<T>> {
+    let mut items = Vec::new();
+    loop {
+        let offset = items.len().to_string();
+        let mut query = filters.to_vec();
+        query.push(("offset", Some(offset.as_str())));
+        query.push(("limit", Some("100")));
+        let url = with_query(path, &query);
+        let page: PageOf<T> = api::get(&url).await?;
+        if page.items.is_empty() && items.len() < page.total {
+            return Err(api::Failure::Unreadable { what: url });
+        }
+        items.extend(page.items);
+        if items.len() >= page.total {
+            return Ok(items);
+        }
+    }
+}
+
 pub fn workspaces() -> Reading<Vec<WorkspaceNode>> {
     let live = use_context::<live::Live>();
     reading(move || {
         if let Some(live) = live {
             live.follow(EntityType::Workspace);
         }
-        async {
-            let at = "/api/workspaces?limit=100&sort_by=name&sort_order=asc";
-            api::get::<PageOf<WorkspaceNode>>(at)
-                .await
-                .map(|page| page.items)
-        }
+        all_of(
+            "/api/workspaces",
+            &[("sort_by", Some("name")), ("sort_order", Some("asc"))],
+        )
     })
 }
 
@@ -268,6 +289,13 @@ fn WorkspaceChoice() -> impl IntoView {
             </a>
             <Menu label=Signal::derive(|| tr!("shell.switchWorkspace")) class="po-workspace-choice"
                 face=move || view! { <span>{move || here.name()}</span>{icon(lu::LuChevronDown)} }>
+                <MenuItem on_choice=move || go.with_value(|go| go("/", Default::default()))>
+                    {tr!("nav.workspaces")}
+                </MenuItem>
+                <MenuItem on_choice=move || go.with_value(|go| {
+                    let slug = encoded(&here.slug.get_untracked());
+                    go(&format!("/workspace/{slug}/manage"), Default::default())
+                })>{tr!("front.spaces.manage")}</MenuItem>
                 <For each=others key=|it| it.id let(it)>
                     <MenuItem on_choice={
                         let to = format!("/workspace/{}/decisions", encoded(&it.slug));
