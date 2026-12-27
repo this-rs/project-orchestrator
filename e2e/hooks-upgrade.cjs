@@ -47,7 +47,13 @@ async function session(browser) {
   assert.equal(source.root_path, join(env.TMPDIR, 'project'))
   assert.equal(source.name, 'Ws Proof')
   assert.equal(await realpath(source.root_path), source.root_path)
-  return context
+  // File watching and installing hooks are independent. Compare the
+  // switch with the actual registration before inspecting the menu.
+  const watcher = async () => {
+    const {watched_projects} = await get('/api/watch')
+    return watched_projects.some(item => item.project_id === project)
+  }
+  return {context, watcher}
 }
 
 // Create inert markers in a fresh directory, never in an initialized repository.
@@ -89,7 +95,8 @@ async function absent(page, phase) {
   checked.push(phase)
 }
 
-async function inspect(context, phase) {
+async function inspect({context, watcher}, phase) {
+  const checkedBefore = await watcher()
   const page = await context.newPage()
   page.on('pageerror', e => errors.push(e.message))
   await page.route(/^https?:/, route => {
@@ -123,11 +130,12 @@ async function inspect(context, phase) {
   await page.goto(workspace + 'projects/ws-proof')
   await page.getByRole('heading', { name: 'Ws Proof', exact: true }).waitFor()
   const controls = page.locator('.po-thing-does')
-  await controls.getByRole('switch', { checked: false }).waitFor()
+  await controls.getByRole('switch', { checked: checkedBefore }).waitFor()
   await controls.getByRole('button', { name: 'Sync', exact: true }).waitFor()
   await controls.getByRole('button', { name: 'Actions for Ws Proof', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Edit', exact: true }).waitFor()
   await absent(page, phase + ' project menu')
+  assert.equal(await watcher(), checkedBefore, 'inspection changed the project watcher')
   await context.close()
   assert.deepEqual(forbidden, [])
   assert.deepEqual(errors, [])
