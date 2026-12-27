@@ -262,6 +262,12 @@ impl Concept {
         in_workspace(self.is_here(), workspace, self.segment())
     }
 
+    /// Management screens belong to Leptos in both distributions, even
+    /// when the default list for this concept still belongs to React.
+    pub fn manage_at(self, workspace: &str) -> String {
+        in_workspace(true, workspace, &format!("{}/manage", self.segment()))
+    }
+
     /// One of them.
     pub fn one_at(self, workspace: &str, id: &str) -> String {
         let id = crate::api::encoded(id);
@@ -410,6 +416,32 @@ mod tests {
         assert_eq!(landing_for(Some("//example.org"), true), Overview);
         assert_eq!(landing_for(None, false), Decisions);
         assert_eq!(landing_for(None, true), Overview);
+    }
+
+    #[test]
+    fn management_links_stay_in_leptos_with_or_without_the_legacy_client() {
+        let before = STANDALONE.get();
+        for standalone in [false, true] {
+            STANDALONE.set(standalone);
+            for (concept, segment) in [
+                (Skills, "skills"),
+                (Personas, "personas"),
+                (Protocols, "protocols"),
+                (FeatureGraphs, "feature-graphs"),
+                (Triggers, "triggers"),
+            ] {
+                assert_eq!(
+                    concept.manage_at("one/two"),
+                    format!("/next/workspace/one%2Ftwo/{segment}/manage")
+                );
+                let base = if standalone { "/next" } else { "" };
+                assert_eq!(
+                    concept.at("one/two"),
+                    format!("{base}/workspace/one%2Ftwo/{segment}")
+                );
+            }
+        }
+        STANDALONE.set(before);
     }
 
     #[test]

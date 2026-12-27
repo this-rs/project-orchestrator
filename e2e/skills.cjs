@@ -117,7 +117,16 @@ async function screen(client, action) {
   }
   try {
     console.error(phase, client, entry)
-    await page.goto(url + entry, { waitUntil: 'domcontentloaded' })
+    const start = client === 'leptos' ? '/next' + route : route
+    await page.goto(url + start, { waitUntil: 'domcontentloaded' })
+    if (client === 'leptos') {
+      // Reach the editor through its link. A direct load would hide a
+      // broken jump to a legacy /manage address in mixed packages.
+      const manage = page.locator('a.vw-bouton[href="' + entry + '"]')
+      await manage.click()
+      await page.waitForURL(url + entry)
+      assert.equal(sent.length, 0)
+    }
     const suffix = await action(page, submit, invalid)
     const current = new URL(page.url())
     assert.equal(current.origin, url)

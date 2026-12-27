@@ -350,7 +350,7 @@ pub fn Triggers() -> impl IntoView {
         });
         let here = Here::using();
         view! {
-            <a class="vw-bouton" href=move || format!("{}/manage", Concept::Triggers.at(&here.slug.read()))>{tr!("front.catalog.manage")}</a>
+            <a class="vw-bouton" href=move || Concept::Triggers.manage_at(&here.slug.read())>{tr!("front.catalog.manage")}</a>
             {refresh(read)} {body}
         }.into_any()
     })
