@@ -297,6 +297,7 @@ fn catalog(kind: Catalog) -> impl IntoView {
             })
             under=ViewFnOnce::from(move || view! {
                 <div class="po-filters-line">
+                    <a class="vw-bouton" href=move || format!("{}/manage", kind.concept().at(&here.slug.read()))>{tr!("front.catalog.manage")}</a>
                     <Search words=typed hint=tr!("front.catalog.search") />
                     <Select label=tr!("forms.field.project") choices=choices value=selected />
                 </div>

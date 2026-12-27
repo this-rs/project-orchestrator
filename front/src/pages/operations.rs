@@ -279,27 +279,11 @@ fn project_page(page: Concept, render: fn(ProjectSeen) -> AnyView) -> impl IntoV
     view! { <Page title=page.name()>{body}</Page> }
 }
 
+mod records;
+
 #[component]
 pub fn Deployments() -> impl IntoView {
-    project_page(Concept::Deployments, |p| {
-        let at = format!("/api/projects/{}/deployment-matrix", p.id);
-        let read =
-            load::<Vec<op::MatrixEntry>>(at, &[EntityType::Environment, EntityType::Deployment]);
-        let body = show(read, |entries| {
-            rows(entries, |entry| {
-                let env = entry.environment;
-                let name = format!("{} · {}", env.name, env.kind);
-                let latest=entry.latest_deployment.map(|d|{
-                let what=d.version.or(d.commit_sha).unwrap_or_default();
-                view!{ <span>{d.status}" "{what}</span><RelativeTime ms=d.started_at.timestamp_millis() /> }
-            });
-                view! {<Row title=name says=env.description.unwrap_or_default() facts=ViewFnOnce::from(move ||view!{
-                    {latest} <span>{entry.recent_statuses.join(" · ")}</span>
-                }) />}
-            })
-        });
-        view! { {refresh(read)} {body} }.into_any()
-    })
+    project_page(Concept::Deployments, |p| records::matrix(p.id))
 }
 
 fn on(enabled: bool) -> String {
@@ -364,7 +348,11 @@ pub fn Triggers() -> impl IntoView {
                 }) /> }
             })
         });
-        view! {{refresh(read)} {body}}.into_any()
+        let here = Here::using();
+        view! {
+            <a class="vw-bouton" href=move || format!("{}/manage", Concept::Triggers.at(&here.slug.read()))>{tr!("front.catalog.manage")}</a>
+            {refresh(read)} {body}
+        }.into_any()
     })
 }
 
@@ -397,7 +385,9 @@ pub fn NeuralRouting() -> impl IntoView {
         </Rows>}
         .into_any()
     });
-    view! { <Page title=Concept::NeuralRouting.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
+    view! { <Page title=Concept::NeuralRouting.name() action=ViewFnOnce::from(move ||refresh(read))>{body}
+        {super::settings::administrator().then(move ||view!{<search_settings::RouterSettings status=read />})}
+    </Page> }
 }
 
 #[component]
@@ -416,28 +406,16 @@ pub fn McpFederation() -> impl IntoView {
             view! { <Row title=server.display_name says=info /> }
         })
     });
-    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
+    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}
+        {super::settings::administrator().then(move ||view!{<federation::Connect read=read />})}
+    </Page> }
 }
 
-fn job(name: String, kind: &str) -> impl IntoView {
-    let read = load::<op::Job>(
-        format!("/api/admin/backfill-{kind}/status"),
-        &[EntityType::Project],
-    );
-    let body = show(read, move |it| {
-        let progress = it.progress.map(|p| {
-            format!(
-                "{}/{} · {} {}",
-                p.processed,
-                p.total,
-                p.errors,
-                tr!("front.ops.errors")
-            )
-        });
-        view!{<Rows><Row title=it.status says=it.error.unwrap_or_default() facts=ViewFnOnce::from(move ||view!{ {progress} }) /></Rows>}.into_any()
-    });
-    view! {<Section title=name action=ViewFnOnce::from(move ||refresh(read))>{body}</Section>}
-}
+mod backfill;
+mod code_analysis;
+mod federation;
+mod search_settings;
+mod upkeep;
 
 #[component]
 pub fn Admin() -> impl IntoView {
@@ -450,14 +428,17 @@ pub fn Admin() -> impl IntoView {
             let its = p.slug.clone();
             let href = Signal::derive(move || super::projects::page_of(&here.slug.read(), &its));
             view! { <Row title=p.name href=href facts=ViewFnOnce::from(move ||view!{
-                {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug on_done=again />})}
+                {super::settings::administrator().then(||view!{<upkeep::Upkeep project=p.id />})}
+                {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug directory_of=p.id on_done=again />
+                    {super::settings::administrator().then(||view!{<code_analysis::CodeAnalysis slug=slug />})}})}
             }) /> }
         })
     });
     view! { <Page title=Concept::Admin.name()>
         <Section title=Concept::Projects.name()>{list}</Section>
-        {job("Embeddings".into(),"embeddings")}
-        {job(tr!("intelDashboard.stats.synapses"),"synapses")}
+        {backfill::job("Embeddings".into(),"embeddings")}
+        {backfill::job(tr!("intelDashboard.stats.synapses"),"synapses")}
+        {super::settings::administrator().then(||view!{<search_settings::SearchEngines />})}
     </Page> }
 }
 

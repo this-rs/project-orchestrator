@@ -7,8 +7,8 @@ use uuid::Uuid;
 use super::conversations::Conversations;
 use super::one::{One, Without, named_here};
 use super::proposals::{
-    asked_before, drawing_of, goes, goes_back, in_parts, is_over, is_whole, leads_to, towards,
-    word_of,
+    ProposalForm, asked_before, drawing_of, goes, goes_back, in_parts, is_over, is_whole, leads_to,
+    towards, word_of,
 };
 use crate::api::{self, encoded};
 use crate::live;
@@ -117,7 +117,11 @@ fn Whole(id: Uuid, it: Memo<Option<RfcSeen>>, rfc: Reading<RfcSeen>) -> impl Int
         let done = tr!("siteKnowledge.rfc.copied", what = what);
         copied(notices, id.to_string(), done);
     };
+    let editing = RwSignal::new(false);
     let actions = vec![
+        Action::new(tr!("siteKnowledge.shared.edit"), lu::LuPencil, move || {
+            editing.set(true)
+        }),
         Action::new(
             tr!("siteKnowledge.rfc.copyMarkdown"),
             lu::LuCopy,
@@ -197,6 +201,10 @@ fn Whole(id: Uuid, it: Memo<Option<RfcSeen>>, rfc: Reading<RfcSeen>) -> impl Int
             </Section>
         </article>
         {sure}
+        // Snapshot when opened so a live update cannot replace work in progress.
+        {move || editing.get().then(|| it.get_untracked()).flatten().map(|before| view! {
+            <ProposalForm open=editing before=before on_saved=Callback::new(move |()| rfc.again()) />
+        })}
     }
 }
 
