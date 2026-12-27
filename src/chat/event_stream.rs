@@ -869,6 +869,76 @@ mod tests {
         );
     }
 
+    // Rejoin a native session after the final text, but before the result.
+    // The client has already read the durable events up to the supplied rank.
+    #[tokio::test]
+    async fn a_native_join_only_replays_the_unfinished_part_as_a_draft() {
+        use crate::chat::agent_runtime::fake::FakeProvider;
+        let state = mock_app_state();
+        let session = crate::test_helpers::test_chat_session(None);
+        state.neo4j.create_chat_session(&session).await.unwrap();
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, test_support::chat_config());
+        let sid = session.id.to_string();
+        let handle = manager
+            .agent_runtime
+            .adopt(
+                &sid,
+                "local",
+                FakeProvider::new().session(),
+                1,
+                "native",
+                serde_json::json!({}),
+                None,
+            )
+            .await;
+        handle
+            .is_streaming
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let delta = |text: &str, parent| ChatEvent::StreamDelta {
+            text: text.into(),
+            parent_tool_use_id: parent,
+            turn_id: None,
+            offset: None,
+        };
+        let text = |content: &str, parent| ChatEvent::AssistantText {
+            content: content.into(),
+            parent_tool_use_id: parent,
+        };
+        let join = async |last, complete: &[&str], draft: Option<&str>| {
+            let mut sink = VecSink(Vec::new());
+            let _stream = catch_up(&manager, None, &sid, last, &mut sink)
+                .await
+                .unwrap();
+            let bodies = |kind: &str| {
+                sink.0
+                    .iter()
+                    .filter(|f| f["type"] == kind && f["parent_tool_use_id"].is_null())
+                    .map(|f| f["content"].as_str().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bodies("assistant_text"), complete);
+            assert_eq!(
+                bodies("partial_text"),
+                draft.into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(sink.0.last().unwrap()["type"], "replay_complete");
+        };
+        handle.emit(delta("Dé", None)).await;
+        handle.emit(delta("jà.", None)).await;
+        join(0, &[], Some("Déjà.")).await;
+        handle.emit(text("Déjà.", None)).await;
+        join(1, &["Déjà."], None).await;
+        // A child has its own text. It cannot consume or extend the parent's draft.
+        handle.emit(delta("Dé", None)).await;
+        handle.emit(delta("child", Some("call".into()))).await;
+        handle.emit(text("child", Some("call".into()))).await;
+        join(2, &["Déjà."], Some("Dé")).await;
+        handle.emit(delta("jà.", None)).await;
+        handle.emit(text("Déjà.", None)).await;
+        join(3, &["Déjà.", "Déjà."], None).await;
+    }
+
     /// A streaming session rehydrates its accumulated text as a partial_text
     /// snapshot and announces streaming_status (the mid-turn join path).
     #[tokio::test]
