@@ -5,8 +5,13 @@ use po_contract::conversations::{
     StartConversation, Statement, Usage, Waiting,
 };
 
+use po_contract::engines::{self, Engines, Move, Pick, Route, Think};
+
 use super::*;
-use crate::chat::types::ChatRequest;
+use crate::chat::effort::EffortChoice;
+use crate::chat::provider::cognitive::{LearningStage, ProviderRoutingMode, RoutingScope};
+use crate::chat::provider::listing;
+use crate::chat::types::{ChatRequest, ChatSession, SessionRoutingRequest};
 use crate::modules::live::conversation::Asks;
 
 /// As a socket tells it.
@@ -185,11 +190,34 @@ fn the_screens_read_each_event_that_they_show() {
         ),
         (
             json!({"type": "system_init", "cli_session_id": "c", "model": "m", "tools": ["Bash"],
-                "mcp_servers": [{"name": "po", "status": "connected"}]}),
+                "mcp_servers": [{"name": "po", "status": "connected"}], "permission_mode": "default", "policy_mode": "ask",
+                "capabilities": {"images": false, "tools": true}}),
             Statement::SystemInit {
                 model: some("m"),
                 tools: vec!["Bash".into()],
                 mcp_servers: vec![json!({"name": "po", "status": "connected"})],
+                permission_mode: some("default"),
+                policy_mode: some("ask"),
+                capabilities: Some(engines::Capabilities {
+                    images: Some(false),
+                    ..Default::default()
+                }),
+            },
+        ),
+        (
+            json!({"type": "permission_mode_changed", "mode": "plan", "policy_mode": "plan_only"}),
+            Statement::PermissionModeChanged {
+                mode: "plan".into(),
+                policy_mode: some("plan_only"),
+            },
+        ),
+        (
+            json!({"type": "effort_changed", "effort": "high", "requested": "max", "source": "user", "reason": "not_supported"}),
+            Statement::EffortChanged {
+                effort: some("high"),
+                requested: some("max"),
+                source: some("user"),
+                reason: some("not_supported"),
             },
         ),
         (
@@ -341,6 +369,10 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
         json!({"content": "hi", "attachments": [id], "refs": named})
     );
     serde_json::from_value::<crate::modules::chats::talk::Message>(next).unwrap();
+    let pool = ["m", "n"].map(|model| Pick {
+        provider: "e".into(),
+        model: model.into(),
+    });
     let first = StartConversation {
         message: "hi",
         cwd: "/w",
@@ -348,12 +380,26 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
         project_slug: Some("p"),
         attachments: &[id],
         refs: &refs,
+        permission_mode: Some("plan_only"),
+        provider: Some("e"),
+        model: Some("m"),
+        routing_mode: Some("mixed"),
+        routing_pool: &pool,
+        effort: Some("high"),
     };
     let first = serde_json::to_value(first).unwrap();
     let first: ChatRequest = serde_json::from_value(first).unwrap();
     assert_eq!((first.message.as_str(), first.cwd.as_str()), ("hi", "/w"));
     assert_eq!((first.attachments, json!(first.refs)), (vec![id], named));
     assert_eq!(first.project_slug.as_deref(), Some("p"));
+    assert_eq!(first.permission_mode.as_deref(), Some("plan_only"));
+    let named = (first.provider.as_deref(), first.model.as_deref());
+    assert_eq!(named, (Some("e"), Some("m")));
+    assert_eq!(
+        json!([first.routing_mode, first.routing_pool]),
+        json!(["mixed", pool])
+    );
+    assert_eq!(first.effort.as_deref(), Some("high"));
     assert_eq!(first.workspace_slug.as_deref(), Some("w"));
     assert_eq!(
         serde_json::to_value(Permit {
@@ -366,5 +412,95 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
     assert_eq!(
         serde_json::to_value(Rename { title: "a" }).unwrap(),
         json!({"title": "a"})
+    );
+}
+
+#[test]
+fn what_the_screens_change_of_a_conversation_is_understood() {
+    let pool = [Pick {
+        provider: "e".into(),
+        model: "m".into(),
+    }];
+    let route = |auto, routing_pool| {
+        let said = serde_json::to_value(Route { auto, routing_pool }).unwrap();
+        serde_json::from_value::<SessionRoutingRequest>(said).unwrap()
+    };
+    let to_po = route(true, &[]);
+    assert_eq!((to_po.auto, to_po.routing_pool.len()), (true, 0));
+    let to_one = route(false, &pool);
+    assert_eq!(
+        (to_one.auto, json!(to_one.routing_pool)),
+        (false, json!(pool))
+    );
+    for (effort, expected) in [
+        (None, None),
+        (Some("auto"), Some("auto")),
+        (Some("max"), Some("max")),
+    ] {
+        let said = serde_json::to_value(Think { effort }).unwrap();
+        let read = EffortChoice::from_body(&said).unwrap();
+        assert_eq!(read.map(EffortChoice::as_str), expected);
+    }
+    let id = Uuid::new_v4();
+    let refs = [Point {
+        kind: "plan".into(),
+        id: id.to_string(),
+    }];
+    let to = Move {
+        provider: "e",
+        model: "m",
+        message: "go on",
+        attachments: &[id],
+        refs: &refs,
+    };
+    let to = serde_json::to_value(to).unwrap();
+    serde_json::from_value::<crate::modules::chats::talk::Elsewhere>(to).unwrap();
+}
+
+/// What a conversation runs on, and what it could.
+#[test]
+fn the_screens_read_the_engines() {
+    let said = json!({
+        "id": Uuid::new_v4(), "cwd": "/w", "model": "m", "created_at": "2026-12-27T00:00:00Z", "updated_at": "2026-12-27T00:00:00Z",
+        "message_count": 1, "provider_id": "e", "routed_by": "request", "route_reason": "why", "routing_mode": "mixed",
+        "routing_pool": [{"provider": "e", "model": "m"}], "effort": "high", "effort_applied": "medium",
+        "capabilities": {"images": true, "set_model_live": false},
+    });
+    let session: ChatSession = serde_json::from_value(said).unwrap();
+    let read = serde_json::to_value(session).unwrap();
+    let read: po_contract::conversations::ConversationSeen = serde_json::from_value(read).unwrap();
+    let runs = read.runs;
+    let said = [
+        &runs.routing_mode,
+        &runs.routed_by,
+        &runs.route_reason,
+        &runs.effort,
+        &runs.effort_applied,
+    ];
+    let said = said.map(|it| it.as_deref().unwrap_or_default());
+    assert_eq!(said, ["mixed", "request", "why", "high", "medium"]);
+    assert_eq!(runs.routing_pool.unwrap()[0].model, "m");
+    assert_eq!(runs.capabilities.unwrap().set_model_live, Some(false));
+
+    let health = listing::HealthEntry::unknown();
+    let claude = listing::builtin_claude_code(health, vec![], true);
+    let mut all = listing::assemble(vec![claude], None, true, &[]);
+    all.routing = Some(listing::RoutingSummary {
+        mode: ProviderRoutingMode::Full,
+        stage: LearningStage::Shadow,
+        scope: RoutingScope::Global,
+    });
+    let read: Engines = serde_json::from_value(serde_json::to_value(all).unwrap()).unwrap();
+    assert_eq!(read.default_provider.as_deref(), Some("claude-code"));
+    let claude = &read.providers[0];
+    assert_eq!(
+        (claude.kind.as_str(), claude.health.state.as_str()),
+        ("claude_code", "unknown")
+    );
+    assert_eq!(claude.allowed_for_project, Some(true));
+    let rule = read.routing.unwrap();
+    assert_eq!(
+        (rule.mode.as_str(), rule.stage.as_str()),
+        ("full", "shadow")
     );
 }

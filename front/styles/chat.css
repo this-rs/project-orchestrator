@@ -71,8 +71,8 @@ body[data-chat-pulled] { cursor: col-resize; user-select: none; }
 .po-chats .po-filters-panel { flex-direction: column; align-items: stretch; }
 .po-chats .po-filters-panel .vw-champ { width: 100%; max-width: none; }
 .po-chats .po-filters-panel[hidden] { display: none; }
-.po-switch-line { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--po-ink-3); font-size: 12px; cursor: pointer; }
-.po-switch-line > input { accent-color: var(--po-accent-full); }
+.po-auto-line { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--po-ink-3); font-size: 12px; cursor: pointer; }
+.po-auto-line > input { accent-color: var(--po-accent-full); }
 .po-chats-all { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 12px; }
 .po-content .po-chats-all { overflow: visible; }
 .po-chats-all > .po-rows { margin: 12px; }
@@ -507,6 +507,104 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   font-size: 13px; font-weight: 500; pointer-events: none; }
 .po-composer-drop > .po-icon { width: 15px; height: 15px; }
 
+/* What it runs on: the one line of what one writes says it, and is cut before what one presses. */
+.po-composer-runs { container: runs / inline-size; flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.po-runs { min-width: 0; height: 28px; padding: 0 9px; gap: 6px; border: 1px solid var(--po-line); border-radius: 14px; color: var(--po-ink-2);
+  font: inherit; font-size: 12px; cursor: pointer; }
+.po-runs:hover { background: var(--po-hover); color: var(--po-ink); }
+.po-runs > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-runs > small { flex: 0 1 auto; min-width: 24px; overflow: hidden; color: var(--po-ink-3); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.po-runs b { color: var(--po-warning); font-weight: 500; }
+.po-runs:not(.po-runs--engine) { flex: none; }
+.po-runs.po-menu-button > .po-icon:last-child { flex: none; width: 11px; height: 11px; }
+.po-runs > .po-runs-short { display: none; }
+@container runs (max-width: 400px) {
+  .po-runs > .po-runs-long { display: none; }
+  .po-runs > .po-runs-short { display: block; }
+}
+.po-mode { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--po-ink-3); }
+.po-mode--trust { background: var(--po-success); }
+.po-mode--edits { background: var(--po-info); }
+.po-mode--asks { background: var(--po-warning); }
+.po-mode--off { background: var(--po-danger); }
+.po-menu-item > small { margin-inline-start: auto; color: var(--po-ink-3); font-size: 11px; }
+
+.po-panel { width: min(var(--po-panel), calc(100vw - 16px)); max-width: none; padding: 0; overflow-y: auto; overscroll-behavior: contain; font-size: 13px; outline: 0; }
+.po-panel-says { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--po-line); color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-panel-says > span { flex: 1 1 100%; }
+.po-panel-says > span:has(+ .po-link) { flex: 1; }
+.po-panel-says--moves { background: color-mix(in srgb, var(--po-warning) 8%, transparent); color: var(--po-ink-2); }
+.po-panel-says--wrong { color: var(--po-danger); }
+.po-panel .po-link { min-height: 24px; padding: 0; font-size: 12px; }
+.po-auto { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--po-line); background: none; color: inherit;
+  font: inherit; text-align: start; cursor: pointer; }
+.po-auto:hover { background: var(--po-hover); }
+.po-auto > span { flex: 1; }
+.po-auto b, .po-auto small { display: block; }
+.po-auto b { font-weight: 500; }
+.po-auto small { color: var(--po-ink-3); font-size: 12px; line-height: 16px; }
+.po-auto > i { flex: none; width: 34px; height: 20px; padding: 2px; border-radius: 10px; background: rgba(255, 255, 255, .14); transition: background var(--po-quick); }
+.po-auto > i::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: translate var(--po-quick) var(--po-ease); }
+.po-auto[aria-checked="true"] > i { background: var(--po-accent-full); }
+.po-auto[aria-checked="true"] > i::before { translate: 14px 0; }
+[dir="rtl"] .po-auto[aria-checked="true"] > i::before { translate: -14px 0; }
+.po-efforts { padding: 10px 14px; border-bottom: 1px solid var(--po-line); }
+.po-efforts > h3 { margin: 0 0 7px; font-size: 13px; font-weight: 500; }
+.po-efforts > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.po-efforts > p { margin: 7px 0 0; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-efforts > p:empty { display: none; }
+.po-chip[aria-checked="true"] { border-color: transparent; background: var(--po-accent-soft); color: var(--po-accent-ink); }
+.po-chip:disabled { opacity: .6; cursor: default; }
+.po-chip--old:not([aria-checked="true"]) { border-color: transparent; color: var(--po-ink-3); }
+.po-engines--rest { opacity: .55; }
+.po-engines--rest:hover, .po-engines--rest:focus-within { opacity: 1; }
+.po-engine { padding: 6px 14px 8px; }
+.po-engine + .po-engine { border-top: 1px solid var(--po-line); }
+.po-engine > div:first-child { display: flex; align-items: center; gap: 8px; }
+.po-engine > p, .po-models > p { margin: 2px 0 4px; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-engine > p > code { font: 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-engine-name { flex: 1; display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 30px; padding: 0; border: 0; background: none; color: inherit; font: inherit;
+  text-align: start; cursor: pointer; }
+.po-engine-name:disabled { color: var(--po-ink-3); cursor: default; }
+.po-engine-name > b { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.po-engine-name > small { flex: none; color: var(--po-ink-3); font-size: 11.5px; }
+.po-engine-name > .po-engine-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.po-engine-name > .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); transition: rotate var(--po-quick); }
+.po-engine-name[aria-expanded="true"] > .po-icon { rotate: 180deg; }
+.po-check, .po-pick { border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.po-check { flex: none; display: grid; place-items: center; width: 24px; height: 30px; margin-inline-start: -4px; padding: 0; }
+.po-check > i, .po-pick > i { flex: none; display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--po-edge); border-radius: 4px; }
+:is(.po-check, .po-pick):is([aria-checked="true"], [aria-checked="mixed"]) > i { border-color: var(--po-accent-full); background: var(--po-accent-full); }
+:is(.po-check, .po-pick)[aria-checked="true"] > i::before { content: ""; width: 8px; height: 4px; margin-top: -2px; border: solid #fff; border-width: 0 0 1.6px 1.6px; rotate: -45deg; }
+.po-check[aria-checked="mixed"] > i::before { content: ""; width: 7px; height: 1.6px; background: #fff; }
+.po-models { padding-top: 2px; }
+.po-models > input { width: 100%; height: 32px; margin-bottom: 4px; padding: 0 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .16); color: var(--po-ink); font: inherit; }
+.po-pick { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 32px; padding: 3px 6px; border-radius: 7px; text-align: start; }
+.po-pick:hover { background: var(--po-hover); }
+.po-pick > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.po-pick > small { flex: none; color: var(--po-ink-3); font-size: 11.5px; }
+.po-family { display: flex; align-items: baseline; gap: 10px; padding: 3px 0; }
+.po-family > span { flex: none; display: flex; align-items: center; gap: 7px; width: 76px; }
+.po-family > span > i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--po-ink-3); }
+.po-family--opus > span > i { background: var(--po-violet); }
+.po-family--fable > span > i { background: #fb7185; }
+.po-family--sonnet > span > i { background: var(--po-info); }
+.po-family--haiku > span > i { background: var(--po-success); }
+.po-family--mythos > span > i { background: var(--po-warning); }
+.po-family > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.po-family .po-chip { min-width: 40px; padding-inline: 8px; text-align: center; font-variant-numeric: tabular-nums; }
+.po-quota { display: flex; gap: 8px; margin: 2px 0 6px; padding: 7px 9px; border-radius: 8px; background: color-mix(in srgb, var(--po-warning) 9%, transparent); font-size: 12px; line-height: 17px; }
+.po-quota > .po-icon { flex: none; width: 13px; height: 13px; margin-top: 2px; color: var(--po-warning); }
+.po-quota > p { margin: 0; }
+.po-quota span, .po-quota small, .po-quota b { display: block; font-weight: 500; }
+.po-quota span { font-weight: 400; }
+.po-quota small { color: var(--po-ink-3); font-weight: 400; }
+.po-quota .po-link { margin-inline-end: 12px; }
+
+.po-composer-off { display: flex; align-items: flex-start; gap: 7px; margin: 2px 3px 4px; padding: 7px 9px; border-radius: 9px; background: color-mix(in srgb, var(--po-warning) 9%, transparent);
+  color: var(--po-ink-2); font-size: 12.5px; line-height: 18px; }
+.po-composer-off > .po-icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--po-warning); }
+
 /* The files: how far each went is the line under it. */
 .po-attachments, .po-pointing { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 3px 3px 5px; list-style: none; }
 .po-attachments { max-height: 132px; overflow-y: auto; }
@@ -599,7 +697,12 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   .po-attached > .po-icon-button { width: 40px; }
   .po-pointed, .po-pointed > .po-icon-button { height: 34px; }
   .po-pointed > .po-icon-button { width: 34px; }
-  .po-queue li > textarea { font-size: 16px; }
+  .po-queue li > textarea, .po-models > input { font-size: 16px; }
+  .po-runs { height: 40px; border-radius: 20px; }
+  .po-pick, .po-engine-name { min-height: 44px; }
+  .po-check { width: 40px; height: 44px; margin-inline-start: -12px; }
+  .po-models > input { height: 40px; }
+  .po-panel .po-link { min-height: 40px; }
   .po-queue li > .po-icon-button { width: 38px; height: 38px; }
   .po-chip { height: 34px; padding-inline: 13px; border-radius: 17px; }
   .po-namer li { min-height: 48px; }

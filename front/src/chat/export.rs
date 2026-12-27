@@ -2,6 +2,7 @@
 
 use po_contract::conversations::ConversationSeen;
 
+use super::engine::efforts;
 use super::title;
 use crate::moment::{Moment, in_full};
 use crate::talk::message::Message;
@@ -67,6 +68,10 @@ fn piece(it: &Piece) -> Option<String> {
         }
         Piece::Word(it) => match it {
             Word::Wrong(why) | Word::Gone(why) => quoted(why),
+            Word::Effort { effort, .. } => {
+                let level = efforts::name(effort.as_deref());
+                quoted(&format!("{} → {level}", tr!("routing.effort.title")))
+            }
             Word::Model(model) => quoted(model),
             Word::Beside { said, .. } => Some(fenced(&cut(said, LONGEST_RESULT))),
             Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } | Word::Begins { .. } => None,

@@ -536,6 +536,11 @@ pub(super) struct Elsewhere {
     model: Option<String>,
     /// What is said next, there: what was said before goes with it.
     message: String,
+    /// The files that go with this message, and what it points at, as for any other.
+    #[serde(default)]
+    attachments: Vec<Uuid>,
+    #[serde(default)]
+    refs: Vec<Value>,
 }
 
 /// Goes on with another engine: a session is opened there, in the same project, what was said is told to it, and the
@@ -552,13 +557,19 @@ pub(super) async fn switch_provider(
     a_person_chooses(&state, &claims, &headers, why)?;
     let who = claims.map(|claims| claims.0);
     let named = id.to_string();
-    let moved = state.chat()?.switch_session_provider(
-        &named,
-        &to.provider,
-        to.model.as_deref(),
-        &to.message,
-        who,
-    );
+    let manager = state.chat()?;
+    // A move without a word is refused as it was: what goes with a message does not make one.
+    let message = match to.message.trim().is_empty() {
+        true => to.message,
+        false => {
+            let store = state.orchestrator.neo4j_arc();
+            let refs = manager.refs_v1_enabled();
+            let (points, files) = (&to.refs, &to.attachments);
+            compose_user_message(&store, &to.message, points, files, refs).await?
+        }
+    };
+    let moved =
+        manager.switch_session_provider(&named, &to.provider, to.model.as_deref(), &message, who);
     Ok(Json(moved.await.map_err(|why| not_moved(why, id))?))
 }
 

@@ -5,15 +5,19 @@ use icondata_lu as lu;
 use leptos::html;
 use leptos::prelude::*;
 use po_contract::conversations::{
-    Ask, Interrupted, QueueChange, Reply as Next, StartConversation, StartedConversation, Waiting,
+    Ask, ConversationSeen, Interrupted, QueueChange, Reply as Next, StartConversation,
+    StartedConversation, Waiting,
 };
+use po_contract::engines::Move;
 use uuid::Uuid;
 
+use super::engine::{EngineMenu, ModeMenu, Open, Target};
 use super::files::{Attach, Attachments, Comes, Files, Ready};
 use super::heard::Heard;
 use super::namer::{self, Namer, Pointing, Proposed};
 use super::{Chat, SESSIONS, at, scope};
 use crate::api;
+use crate::reading::Reading;
 use crate::shell::Here;
 use crate::talk::line::Talk;
 use crate::talk::message::Message;
@@ -34,22 +38,33 @@ struct With {
     files: Files,
     comes: Comes,
     namer: Namer,
+    target: Target,
 }
 
 impl With {
-    fn new(text: RwSignal<String>, project: Signal<Option<Uuid>>, session: Option<Uuid>) -> Self {
-        let (field, files) = (NodeRef::new(), Files::new());
+    fn new(
+        text: RwSignal<String>,
+        project: Signal<Option<Uuid>>,
+        session: Option<Uuid>,
+        target: Target,
+    ) -> Self {
+        let no_picture = Signal::derive(move || target.reads_no_picture());
+        let (field, files) = (NodeRef::new(), Files::new(no_picture));
         Self {
             text,
             field,
             files,
             comes: Comes::new(files, project, session),
             namer: Namer::new(text, field, project),
+            target,
         }
     }
 
     /// Whether it can leave now. One that waits for its files leaves by itself when they are there.
     fn can_leave(self, at_once: bool, error: RwSignal<Option<String>>) -> bool {
+        if untrack(move || self.target.is_off()).is_some() {
+            return false;
+        }
         match untrack(move || self.files.ready()) {
             Ready::Yes => true,
             Ready::Soon => {
@@ -81,6 +96,8 @@ pub enum Does {
     Holds,
     /// A file did not go: one takes it away first.
     Refuses,
+    /// Nobody is there to answer.
+    Off,
 }
 
 /// The answer that is under way, when there is one.
@@ -135,6 +152,8 @@ pub fn Go(
             Does::Ends => tr!("chatA-input.action.stopping"),
             Does::Holds => tr!("chatA-input.action.waitingUpload"),
             Does::Refuses => tr!("chatA-input.action.removeFailed"),
+            // It is said over it.
+            Does::Off => tr!("chatA-input.action.send"),
         };
         match (does, turn) {
             (Does::Stops | Does::Ends, Some(turn)) => view! {
@@ -178,6 +197,7 @@ fn Composer(
         files,
         comes,
         namer,
+        target,
     } = with;
     // The files are there, or one of them failed: what waited for them waits no more.
     Effect::new(move |_| {
@@ -222,9 +242,12 @@ fn Composer(
     };
     // Something is under way: what is written waits for its end.
     let works = move || turn.is_some_and(|it| it.works.get());
+    let why_off = Memo::new(move |_| target.is_off());
     let does = Memo::new(move |_| {
         let ready = files.ready();
-        if ready == Ready::No {
+        if why_off.read().is_some() && !works() {
+            Does::Off
+        } else if ready == Ready::No {
             Does::Refuses
         } else if files.held.read().is_some() {
             Does::Holds
@@ -255,6 +278,7 @@ fn Composer(
             <Show when=move || comes.over.get()>
                 <p class="po-composer-drop">{icon(lu::LuPaperclip)}{tr!("chatA-input.composer.drop")}</p>
             </Show>
+            {move || why_off.get().map(|why| view! { <p class="po-composer-off" role="status">{icon(lu::LuTriangleAlert)}{why}</p> })}
             <Attachments files=files />
             <Pointing namer=namer />
             <textarea node_ref=field rows="1" dir=move || (!is_empty.get()).then_some("auto") aria-label=tr!("front.chat.message")
@@ -271,7 +295,7 @@ fn Composer(
                 <p class="po-composer-hint">{tr!("chatA-input.composer.sendNowHint", key = key)}</p>
             </Show>
             {move || error.get().map(|why| view! { <p class="vw-champ-erreur" role="alert">{why}</p> })}
-            <div class="po-composer-line"><Attach comes=comes /><i class="po-composer-gap"></i><Go does=does off=off turn=turn /></div>
+            <div class="po-composer-line"><Attach comes=comes /><div class="po-composer-runs"><ModeMenu target=target /><EngineMenu target=target /></div><Go does=does off=off turn=turn /></div>
         </form>
     }
 }
@@ -282,7 +306,15 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
     let (busy, error) = (RwSignal::new(false), RwSignal::new(None));
     let (chat, here) = (Chat::using(), Here::using());
     let project = Signal::derive(move || Uuid::parse_str(&chat.scope.read()).ok());
-    let goes = With::new(text, project, None);
+    let slug = Signal::derive(move || {
+        let Some(id) = project.get() else {
+            return Some(None);
+        };
+        let mut all = here.projects.ready()?.into_iter();
+        Some(all.find(|it| it.id == id).map(|it| it.slug))
+    });
+    let target = Target::new(slug, None);
+    let goes = With::new(text, project, None, target);
     let send = Callback::new(move |at_once| {
         let said = text.get_untracked();
         if busy.get_untracked() || said.trim().is_empty() {
@@ -296,6 +328,7 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
             return;
         }
         let (files, points) = (goes.files.ids(), goes.namer.points());
+        let runs = target.opens();
         busy.set(true);
         error.set(None);
         sent.set(Some(said.clone()));
@@ -307,6 +340,12 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
                 project_slug: place.project.as_deref(),
                 attachments: &files,
                 refs: &points,
+                permission_mode: runs.permission_mode,
+                provider: runs.provider.as_deref(),
+                model: runs.model.as_deref(),
+                routing_mode: runs.routing_mode,
+                routing_pool: &runs.routing_pool,
+                effort: runs.effort.as_deref(),
             };
             let opened = api::write::<StartedConversation>(Method::POST, SESSIONS, &with).await;
             if busy.try_set(false).is_some() {
@@ -319,6 +358,7 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
                 }
                 Ok(it) => {
                     goes.clears();
+                    target.begun();
                     // One that went to another conversation meanwhile stays there: this one is in the list.
                     if chat.id.get_untracked().is_none() {
                         chat.id.set(Some(it.session_id));
@@ -332,21 +372,23 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
 
 /// The next message: at the end of the turn when there is one under way.
 #[component]
-pub fn Reply(
-    id: Uuid,
-    heard: Heard,
-    talk: Talk,
-    /// The project that it is about, by its slug.
-    #[prop(into)]
-    project: Signal<Option<String>>,
-) -> impl IntoView {
+pub fn Reply(id: Uuid, heard: Heard, talk: Talk, seen: Reading<ConversationSeen>) -> impl IntoView {
     let text = heard.draft;
     let here = Here::using();
+    // The project that it is about.
+    let slug = Memo::new(move |_| Some(seen.ready()?.project_slug));
     let project = Signal::derive(move || {
-        let (slug, all) = (project.get()?, here.projects.ready()?);
+        let (slug, all) = (slug.get()??, here.projects.ready()?);
         all.into_iter().find(|it| it.slug == slug).map(|it| it.id)
     });
-    let goes = With::new(text, project, Some(id));
+    let open = Open {
+        id,
+        seen,
+        heard,
+        talk,
+    };
+    let target = Target::new(slug.into(), Some(open));
+    let goes = With::new(text, project, Some(id), target);
     let (busy, error) = (RwSignal::new(false), RwSignal::new(None));
     let send = Callback::new(move |at_once: bool| {
         let said = text.get_untracked();
@@ -359,6 +401,33 @@ pub fn Reply(
         }
         let (files, points) = (goes.files.ids(), goes.namer.points());
         heard.follows.set(true);
+        // It goes on somewhere else: this message goes there, and the next ones too.
+        if let Some(to) = target.moves.get_untracked() {
+            busy.set(true);
+            leptos::task::spawn_local(async move {
+                let with = Move {
+                    provider: &to.provider,
+                    model: &to.model,
+                    message: &said,
+                    attachments: &files,
+                    refs: &points,
+                };
+                let path = format!("{}/switch-provider", at(id));
+                let moved = api::change(Method::POST, &path, Some(&with)).await;
+                if busy.try_set(false).is_some() {
+                    return;
+                }
+                match moved {
+                    Ok(()) => {
+                        goes.clears();
+                        target.moves.set(None);
+                        seen.again();
+                    }
+                    Err(why) => error.set(Some(why.said())),
+                }
+            });
+            return;
+        }
         if heard.works.get_untracked() && !at_once {
             let ask = Ask::UserMessage {
                 content: &said,

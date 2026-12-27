@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use po_contract::conversations::{Consent, HistoryEvent, Reference, Statement, Usage, Waiting};
+use po_contract::engines::Capabilities;
 use serde_json::Value;
 
 /// Who speaks.
@@ -62,6 +63,13 @@ pub enum Word {
     Gone(String),
     MaxTurns,
     Model(String),
+    /// How hard its model thinks from there on: what was asked when it is something else, who asked, and why.
+    Effort {
+        effort: Option<String>,
+        requested: Option<String>,
+        source: Option<String>,
+        reason: Option<String>,
+    },
     /// What it can call from here on: its tools, and the servers that lend some, each with whether it answers.
     Begins {
         model: Option<String>,
@@ -166,9 +174,21 @@ struct Place {
 /// So many of the lines that something says beside the turn are kept: the last ones.
 const LINES: usize = 40;
 
+/// What the conversation runs on, as it last said it itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Standing {
+    /// What its tools may do.
+    pub mode: Option<String>,
+    pub model: Option<String>,
+    /// How hard its model thinks. `Some(None)`: it said that it does not know.
+    pub effort: Option<Option<String>>,
+    pub capabilities: Option<Capabilities>,
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub turns: Vec<Turn>,
+    pub standing: Standing,
     /// Something is under way.
     pub works: bool,
     pub waiting: Vec<Waiting>,
@@ -246,6 +266,9 @@ fn mark(said: &Statement) -> Option<String> {
         Statement::AskUserQuestion { id, .. } => format!("question {id}"),
         Statement::Error { message, .. } => format!("error {message}"),
         Statement::ModelChanged { model } => format!("model {model}"),
+        Statement::EffortChanged {
+            effort, requested, ..
+        } => format!("effort {effort:?} {requested:?}"),
         _ => return None,
     })
 }
@@ -280,6 +303,9 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
         }
         Statement::PendingQueue { .. } => {
             told.retain(|it| !matches!(it.event, Statement::PendingQueue { .. }));
+        }
+        Statement::PermissionModeChanged { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::PermissionModeChanged { .. }));
         }
         _ => {}
     }
@@ -623,8 +649,38 @@ impl Transcript {
                 model,
                 tools,
                 mcp_servers,
-            } => self.begins(said, model, tools, mcp_servers),
+                permission_mode,
+                policy_mode,
+                capabilities,
+            } => {
+                let now = &mut self.standing;
+                let mode = policy_mode.as_ref().or(permission_mode.as_ref());
+                now.mode = mode.or(now.mode.as_ref()).cloned();
+                now.model = model.as_ref().or(now.model.as_ref()).cloned();
+                now.capabilities = capabilities.as_ref().or(now.capabilities.as_ref()).cloned();
+                self.begins(said, model, tools, mcp_servers)
+            }
+            Statement::PermissionModeChanged { mode, policy_mode } => {
+                self.standing.mode = Some(policy_mode.as_ref().unwrap_or(mode).clone());
+                None
+            }
+            Statement::EffortChanged {
+                effort,
+                requested,
+                source,
+                reason,
+            } => {
+                self.standing.effort = Some(effort.clone());
+                let word = Word::Effort {
+                    effort: effort.clone(),
+                    requested: requested.clone().filter(|it| Some(it) != effort.as_ref()),
+                    source: source.clone(),
+                    reason: reason.clone(),
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
             Statement::ModelChanged { model } => {
+                self.standing.model = Some(model.clone());
                 Some(self.adds(said, None, Piece::Word(Word::Model(model.clone()))))
             }
             Statement::CompactBoundary { pre_tokens } => {
@@ -1000,6 +1056,35 @@ mod tests {
         };
         assert!(it.asks[0].several);
         assert_eq!(it.asks[0].options[1].0, "B");
+    }
+
+    #[test]
+    fn what_it_runs_on_is_what_it_said_last() {
+        let begins = json!({"type": "system_init", "model": "m", "tools": ["Bash"], "permission_mode": "default", "policy_mode": "ask",
+            "capabilities": {"images": false, "tools": true}});
+        let mut it = Transcript::of(&kept(&[user("go"), begins]));
+        assert_eq!(it.standing.mode.as_deref(), Some("ask"));
+        assert_eq!(it.standing.model.as_deref(), Some("m"));
+        assert_eq!(it.standing.effort, None);
+        let images = it.standing.capabilities.as_ref().and_then(|it| it.images);
+        assert_eq!(images, Some(false));
+        // The mode says itself where one writes, and not in what was said.
+        let mode = json!({"type": "permission_mode_changed", "mode": "plan"});
+        assert!(changed(&mut it, mode).is_empty());
+        let _ = it.hear(&told(json!({"type": "model_changed", "model": "n"})));
+        let effort = json!({"type": "effort_changed", "effort": "high", "requested": "max", "source": "user", "reason": "not_supported"});
+        let _ = it.hear(&told(effort));
+        let _ = it.hear(&told(
+            json!({"type": "effort_changed", "effort": null, "source": "default"}),
+        ));
+        assert_eq!(it.standing.mode.as_deref(), Some("plan"));
+        assert_eq!(it.standing.model.as_deref(), Some("n"));
+        assert_eq!(it.standing.effort, Some(None));
+        let said = &texts(&it)[1];
+        assert!(
+            said[2].starts_with("Effort { effort: Some(\"high\"), requested: Some(\"max\")"),
+            "{said:?}"
+        );
     }
 
     #[test]

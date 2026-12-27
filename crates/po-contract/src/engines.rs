@@ -1,0 +1,218 @@
+//! What a conversation can run on, and how: the engines, their models, how hard they think, and what they may do.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// `GET /api/chat/providers`, for a project or for none.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Engines {
+    /// The one of a conversation that names none. None: it must name one.
+    #[serde(default)]
+    pub default_provider: Option<String>,
+    pub providers: Vec<Engine>,
+    #[serde(default)]
+    pub routing: Option<RoutingRule>,
+}
+
+/// How much is left to PO where nobody chose: `primary`, `executors_only`, `full`; `shadow`, `advisory`, `auto`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct RoutingRule {
+    pub mode: String,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Engine {
+    pub id: String,
+    /// `claude_code`, `claude_code_remote`, `anthropic`, `openai_compatible`, `codex`, `acp`.
+    pub kind: String,
+    pub label: String,
+    /// What is said can go there. The project, or whoever opens a conversation outside of any, has to say so.
+    #[serde(default)]
+    pub allowed_for_project: Option<bool>,
+    /// Where its key is, and never the key: `vault:…`, `env:…`, `none`.
+    #[serde(default)]
+    pub credential: String,
+    pub health: Health,
+    #[serde(default)]
+    pub models: Vec<Model>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default)]
+    pub remote: Option<Remote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Health {
+    /// `ok`, `auth_required`, `unreachable`, `cli_not_found`, `unknown`.
+    pub state: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    /// What somebody has to type somewhere else.
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The machine that it runs on, when it is another one.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Remote {
+    /// Its tools may run there without asking.
+    #[serde(default)]
+    pub allow_trust: bool,
+}
+
+/// What it can do. What is not said is not known.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    pub images: Option<bool>,
+    pub set_model_live: Option<bool>,
+    /// It takes up a conversation whose program is gone.
+    pub resume: Option<bool>,
+}
+
+/// What the next turn can carry, once it is known where it can go.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effective {
+    pub images: Option<Verdict>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Verdict {
+    pub value: bool,
+}
+
+/// What a conversation runs on, as `GET /api/chat/sessions/{id}` says it. A list does not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Runs {
+    /// `primary`, `mixed`, `full`. None: nobody chose it for this one.
+    pub routing_mode: Option<String>,
+    /// Those that PO chooses among.
+    pub routing_pool: Option<Vec<Pick>>,
+    /// Who chose: `request`, `auto`, `project_rule`…, and why.
+    pub routed_by: Option<String>,
+    pub route_reason: Option<String>,
+    /// How hard its model was asked to think, and how hard it does.
+    pub effort: Option<String>,
+    pub effort_applied: Option<String>,
+    pub capabilities: Option<Capabilities>,
+    pub effective_capabilities: Option<Effective>,
+}
+
+/// A model, as its engine lists it: `GET /api/chat/providers/{id}/models` too.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Model {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// `fast`, `default`, `deep`: another name for it.
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// None: it does not say. Empty: it has no such setting.
+    #[serde(default)]
+    pub supported_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
+}
+
+/// One of those of Claude: `GET /api/chat/models`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeModel {
+    pub id: String,
+    pub family: String,
+    #[serde(default)]
+    pub version: String,
+    /// `current`, `legacy`.
+    #[serde(default)]
+    pub tier: String,
+    pub short_label: String,
+    #[serde(default)]
+    pub full_label: String,
+    #[serde(default)]
+    pub supported_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+/// What a tool may do where nobody chose: `GET /api/chat/config/permissions`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PermissionRule {
+    pub mode: String,
+    /// `auto`: PO chooses, for a conversation that names nothing.
+    #[serde(default)]
+    pub default_model: String,
+}
+
+/// An engine, and one of its models or another name of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Pick {
+    pub provider: String,
+    pub model: String,
+}
+
+/// `PUT /api/chat/sessions/{id}/routing`: left to PO, or among those that are named. One alone is imposed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Route<'a> {
+    pub auto: bool,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub routing_pool: &'a [Pick],
+}
+
+/// `PUT /api/chat/sessions/{id}/effort`. None: what its model does by itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Think<'a> {
+    pub effort: Option<&'a str>,
+}
+
+/// `POST /api/chat/sessions/{id}/switch-provider`: the conversation goes on there, with this message.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Move<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub message: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub attachments: &'a [Uuid],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub refs: &'a [crate::conversations::Point],
+}
+
+/// What is left of the account of an engine: `GET /api/chat/providers/{id}/quota`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct QuotaRead {
+    #[serde(default)]
+    pub now_ms: i64,
+    #[serde(default)]
+    pub quota: Option<Quota>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Quota {
+    #[serde(default)]
+    pub observed_at_ms: i64,
+    /// All of the account waits.
+    #[serde(default)]
+    pub exhausted: Option<Held>,
+    /// Some of its models wait.
+    #[serde(default)]
+    pub model_holds: Vec<Held>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Held {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub resets_at_ms: i64,
+    #[serde(default)]
+    pub reset_known: bool,
+    #[serde(default)]
+    pub window: Option<String>,
+}

@@ -38,14 +38,14 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Entrée envoie ; pendant une réponse, cela attend son tour ; ⌘/Ctrl + Entrée part tout de suite | `ChatInput`, `sendNowShortcut` | fait |
 | Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
 | La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
-| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans le refus d'une image quand le modèle n'en lit pas, ni son agrandissement. Au-delà de dix, on le dit ; React les laisse tomber en silence |
+| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans l'agrandissement d'une image. Au-delà de dix, on le dit ; React les laisse tomber en silence |
 | `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
 | La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
-| Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | manque |
-| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | manque |
-| L'effort de réflexion, dans le même menu | `EffortSection` | manque |
+| Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | fait |
+| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | partiel : sans ouvrir le coffre ni donner le consentement sur place. Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
+| L'effort de réflexion, dans le même menu | `EffortSection` | fait |
 | Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | fait |
-| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | manque |
+| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | fait : choisir un autre fournisseur le rallume |
 
 ## 4. Lire
 
@@ -71,7 +71,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | partiel : on dit combien il y en a en tout, le milieu ne se lit pas encore |
 | Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
 | Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
-| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans l'effort ni le fournisseur |
+| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans le fournisseur |
 | Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
 
 ## 5. Ce qui se passe autour

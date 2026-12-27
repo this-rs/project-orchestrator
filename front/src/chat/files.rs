@@ -44,6 +44,8 @@ pub struct Files {
     /// One asked to send, and how: it is done when they are all there.
     pub held: RwSignal<Option<bool>>,
     notices: Notices,
+    /// Nobody would look at a picture.
+    no_picture: Signal<bool>,
 }
 
 /// Whether the message can leave.
@@ -63,6 +65,10 @@ fn files_in(data: Option<DataTransfer>) -> Vec<File> {
         .into_iter()
         .flat_map(|all| (0..all.length()).filter_map(move |rank| all.item(rank)));
     all.collect()
+}
+
+fn is_a_picture(file: &File) -> bool {
+    file.type_().starts_with("image/")
 }
 
 fn holds_files(event: &web_sys::DragEvent) -> bool {
@@ -87,12 +93,13 @@ fn why(failure: Failure) -> String {
 }
 
 impl Files {
-    pub fn new() -> Self {
+    pub fn new(no_picture: Signal<bool>) -> Self {
         let it = Self {
             all: RwSignal::new(Vec::new()),
             count: StoredValue::new(0),
             held: RwSignal::new(None),
             notices: use_notices(),
+            no_picture,
         };
         // Those that did not go are of no use to anybody: what still leaves is stopped.
         on_cleanup(move || it.clears());
@@ -142,6 +149,14 @@ impl Files {
     }
 
     fn adds(self, files: Vec<File>, project: Option<Uuid>, session: Option<Uuid>) {
+        let (files, refused): (Vec<File>, Vec<File>) = files
+            .into_iter()
+            .partition(|it| !self.no_picture.get_untracked() || !is_a_picture(it));
+        if !refused.is_empty() {
+            let names: Vec<String> = refused.iter().map(File::name).collect();
+            let names = names.join(", ");
+            self.notices.but(tr!("session.images.model", names = names));
+        }
         let left = MOST.saturating_sub(self.all.read_untracked().len());
         if files.len() > left {
             self.notices.but(tr!("front.chat.tenFiles", most = MOST));
@@ -151,10 +166,7 @@ impl Files {
                 *it += 1;
                 *it
             });
-            let picture = file
-                .type_()
-                .starts_with("image/")
-                .then(|| Url::create_object_url_with_blob(&file).ok());
+            let picture = is_a_picture(&file).then(|| Url::create_object_url_with_blob(&file).ok());
             let state = RwSignal::new(State::Leaves(0));
             let one = Attached {
                 key: key.unwrap_or_default(),

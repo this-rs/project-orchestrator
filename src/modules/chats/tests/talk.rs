@@ -376,6 +376,12 @@ async fn a_person_moves_a_conversation_to_another_engine() {
         (status, &why["code"]),
         (StatusCode::BAD_REQUEST, &json!("same_provider"))
     );
+    // What goes with the message is looked for before anything moves.
+    let to =
+        json!({"provider": "claude-code", "message": "go on", "attachments": [Uuid::new_v4()]});
+    let (status, why) = call(&h.app, auth_json("POST", &uri, to)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{why}");
+    assert!(why.to_string().contains("does not exist"), "{why}");
 }
 
 #[test]

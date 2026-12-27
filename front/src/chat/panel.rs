@@ -10,6 +10,7 @@ use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::{MediaQueryListEvent, PointerEvent};
 
+use super::engine;
 use super::list::List;
 use super::said::{Conversation, New};
 use super::{Chat, View, WIDTH_KEPT_AT, WIDTHS, asked, storage, with};
@@ -305,6 +306,7 @@ pub fn Panel() -> impl IntoView {
             on:keydown=escapes>
             <Edge pulled=pulled />
             <Show when=move || was_open.get()>
+                {engine::provide()}
                 <aside class="po-chat-list" aria-label=tr!("chatA-messages.panel.conversations")>
                     <header class="po-chat-head">
                         <h2>{tr!("chatA-messages.panel.conversations")}</h2>

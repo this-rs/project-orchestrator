@@ -12,6 +12,7 @@ mod cited;
 mod composer;
 mod doing;
 mod draft;
+mod engine;
 mod export;
 mod files;
 mod head;
@@ -80,6 +81,8 @@ pub struct Chat {
     lists: RwSignal<bool>,
     /// Where one that begins opens: a project, by its id, `none`, or all of the workspace when it is empty.
     scope: RwSignal<String>,
+    /// What the one that begins runs on.
+    wants: RwSignal<engine::Wants>,
     /// Something wrote in the place of whoever writes: the cursor goes there.
     writes: Trigger,
 }
@@ -98,6 +101,7 @@ impl Chat {
             width: RwSignal::new(width.clamp(WIDTHS.0, WIDTHS.1)),
             lists: RwSignal::new(false),
             scope: RwSignal::new(String::new()),
+            wants: RwSignal::new(engine::Wants::default()),
             writes: Trigger::new(),
         };
         provide_context(chat);

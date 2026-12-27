@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::engines::{Pick, Runs};
+
 /// The conversations that are about one thing: what `/api/chat/anchored-sessions` answers, a page at a time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnchoredPage {
@@ -115,6 +117,8 @@ pub struct ConversationSeen {
     pub linked_tasks: Vec<Subject>,
     #[serde(default)]
     pub linked_rfcs: Vec<Subject>,
+    #[serde(flatten)]
+    pub runs: Runs,
 }
 
 /// What opened a conversation that nobody opened by hand: `runner`, `pipeline`, `gate`, `trigger`, `conversation`,
@@ -324,6 +328,12 @@ pub enum Statement {
         /// `{ name, status }`.
         #[serde(default)]
         mcp_servers: Vec<Value>,
+        #[serde(default)]
+        permission_mode: Option<String>,
+        #[serde(default)]
+        policy_mode: Option<String>,
+        #[serde(default)]
+        capabilities: Option<crate::engines::Capabilities>,
     },
     StreamingStatus {
         is_streaming: bool,
@@ -351,6 +361,26 @@ pub enum Statement {
     },
     ModelChanged {
         model: String,
+    },
+    /// What its tools may do from here on, in the words of its engine, and in those of all.
+    PermissionModeChanged {
+        mode: String,
+        #[serde(default)]
+        policy_mode: Option<String>,
+    },
+    /// How hard its model thinks from here on. None: it did not say.
+    EffortChanged {
+        #[serde(default)]
+        effort: Option<String>,
+        /// What was asked, when it is something else.
+        #[serde(default)]
+        requested: Option<String>,
+        /// `user`, `auto`, `default`.
+        #[serde(default)]
+        source: Option<String>,
+        /// `segment_simple`, `stalled_turn`, `not_supported`…
+        #[serde(default)]
+        reason: Option<String>,
     },
     CompactBoundary {
         #[serde(default)]
@@ -461,10 +491,16 @@ pub enum Ask<'a> {
         refs: &'a [Point],
     },
     /// The answer to a question of the engine.
-    InputResponse { id: &'a str, content: &'a str },
+    InputResponse {
+        id: &'a str,
+        content: &'a str,
+    },
     QueueOp {
         #[serde(flatten)]
         op: QueueChange<'a>,
+    },
+    SetPermissionMode {
+        mode: &'a str,
     },
 }
 
@@ -510,8 +546,7 @@ pub struct Rename<'a> {
     pub title: &'a str,
 }
 
-/// The first message of a conversation, and where it opens. It grants nothing, and chooses no provider: those of the server
-/// hold.
+/// The first message of a conversation, where it opens, and what it runs on. What is not said is what the server chooses.
 #[derive(Debug, Default, Serialize)]
 pub struct StartConversation<'a> {
     pub message: &'a str,
@@ -525,6 +560,19 @@ pub struct StartConversation<'a> {
     pub attachments: &'a [Uuid],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub refs: &'a [Point],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    /// `primary`: that model and no other. `mixed`: PO chooses among those of `routing_pool`. `full`: among all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub routing_pool: &'a [Pick],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]

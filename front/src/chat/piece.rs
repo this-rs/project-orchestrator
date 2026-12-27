@@ -11,6 +11,7 @@ use super::asks::Asks;
 use super::at;
 use super::called::Called;
 use super::cited;
+use super::engine::efforts;
 use super::heard::Heard;
 use super::permit::Permits;
 use crate::api;
@@ -240,6 +241,16 @@ fn said(word: &Word) -> AnyView {
             tr!("siteKnowledge.timeline.modelChanged", model = model),
             String::new(),
         ),
+        Word::Effort {
+            effort,
+            requested,
+            source,
+            reason,
+        } => {
+            let (level, why) = efforts::said(effort, requested, source, reason);
+            let says = format!("{} → {level}", tr!("routing.effort.title"));
+            line(Tone::Neutral, says, why)
+        }
         Word::Begins {
             model,
             tools,

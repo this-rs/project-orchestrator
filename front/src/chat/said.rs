@@ -254,7 +254,6 @@ fn Said(
         by.parent_session_id.filter(|_| by.kind == "conversation")
     });
     let waits = Memo::new(move |_| heard.asked.get());
-    let project = Signal::derive(move || it.read().as_ref()?.project_slug.clone());
     let empty = move || heard.turns.read().is_empty() && !heard.works.get();
     let higher = Callback::new(move |()| {
         if heard.follows.get_untracked() {
@@ -294,7 +293,7 @@ fn Said(
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
                 // What one was writing, and its files, wait there.
-                <div hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk project=project /></div>
+                <div hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk seen=session /></div>
             </Show>
         </Dock>
     }

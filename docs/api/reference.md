@@ -381,7 +381,7 @@ without an answer.
 | `POST /api/chat/sessions/{id}/interrupt` | body `{scope?: "turn_and_tools"\|"turn", cascade?}`, or nothing; always `200`: `delivered` says whether a turn was stopped, `cascade: {stopped, total}` what became of the sessions it opened |
 | `POST /api/chat/sessions/{id}/close` | ends the turn and the program, keeps the session: the next message starts it again. Closing twice is a `200`; `409` when another instance has it |
 | `PUT /api/chat/sessions/{id}/effort` | body `{effort: "auto"\|"low"\|...\|"max"\|null}` (human only); `400` `invalid_effort` or `effort_not_supported` (with `supported`) |
-| `POST /api/chat/sessions/{id}/switch-provider` | body `{provider, model?, message}` (human only): a new session there, told what was said, and this one closed. `400` `same_provider` / `empty_message` |
+| `POST /api/chat/sessions/{id}/switch-provider` | body `{provider, model?, message, attachments?, refs?}`, the last two as for a message (human only): a new session there, told what was said, and this one closed. `400` `same_provider` / `empty_message` |
 | `POST /api/chat/subagents` | body `{prompt, description?, subagent_type?, session_id?}`, by the token of an agent session: a sub-agent of that session, whose report comes later as a message |
 | `GET /api/chat/sessions/{id}/background-tasks` | `{tasks}`: the monitors and the background commands that run |
 
