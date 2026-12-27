@@ -2,7 +2,7 @@ name: Leptos desktop · Linux x86_64
 
 on:
   pull_request:
-    branches: [feat/leptos-upgrade-matrix]
+    branches: ["consolidation/**"]
     paths:
       - desktop/leptos/**
       - .github/workflows/desktop-leptos.yml
