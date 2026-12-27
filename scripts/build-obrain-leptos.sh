@@ -21,5 +21,7 @@ test ! -e "$out/dist/assets"
 cargo build --locked --no-default-features --features obrain-backend --bin orchestrator --bin mcp_server "${args[@]}"
 cp "${CARGO_TARGET_DIR:-target}/$profile/orchestrator" "$out/"
 cp "${CARGO_TARGET_DIR:-target}/$profile/mcp_server" "$out/"
+cp scripts/serve-leptos "$out/"
+chmod 755 "$out/serve-leptos"
 cp LICENSE LICENSE-MIT LICENSE-EE "$out/"
-"$out/orchestrator" serve --help | grep -F -- --leptos-only
+"$out/serve-leptos" --help | grep -F -- --leptos-only

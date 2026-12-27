@@ -1,14 +1,16 @@
-"""Small synthetic packages and a loopback fixture. No binary is executed."""
+"""Synthetic packages and a loopback fixture. The launcher test uses an argument recorder."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
 from threading import Thread
 import unittest
 
-from check_standalone import LICENSES, PROGRAMS, REPO, archive, candidate, served
+from check_standalone import LAUNCHER, LICENSES, PROGRAMS, REPO, archive, candidate, served
 
 JS = "po-front-1234567890abcdef.js"
 WASM = "po-front-1234567890abcdef_bg.wasm"
@@ -28,6 +30,7 @@ class Distribution(unittest.TestCase):
         for name in PROGRAMS:
             (self.root / name).write_bytes(b"fixture")
             (self.root / name).chmod(0o755)
+        shutil.copyfile(LAUNCHER, self.root / LAUNCHER.name)
         for name in LICENSES:
             shutil.copyfile(REPO / name, self.root / name)
         for name in ("logo-192.png", "favicon.ico"):
@@ -46,6 +49,52 @@ class Distribution(unittest.TestCase):
         archive(self.root, self.bundle, self.files)
         with self.assertRaises(FileExistsError):
             archive(self.root, self.bundle, self.files, pack=True)
+
+    def test_require_the_original_executable_launcher(self):
+        wrapper = self.root / LAUNCHER.name
+        wrapper.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "execution bit"):
+            candidate(self.root)
+        wrapper.chmod(0o755)
+        wrapper.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "unexpected standalone launcher"):
+            candidate(self.root)
+
+    def test_launch_from_previous_install_and_refuse_overlays(self):
+        old = self.root.parent / "old installation"
+        (old / "dist/next").mkdir(parents=True)
+        (old / "dist/index.html").write_text("legacy")
+        (old / "dist/next/index.html").write_text("older Leptos")
+        (old / "config.yaml").write_text("server:\n  frontend_path: ./dist\n")
+        new = self.root.rename(self.root.parent / "new package")
+        (new / "orchestrator").write_text('#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n')
+        (old / "serve").symlink_to(new / LAUNCHER.name)
+
+        def run(*options):
+            return subprocess.run([old / "serve", *options], cwd=old, text=True, capture_output=True,
+                                  env={"PATH": os.environ["PATH"], "FRONTEND_PATH": str(old / "dist")})
+
+        options = ["--config", "./config.yaml", "--port", "8892", "--read-only"]
+        result = run(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            str(old.resolve()), "serve", "--leptos-only", "--frontend-path", str(new.resolve() / "dist"), *options])
+        for arg in ("--frontend-path=./dist", "--no-frontend", "--leptos-only"):
+            self.assertEqual(run(arg).returncode, 2)
+        stale = new / "dist/index.html"
+        stale.write_text("legacy shell")
+        self.assertEqual(run().returncode, 1)
+        self.assertEqual(stale.read_text(), "legacy shell")
+        stale.unlink()
+        (new / "dist/assets").mkdir()
+        self.assertEqual(run().returncode, 1)
+        (new / "dist/assets").rmdir()
+        (new / "dist/next").rename(new / "previous")
+        self.assertEqual(run().returncode, 1)
+        (new / "dist/next").symlink_to(old / "dist/next")
+        self.assertEqual(run().returncode, 1)
+        self.assertEqual((old / "dist/index.html").read_text(), "legacy")
+        self.assertEqual((old / "config.yaml").read_text(), "server:\n  frontend_path: ./dist\n")
 
     def test_reject_old_layout_even_with_a_valid_next_index(self):
         for name in ("index.html", "dist/index.html", "dist/assets/index-old.js",

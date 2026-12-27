@@ -17,7 +17,8 @@ from urllib.parse import unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desktop.leptos.build import GLUE, WASM, REPO, digest, inventory, require
 
-PROGRAMS = {"orchestrator", "mcp_server"}
+LAUNCHER = REPO / "scripts/serve-leptos"
+PROGRAMS = {"orchestrator", "mcp_server", LAUNCHER.name}
 LICENSES = {"LICENSE", "LICENSE-EE", "LICENSE-MIT"}
 CSS = re.compile(r"po(?:-[0-9a-f]+)?\.css")
 TYPES = re.compile(r"po[-_]front(?:_bg\.wasm)?\.d\.ts")
@@ -99,6 +100,7 @@ def candidate(root):
             require(os.access(path, os.X_OK), f"missing execution bit on {name}")
         else:
             require(files[name] == digest(REPO / name), f"wrong license {name}")
+    require(files[LAUNCHER.name] == digest(LAUNCHER), "unexpected standalone launcher")
     return files
 
 
