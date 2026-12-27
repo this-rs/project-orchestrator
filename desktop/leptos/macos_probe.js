@@ -109,11 +109,18 @@
       const toPlan = await find(rowLink(planPath))
       const toTask = await find(rowLink(taskPath))
       const group = toPlan.closest('ul.po-rows')
-      check(group === toTask.closest('ul.po-rows'))
+      check(group && group === toTask.closest('ul.po-rows'))
+      check(!group.querySelector('.po-status.po-tone--danger'))
       check(toPlan.innerText.trim() === plan && toTask.innerText.trim() === task)
       const ids = [...group.querySelectorAll('.po-row-words')].map(el => {
         check(el.getClientRects().length)
-        return el.innerText.trim()
+        const id = el.innerText.trim()
+        // A project is a plain ID with a kind, unlike the two navigable links.
+        if (id === project) {
+          const kind = el.closest('li.po-row').querySelector('.po-row-facts .po-fact')
+          check(kind && kind.getClientRects().length && kind.innerText.trim() === 'project')
+        }
+        return id
       })
       const expected = [project, plan, task].sort()
       check(ids.length === expected.length && ids.sort().every((value, j) => value === expected[j]))
@@ -131,12 +138,18 @@
     stage = 'step and decision'
     const toDecision = await find(rowLink(decisionPath))
     check(toDecision.innerText.trim() === 'Conserver les UUID')
-    check([...document.querySelectorAll('article.po-page .po-row-words')].some(el =>
-      el.getClientRects().length && el.innerText.trim() === 'Relire'))
+    const numbers = document.querySelectorAll('article.po-page li.po-row .po-number')
+    check(numbers.length === 1 && numbers[0].innerText.trim() === '1')
+    const step = numbers[0].closest('li.po-row').querySelector('.po-row-words')
+    check(step && step.getClientRects().length && step.innerText.trim() === 'Relire')
     toDecision.click()
     await detail(decisionPath, 'Conserver les UUID')
-    const content = (await find('article.po-page')).innerText
-    check(content.includes('Références durables') && content.includes('Recréer les liens'))
+    const rationale = await find('article.po-page .po-section > .po-card > .po-prose')
+    check(rationale.innerText.trim() === 'Références durables')
+    const alternatives = rationale.closest('.po-section').nextElementSibling
+    const options = alternatives.querySelectorAll('ul.po-rows > li .po-row-words')
+    check(options.length === 1 && options[0].getClientRects().length &&
+      options[0].innerText.trim() === 'Recréer les liens')
     window.__PO_MAC_PROBE__ = 'passed'
   } catch {
     window.__PO_MAC_PROBE__ = 'failed ' + stage
