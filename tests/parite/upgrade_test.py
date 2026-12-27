@@ -1,0 +1,67 @@
+"""Negative controls for the upgrade oracle. The browser and migration gates run separately."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlparse
+
+from upgrade import check_pages, marker
+
+
+class Pages(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(id=str(n), project_id="fixture", content=str(n), status="active",
+                          tags=["upgrade"], note_type="tip" if n % 2 else "gotcha") for n in range(17)]
+        self.expected = {row["id"]: dict(row) for row in self.rows}
+        self.revisions = ["first"] * 3
+
+    def read(self, url):
+        query = parse_qs(urlparse(url).query)
+        start = int(query["offset"][0])
+        limit = int(query["limit"][0])
+        rows = [n for n in self.rows if n["note_type"] in query.get("note_type", ["tip", "gotcha"])]
+        return dict(total=len(rows), items=rows[start:start + limit], revision=self.revisions[start // limit])
+
+    def test_all_pages_and_filtered_pages(self):
+        for kind in ("", "tip"):
+            check_pages(self.read, self.expected, kind, True)
+
+    def test_equal_totals_and_duplicate_across_pages(self):
+        self.rows[7] = self.rows[6]
+        with self.assertRaisesRegex(AssertionError, "duplicated"):
+            check_pages(self.read, self.expected, "", True)
+
+    def test_content_changed_at_constant_total(self):
+        self.rows[11]["content"] = "stale"
+        with self.assertRaisesRegex(AssertionError, "changed"):
+            check_pages(self.read, self.expected, "", False)
+
+    def test_revision_changed_in_last_page(self):
+        self.revisions[-1] = "later"
+        with self.assertRaisesRegex(AssertionError, "mixed snapshots"):
+            check_pages(self.read, self.expected, "", True)
+
+    def test_missing_filtered_member(self):
+        self.rows[7]["note_type"] = "gotcha"
+        with self.assertRaisesRegex(AssertionError, "wrong total"):
+            check_pages(self.read, self.expected, "tip", True)
+
+
+class Return(unittest.TestCase):
+    def test_empty_graph_and_missing_index_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = dict(source="obrain", target="default", verified_at="now",
+                        nodes={"Note": 0}, relationships={"HAS": 1},
+                        given_to={"neo4j": "returned", "documents": 0})
+            file = Path(directory) / ".po-returned"
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "empty verification"):
+                marker(file.parent, False)
+            data["nodes"]["Note"] = 1
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "indexed documents"):
+                marker(file.parent, False)
+
+
+if __name__ == "__main__":
+    unittest.main()

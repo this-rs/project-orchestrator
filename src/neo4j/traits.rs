@@ -2191,6 +2191,19 @@ pub trait NoteStore: Send + Sync {
         filters: &NoteFilters,
     ) -> Result<(Vec<Note>, usize)>;
 
+    /// The page, its total and an optional opaque revision of the entire ordered
+    /// result, independent of limit and offset. Compare revisions for equality
+    /// only. A store that cannot witness a snapshot must return None.
+    async fn list_notes_snapshot(
+        &self,
+        project_id: Option<Uuid>,
+        workspace_slug: Option<&str>,
+        filters: &NoteFilters,
+    ) -> Result<(Vec<Note>, usize, Option<String>)> {
+        let (notes, total) = self.list_notes(project_id, workspace_slug, filters).await?;
+        Ok((notes, total, None))
+    }
+
     /// Link a note to an entity (File, Function, Task, etc.), once however many times it is asked, and say
     /// whether it is linked: `false` when the note or the entity is not there.
     async fn link_note_to_entity(

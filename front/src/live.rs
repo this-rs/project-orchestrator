@@ -12,6 +12,7 @@ use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
 use po_contract::events::{CrudEvent, EntityType};
 use serde::Deserialize;
+use this_app::convergence::{Continuity, Decision, Frame as Kind};
 use wasm_bindgen::prelude::*;
 use web_sys::{MessageEvent, WebSocket};
 
@@ -44,8 +45,7 @@ struct Wire {
     told: Vec<EntityType>,
     soon: Option<Timeout>,
     retry: Option<Timeout>,
-    /// It was open once: what comes next is a return.
-    was_open: bool,
+    continuity: Continuity,
     ended: bool,
 }
 
@@ -63,7 +63,7 @@ pub fn provide() -> Live {
         told: Vec::new(),
         soon: None,
         retry: None,
-        was_open: false,
+        continuity: Continuity::default(),
         ended: false,
     }));
     open(live, wire.clone());
@@ -169,7 +169,10 @@ fn address(ticket: Option<&str>) -> Option<String> {
         "ws"
     };
     let at = format!("{scheme}://{}/ws/events", location.host().ok()?);
-    Some(crate::api::with_query(&at, &[("ticket", ticket)]))
+    Some(crate::api::with_query(
+        &at,
+        &[("ticket", ticket), ("continuity", Some("1"))],
+    ))
 }
 
 /// What is not a change: `{"type": "auth_ok"}`, `{"kind": "missed"}`.
@@ -177,11 +180,45 @@ fn address(ticket: Option<&str>) -> Option<String> {
 struct Frame {
     r#type: Option<String>,
     kind: Option<String>,
+    stream_seq: Option<String>,
 }
 
 fn heard(live: Live, wire: &Shared, said: &str) {
     let mut held = wire.borrow_mut();
-    if let Ok(event) = serde_json::from_str::<CrudEvent>(said) {
+    let Ok(frame) = serde_json::from_str::<Frame>(said) else {
+        return;
+    };
+    if frame.r#type.as_deref() == Some("auth_ok") {
+        held.wait_ms = FIRST_WAIT_MS;
+        held.continuity = Continuity::default();
+        drop(held);
+        live.line.set(Line::Open);
+        // Even the first GET may have completed before subscription.
+        live.all.notify();
+        return;
+    }
+    let kind = match frame.kind.as_deref() {
+        Some("missed") => Kind::Missed,
+        Some("checkpoint") => Kind::Checkpoint,
+        Some("graph_batch" | "chat") => return,
+        _ => Kind::Change,
+    };
+    let event = serde_json::from_str::<CrudEvent>(said).ok();
+    if kind == Kind::Change && event.is_none() && frame.stream_seq.is_none() {
+        return;
+    }
+    match held.continuity.observe(kind, frame.stream_seq.as_deref()) {
+        Decision::Ignore => return,
+        Decision::Refresh => {
+            held.soon = None;
+            held.told.clear();
+            drop(held);
+            live.all.notify();
+            return;
+        }
+        Decision::Apply => {}
+    }
+    if let Some(event) = event {
         held.told.push(event.entity_type);
         if held.soon.is_none() {
             let wire = wire.clone();
@@ -200,25 +237,10 @@ fn heard(live: Live, wire: &Shared, said: &str) {
                 }
             }));
         }
-        return;
-    }
-    let Ok(frame) = serde_json::from_str::<Frame>(said) else {
-        return;
-    };
-    // Too much came at once, and some of it was not told.
-    if frame.kind.as_deref() == Some("missed") {
+    } else {
+        // A numbered write unknown to this version must not silently disappear.
         drop(held);
         live.all.notify();
-        return;
-    }
-    if frame.r#type.as_deref() == Some("auth_ok") {
-        held.wait_ms = FIRST_WAIT_MS;
-        let back = std::mem::replace(&mut held.was_open, true);
-        drop(held);
-        live.line.set(Line::Open);
-        if back {
-            live.all.notify();
-        }
     }
 }
 

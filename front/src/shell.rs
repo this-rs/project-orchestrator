@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::api::{self, encoded, with_query};
 use crate::live::{self, Line};
 use crate::nav::{self, BASE, Concept, GROUPS, Group};
-use crate::reading::{Answer, Known, Paged, Pages, Reading, paged, reading};
+use crate::reading::{Answer, Known, Paged, Reading, paged, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
 use crate::tr;
@@ -116,10 +116,7 @@ where
             let query = query.iter().map(|(name, value)| (*name, Some(&**value)));
             let page = [("offset", Some(&*offset)), ("limit", Some(&*limit))];
             let at = with_query(&at, &query.chain(page).collect::<Vec<_>>());
-            async move {
-                let PageOf { items, total } = api::get(&at).await?;
-                Ok(Pages { items, total })
-            }
+            async move { api::get(&at).await }
         }
     })
 }

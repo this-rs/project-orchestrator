@@ -6737,6 +6737,7 @@ dependencies = [
  "syn 2.0.118",
  "tar",
  "tempfile",
+ "this-app",
  "this-module-plan",
  "this-module-sdk",
  "this-rs",
@@ -9300,6 +9301,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "this-app"
+version = "0.0.1"
+source = "git+https://github.com/this-rs/this.git?rev=eb7e21d0cc28105f6d80700b22bf06560368bad7#eb7e21d0cc28105f6d80700b22bf06560368bad7"
+dependencies = [
+ "serde",
+ "serde_json",
+ "this-platform",
+]
+
+[[package]]
 name = "this-descriptor"
 version = "0.0.1"
 source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
@@ -9329,6 +9340,15 @@ dependencies = [
 name = "this-module-sdk"
 version = "0.0.1"
 source = "git+https://github.com/this-rs/this.git?rev=4638d3d8cd03e3dc30ef9a863713d07e637c6e8b#4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "this-platform"
+version = "0.0.1"
+source = "git+https://github.com/this-rs/this.git?rev=eb7e21d0cc28105f6d80700b22bf06560368bad7#eb7e21d0cc28105f6d80700b22bf06560368bad7"
 dependencies = [
  "serde",
  "serde_json",

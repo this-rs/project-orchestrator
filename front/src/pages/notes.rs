@@ -18,7 +18,7 @@ use crate::api::{self, Asked, with_query};
 use crate::live;
 use crate::nav::Concept;
 use crate::reading::{Answer, Known, Paged, Pages, Reading, Shape, paged, reading};
-use crate::shell::{Here, PageOf};
+use crate::shell::Here;
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, Field, FilterBar, Form, More, Notices, Page,
     RelativeTime, RemoveAll, Row, RowMenu, Rows, RowsToCome, Select, Selection, Status,
@@ -174,6 +174,7 @@ pub fn Notes() -> impl IntoView {
             let (kind, status) = (kept(&kind), kept(&status));
             let query = [
                 ("workspace_slug", Some(&*slug)),
+                ("snapshot", Some("true")),
                 ("offset", Some(&*offset)),
                 ("limit", Some(&*limit)),
                 ("note_type", kind.as_deref()),
@@ -451,8 +452,7 @@ pub fn with_all(all: String, choices: impl IntoIterator<Item = Choice>) -> Vec<C
 }
 
 pub async fn page<T: DeserializeOwned>(at: &str) -> Asked<Pages<T>> {
-    let PageOf { items, total } = api::get(at).await?;
-    Ok(Pages { items, total })
+    api::get(at).await
 }
 
 /// Where it holds, when it is not everywhere in the project.

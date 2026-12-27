@@ -10,6 +10,7 @@ use crate::ui::{Empty, Page, Row, Rows, RowsToCome, TryAgain};
 /// Where one starts: the workspaces.
 #[component]
 pub fn Workspaces() -> impl IntoView {
+    crate::live::provide();
     let all = workspaces();
     let list = move || match all.get() {
         Answer::Waiting => view! { <RowsToCome rows=3 /> }.into_any(),

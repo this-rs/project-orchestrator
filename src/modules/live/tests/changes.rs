@@ -145,3 +145,30 @@ async fn a_client_that_missed_writes_is_told() {
     let after = frame_where(&mut ws, |it| it["entity_id"] == "after").await;
     assert_eq!(after["entity_type"], "plan");
 }
+
+#[tokio::test]
+async fn filtered_stream_survives_three_overflows_beside_a_legacy_reader() {
+    let rig = rig().await;
+    let mut legacy = rig.connect("/ws/events?entity_types=plan").await;
+    let mut numbered = rig
+        .connect("/ws/events?entity_types=plan&continuity=1")
+        .await;
+    for wave in 0..3 {
+        for _ in 0..1_500 {
+            rig.emit(EntityType::Note, "filtered", json!({}), None);
+        }
+        let missed = kind(&mut numbered, "missed").await;
+        assert!(missed["count"].as_u64().unwrap() > 0);
+        assert_eq!(missed["stream_seq"], (wave * 2 + 1).to_string());
+        assert!(kind(&mut legacy, "missed")
+            .await
+            .get("stream_seq")
+            .is_none());
+        let mark = format!("after-{wave}");
+        rig.emit(EntityType::Plan, &mark, json!({}), None);
+        let write = frame_where(&mut numbered, |v| v["entity_id"] == mark).await;
+        assert_eq!(write["stream_seq"], (wave * 2 + 2).to_string());
+        let old = frame_where(&mut legacy, |v| v["entity_id"] == mark).await;
+        assert!(old.get("stream_seq").is_none());
+    }
+}

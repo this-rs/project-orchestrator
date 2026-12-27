@@ -63,14 +63,12 @@ enum BackendKind {
 /// What [`StorageBackend::resolve_kind`] chose: the backend, the configuration
 /// to build it with (its obrain path is the verified target), the scratch
 /// directory of a disposable run (owned by the store that serves it), the
-/// read-only scope, held until the backend is built, and the trace of a rollback
-/// that was reported, which goes once the backend is built.
+/// read-only scope, held until the backend is built.
 struct Chosen {
     kind: BackendKind,
     config: Config,
     scratch: Option<tempfile::TempDir>,
     read_only: Option<migrate::ReadOnlyScope>,
-    reported: Option<std::path::PathBuf>,
 }
 
 /// Resolve the backend to build from its configuration value. Pure selection:
@@ -156,7 +154,7 @@ impl StorageBackend {
         // runs first, not a change to which backend the default builds.
         if matches!(chosen.kind, BackendKind::Default) {
             if let Some(path) = obrain_dir(&chosen.config) {
-                migrate::verifier_retour_default(&path)?;
+                migrate::verifier_retour_default(&path, migrator).await?;
             }
         }
         // Nor an obrain base that was given back: the writes are in Neo4j since then.
@@ -170,11 +168,6 @@ impl StorageBackend {
             BackendKind::Memory => Self::memory_backend(&chosen.config).await,
             BackendKind::Obrain => Self::obrain_backend(&chosen.config, chosen.scratch).await,
         };
-        if let Some(trace) = chosen.reported.filter(|_| built.is_ok()) {
-            if let Err(e) = std::fs::remove_file(&trace) {
-                tracing::warn!(trace = %trace.display(), "storage: this trace stays, and is reported again: {e}");
-            }
-        }
         drop(chosen.read_only);
         built
     }
@@ -225,7 +218,6 @@ impl StorageBackend {
             config: config.clone(),
             scratch: None,
             read_only: None,
-            reported: None,
         };
 
         let Some(from) = mig.from.as_deref() else {
@@ -318,15 +310,9 @@ impl StorageBackend {
             migrate::StartupOutcome::ServeTarget {
                 dest,
                 already_migrated,
-                after_rollback,
                 scratch,
+                ..
             } => {
-                if let Some(since) = &after_rollback {
-                    tracing::error!(since = %since, target = %dest.display(),
-                        "storage: serving the migrated target again after a rollback — every write \
-                         made on the source (Neo4j) since the rollback is NOT in this target and is \
-                         left behind; the target is not refreshed (migrate again by emptying it)");
-                }
                 let mut built = config.clone();
                 built.storage_obrain_path = Some(dest.display().to_string());
                 if already_migrated {
@@ -341,7 +327,6 @@ impl StorageBackend {
                     config: built,
                     scratch,
                     read_only: Some(scope),
-                    reported: after_rollback.map(|_| dest.join(migrate::ROLLBACK_MARKER)),
                 })
             }
             migrate::StartupOutcome::StayOnSource { reason } => {
@@ -355,7 +340,6 @@ impl StorageBackend {
                     config: config.clone(),
                     scratch: None,
                     read_only: Some(scope),
-                    reported: None,
                 })
             }
         }
@@ -742,7 +726,7 @@ mod tests {
         for from in [None, Some(DEFAULT_BACKEND.to_string())] {
             std::fs::write(
                 base.join(DONE_MARKER),
-                r#"{"version": 2, "nodes": {}, "relationships": {}}"#,
+                r#"{"version":2,"source":"default","target":"obrain","verified_at":"2026-11-29T00:00:00Z","nodes":{},"relationships":{}}"#,
             )
             .unwrap();
             config.storage_migration.from = from;
@@ -752,40 +736,51 @@ mod tests {
         }
     }
 
-    /// The warning that writes stayed on the source goes with the first start that serves the target, not with
-    /// one that fails.
+    /// An older PO could make writes on the source after the switch. Starting
+    /// either way must preserve that evidence, including on the next attempt.
     #[cfg(feature = "obrain-backend")]
     #[tokio::test]
-    async fn the_trace_of_a_rollback_goes_once_obrain_is_served() {
+    async fn a_legacy_rollback_never_serves_the_stale_obrain_base() {
         use crate::obrain::{Creation, ObrainGraphStore};
         let (gate, dir) = (ReadOnlyGate::new(), tempfile::tempdir().unwrap());
-        let config = migrating_config(OBRAIN_BACKEND, dir.path());
+        let mut config = migrating_config(OBRAIN_BACKEND, dir.path());
         let base = dir.path().join("target");
-        std::fs::create_dir(&base).unwrap();
-        let trace = base.join(migrate::ROLLBACK_MARKER);
-        let marker = base.join(DONE_MARKER);
-        let mark = || {
-            std::fs::write(&trace, "2026-11-29T00:00:00Z").unwrap();
-            std::fs::write(
-                &marker,
-                r#"{"version": 2, "nodes": {}, "relationships": {}}"#,
-            )
-            .unwrap();
-        };
-        mark();
-        let script = scripted(&gate, 0);
-        let start = || StorageBackend::from_config_in(&config, &script, &gate);
-        assert!(start().await.is_err(), "there is no base in it");
-        assert!(trace.exists());
-
-        std::fs::remove_file(&trace).unwrap();
-        std::fs::remove_file(&marker).unwrap();
         let store = ObrainGraphStore::open(&base, Creation::Permise).unwrap();
+        let note = crate::notes::Note::new(
+            None,
+            crate::notes::NoteType::Tip,
+            "kept".into(),
+            "alice".into(),
+        );
+        store.create_note(&note).await.unwrap();
         store.close().await.unwrap();
         drop(store);
-        mark();
-        start().await.unwrap();
-        assert!(!trace.exists());
+        let trace = base.join(migrate::ROLLBACK_MARKER);
+        let marker = base.join(DONE_MARKER);
+        let when = "2026-11-29T00:00:00Z";
+        std::fs::write(&trace, when).unwrap();
+        std::fs::write(
+            &marker,
+            r#"{"version":2,"source":"default","target":"obrain","verified_at":"2026-11-29T00:00:00Z","nodes":{"Note":1},"relationships":{}}"#,
+        ).unwrap();
+        let script = scripted(&gate, 0);
+        for from in [Some(DEFAULT_BACKEND.to_string()), None] {
+            config.storage_migration.from = from;
+            let result = StorageBackend::from_config_in(&config, &script, &gate).await;
+            let refused = result.err().expect("must not serve a stale copy");
+            assert!(
+                format!("{refused:#}").contains(migrate::ROLLBACK_MARKER),
+                "{refused:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&trace).unwrap(), when);
+            assert!(!gate.is_read_only());
+        }
+        let reopened = ObrainGraphStore::open(&base, Creation::Interdite).unwrap();
+        assert_eq!(
+            reopened.get_note(note.id).await.unwrap().unwrap().content,
+            "kept"
+        );
+        reopened.close().await.unwrap();
     }
 
     /// PO comes with analysis profiles: a base has them as soon as it is served, as this version has them, and

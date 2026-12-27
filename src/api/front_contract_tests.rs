@@ -246,6 +246,11 @@ async fn the_notes_are_read_and_written_as_the_screens_do() {
         let page: Counted<NoteSeen> = screens.reads(&format!("{list}{more}")).await;
         assert_eq!((page.items.len(), page.total), (found, found), "{more}");
     }
+    // A provider without a snapshot witness leaves the old JSON unchanged.
+    let old: serde_json::Value = screens.reads(&list).await;
+    let opted: serde_json::Value = screens.reads(&format!("{list}&snapshot=true")).await;
+    assert!(old.get("revision").is_none());
+    assert_eq!(old, opted);
     let alike = format!(
         "/api/notes/search-semantic?query=lock&workspace_slug={}&limit=20",
         workspace.slug

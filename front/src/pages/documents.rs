@@ -74,7 +74,9 @@ fn refused(name: &str, why: &Failure) -> String {
         Failure::Refused { status, why } => (*status, why.trim()),
         Failure::Late => return tr!("siteRest.upload.timeout", name = name),
         Failure::Unreachable => return tr!("siteRest.upload.noConnection", name = name),
-        Failure::Unreadable { .. } => return tr!("siteRest.upload.failed", name = name),
+        Failure::Inconsistent | Failure::Unreadable { .. } => {
+            return tr!("siteRest.upload.failed", name = name);
+        }
     };
     match status {
         413 => tr!(
