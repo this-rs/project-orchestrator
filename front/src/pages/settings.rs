@@ -16,6 +16,8 @@ use crate::session::{self, Session};
 use crate::tr;
 use crate::ui::{Choice, Fact, Facts, Field, Form, Page, Row, Section, Select, use_notices};
 
+mod desktop;
+
 const PROVIDERS: &str = "/api/chat/providers";
 const MODELS: &str = "/api/chat/auto-models";
 const ROLES: &str = "/api/chat/roles";
@@ -54,6 +56,7 @@ pub fn Settings() -> impl IntoView {
             <Page title=tr!("front.settings.title")
                 action=ViewFnOnce::from(|| view! { <a class="vw-bouton" href="/next/">{tr!("nav.workspaces")}</a> })>
                 <a class="po-link" href="/next/providers">{tr!("front.settings.providers")}</a>
+                {(admin && desktop::available()).then(|| view! { <desktop::Preferences /> })}
                 {personal.then(|| view! { <MyModels /> })}
                 {show(limits, move |data| {
                     let edit = RwSignal::new(false);

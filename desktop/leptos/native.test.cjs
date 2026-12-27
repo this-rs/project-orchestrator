@@ -58,6 +58,26 @@ test('binary uploads and response bodies survive in-process transport', async ()
   assert.deepEqual(new Uint8Array(await result.arrayBuffer()), bytes)
 })
 
+test('only the local host exposes the saved choices, separately from live HTTP state', async () => {
+  const calls = []
+  const preferences = { port: 7182, http_enabled: false, auto_update_app: false,
+    auto_update_cli: true, custom_cli: false, custom_path: true }
+  const invoke = async name => {
+    calls.push(name)
+    return { preferences, http: { listening: false, port: 0 } }
+  }
+  assert.equal(load(invoke, 'https://example.org/next/settings').window.__PO_DESKTOP_PREFERENCES__, undefined)
+  const withoutIPC = load(undefined)
+  assert.equal(withoutIPC.window.__PO_DESKTOP_PREFERENCES__, undefined)
+  assert.equal(withoutIPC.window.WebSocket, undefined)
+  assert.equal(withoutIPC.location.pathname, '/index.html')
+  const { window } = load(invoke, 'tauri://localhost/index.html')
+  assert.deepEqual(calls, [])
+  assert.deepEqual(JSON.parse(await window.__PO_DESKTOP_PREFERENCES__()), preferences)
+  assert.deepEqual(calls, ['po_transport'])
+  assert.throws(() => Object.defineProperty(window, '__PO_DESKTOP_PREFERENCES__', { value: null }))
+})
+
 test('an early channel frame stays ordered until ready can be sent', async () => {
   const sent = [], received = []
   const { window } = load(async (command, payload) => {

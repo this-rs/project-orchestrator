@@ -39,3 +39,9 @@ po-leptos-desktop
 ```
 
 Check that the window reaches password sign-in without opening an HTTP listener. Open a workspace, create a note, observe the connected indicator and reopen the saved note after quitting and relaunching the app. A successful asset check alone does not establish a working WebView, authentication, event delivery or persistence. Record the platform and native checks separately from the browser E2E results.
+
+## Read saved preferences
+
+Sign in as the local administrator and open Settings. The desktop section shows the HTTP port, HTTP exposure, the saved automatic update choices and whether the CLI has a custom location or PATH. These values come from the selected test configuration at startup. The profile accessor returns only a number and booleans. It never returns file paths, URLs or credentials. The app does not search for an earlier installation or write these choices back. Automatic updates remain off in this build. A browser without the native adapter has no desktop section.
+
+The Linux qualification job creates synthetic settings in a temporary profile. It reads them from the WebView before and after creating a workspace, checks that the section has no editable controls, and compares the configuration byte for byte after the session closes.

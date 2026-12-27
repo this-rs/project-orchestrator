@@ -12,7 +12,8 @@ permissions:
 
 concurrency:
   group: desktop-leptos-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # Preserve the running native test and queue the latest revision.
+  cancel-in-progress: false
 
 jobs:
   deb:
@@ -88,12 +89,18 @@ jobs:
               email, password = "desktop@example.test", secrets.token_hex(16)
               config.write_text(json.dumps({
                   "setup_completed": True,
+                  "server": {"port": 7182},
                   "storage": {"backend": "obrain", "obrain_path": str(profile / "base"),
                               "obrain_create": True},
                   "desktop": {"http_enabled": False},
+                  "chat": {"provider": "none", "auto_update_app": False, "auto_update_cli": True,
+                           "process_path": "/test-profile/private-path"},
                   "auth": {"jwt_secret": secrets.token_hex(32), "root_account": {
                       "name": "Desktop", "email": email, "password_hash": password}},
               }))
+              original = config.read_bytes()
+              expected = {"port": 7182, "http_enabled": False, "auto_update_app": False,
+                          "auto_update_cli": True, "custom_cli": False, "custom_path": True}
               with socket.socket() as sock:
                   sock.bind(("127.0.0.1", 0))
                   port = sock.getsockname()[1]
@@ -125,6 +132,23 @@ jobs:
               def click(selector):
                   call(element(selector) + "/click", {})
 
+              def check_preferences():
+                  click('a[href="/next/settings"]')
+                  element('[data-desktop-preferences="readonly"] [data-preference="port"]')
+                  saved = call("/execute/sync", {"script": """
+                    const box = document.querySelector('[data-desktop-preferences="readonly"]');
+                    if (box.querySelector('input, button, select, textarea, [contenteditable]')) return null;
+                    if (box.innerText.includes('/test-profile/private-path')) return null;
+                    const fields = [...box.querySelectorAll('[data-preference]')];
+                    if (!fields.every(el => el.innerText.trim() && el.getClientRects().length)) return null;
+                    return Object.fromEntries(fields.map(el => [
+                      el.dataset.preference, JSON.parse(el.dataset.value ?? el.innerText.trim())
+                    ]));
+                  """, "args": []})
+                  assert saved == expected, "read-only desktop preferences differ from the profile"
+                  assert config.read_bytes() == original, "opening settings changed config.yaml"
+                  click('.po-page-head a[href="/next/"]')
+
               try:
                   for _ in range(100):
                       if driver.poll() is not None:
@@ -144,10 +168,13 @@ jobs:
                   enter("input[type=email]", email)
                   enter("input[type=password]", password)
                   click("button[type=submit]")
+                  check_preferences()
                   click(".po-page-head button")
                   enter("dialog[open] input", "Native desktop")
                   click("dialog[open] button[type=submit]")
                   path = "/next/workspace/native-desktop/overview"
+                  element(f'a[href="{path}"]')
+                  check_preferences()
                   click(f'a[href="{path}"]')
                   element(".po-shell .po-line--open")
                   assert call("/url") == "tauri://localhost" + path
@@ -157,9 +184,9 @@ jobs:
                   """, "args": []})
                   assert status and status["transport"] == "ipc" and status["engine"] == "ready"
                   assert not status["http"]["enabled"] and not status["http"]["listening"]
+                  assert status["preferences"] == expected
                   for marker in ("po-obrain-base", "substrate.meta"):
                       assert (profile / "base" / marker).is_file(), marker
-                  print("Packaged Leptos signed in, created a workspace and connected to Obrain via IPC.")
               finally:
                   try:
                       if session:
@@ -167,4 +194,6 @@ jobs:
                   finally:
                       driver.terminate()
                       driver.wait(timeout=10)
+              assert config.read_bytes() == original, "desktop changed the test profile"
+              print("Packaged Leptos signed in, preserved preferences, created a workspace and connected via IPC.")
           PY

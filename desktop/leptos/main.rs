@@ -14,6 +14,55 @@ mod setup {
     }
 }
 
+// Only values from the explicitly selected qualification profile cross IPC.
+// In particular, do not serialize the wizard's ReadConfigResponse: it contains
+// local paths, deployment details and account information.
+#[derive(Clone, Copy, serde::Serialize)]
+struct SavedPreferences {
+    port: u16,
+    http_enabled: bool,
+    auto_update_app: bool,
+    auto_update_cli: bool,
+    custom_cli: bool,
+    custom_path: bool,
+}
+
+impl From<&project_orchestrator::YamlConfig> for SavedPreferences {
+    fn from(file: &project_orchestrator::YamlConfig) -> Self {
+        let configured =
+            |value: &Option<String>| value.as_deref().is_some_and(|s| !s.trim().is_empty());
+        Self {
+            port: file.server.port,
+            http_enabled: file.desktop.http_enabled,
+            // Same defaults as the existing desktop setup::read_config.
+            auto_update_app: file.chat.auto_update_app.unwrap_or(true),
+            auto_update_cli: file.chat.auto_update_cli.unwrap_or(false),
+            custom_cli: configured(&file.chat.claude_cli_path),
+            custom_path: configured(&file.chat.process_path),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Transport {
+    #[serde(flatten)]
+    current: ipc::TransportInfo,
+    preferences: SavedPreferences,
+}
+
+// Keep the existing five commands, their ACL and the host's origin check.
+#[tauri::command(rename = "po_transport")]
+async fn desktop_transport(
+    webview: tauri::Webview,
+    link: tauri::State<'_, ipc::EngineLink>,
+    saved: tauri::State<'_, SavedPreferences>,
+) -> Result<Transport, ipc::IpcError> {
+    Ok(Transport {
+        current: ipc::po_transport(webview, link).await?,
+        preferences: *saved,
+    })
+}
+
 fn main() -> anyhow::Result<()> {
     let context = tauri::generate_context!();
     // The executable has a second copy, independent of bundle.resources.
@@ -55,13 +104,19 @@ fn main() -> anyhow::Result<()> {
                 .is_some_and(|auth| auth.has_password_auth() && !auth.has_oidc()),
         "Use an absolute Obrain path and password authentication. Disable HTTP exposure, OIDC and migration."
     );
+    let preferences = SavedPreferences::from(&profile);
+    // Historical choices are informational. Never launch either updater in a
+    // qualification build, including when a previous profile opted into one.
+    config.chat_auto_update_app = Some(false);
+    config.chat_auto_update_cli = Some(false);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (started, worker) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
+        .manage(preferences)
         .manage(ipc::EngineLink::new())
         .manage(ws_bridge::WsBridgeState::new())
         .invoke_handler(tauri::generate_handler![
-            ipc::po_transport,
+            desktop_transport,
             ipc::po_request,
             ws_bridge::po_ws_open,
             ws_bridge::po_ws_send,

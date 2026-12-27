@@ -5,8 +5,14 @@
   const { host, protocol, pathname } = location
   const local = (protocol === 'tauri:' && host === 'localhost') ||
     (['http:', 'https:'].includes(protocol) && host === 'tauri.localhost')
-  if (!local) return
-  const { invoke, Channel } = window.__TAURI__.core
+  const bridge = window.__TAURI__?.core
+  if (!local || typeof bridge?.invoke !== 'function' || typeof bridge.Channel !== 'function') return
+  const { invoke, Channel } = bridge
+  // The Settings page asks only when opened by a local administrator.
+  // No storage writes and no HTTP fallback for local profile information.
+  Object.defineProperty(window, '__PO_DESKTOP_PREFERENCES__', {
+    value: async () => JSON.stringify((await invoke('po_transport')).preferences)
+  })
   if (['/', '/index.html', '/next/index.html'].includes(pathname)) {
     history.replaceState(null, '', '/next/' + location.search + location.hash)
   }
