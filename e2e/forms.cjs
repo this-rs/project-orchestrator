@@ -305,7 +305,7 @@ async function main() {
     }
     assert.equal(report.writes.length, { write: 10, 'read-and-clear': 4, 'read-deleted': 0 }[phase])
     if (extended) await require('./additional.cjs')({
-      phase, plan, projects, report, read, api, call, screen, clients, button, field, exact,
+      phase, plan, projects, report, read, api, call, screen, clients, button, field, exact, scope,
       directory: env.PO_PROOF_DIR,
     })
     if (extended && env.PO_TEST_SPACES === '1') {

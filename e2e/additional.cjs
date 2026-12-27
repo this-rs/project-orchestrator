@@ -41,7 +41,7 @@ async function withField(input, value) {
 }
 
 module.exports = async function additional({
-  phase, plan, projects, report, read, api, call, screen, clients, button, field, exact, directory,
+  phase, plan, projects, report, read, api, call, screen, clients, button, field, exact, scope, directory,
 }) {
   const ledger = join(directory, 'expanded-' + (phase === 'read-deleted' ? 'edited' : 'new') + '.json')
   const rows = phase === 'write' ? [] : JSON.parse(readFileSync(ledger, 'utf8'))
@@ -437,9 +437,22 @@ module.exports = async function additional({
       ]
       for (const [path, title, ...details] of checks) {
         await screen(client, path, async page => {
-          await page.locator('h1').filter({ hasText: title }).first().waitFor()
-          for (const text of details) await page.getByText(text, { exact: true }).first().waitFor()
-          report.dom.push({ client, path, title, details })
+          // A stale title such as “Update this edited” also contains “Update this”.
+          // Capture visible text, scoped to the page header for both clients.
+          const heading = page.locator('header').getByRole('heading', { level: 1, ...exact(title) })
+          await heading.waitFor()
+          const current = new URL(page.url())
+          const base = (client === 'leptos' ? '/next' : '') + scope
+          assert(current.pathname.startsWith(base + '/'))
+          const observed = { client, path: current.pathname.slice(base.length),
+            title: (await heading.innerText()).trim(), details: [] }
+          for (const text of details) {
+            const detail = page.getByText(text, { exact: true }).first()
+            await detail.waitFor()
+            observed.details.push((await detail.innerText()).trim())
+          }
+          assert.deepEqual(observed, { client, path: path.split('?')[0], title, details })
+          report.dom.push(observed)
         })
       }
     }

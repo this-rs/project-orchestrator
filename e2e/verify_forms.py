@@ -22,6 +22,26 @@ def require(ok, why):
         raise ValueError(why)
 
 
+def verify_extra_dom(phase):
+    """Reconstruct both clients' detail pages from independent API snapshots."""
+    expected = []
+    for row in phase["additionalReads"]:
+        plan, task, decision = row["linked"], row["task"], row["decision"]
+        pages = [
+            ("/plans/" + plan["id"], plan["title"], []),
+            ("/tasks/" + task["id"], task["title"],
+             [row["step"]["description"], decision["description"]]),
+            ("/decisions/" + decision["id"], decision["description"],
+             [row["link"]["impact_description"]]),
+        ]
+        pages.extend(("/notes/" + note["id"], note["content"], []) for note in row["notes"])
+        for client in CLIENTS:
+            expected.extend(dict(client=client, path=path, title=title, details=details)
+                            for path, title, details in pages)
+    observed = [item for item in phase["dom"] if "path" in item]
+    require(observed == expected, "missing or incorrect cross-client page observations")
+
+
 def verify_extra(first, middle, last):
     for phase, cases in zip((first, middle, last), (CREATES, EDITS, [])):
         actual = Counter((item["client"], item["number"]) for item in phase["additional"])
@@ -49,7 +69,14 @@ def verify_extra(first, middle, last):
     new, edit, reopened = (phase["additionalReads"] for phase in (first, middle, last))
     require((len(new), len(edit), len(reopened)) == (2, 4, 2), "missing cross-reads")
     require(new == edit[:2] and edit[2:] == reopened, "extra state changed on restart")
+    for phase in (first, middle, last):
+        verify_extra_dom(phase)
+    for phase, rows in ((first, new), (last, reopened)):
+        require([row["task"] for row in rows] == phase["plan"]["tasks"][:2],
+                "cross-reads refer to different tasks")
     for before, after in zip(new, reopened):
+        for key in ("linked", "step", "decision"):
+            require(before[key]["id"] == after[key]["id"], "changed identity for " + key)
         require(len(before["linked"]["members"]) == 1, "initial membership")
         require(len(set(after["linked"]["members"])) == 2, "edited memberships")
         require(before["linked"]["project_id"] in after["linked"]["members"], "lost project")

@@ -31,7 +31,23 @@ async function open(browser) {
     assert(response.ok(), path + ' gave ' + response.status())
     return response.json()
   }
-  return { page, context, get }
+  // React used PUT for a partial edit. Keep its request separate from the
+  // Leptos PATCH so the latter cannot mask a broken compatibility route.
+  async function legacyRename(id, label) {
+    const path = 'providers/' + encodeURIComponent(id)
+    const previous = await get(path)
+    assert.equal(previous.id, id)
+    assert.notEqual(previous.label, label)
+    const response = await context.request.put('/api/chat/' + path, {
+      headers, data: { label }, maxRedirects: 0
+    })
+    assert.equal(response.status(), 200)
+    const expected = { ...previous, label }
+    assert.deepEqual(await response.json(), { ...expected, consents_invalidated: false })
+    assert.deepEqual(await get(path), expected)
+    return expected
+  }
+  return { page, context, get, legacyRename }
 }
 
 async function submit(page, method, path) {
@@ -110,7 +126,23 @@ async function qualify(browser, base_url) {
   await after.page.getByText(id + ' · fixture-v2', { exact: true }).waitFor(visible)
   await after.page.locator('a[href="/next/providers"]').click()
   await after.page.locator('li.po-row').getByText(patch.label, { exact: true }).waitFor(visible)
+  const updated = await after.legacyRename(id, 'Legacy edit after Leptos')
+  assert.equal(updated.default_model, patch.default_model)
   await after.context.close()
+  await exec(process.env.PO_TEST_RESTART, [], { timeout: 190000 })
+  const reopened = await open(browser)
+  assert.deepEqual(await reopened.get('providers/' + id), updated)
+  assert.deepEqual(await reopened.get('roles'), roles)
+  assert.deepEqual(await reopened.get('auto-models'), { ...pool, all_available: false })
+  assert.deepEqual(await reopened.get('llm-consents'), [])
+  const instances = (await reopened.get('providers')).providers.filter(p => p.id === id)
+  assert.equal(instances.length, 1)
+  assert.equal(instances[0].allowed_for_project, false)
+  await reopened.page.goto('/next/providers')
+  const instance = reopened.page.locator('li.po-row').filter({ hasText: id })
+  await instance.getByText(updated.label, { exact: true }).waitFor(visible)
+  assert.equal(await instance.getByText(patch.label, { exact: true }).count(), 0)
+  await reopened.context.close()
   assert.deepEqual(errors, [])
 }
 
@@ -129,5 +161,6 @@ async function qualify(browser, base_url) {
     finally { await browser.close() }
   } finally { endpoint.close() }
   assert.deepEqual(writes, [], 'configuring an instance must never start a generation')
-  console.log(JSON.stringify({ test: 'provider, roles, personal models and delegation limits after restart', grants: 0, modelWrites: 0 }))
+  console.log(JSON.stringify({ test: 'provider, roles, personal models and delegation limits after restart',
+    grants: 0, modelWrites: 0, restarts: 2, providerEdits: ['PATCH (Leptos)', 'PUT (legacy HTTP)'] }))
 })().catch(err => { console.error(err); process.exitCode = 1 })

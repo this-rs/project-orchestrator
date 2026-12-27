@@ -1,6 +1,46 @@
 """Rejection checks only. These tests never manufacture a successful browser run."""
 import unittest
-from verify_forms import REACT_SHA, PO_SHA, revisions, verify, expected_tasks, verify_later_rejections
+from verify_forms import (REACT_SHA, PO_SHA, revisions, verify, expected_tasks,
+                          verify_extra_dom, verify_later_rejections)
+
+
+class CrossReads(unittest.TestCase):
+    """One synthetic API snapshot. This is not a browser report."""
+    def setUp(self):
+        state = dict(linked=dict(id="p", title="Plan"), task=dict(id="t", title="Task"),
+                     step=dict(description="Step"), decision=dict(id="d", description="Decision"),
+                     link=dict(impact_description="Impact"),
+                     notes=[dict(id="n", content="Original"), dict(id="m", content="Next")])
+        self.views = [dict(client="react", constraint="c", enforced_by="CI")]
+        for client in ("react", "leptos"):
+            for path, title, details in [
+                ("/plans/p", "Plan", []),
+                ("/tasks/t", "Task", ["Step", "Decision"]),
+                ("/decisions/d", "Decision", ["Impact"]),
+                ("/notes/n", "Original", []),
+                ("/notes/m", "Next", []),
+            ]:
+                self.views.append(dict(client=client, path=path, title=title, details=details))
+        self.phase = dict(dom=self.views, additionalReads=[state])
+
+    def test_exact_pages_on_both_clients(self):
+        verify_extra_dom(self.phase)
+
+    def test_missing_and_repeated_pages(self):
+        for i in range(1, len(self.views)):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                verify_extra_dom(dict(self.phase, dom=self.views[:i] + self.views[i + 1:]))
+        with self.assertRaises(ValueError):
+            verify_extra_dom(dict(self.phase, dom=self.views + self.views[1:]))
+
+    def test_wrong_client_stale_title_wrong_id_and_broken_relationship(self):
+        for i, change in [(6, dict(client="react")), (7, dict(title="Task edited")),
+                          (10, dict(path="/notes/n")), (2, dict(details=["Step"])),
+                          (3, dict(details=["Wrong impact"]))]:
+            views = self.views.copy()
+            views[i] = dict(views[i], **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify_extra_dom(dict(self.phase, dom=views))
 
 
 class ReportChecks(unittest.TestCase):
