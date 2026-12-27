@@ -14,6 +14,7 @@ const root = join(env.TMPDIR, 'project'), file = join(root, 'watch-upgrade.rs')
 const workspace = encodeURIComponent(env.PO_TEST_WORKSPACE)
 const route = '/workspace/' + workspace
 const watch = '/api/watch', project = '/api/projects/' + slug, sync = project + '/sync'
+const directory = '/api/sync'
 const writes = [], errors = [], observed = []
 const pathOf = r => new URL(r.url()).pathname
 const symbols = ['manualfixture', 'observedchange', 'restoredwatcher', 'afterstop']
@@ -47,7 +48,7 @@ async function session(browser, phase) {
   page.on('request', r => {
     const path = pathOf(r)
     if (r.resourceType() === 'script' && !path.startsWith('/next/')) errors.push(path)
-    if ([watch, sync].includes(path) && r.method() !== 'GET') writes.push(r.method() + ' ' + path)
+    if ([watch, sync, directory].includes(path) && r.method() !== 'GET') writes.push(r.method() + ' ' + path)
   })
   async function press(locator, method, path) {
     const pending = page.waitForResponse(r => r.request().method() === method && pathOf(r) === path, { timeout: 90000 })
@@ -79,8 +80,14 @@ async function session(browser, phase) {
     await toggle(on).waitFor()
     assert.deepEqual(await get(watch), expected(on))
   }
-  async function manual() {
-    const result = await press(page.getByRole('button', { name: 'Sync', exact: true }), 'POST', sync)
+  async function manual(command = sync) {
+    if (command === directory) {
+      await page.goto('/next' + route + '/admin')
+      assert.equal(pathOf(page), '/next' + route + '/admin')
+    }
+    const result = await press(page.getByRole('button', { name: 'Sync', exact: true }), 'POST', command)
+    if (command === directory)
+      assert.deepEqual(result.request().postDataJSON(), { project_id, path: '' })
     const data = await result.json()
     if (result.status() === 202) assert.equal(data.status, 'running')
     else {
@@ -116,7 +123,7 @@ async function session(browser, phase) {
     // introducing the first source, so only Sync can make it searchable.
     await setWatch(false)
     await change(0)
-    await manual()
+    await manual(directory)
     await indexed(0)
     await open(false)
     await setWatch(true)
@@ -155,7 +162,7 @@ async function qualify(browser) {
     if (phase) await restart(env.PO_TEST_RESTART, [], { timeout: 190000 })
     await session(browser, phase)
   }
-  assert.deepEqual(writes, ['DELETE ' + watch, 'POST ' + sync, 'POST ' + watch, 'DELETE ' + watch, 'POST ' + sync])
+  assert.deepEqual(writes, ['DELETE ' + watch, 'POST ' + directory, 'POST ' + watch, 'DELETE ' + watch, 'POST ' + sync])
   console.log(JSON.stringify({ client: 'leptos', project_id, observed, writes, restarts: 2 }))
 }
 
