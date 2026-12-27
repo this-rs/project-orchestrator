@@ -395,6 +395,7 @@ without an answer.
 | `GET /api/chat/runs/{run_id}/sessions`, `/costs` | the sessions of a run, and what it cost by model, provider and task class |
 | `GET /api/plans/{id}/sessions`, `GET /api/tasks/{id}/sessions` | `[{session, links, source}]`: linked by the runner, by an agent or by hand |
 | `POST /api/chat/sessions/{id}/associate` | body `{entity_type: "Plan"\|"Task", entity_id, source?}`; `404` when the session, the plan or the task does not exist |
+| `DELETE /api/chat/sessions/{id}/associate/{entity_type}/{entity_id}` | `204`, or `404` when it was not linked to it |
 | `POST /api/chat/sessions/{id}/discussed` | body `{entities: [{entity_type, entity_id}]}`: `{created}`; `GET` reads them (`?project_id=`) |
 
 ### Settings of the chat -- Protected (human only to change)
@@ -1165,6 +1166,10 @@ curl -X POST http://localhost:8080/api/workspace-milestones/{milestone_id}/tasks
   -d '{"task_id": "uuid"}'
 ```
 
+### DELETE /api/workspace-milestones/{milestone_id}/tasks/{task_id} -- Protected
+
+Take the task off it: `204`, or `404` when the link is not there. One that is there by its plan is not linked itself.
+
 ### GET /api/workspace-milestones/{milestone_id}/progress -- Protected
 
 Get aggregated progress across all projects.
@@ -1265,6 +1270,14 @@ curl -X POST http://localhost:8080/api/resources/{resource_id}/projects \
 
 **Relation Values:** `implements` (provider), `uses` (consumer)
 
+### GET /api/resources/{resource_id}/projects -- Protected
+
+The projects that implement it, then those that use it: `[{id, name, slug, relation}]`. One that does both is there twice.
+
+### DELETE /api/resources/{resource_id}/projects/{relation}/{project_id} -- Protected
+
+Take the link away, `relation` being `implements` or `uses`: `204`, or `404` when the link is not there.
+
 ---
 
 ## Components & Topology
@@ -1355,7 +1368,7 @@ curl -X DELETE -H "Authorization: Bearer <JWT>" \
 
 ### PUT /api/components/{component_id}/project -- Protected
 
-Map a component to its source code project.
+Map a component to its source code project: one at most, the former is left.
 
 ```bash
 curl -X PUT http://localhost:8080/api/components/{component_id}/project \
@@ -1363,6 +1376,10 @@ curl -X PUT http://localhost:8080/api/components/{component_id}/project \
   -H "Content-Type: application/json" \
   -d '{"project_id": "uuid"}'
 ```
+
+### DELETE /api/components/{component_id}/project -- Protected
+
+No project holds its code any more: `204`, or `404` when the link is not there. The next sync puts back one that was derived from the project itself.
 
 ### GET /api/workspaces/{slug}/topology -- Protected
 
@@ -2072,6 +2089,10 @@ curl -X POST http://localhost:8080/api/releases/{release_id}/tasks \
   -d '{"task_id": "uuid"}'
 ```
 
+### DELETE /api/releases/{release_id}/tasks/{task_id} -- Protected
+
+Take the task off it: `204`, or `404` when the link is not there.
+
 ### POST /api/releases/{release_id}/commits -- Protected
 
 Add commit to release. It has to be created first (`POST /api/commits`).
@@ -2159,6 +2180,10 @@ curl -X POST http://localhost:8080/api/milestones/{milestone_id}/tasks \
   -d '{"task_id": "uuid"}'
 ```
 
+### DELETE /api/milestones/{milestone_id}/tasks/{task_id} -- Protected
+
+Take the task off it: `204`, or `404` when the link is not there. One that is there by its plan is not linked itself.
+
 ### GET /api/milestones/{milestone_id}/progress -- Protected
 
 Get milestone completion progress.
@@ -2208,6 +2233,10 @@ curl -X POST http://localhost:8080/api/tasks/{task_id}/commits \
   -d '{"commit_hash": "<its whole hash>"}'
 ```
 
+### DELETE /api/tasks/{task_id}/commits/{commit_sha} -- Protected
+
+Unlink them: `204`, or `404` when the link is not there. The commit stays.
+
 ### GET /api/plans/{plan_id}/commits -- Protected
 
 Get commits linked to a plan.
@@ -2227,6 +2256,10 @@ curl -X POST http://localhost:8080/api/plans/{plan_id}/commits \
   -H "Content-Type: application/json" \
   -d '{"commit_hash": "<its whole hash>"}'
 ```
+
+### DELETE /api/plans/{plan_id}/commits/{commit_sha} -- Protected
+
+Unlink them: `204`, or `404` when the link is not there. The commit stays.
 
 ---
 
@@ -2785,6 +2818,10 @@ Its `entities`, each with its `role`, and with its `signature`, `docstring`, `fi
 ### POST /api/feature-graphs/{id}/entities -- Protected
 
 `{entity_type, entity_id, role?}`: a `file` by its path, from the root or from the directory of the project; a `function`, `struct`, `trait` or `enum` by its name. Added again, it keeps its role when none is said. `404` when the code of the project has no such entity.
+
+### DELETE /api/feature-graphs/{id}/entities/{entity_type}/{entity_id} -- Protected
+
+Take it out: `204`, or `404` when it is not included. The path of a file is encoded (`src%2Flib.rs`), from the root of the project or whole.
 
 ### GET /api/feature-graphs/{id}/statistics -- Protected
 

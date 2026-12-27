@@ -3,6 +3,7 @@
 //! - `GET/POST          /api/projects/{project_id}/releases`
 //! - `GET/PATCH/DELETE  /api/releases/{release_id}`
 //! - `POST              /api/releases/{release_id}/tasks`
+//! - `DELETE            /api/releases/{release_id}/tasks/{task_id}`
 //! - `POST              /api/releases/{release_id}/commits`
 //! - `DELETE            /api/releases/{release_id}/commits/{commit_sha}`
 #[allow(unused_imports)]
@@ -19,13 +20,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::commits::registered;
-use super::{add, change, create, delete, list, read, serve, there, Thing};
+use super::{add, change, create, delete, list, read, serve, there, untie, Thing};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::HandLink;
 use crate::neo4j::models::{CommitNode, ReleaseNode, ReleaseStatus, TaskNode};
 use crate::neo4j::GraphStore;
 
@@ -52,6 +54,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .with_state(serve(state, Releases(store())));
     let tasks = Router::new()
         .route("/api/releases/{release_id}/tasks", post(add::<Tasks>))
+        .route(
+            "/api/releases/{release_id}/tasks/{task_id}",
+            axum::routing::delete(delete::<Tasks>),
+        )
         .with_state(serve(state, Tasks(store())));
     let commits = Router::new()
         .route("/api/releases/{release_id}/commits", post(add::<Commits>))
@@ -215,7 +221,8 @@ struct Tasks(Arc<dyn GraphStore>);
 impl Resource for Tasks {
     /// A release.
     type Parent = Uuid;
-    type Id = Uuid;
+    /// A release, and a task.
+    type Id = (Uuid, Uuid);
 }
 
 /// Request to add a task to a release
@@ -233,6 +240,13 @@ impl Add for Tasks {
         self.0.add_task_to_release(release, req.task_id).await?;
         Ok(vec![event(release, CrudAction::Linked)
             .with_related(EntityType::Task, req.task_id.to_string())])
+    }
+}
+
+impl Delete for Tasks {
+    async fn delete(&self, (release, task): (Uuid, Uuid)) -> Result<CrudEvent> {
+        untie(&*self.0, HandLink::ReleaseTask { release, task }).await?;
+        Ok(event(release, CrudAction::Unlinked).with_related(EntityType::Task, task.to_string()))
     }
 }
 

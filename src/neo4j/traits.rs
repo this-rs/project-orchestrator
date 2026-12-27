@@ -233,6 +233,9 @@ pub trait GraphStore:
         None
     }
 
+    /// Takes away a link that was set by hand. Says whether it was there.
+    async fn unlink(&self, link: &crate::graph::links::HandLink) -> Result<bool>;
+
     /// Task counters for many entities at once (one round trip for list cards).
     ///
     /// The default implementation loops over the per-entity task getters so
@@ -436,13 +439,6 @@ pub trait WorkspaceStore: Send + Sync {
 
     /// Add a task to a workspace milestone
     async fn add_task_to_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<()>;
-
-    /// Remove a task from a workspace milestone
-    async fn remove_task_from_workspace_milestone(
         &self,
         milestone_id: Uuid,
         task_id: Uuid,

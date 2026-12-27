@@ -71,6 +71,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
             "/api/chat/sessions/{id}/associate",
             post(sessions::associate),
         )
+        .route(
+            "/api/chat/sessions/{id}/associate/{entity_type}/{entity_id}",
+            axum::routing::delete(sessions::dissociate),
+        )
         .route("/api/plans/{plan_id}/sessions", get(sessions::of_a_plan))
         .route("/api/tasks/{task_id}/sessions", get(sessions::of_a_task))
         .route("/api/chat/runs/{run_id}/sessions", get(sessions::of_a_run))

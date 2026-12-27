@@ -12,6 +12,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -83,6 +84,13 @@ pub async fn derive_and_store_workspace(
     // Components first: an edge needs both endpoints to exist, and
     // `add_component_dependency` matches on them rather than creating them.
     let mut id_by_name = std::collections::HashMap::new();
+    // A component is in one project: the one where somebody put it is not for a sync to change.
+    let known = graph.get_workspace_topology(workspace_id).await?;
+    let placed: HashSet<Uuid> = known
+        .into_iter()
+        .filter(|(_, project, _)| project.is_some())
+        .map(|(component, _, _)| component.id)
+        .collect();
     for component in &topology.components {
         let config = serde_json::json!({
             DERIVED_CONFIG_KEY: component.provenance,
@@ -102,7 +110,11 @@ pub async fn derive_and_store_workspace(
         outcome.components_written += 1;
 
         // Tie the component back to the project it is, so the view can link to it.
-        if let Some(project_name) = &component.project_name {
+        if let Some(project_name) = component
+            .project_name
+            .as_ref()
+            .filter(|_| !placed.contains(&id))
+        {
             if let Some(project) = projects.iter().find(|p| &p.name == project_name) {
                 graph.map_component_to_project(id, project.id).await?;
             }
@@ -287,6 +299,34 @@ mod tests {
         let after_third = graph.list_components(ws_id).await.unwrap().len();
 
         assert_eq!(after_first, after_third);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_component_stays_in_the_project_where_somebody_put_it() {
+        let root = temp_root("placed");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"api\"\n").unwrap();
+        let store = MockGraphStore::new();
+        let (ws_id, _) = workspace_with_project(&store, &root, "api").await;
+        let other = crate::test_helpers::test_project_named("other");
+        store.create_project(&other).await.unwrap();
+        let graph: Arc<dyn GraphStore> = Arc::new(store);
+        let mapped = || async {
+            let known = graph.get_workspace_topology(ws_id).await.unwrap();
+            let api = known.into_iter().find(|(it, _, _)| it.name == "api");
+            let (api, project, _) = api.expect("the project is a component");
+            (api.id, project)
+        };
+
+        let derive = || derive_and_store_workspace(graph.clone(), ws_id);
+        derive().await.unwrap();
+        let (api, project) = mapped().await;
+        assert_eq!(project.as_deref(), Some("api"));
+
+        graph.map_component_to_project(api, other.id).await.unwrap();
+        derive().await.unwrap();
+        assert_eq!(mapped().await, (api, Some("other".to_string())));
 
         let _ = std::fs::remove_dir_all(&root);
     }

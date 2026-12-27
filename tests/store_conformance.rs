@@ -66,6 +66,10 @@ pub mod conformance {
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_again_as_it_was,
         check_a_feature_graph_is_built_from_a_function, check_feature_graphs_are_measured,
     };
+    pub use crate::common::hand_links::{
+        check_a_component_is_in_one_project, check_a_protocol_is_of_one_skill,
+        check_what_is_linked_by_hand_is_taken_away,
+    };
     pub use crate::common::knowledge::*;
     use crate::common::linked_entities::{LinkedEntities, KINDS};
     pub use crate::common::paths::*;
@@ -10713,15 +10717,16 @@ pub mod conformance {
             .add_task_to_workspace_milestone(unknown, kept.id)
             .await
             .unwrap();
+        let included = |task: Uuid| {
+            let milestone = shared.id;
+            project_orchestrator::graph::links::HandLink::WorkspaceMilestoneTask { milestone, task }
+        };
         // Nothing to take off: a plan that targets nothing, a task that is there by its plan.
         store
             .unlink_plan_from_milestone(other.id, own.id)
             .await
             .unwrap();
-        store
-            .remove_task_from_workspace_milestone(shared.id, of_plan.id)
-            .await
-            .unwrap();
+        store.unlink(&included(of_plan.id)).await.unwrap();
         let all = vec![of_plan.id, kept.id, gone.id];
         assert_eq!(held(store, own.id, shared.id).await, [all.clone(), all]);
         // The plans themselves, the latest first: one without a task is linked too. And what each is linked to.
@@ -10755,10 +10760,7 @@ pub mod conformance {
             held(store, own.id, shared.id).await,
             [rest.clone(), rest.clone()]
         );
-        store
-            .remove_task_from_workspace_milestone(shared.id, kept.id)
-            .await
-            .unwrap();
+        store.unlink(&included(kept.id)).await.unwrap();
         assert_eq!(
             held(store, own.id, shared.id).await,
             [rest, vec![of_plan.id]]
@@ -13115,6 +13117,8 @@ macro_rules! link_checks {
             $backend,
             $factory,
             [
+                check_what_is_linked_by_hand_is_taken_away,
+                check_a_component_is_in_one_project,
                 check_release_links,
                 check_milestone_links_follow_what_they_link,
                 check_plan_list_filters,
@@ -13245,6 +13249,7 @@ macro_rules! knowledge_checks {
                 check_the_notes_that_reach_the_code,
                 check_the_relations_that_a_walk_follows,
                 check_a_propagation_links_the_notes_to_what_goes_with,
+                check_a_protocol_is_of_one_skill,
                 check_the_notes_of_a_skill_come_with_their_code,
                 check_the_notes_of_a_file_are_told_it_changed,
                 check_what_a_decision_affects,

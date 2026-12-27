@@ -1012,7 +1012,8 @@ impl ReleaseStore for ObrainGraphStore {
     async fn remove_commit_from_release(&self, release_id: Uuid, commit_hash: &str) -> Result<()> {
         let commit = Lie::Commit(commit_hash.to_string());
         self.lien_retirer(Porteur::Release(release_id), commit)
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn get_release_details(
@@ -1526,7 +1527,8 @@ impl ReleaseStore for ObrainGraphStore {
 
     async fn unlink_plan_from_milestone(&self, plan_id: Uuid, milestone_id: Uuid) -> Result<()> {
         self.lien_retirer(Porteur::Jalon(milestone_id), Lie::Plan(plan_id))
-            .await
+            .await?;
+        Ok(())
     }
 
     async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>> {

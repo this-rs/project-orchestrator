@@ -133,6 +133,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "update_release" => Some(("release", "update")),
         "delete_release" => Some(("release", "delete")),
         "add_task_to_release" => Some(("release", "add_task")),
+        "remove_task_from_release" => Some(("release", "remove_task")),
         "add_commit_to_release" => Some(("release", "add_commit")),
         "remove_commit_from_release" => Some(("release", "remove_commit")),
 
@@ -144,13 +145,16 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "delete_milestone" => Some(("milestone", "delete")),
         "get_milestone_progress" => Some(("milestone", "get_progress")),
         "add_task_to_milestone" => Some(("milestone", "add_task")),
+        "remove_task_from_milestone" => Some(("milestone", "remove_task")),
         "link_plan_to_milestone" => Some(("milestone", "link_plan")),
         "unlink_plan_from_milestone" => Some(("milestone", "unlink_plan")),
 
         // Commit
         "create_commit" => Some(("commit", "create")),
         "link_commit_to_task" => Some(("commit", "link_to_task")),
+        "unlink_commit_from_task" => Some(("commit", "unlink_from_task")),
         "link_commit_to_plan" => Some(("commit", "link_to_plan")),
+        "unlink_commit_from_plan" => Some(("commit", "unlink_from_plan")),
         "get_task_commits" => Some(("commit", "get_task_commits")),
         "get_plan_commits" => Some(("commit", "get_plan_commits")),
 
@@ -194,6 +198,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "update_workspace_milestone" => Some(("workspace_milestone", "update")),
         "delete_workspace_milestone" => Some(("workspace_milestone", "delete")),
         "add_task_to_workspace_milestone" => Some(("workspace_milestone", "add_task")),
+        "remove_task_from_workspace_milestone" => Some(("workspace_milestone", "remove_task")),
         "link_plan_to_workspace_milestone" => Some(("workspace_milestone", "link_plan")),
         "unlink_plan_from_workspace_milestone" => Some(("workspace_milestone", "unlink_plan")),
         "get_workspace_milestone_progress" => Some(("workspace_milestone", "get_progress")),
@@ -205,6 +210,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "update_resource" => Some(("resource", "update")),
         "delete_resource" => Some(("resource", "delete")),
         "link_resource_to_project" => Some(("resource", "link_to_project")),
+        "unlink_resource_from_project" => Some(("resource", "unlink_from_project")),
 
         // Component
         "list_components" => Some(("component", "list")),
@@ -215,6 +221,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "add_component_dependency" => Some(("component", "add_dependency")),
         "remove_component_dependency" => Some(("component", "remove_dependency")),
         "map_component_to_project" => Some(("component", "map_to_project")),
+        "unmap_component_from_project" => Some(("component", "unmap_from_project")),
 
         // Chat
         "list_chat_sessions" => Some(("chat", "list_sessions")),
@@ -227,6 +234,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "get_session_tree" => Some(("chat", "get_session_tree")),
         "get_run_sessions" => Some(("chat", "get_run_sessions")),
         "associate_session" => Some(("chat", "associate_with")),
+        "dissociate_session" => Some(("chat", "dissociate_from")),
         "team_message" => Some(("chat", "team_message")),
         "team_status" => Some(("chat", "team_status")),
 
@@ -235,6 +243,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "get_feature_graph" => Some(("feature_graph", "get")),
         "list_feature_graphs" => Some(("feature_graph", "list")),
         "add_to_feature_graph" => Some(("feature_graph", "add_entity")),
+        "remove_from_feature_graph" => Some(("feature_graph", "remove_entity")),
         "auto_build_feature_graph" => Some(("feature_graph", "auto_build")),
         "delete_feature_graph" => Some(("feature_graph", "delete")),
         "get_feature_graph_statistics" => Some(("feature_graph", "get_statistics")),
@@ -328,6 +337,7 @@ pub fn resolve_legacy_alias(name: &str) -> Option<(&'static str, &'static str)> 
         "delete_protocol_transition" => Some(("protocol", "delete_transition")),
         "list_protocol_transitions" => Some(("protocol", "list_transitions")),
         "link_protocol_to_skill" => Some(("protocol", "link_to_skill")),
+        "unlink_protocol_from_skill" => Some(("protocol", "unlink_from_skill")),
 
         // Admin
         "sync_directory" => Some(("admin", "sync_directory")),
@@ -607,7 +617,7 @@ fn release_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "add_task", "add_commit", "remove_commit"],
+                    "enum": ["list", "create", "get", "update", "delete", "add_task", "remove_task", "add_commit", "remove_commit"],
                     "description": "Operation to perform"
                 },
                 "release_id": {"type": "string", "description": "Release UUID"},
@@ -617,7 +627,7 @@ fn release_tool() -> ToolDefinition {
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update): planned, in_progress, released, cancelled"},
                 "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
-                "task_id": {"type": "string", "description": "Task UUID (add_task)"},
+                "task_id": {"type": "string", "description": "Task UUID (add_task/remove_task)"},
                 "commit_sha": {"type": "string", "description": "Commit SHA (add_commit/remove_commit)"},
                 "released_at": {"type": "string", "description": "Release date ISO (update)"},
                 "limit": {"type": "integer", "description": "Max items (list)"},
@@ -726,7 +736,7 @@ fn milestone_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "get_progress", "add_task", "link_plan", "unlink_plan"],
+                    "enum": ["list", "create", "get", "update", "delete", "get_progress", "add_task", "remove_task", "link_plan", "unlink_plan"],
                     "description": "Operation to perform"
                 },
                 "milestone_id": {"type": "string", "description": "Milestone UUID"},
@@ -735,7 +745,7 @@ fn milestone_tool() -> ToolDefinition {
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update)"},
                 "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
-                "task_id": {"type": "string", "description": "Task UUID (add_task)"},
+                "task_id": {"type": "string", "description": "Task UUID (add_task/remove_task)"},
                 "plan_id": {"type": "string", "description": "Plan UUID (link_plan/unlink_plan)"},
                 "include_tasks": {"type": "boolean", "description": "Include flat top-level tasks list in get response (default false). Plans with their tasks/steps are always returned."},
                 "closed_at": {"type": "string", "description": "Closing date ISO (update)"},
@@ -756,17 +766,17 @@ fn commit_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["create", "link_to_task", "link_to_plan", "get_task_commits", "get_plan_commits", "get_commit_files", "get_file_history"],
+                    "enum": ["create", "link_to_task", "unlink_from_task", "link_to_plan", "unlink_from_plan", "get_task_commits", "get_plan_commits", "get_commit_files", "get_file_history"],
                     "description": "Operation to perform"
                 },
-                "sha": {"type": "string", "description": "Commit SHA (create/link_to_task/link_to_plan/get_commit_files)"},
+                "sha": {"type": "string", "description": "Commit SHA (create/link_to_task/unlink_from_task/link_to_plan/unlink_from_plan/get_commit_files)"},
                 "message": {"type": "string", "description": "Commit message (create)"},
                 "author": {"type": "string", "description": "Author name (create)"},
                 "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Files changed (create)"},
                 "project_id": {"type": "string", "description": "Project UUID for incremental sync (create)"},
-                "task_id": {"type": "string", "description": "Task UUID (link_to_task/get_task_commits)"},
-                "plan_id": {"type": "string", "description": "Plan UUID (link_to_plan/get_plan_commits)"},
-                "commit_sha": {"type": "string", "description": "Alias for sha (link_to_task/link_to_plan)"},
+                "task_id": {"type": "string", "description": "Task UUID (link_to_task/unlink_from_task/get_task_commits)"},
+                "plan_id": {"type": "string", "description": "Plan UUID (link_to_plan/unlink_from_plan/get_plan_commits)"},
+                "commit_sha": {"type": "string", "description": "Alias for sha (link_to_task/unlink_from_task/link_to_plan/unlink_from_plan)"},
                 "file_path": {"type": "string", "description": "File path (get_file_history)"},
                 "limit": {"type": "integer", "description": "Max results (get_file_history)"}
             })),
@@ -871,7 +881,7 @@ fn workspace_milestone_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list_all", "list", "create", "get", "update", "delete", "add_task", "link_plan", "unlink_plan", "get_progress"],
+                    "enum": ["list_all", "list", "create", "get", "update", "delete", "add_task", "remove_task", "link_plan", "unlink_plan", "get_progress"],
                     "description": "Operation to perform"
                 },
                 "milestone_id": {"type": "string", "description": "Workspace milestone UUID"},
@@ -882,7 +892,7 @@ fn workspace_milestone_tool() -> ToolDefinition {
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "status": {"type": "string", "description": "Status (update/list filter)"},
                 "target_date": {"type": "string", "description": "Target date ISO (create/update), empty for none (update)"},
-                "task_id": {"type": "string", "description": "Task UUID (add_task)"},
+                "task_id": {"type": "string", "description": "Task UUID (add_task/remove_task)"},
                 "plan_id": {"type": "string", "description": "Plan UUID (link_plan/unlink_plan)"},
                 "limit": {"type": "integer", "description": "Max items"},
                 "offset": {"type": "integer", "description": "Skip items"}
@@ -901,10 +911,10 @@ fn resource_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "link_to_project"],
+                    "enum": ["list", "create", "get", "update", "delete", "link_to_project", "unlink_from_project"],
                     "description": "Operation to perform"
                 },
-                "id": {"type": "string", "description": "Resource UUID (get/update/delete/link_to_project)"},
+                "id": {"type": "string", "description": "Resource UUID (get/update/delete/link_to_project/unlink_from_project)"},
                 "slug": {"type": "string", "description": "Workspace slug (list/create)"},
                 "name": {"type": "string", "description": "Resource name (create/update)"},
                 "resource_type": {"type": "string", "enum": ["api_contract", "protobuf", "graphql_schema", "json_schema", "database_schema", "shared_types", "config", "documentation", "other"], "description": "Type (create). Unknown values are stored as other"},
@@ -914,8 +924,8 @@ fn resource_tool() -> ToolDefinition {
                 "version": {"type": "string", "description": "Version (create/update)"},
                 "description": {"type": "string", "description": "Description (create/update)"},
                 "metadata": {"type": "object", "description": "Free-form metadata (create)"},
-                "project_id": {"type": "string", "description": "Project UUID (link_to_project)"},
-                "relation": {"type": "string", "enum": ["implements", "uses"], "description": "How the project relates to the resource (link_to_project, required)"},
+                "project_id": {"type": "string", "description": "Project UUID (link_to_project/unlink_from_project)"},
+                "relation": {"type": "string", "enum": ["implements", "uses"], "description": "How the project relates to the resource (link_to_project/unlink_from_project, required)"},
                 "limit": {"type": "integer", "description": "Max items (list)"},
                 "offset": {"type": "integer", "description": "Skip items (list)"}
             })),
@@ -933,10 +943,10 @@ fn component_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "add_dependency", "remove_dependency", "map_to_project"],
+                    "enum": ["list", "create", "get", "update", "delete", "add_dependency", "remove_dependency", "map_to_project", "unmap_from_project"],
                     "description": "Operation to perform"
                 },
-                "id": {"type": "string", "description": "Component UUID (get/update/delete/add_dependency/remove_dependency/map_to_project). For add_dependency/remove_dependency this is the component that depends on another"},
+                "id": {"type": "string", "description": "Component UUID (get/update/delete/add_dependency/remove_dependency/map_to_project/unmap_from_project). For add_dependency/remove_dependency this is the component that depends on another"},
                 "slug": {"type": "string", "description": "Workspace slug (list/create)"},
                 "name": {"type": "string", "description": "Component name (create/update)"},
                 "component_type": {
@@ -952,7 +962,7 @@ fn component_tool() -> ToolDefinition {
                 "dep_id": {"type": "string", "description": "Target component UUID (remove_dependency) — the source is `id`"},
                 "protocol": {"type": "string", "description": "Wire protocol of the dependency (add_dependency), e.g. HTTP, Bolt, NATS. Rendered as the edge label."},
                 "required": {"type": "boolean", "description": "Whether the dependency is required (add_dependency, default true). Optional ones render dashed."},
-                "project_id": {"type": "string", "description": "Project UUID (map_to_project)"},
+                "project_id": {"type": "string", "description": "Project UUID (map_to_project). A component is in one project: mapping it to another moves it"},
                 "limit": {"type": "integer", "description": "Max items (list)"},
                 "offset": {"type": "integer", "description": "Skip items (list)"}
             })),
@@ -970,7 +980,7 @@ fn chat_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list_sessions", "get_session", "get_children", "delete_session", "close_session", "send_message", "list_messages", "add_discussed", "get_session_entities", "get_session_tree", "get_run_sessions", "associate_with", "team_message", "team_status", "list_anchors", "add_anchor", "update_anchor", "remove_anchor", "list_anchored_sessions", "usage", "interrupt", "run_subagent"],
+                    "enum": ["list_sessions", "get_session", "get_children", "delete_session", "close_session", "send_message", "list_messages", "add_discussed", "get_session_entities", "get_session_tree", "get_run_sessions", "associate_with", "dissociate_from", "team_message", "team_status", "list_anchors", "add_anchor", "update_anchor", "remove_anchor", "list_anchored_sessions", "usage", "interrupt", "run_subagent"],
                     "description": "Operation to perform"
                 },
                 "session_id": {"type": "string", "description": "Session UUID. For send_message: resume this existing session instead of creating a new one (omit to start a new conversation)"},
@@ -985,8 +995,8 @@ fn chat_tool() -> ToolDefinition {
                 "add_dirs": {"type": "array", "items": {"type": "string"}, "description": "Additional directories (send_message)"},
                 "include_detached": {"type": "boolean", "description": "Include detached sessions spawned by the runner or sub-agents (list_sessions, default false)"},
                 "entities": {"type": "array", "items": {"type": "object"}, "description": "Entities to mark as discussed (add_discussed): [{entity_type, entity_id}]"},
-                "entity_type": {"type": "string", "description": "Entity type (associate_with): 'Plan' or 'Task'"},
-                "entity_id": {"type": "string", "description": "Entity UUID (associate_with): plan or task UUID to link"},
+                "entity_type": {"type": "string", "description": "Entity type (associate_with/dissociate_from): 'Plan' or 'Task'"},
+                "entity_id": {"type": "string", "description": "Entity UUID (associate_with/dissociate_from): plan or task UUID"},
                 "source": {"type": "string", "description": "Link source (associate_with): 'manual', 'auto', etc. Default: 'manual'"},
                 "run_id": {"type": "string", "description": "PlanRun UUID (get_run_sessions)"},
                 "scope": {"type": "string", "description": "Interrupt scope (interrupt): 'turn' (ends the turn only, background subprocesses stay alive) or 'turn_and_tools' (default; also stops every descendant CLI tool)"},
@@ -1029,16 +1039,16 @@ fn feature_graph_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["create", "get", "list", "add_entity", "auto_build", "delete", "get_statistics", "compare", "find_overlapping"],
+                    "enum": ["create", "get", "list", "add_entity", "remove_entity", "auto_build", "delete", "get_statistics", "compare", "find_overlapping"],
                     "description": "Operation to perform"
                 },
                 "id": {"type": "string", "description": "Feature graph UUID (get/delete/get_statistics/find_overlapping)"},
-                "feature_graph_id": {"type": "string", "description": "Feature graph UUID (add_entity)"},
+                "feature_graph_id": {"type": "string", "description": "Feature graph UUID (add_entity/remove_entity)"},
                 "project_id": {"type": "string", "description": "Project UUID (create/list/auto_build)"},
                 "name": {"type": "string", "description": "Name (create/auto_build)"},
                 "description": {"type": "string", "description": "Description (create/auto_build)"},
-                "entity_type": {"type": "string", "description": "Entity type (add_entity)"},
-                "entity_id": {"type": "string", "description": "Entity identifier (add_entity)"},
+                "entity_type": {"type": "string", "description": "Entity type (add_entity/remove_entity)"},
+                "entity_id": {"type": "string", "description": "Entity identifier (add_entity/remove_entity)"},
                 "role": {"type": "string", "description": "Entity role (add_entity)"},
                 "entry_function": {"type": "string", "description": "Entry function (auto_build)"},
                 "depth": {"type": "integer", "description": "Traversal depth (auto_build)"},
@@ -1291,17 +1301,17 @@ fn protocol_tool() -> ToolDefinition {
             properties: Some(json!({
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "get", "update", "delete", "add_state", "delete_state", "list_states", "add_transition", "delete_transition", "list_transitions", "link_to_skill", "start_run", "get_run", "list_runs", "transition", "cancel_run", "fail_run", "report_progress", "delete_run", "route", "compose", "simulate", "get_run_tree", "get_run_children", "validate_all"],
+                    "enum": ["list", "create", "get", "update", "delete", "add_state", "delete_state", "list_states", "add_transition", "delete_transition", "list_transitions", "link_to_skill", "unlink_from_skill", "start_run", "get_run", "list_runs", "transition", "cancel_run", "fail_run", "report_progress", "delete_run", "route", "compose", "simulate", "get_run_tree", "get_run_children", "validate_all"],
                     "description": "Operation to perform"
                 },
-                "protocol_id": {"type": "string", "description": "Protocol UUID (get/update/delete/add_state/delete_state/list_states/add_transition/delete_transition/list_transitions/link_to_skill/start_run/list_runs)"},
+                "protocol_id": {"type": "string", "description": "Protocol UUID (get/update/delete/add_state/delete_state/list_states/add_transition/delete_transition/list_transitions/link_to_skill/unlink_from_skill/start_run/list_runs)"},
                 "project_id": {"type": "string", "description": "Project UUID (list/create)"},
                 "name": {"type": "string", "description": "Protocol or state name (create/update/add_state)"},
                 "description": {"type": "string", "description": "Description (create/update/add_state)"},
                 "protocol_category": {"type": "string", "description": "Category (create/update): system, business. Default: business"},
                 "trigger_mode": {"type": "string", "description": "How runs start (create/update): manual, event, scheduled, auto"},
                 "trigger_config": {"type": "object", "description": "Trigger configuration: events, schedule, conditions (create/update)"},
-                "skill_id": {"type": "string", "description": "Skill UUID (create/link_to_skill)"},
+                "skill_id": {"type": "string", "description": "Skill UUID (create/link_to_skill/unlink_from_skill)"},
                 "category": {"type": "string", "description": "Category filter (list): system, business"},
                 "state_id": {"type": "string", "description": "State UUID (delete_state)"},
                 "state_type": {"type": "string", "description": "State type (add_state): start, intermediate, terminal. Default: intermediate"},

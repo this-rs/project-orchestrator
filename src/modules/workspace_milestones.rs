@@ -5,6 +5,7 @@
 //! - `GET/PATCH/DELETE  /api/workspace-milestones/{id}`
 //! - `GET               /api/workspace-milestones/{id}/progress`
 //! - `GET/POST          /api/workspace-milestones/{id}/tasks`
+//! - `DELETE            /api/workspace-milestones/{id}/tasks/{task_id}`
 //! - `POST              /api/workspace-milestones/{id}/plans`
 //! - `DELETE            /api/workspace-milestones/{id}/plans/{plan_id}`
 //!
@@ -23,13 +24,16 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::milestones::{by_plan, MilestonePlan, MilestoneProgress};
-use super::{add, create, delete, list, read, read_id, serve, there, update, workspace, Thing};
+use super::{
+    add, create, delete, list, read, read_id, serve, there, untie, update, workspace, Thing,
+};
 use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{end_of, PaginatedResponse, PaginationParams, StatusFilter};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::HandLink;
 use crate::neo4j::models::{MilestoneRef, MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
 use po_contract::dates::DateChange;
@@ -69,6 +73,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .route(
             "/api/workspace-milestones/{id}/tasks",
             get(list::<Tasks>).post(add::<Tasks>),
+        )
+        .route(
+            "/api/workspace-milestones/{id}/tasks/{task_id}",
+            axum::routing::delete(delete::<Tasks>),
         )
         .with_state(serve(state, Tasks(store())));
     let plans = Router::new()
@@ -387,7 +395,8 @@ struct Tasks(Arc<dyn GraphStore>);
 impl Resource for Tasks {
     /// A milestone.
     type Parent = String;
-    type Id = String;
+    /// A milestone, and a task.
+    type Id = (String, String);
 }
 
 impl List for Tasks {
@@ -421,6 +430,19 @@ impl Add for Tasks {
         Ok(vec![
             event(milestone, CrudAction::Linked).with_payload(json!({ "task_id": task }))
         ])
+    }
+}
+
+impl Delete for Tasks {
+    async fn delete(&self, (milestone, task): (String, String)) -> Result<CrudEvent> {
+        let milestone = read_id(&milestone, "milestone")?;
+        let task = read_id(&task, "task")?;
+        untie(
+            &*self.0,
+            HandLink::WorkspaceMilestoneTask { milestone, task },
+        )
+        .await?;
+        Ok(event(milestone, CrudAction::Unlinked).with_payload(json!({ "task_id": task })))
     }
 }
 
