@@ -23,6 +23,8 @@ leptos_router = "0.8.17"
 # The dates of the contract: without a clock, which only the browser has.
 chrono = { version = "0.4", default-features = false }
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
+# Several reads at once, of what a page needs.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
 icondata_core = "0.1"
 icondata_lu = "0.1"
@@ -36,8 +38,8 @@ wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
     "AbortSignal", "Blob", "Clipboard", "DataTransfer", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
-    "HtmlElement", "HtmlInputElement", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "KeyboardEvent",
-    "Location", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "Response", "Storage", "SubmitEvent", "Url", "WebSocket",
+    "History", "HtmlElement", "HtmlInputElement", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "KeyboardEvent",
+    "Location", "MessageEvent", "MouseEvent", "Navigator", "Node", "NodeList", "Response", "Storage", "SubmitEvent", "Url", "UrlSearchParams", "WebSocket",
     "Window",
 ] }
 

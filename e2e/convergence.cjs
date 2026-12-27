@@ -1,4 +1,4 @@
-/* Run against a disposable, *real* Obrain instance with both frontends served
+/* Run against a disposable, *real* Obrain instance with two clients served
    by the same origin. Drop real frames in Chromium, delay real reads, inject
    explicit missed markers and one HTTP 503 per list. All business data comes
    from PO. The silent tail case injects no marker. See convergence.md. */
@@ -107,52 +107,7 @@ async function checkLedger(filter={}) {
   for(const n of expected) assert.deepEqual(byId.get(n.id),n,'Obrain data differs from confirmed operations')
   return oracle
 }
-function installGate(page) {
-  const gate={lose:false, types:new Set(['note']), dropped:0, signals:0, auth:0,
-    connections:new Set(), delivered:0, ids:new Set(), checkpoints:0, errors:[]}
-  gate.ready=page.routeWebSocket(/\/ws\/events(?:\?|$)/, client=>{
-    const server=client.connectToServer()
-    const pair={client,server,ready:false,last:'0'};gate.connections.add(pair)
-    if(new URL(client.url()).searchParams.get('continuity')!=='1')gate.errors.push('continuity=1 missing')
-    server.onMessage(msg=>{
-      let data
-      try{data=JSON.parse(String(msg))}catch{client.send(msg);return}
-      if(data.type==='auth_ok'){
-        if(!data.features?.includes('continuity_v1'))gate.errors.push('continuity_v1 missing from auth_ok')
-        gate.auth++;pair.ready=true
-      }
-      if(data.kind==='checkpoint'){
-        if(data.stream_seq!==pair.last) gate.errors.push('checkpoint did not echo the last data sequence')
-        if(gate.lose)return
-        gate.checkpoints++
-        gate.checkpoint=data.stream_seq
-      } else if(data.entity_type || data.kind==='missed'){
-        if(data.stream_seq!==String(BigInt(pair.last)+1n)){
-          gate.errors.push('unsequenced or nonconsecutive upstream data')
-          return
-        }
-        pair.last=data.stream_seq
-        if(gate.lose){
-          if(gate.types.has(data.entity_type)){gate.dropped++;gate.ids.add(data.entity_id)}
-          return
-        }
-        gate.delivered++
-      }
-      client.send(msg)
-    })
-    client.onClose(()=>{gate.connections.delete(pair);server.close()})
-    server.onClose(()=>{gate.connections.delete(pair);client.close()})
-  })
-  gate.miss=()=>{
-    assert(gate.dropped>0,'no actual WS event was dropped')
-    const targets=[...gate.connections].filter(p=>p.ready)
-    assert.equal(targets.length,1,'expected one authenticated WS per screen')
-    assert.equal(gate.auth,gate.epoch,'socket reconnected during a loss')
-    for(const {client,last} of targets) client.send(JSON.stringify({kind:'missed',stream_seq:last,count:gate.dropped}))
-    gate.signals++;gate.lose=false
-  }
-  return gate
-}
+const { installGate } = require('./ws-gate.cjs')
 let pages=[]
 async function open(which, path=routes[which]){
   const page=await context.newPage()
@@ -325,17 +280,18 @@ async function runTests(){
   assert(!Object.hasOwn(plain,'revision'),'legacy response shape changed')
   assert.deepEqual(plain.items.map(signature),oracle.rows.slice(0,100))
   record({case:'legacy REST / matching snapshot projection',total:oracle.total,revision:oracle.revision})
-  const l=await open('leptos'), r=await open('react')
+  const peer=process.env.PO_LEPTOS_ONLY==='1'?'leptos':'react'
+  const l=await open('leptos'), r=await open(peer)
   const target=seeds[0]
   const dl=await open('leptos',routes.leptos+'/'+target.id)
-  const dr=await open('react',routes.react+'/'+target.id)
+  const dr=await open(peer,routes[peer]+'/'+target.id)
   await ensureDetail(dl,target);await ensureDetail(dr,target)
   await loadDepth(l,150);await loadDepth(r,150)
   oracle=await checkLedger()
   const priorDepth=(await assertList(l,oracle,150)).length
-  const reactDepth=(await assertList(r,oracle,150)).length
+  const peerDepth=(await assertList(r,oracle,150)).length
   for(const p of [l,r]) assert(p.windows.some(w=>w.offset>=100),p.which+' did not request snapshot pagination')
-  record({case:'both frontends read snapshot windows',depth:[priorDepth,reactDepth],total:oracle.total})
+  record({case:'two clients read snapshot windows',clients:[l.which,r.which],depth:[priorDepth,peerDepth],total:oracle.total})
   // Wave 1. Mutations from independent concurrent HTTP requests, no delivery.
   lose(pages)
   const changed=await Promise.all([
@@ -362,11 +318,11 @@ async function runTests(){
     await observedLoss(pages,target.id)
     notify(pages)
     oracle=await checkLedger()
-    await assertList(l,oracle,priorDepth);await assertList(r,oracle,reactDepth)
+    await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
     await ensureDeleted(dl,changed[0]);await ensureDeleted(dr,changed[0])
   }finally{await Promise.all(held.map(h=>h.release()))}
   await sleep(600)
-  await assertList(l,oracle,priorDepth);await assertList(r,oracle,reactDepth)
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   record({case:'repeated loss / old response / deletes / parallel writes',depth:priorDepth,total:oracle.total})
   // The next page sees a new revision with identical total. Keep all later
   // events and checkpoints withheld. Only HTTP coherence can repair this.
@@ -388,24 +344,32 @@ async function runTests(){
     assert.equal(earlier.total,oracle.total)
     assert.notEqual(earlier.revision,oracle.revision,'same-size mutation did not change revision')
   }finally{await Promise.all(barriers.map(b=>b.release()))}
-  await assertList(l,oracle,priorDepth);await assertList(r,oracle,reactDepth)
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   lists.forEach((p,i)=>{
     const offsets=p.windows.slice(starts[i]).map(w=>w.offset)
     assert(offsets.indexOf(100)>offsets.indexOf(0) && offsets.indexOf(0)>=0 && offsets.lastIndexOf(0)>offsets.indexOf(100),'did not restart at zero: '+offsets)
     assert.equal(p.gate.auth,p.gate.epoch)
   })
   record({case:'equal count / different revisions / HTTP-only restart',offsets:lists.map((p,i)=>p.windows.slice(starts[i]).map(w=>w.offset))})
+  // HTTP alone repaired the rows, but the relay is still withholding the
+  // previous sequence. Deliver its real checkpoint and wait for the fresh
+  // first window before isolating the next, single-frame loss.
+  const prior = oracle.rows.find(n=>n.id===first.id)
+  await Promise.all(lists.map(p=>p.gate.recover(slug,first.id,prior.content)))
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   // Drop a final update, then forward only the real checkpoint. No missed
   // message, socket reopen, extra CRUD, reload, or user action may help.
+  await eventually('settled reads before silent tail',async()=>assert(lists.every(p=>p.gate.idle())))
   lose(lists)
   const silent=oracle.rows[0]
-  await change(silent,{content:run+' silent tail\ncheckpoint witness'})
+  const changedTail=await change(silent,{content:run+' silent tail\ncheckpoint witness'})
   await observedLoss(lists,silent.id)
+  for (const {gate} of lists) assert.equal(gate.dropped,1,'expected one missing final note event')
   const controls=lists.map(({gate})=>({auth:gate.auth,delivered:gate.delivered,signals:gate.signals,checkpoints:gate.checkpoints,last:[...gate.connections][0].last}))
   for(const p of lists) {
     assert.equal((await dom(p)).find(row=>row.id===silent.id).title,silent.content.split('\n')[0])
-    p.gate.lose=false
   }
+  await Promise.all(lists.map(p=>p.gate.recover(slug,silent.id,changedTail.content)))
   oracle=await checkLedger()
   await eventually('real checkpoint advertised the lost tail',async()=>{
     lists.forEach(({gate},i)=>{
@@ -413,7 +377,7 @@ async function runTests(){
       assert.equal(gate.checkpoint,controls[i].last)
     })
   })
-  await assertList(l,oracle,priorDepth);await assertList(r,oracle,reactDepth)
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   lists.forEach(({gate},i)=>{
     for(const field of ['auth','signals','delivered'])assert.equal(gate[field],controls[i][field])
   })
@@ -430,7 +394,7 @@ async function runTests(){
       lists.forEach((p,i)=>assert(p.gate.auth>epochs[i]))
     })
     oracle=await checkLedger()
-    await assertList(l,oracle,priorDepth);await assertList(r,oracle,reactDepth)
+    await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
     record({case:'native PO process restart / persisted mutation / reauthentication',total:oracle.total})
   }
   // Wave 3, while a different filter is chosen on the same Leptos page.
@@ -496,7 +460,7 @@ async function runTests(){
   notify(lists)
   try {
     await assertList(l,await checkLedger(filter),50)
-    await assertList(r,await checkLedger(),reactDepth)
+    await assertList(r,await checkLedger(),peerDepth)
     for(const n of attempts)assert(n>=2,'automatic retry not observed')
   } finally {
     await Promise.all(lists.map((p,i)=>p.page.unroute(listPattern,failures[i])))
@@ -537,7 +501,7 @@ async function runTests(){
     await l.page.locator('.po-search input').fill('')
     await eventually('exit search',async()=>assert((await dom(l)).length>1))
     oracle=await checkLedger()
-    await assertList(l,oracle,50);await assertList(r,oracle,reactDepth)
+    await assertList(l,oracle,50);await assertList(r,oracle,peerDepth)
     lose([l,r]);let issued=0
     const ids=[...writes.keys()]
     while(issued<burst) {
@@ -551,7 +515,7 @@ async function runTests(){
     for(const p of lists) assert(!(await dom(p)).some(row=>row.row.includes('#wave-')),'tags refreshed before loss was reported')
     notify([l,r])
     oracle=await checkLedger()
-    await assertList(l,oracle,50);await assertList(r,oracle,reactDepth)
+    await assertList(l,oracle,50);await assertList(r,oracle,peerDepth)
     record({case:'real API burst / dropped CRUD',writes:burst,dropped:[l.gate.dropped,r.gate.dropped]})
   }
   // Existing Leptos screens are also consumers of Live::follow.

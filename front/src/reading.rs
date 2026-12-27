@@ -306,7 +306,7 @@ where
     paged
 }
 
-async fn until<T: Known, F: Future<Output = Asked<Pages<T>>>>(
+pub(crate) async fn until<T: Known, F: Future<Output = Asked<Pages<T>>>>(
     wanted: usize,
     ask: impl Fn(usize, usize) -> F,
     current: impl Fn() -> bool,
@@ -392,6 +392,44 @@ mod tests {
         assert_eq!(all.items.len(), 230);
         assert_eq!(asked, [(0, 100), (100, 100), (200, 50)]);
         assert_eq!(read(50, 0).1, [(0, 50)]);
+    }
+
+    #[test]
+    fn all_pages_are_bounded_and_changes_without_a_revision_still_fail_closed() {
+        let (all, asked) = read(usize::MAX, 201);
+        assert_eq!(all.items.len(), 201);
+        assert_eq!(asked, [(0, 100), (100, 100), (200, 100)]);
+        for (next_offset, next_items, total) in [
+            (100, vec![100], 102), // insertion between reads
+            (100, vec![99], 101),  // same count, duplicate across pages
+            (99, vec![100], 101),  // wrong offset
+            (100, vec![], 101),    // missing tail
+        ] {
+            let reading = until(
+                usize::MAX,
+                |offset, _| {
+                    let page = if offset == 0 {
+                        Pages {
+                            offset: Some(0),
+                            items: (0..100u128).collect(),
+                            total: 101,
+                            revision: None,
+                        }
+                    } else {
+                        Pages {
+                            offset: Some(next_offset),
+                            items: next_items.clone(),
+                            total,
+                            revision: None,
+                        }
+                    };
+                    async move { Ok(page) }
+                },
+                || true,
+            );
+            let result = pin!(reading).poll(&mut Context::from_waker(Waker::noop()));
+            assert_eq!(result, Poll::Ready(Err(Failure::Inconsistent)));
+        }
     }
 
     #[test]

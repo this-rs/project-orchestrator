@@ -26,6 +26,131 @@ pub(crate) fn page_of(path: &str) -> String {
     }
 }
 
+/// A package with only a Trunk application needs no CLI flag. When both
+/// indexes exist the legacy entry points remain available unless explicitly
+/// disabled. The choice is fixed for the lifetime of this router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Mixed,
+    Leptos,
+}
+
+impl Mode {
+    fn choose(only: bool, next: bool, legacy: bool) -> Self {
+        if only || (next && !legacy) {
+            Self::Leptos
+        } else {
+            Self::Mixed
+        }
+    }
+
+    pub(crate) fn detect(dist: &str, only: bool) -> Self {
+        let has = |file: &str| has_file(dist, file);
+        Self::choose(only, has("next/index.html"), has("index.html"))
+    }
+}
+
+#[cfg(feature = "embedded-frontend")]
+pub(crate) fn has_file(_dist: &str, path: &str) -> bool {
+    super::embedded_frontend::contains(path)
+}
+
+#[cfg(not(feature = "embedded-frontend"))]
+pub(crate) fn has_file(dist: &str, path: &str) -> bool {
+    std::path::Path::new(dist).join(path).is_file()
+}
+
+/// Only browser entry points are mapped. Backend namespaces and root
+/// assets must never fall through to either single-page application.
+fn legacy(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    match path {
+        ""
+        | "/index.html"
+        | "/workspace-selector"
+        | "/login"
+        | "/setup"
+        | "/workspaces"
+        | "/next"
+        | "/next/index.html" => Some("/next/".to_owned()),
+        "/settings" | "/providers" | "/vault" => Some(format!("/next{path}")),
+        "/projects" | "/plans" | "/tasks" | "/notes" | "/milestones" | "/code" | "/today" => {
+            Some(format!("/next/?open={}", &path[1..]))
+        }
+        _ => {
+            if let Some(slug) = path.strip_prefix("/workspaces/") {
+                return (!slug.is_empty() && !slug.contains('/'))
+                    .then(|| format!("/next/workspace/{slug}/overview"));
+            }
+            let rest = path.strip_prefix("/workspace/")?;
+            if rest.is_empty() || rest.starts_with('/') {
+                return None;
+            }
+            Some(if rest.contains('/') {
+                format!("/next/workspace/{rest}")
+            } else {
+                format!("/next/workspace/{rest}/overview")
+            })
+        }
+    }
+}
+
+/// Apply the same restrictions before disk and embedded file lookup. This
+/// middleware is below the explicit API routers and only sees fallback traffic.
+async fn serve(
+    axum::extract::State(mode): axum::extract::State<Mode>,
+    mut asked: Request,
+    next: Next,
+) -> Response {
+    use axum::http::Method;
+    let uri = asked.uri();
+    let path = uri.path();
+    if path == "/next/po-mode.json" && matches!(*asked.method(), Method::GET | Method::HEAD) {
+        let live = mode == Mode::Leptos;
+        return axum::Json(serde_json::json!({"leptos_only": live})).into_response();
+    }
+    if mode == Mode::Mixed {
+        return next.run(asked).await;
+    }
+    if !matches!(*asked.method(), Method::GET | Method::HEAD) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Never pass a path that can resolve out of the selected document root.
+    if path.contains('\\')
+        || path.split('/').any(|piece| {
+            let piece = piece.to_ascii_lowercase().replace("%2e", ".");
+            matches!(piece.as_str(), "." | "..") || piece.contains("%2f") || piece.contains("%5c")
+        })
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if matches!(
+        path,
+        "/auth/callback" | "/next/settings" | "/next/providers" | "/next/vault"
+    ) || (path.starts_with("/next/workspace/") && !super::routes::is_static_asset(path))
+        || path == "/next/"
+    {
+        // Keep a single-use provider code in the original browser URL. No
+        // redirect, and no query string passed to the static file service.
+        *asked.uri_mut() = axum::http::Uri::from_static("/next/index.html");
+        return next.run(asked).await;
+    }
+    if let Some(mut target) = legacy(path) {
+        if let Some(query) = uri.query() {
+            target.push(if target.contains('?') { '&' } else { '?' });
+            target.push_str(query);
+        }
+        let Ok(at) = HeaderValue::from_str(&target) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, at)]).into_response();
+    }
+    if !path.starts_with("/next/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(asked).await
+}
+
 /// Whoever opens the screens gets those of the server that runs. WKWebView (Tauri desktop) keeps what says nothing, in
 /// `~/Library/WebKit/` and `~/Library/Caches/<bundle-id>/`, even after another version is installed.
 const NEVER: &str = "no-cache, no-store, must-revalidate";
@@ -66,7 +191,7 @@ async fn kept(asked: Request, next: Next) -> Response {
 }
 
 /// Serves the files to whatever address no route has.
-pub(crate) fn attach<S>(router: Router, files: S) -> Router
+pub(crate) fn attach<S>(router: Router, files: S, mode: Mode) -> Router
 where
     S: tower::Service<Request, Error = std::convert::Infallible> + Clone + Send + Sync + 'static,
     S::Response: IntoResponse,
@@ -77,6 +202,7 @@ where
     let files = tower::ServiceBuilder::new()
         .layer(CompressionLayer::new().compress_when(worth_it))
         .layer(axum::middleware::from_fn(kept))
+        .layer(axum::middleware::from_fn_with_state(mode, serve))
         .service(files);
     router.fallback_service(files)
 }
@@ -87,6 +213,134 @@ mod tests {
     use axum::body::Body;
     use axum::http::header::{ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING};
     use tower::ServiceExt;
+
+    #[test]
+    fn two_indexes_preserve_the_old_entry_point_unless_forced() {
+        assert_eq!(Mode::choose(false, true, true), Mode::Mixed);
+        assert_eq!(Mode::choose(false, false, true), Mode::Mixed);
+        assert_eq!(Mode::choose(false, true, false), Mode::Leptos);
+        assert_eq!(Mode::choose(true, true, true), Mode::Leptos);
+    }
+
+    async fn get(app: &Router, path: &str) -> Response {
+        let req = Request::get(path).body(Body::empty()).unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn body(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_known_addresses_redirect_and_the_callback_stays_put() {
+        let files = tower::service_fn(|asked: Request| async move {
+            Ok::<_, std::convert::Infallible>(asked.uri().to_string())
+        });
+        let api = Router::new().route("/health", axum::routing::get(|| async { "up" }));
+        let app = attach(api, files, Mode::Leptos);
+        for (old, new) in [
+            ("/", "/next/"),
+            ("/next", "/next/"),
+            ("/login", "/next/"),
+            ("/setup", "/next/"),
+            ("/settings", "/next/settings"),
+            ("/providers", "/next/providers"),
+            ("/vault", "/next/vault"),
+            ("/code", "/next/?open=code"),
+            ("/today", "/next/?open=today"),
+            ("/workspace/acme", "/next/workspace/acme/overview"),
+            ("/workspaces/acme", "/next/workspace/acme/overview"),
+            (
+                "/workspace/acme/notes/42?tab=a",
+                "/next/workspace/acme/notes/42?tab=a",
+            ),
+            ("/projects?sort=name", "/next/?open=projects&sort=name"),
+        ] {
+            let res = get(&app, old).await;
+            assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT, "{old}");
+            assert_eq!(res.headers()[header::LOCATION], new);
+            assert_eq!(res.headers()[CACHE_CONTROL], NEVER);
+        }
+        for path in [
+            "/auth/callback?code=one-time",
+            "/next/",
+            "/next/workspace/acme/notes",
+        ] {
+            let res = get(&app, path).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(body(res).await, "/next/index.html");
+        }
+        for path in [
+            "/api/unknown",
+            "/ws/unknown",
+            "/assets/js.js",
+            "/next/%2e%2e/index.html",
+            "/workspace/%2fsite",
+        ] {
+            assert_eq!(
+                get(&app, path).await.status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let post = Request::post("/login").body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(post).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(body(get(&app, "/health").await).await, "up");
+        let response = get(&app, "/next/po-mode.json").await;
+        assert_eq!(response.headers()[CACHE_CONTROL], NEVER);
+        assert_eq!(body(response).await, r#"{"leptos_only":true}"#);
+    }
+
+    #[cfg(not(feature = "embedded-frontend"))]
+    #[tokio::test]
+    async fn standalone_hides_even_an_installed_react_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path();
+        std::fs::create_dir(dist.join("next")).unwrap();
+        std::fs::create_dir(dist.join("assets")).unwrap();
+        std::fs::write(dist.join("next/index.html"), "leptos").unwrap();
+        std::fs::write(dist.join("next/app.wasm"), "wasm").unwrap();
+        let make = |only| {
+            let mode = Mode::detect(dist.to_str().unwrap(), only);
+            attach(
+                Router::new(),
+                tower_http::services::ServeDir::new(dist),
+                mode,
+            )
+        };
+        assert_eq!(
+            get(&make(false), "/").await.status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        std::fs::write(dist.join("index.html"), "react").unwrap();
+        std::fs::write(dist.join("assets/app.js"), "old").unwrap();
+        let both = make(false);
+        assert_eq!(body(get(&both, "/").await).await, "react");
+        assert_eq!(
+            body(get(&both, "/next/po-mode.json").await).await,
+            r#"{"leptos_only":false}"#
+        );
+        let only = make(true);
+        assert_eq!(
+            body(get(&only, "/next/workspace/a/notes").await).await,
+            "leptos"
+        );
+        assert_eq!(body(get(&only, "/next/app.wasm").await).await, "wasm");
+        assert_eq!(
+            get(&only, "/assets/app.js").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            get(&only, "/next/workspace/a/missing.js").await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 
     #[test]
     fn what_carries_the_hash_of_what_it_holds_is_kept_for_ever() {
@@ -125,7 +379,7 @@ mod tests {
             };
             Ok::<_, std::convert::Infallible>(answer)
         });
-        let app = attach(Router::new(), files);
+        let app = attach(Router::new(), files, Mode::Mixed);
         let get = |at: &'static str| {
             let asked = Request::get(at).header(ACCEPT_ENCODING, "gzip, br");
             app.clone().oneshot(asked.body(Body::empty()).unwrap())

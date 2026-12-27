@@ -8,13 +8,26 @@ use crate::session;
 use crate::tr;
 use crate::ui::Field;
 
-/// Nobody is signed in: with a password here. With an account elsewhere, the provider comes back to the React screen, which
-/// is where it starts too.
+/// Password and browser OIDC sign-in share the server's session endpoints.
 #[component]
 pub fn SignIn() -> impl IntoView {
     let ways = reading(session::ways);
     let (email, password) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
-    let (refused, busy) = (RwSignal::new(None::<String>), RwSignal::new(false));
+    let provider_error = session::take_callback_failure().then(|| tr!("front.signIn.oidcFailed"));
+    let (refused, busy) = (RwSignal::new(provider_error), RwSignal::new(false));
+    let leave = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        refused.set(None);
+        leptos::task::spawn_local(async move {
+            if session::begin_oidc().await.is_err() {
+                refused.set(Some(tr!("front.signIn.oidcFailed")));
+                busy.set(false);
+            }
+        });
+    };
     let enter = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
         if busy.get_untracked() {
@@ -58,7 +71,6 @@ pub fn SignIn() -> impl IntoView {
                 <Field label=tr!("auth.form.email") value=email kind="email" complete="username" autofocus=true />
                 <Field label=tr!("auth.form.password") value=password kind="password" complete="current-password"
                     hint=tr!("auth.form.passwordPlaceholder") />
-                {move || refused.get().map(|why| view! { <p class="vw-champ-erreur" role="alert">{why}</p> })}
                 <button type="submit" class="vw-bouton vw-bouton--primaire" disabled=busy>{tr!("auth.form.signIn")}</button>
             </form>
         }
@@ -78,9 +90,15 @@ pub fn SignIn() -> impl IntoView {
         view! {
             {has_password.then(|| form(elsewhere.clone()))}
             {(!has_password).then(|| elsewhere.clone().map(|name| view! { <p>{tr!("auth.login.leadOidc", name = name)}</p> }))}
-            {elsewhere.map(|name| view! {
-                <a class="vw-bouton" rel="external" href="/login">{tr!("auth.login.oidc", name = name)}</a>
+            {elsewhere.map(|name| {
+                let says = tr!("auth.login.oidc", name = name);
+                if crate::nav::standalone() {
+                    view! { <button type="button" class="vw-bouton" disabled=busy on:click=leave>{says}</button> }.into_any()
+                } else {
+                    view! { <a class="vw-bouton" rel="external" href="/login">{says}</a> }.into_any()
+                }
             })}
+            {move || refused.get().map(|why| view! { <p class="vw-champ-erreur" role="alert">{why}</p> })}
         }
         .into_any()
     };

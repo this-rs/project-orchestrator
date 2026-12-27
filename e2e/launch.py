@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run the browser suite against a fresh native PO + Obrain, with both SPAs.
+"""Run the browser suite against a fresh native PO + Obrain, in mixed or Leptos-only mode.
 
 python3 e2e/launch.py node e2e/convergence.cjs
+PO_TEST_CHAT=1 python3 e2e/launch.py --leptos-only node e2e/activity.cjs
 """
 import argparse
 from contextlib import contextmanager
@@ -29,6 +30,7 @@ def parse_args():
     parser.add_argument("--po", type=Path, default=HERE.parent,
                         help="PO checkout including tests/parite")
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
+    parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
     parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -40,7 +42,7 @@ def parse_args():
     if not args.command:
         parser.error("missing browser test command")
     for path in (args.binary, args.po / "tests/parite/serveur_po.py",
-                 args.react / "index.html", args.next / "index.html"):
+                 args.next / "index.html", *([] if args.leptos_only else [args.react / "index.html"])):
         if not path.is_file():
             parser.error(f"missing {path}")
     return args
@@ -88,7 +90,39 @@ def embeddings():
             worker.join()
 
 
-def run(args, work, embedding_env):
+@contextmanager
+def chat_provider():
+    """Only the model is deterministic. The PO APIs, events and storage are real."""
+    if os.getenv("PO_TEST_CHAT") != "1":
+        yield {}
+        return
+
+    from http.server import ThreadingHTTPServer
+    import modele_d_essai as model
+
+    # Keep the existing provider's capability probes. For the transcript
+    # itself answer in text only, so no tool or permission is needed.
+    tool = model.outil
+
+    def when_required(request):
+        if isinstance(request.get("tool_choice"), dict) or len(request.get("tools") or []) == 1:
+            return tool(request)
+        return None, None
+
+    with ThreadingHTTPServer((HOST, 0), model.Service) as server:
+        model.outil = when_required
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            yield {"PO_TEST_CHAT_ORIGIN": f"http://{HOST}:{server.server_port}",
+                   "PO_TEST_CHAT_ANSWER": model.REPONSE}
+        finally:
+            server.shutdown()
+            worker.join()
+            model.outil = tool
+
+
+def run(args, work, embedding_env, chat_env):
     # Use the same REST client, account shape and config as tests/parite/parite.sh.
     import serveur_po as po
     po.COMPTE["password"] = secrets.token_hex(16)
@@ -99,9 +133,10 @@ def run(args, work, embedding_env):
     home, project, dist = work / "home", work / "project", work / "dist"
     for folder in (home, project, dist):
         folder.mkdir()
-    for asset in args.react.resolve().iterdir():
-        if asset.name != "next":
-            (dist / asset.name).symlink_to(asset)
+    if not args.leptos_only:
+        for asset in args.react.resolve().iterdir():
+            if asset.name != "next":
+                (dist / asset.name).symlink_to(asset)
     (dist / "next").symlink_to(args.next.resolve())
     (work / ".env").touch()  # do not import a developer's .env
     (work / "config.yaml").write_text(f"""
@@ -135,8 +170,12 @@ auth:
 
     def start(create):
         with log.open("wb") as out:
+            command = [args.binary, "serve", "--port", str(port)]
+            if args.leptos_only and create:
+                command.append("--leptos-only")
+            # After restart the package alone must select Leptos.
             server = subprocess.Popen(
-                [args.binary, "serve", "--port", str(port)], cwd=work, stdout=out,
+                command, cwd=work, stdout=out,
                 stderr=subprocess.STDOUT, start_new_session=True,
                 env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
         try:
@@ -159,10 +198,12 @@ auth:
             for prefix in ("", "next/"):
                 route = f"/{prefix}workspace/{SLUG}/notes"
                 with urlopen(url + route, timeout=5) as response:
-                    if response.read() != (dist / prefix / "index.html").read_bytes():
+                    entry = "next" if args.leptos_only else prefix
+                    if response.read() != (dist / entry / "index.html").read_bytes():
                         raise RuntimeError(f"wrong frontend at {route}")
+            ui = "Leptos only" if args.leptos_only else "React=/ Leptos=/next/"
             print(f"PO pid={server.pid} {url} backend=obrain create={create} "
-                  "auth=on React=/ Leptos=/next/", file=sys.stderr, flush=True)
+                  f"auth=on {ui}", file=sys.stderr, flush=True)
             return server
         except BaseException:
             stop(server)
@@ -188,8 +229,10 @@ auth:
         check_project()
         env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
                    PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
+                   PO_LEPTOS_ONLY=str(int(args.leptos_only)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
+        env.update(chat_env)
         suite = subprocess.Popen(args.command, env=env)
         try:
             while suite.poll() is None:
@@ -217,11 +260,12 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.po / "tests/parite"))
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    with tempfile.TemporaryDirectory(prefix="po-ws-") as directory, embeddings() as embedding_env:
+    with (tempfile.TemporaryDirectory(prefix="po-ws-") as directory,
+          embeddings() as embedding_env, chat_provider() as chat_env):
         work = Path(directory).resolve()
         result = 1
         try:
-            result = run(args, work, embedding_env)
+            result = run(args, work, embedding_env, chat_env)
             return result
         finally:
             log = work / "po.log"

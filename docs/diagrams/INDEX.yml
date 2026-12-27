@@ -473,6 +473,16 @@ diagrams:
     file: docs/diagrams/po-fd-guard.mmd
     covers:
       - "backend:src/fd_guard.rs"
+  - name: po-ecrans
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-ecrans.mmd
+    # Les ecrans Leptos vus du serveur : comment leurs fichiers sont servis, le contrat qu'ils partagent avec les
+    # routes, et ce qui les tient a jour. front/ n'est pas dans la regle du proprietaire (ni crates/, ni src/) :
+    # ses fichiers sont cites dans les SOURCES LUES.
+    covers:
+      - "backend:crates/po-contract/src/**"
+      - "backend:src/api/{screens,embedded_frontend}.rs"
   - name: po-this-mount
     owner: theotime
     status: verified

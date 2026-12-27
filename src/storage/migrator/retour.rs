@@ -512,8 +512,11 @@ async fn read_back(graph: &Graph, tuning: &Tuning) -> Result<Prints> {
     Ok(prints)
 }
 
-/// Gives what is searched, and what was said in the conversations: answers how many documents.
-async fn give_documents(store: &ObrainGraphStore, to: &Indexes) -> Result<usize> {
+/// Creation dates of the indexes that received documents, keyed by their Meilisearch uid.
+type IndexDates = BTreeMap<String, chrono::DateTime<chrono::Utc>>;
+
+/// Gives what is searched and what was said in the conversations.
+async fn give_documents(store: &ObrainGraphStore, to: &Indexes) -> Result<(usize, IndexDates)> {
     const AT_A_TIME: usize = 500;
     let search = store.recherche();
     let mut given: BTreeMap<Index, usize> = BTreeMap::new();
@@ -538,6 +541,17 @@ async fn give_documents(store: &ObrainGraphStore, to: &Indexes) -> Result<usize>
         };
         *given.entry(index).or_default() += how_many;
     }
+    let receipt = verify_documents(to, &given).await?;
+    tracing::info!(?given, "storage way back: the search is given back");
+    Ok(receipt)
+}
+
+/// Counts matter at handover. Only creation dates survive subsequent writes.
+async fn verify_documents(
+    to: &Indexes,
+    given: &BTreeMap<Index, usize>,
+) -> Result<(usize, IndexDates)> {
+    let mut created = IndexDates::new();
     for index in Index::ALL {
         let (given, held) = (
             given.get(&index).copied().unwrap_or(0),
@@ -547,9 +561,11 @@ async fn give_documents(store: &ObrainGraphStore, to: &Indexes) -> Result<usize>
             given == held,
             "Meilisearch holds {held} documents of {index:?} out of the {given} given"
         );
+        if given > 0 {
+            created.insert(index.name(), to.created_at(index).await?);
+        }
     }
-    tracing::info!(?given, "storage way back: the search is given back");
-    Ok(given.values().sum())
+    Ok((given.values().sum(), created))
 }
 
 /// What tells this Neo4j from another.
@@ -560,25 +576,59 @@ async fn identity(graph: &Graph) -> Result<String> {
     Ok(info.next().await?.context("empty answer")?.get("id")?)
 }
 
-/// Refuses a Neo4j that is not the one that was given it all, and a Meilisearch that has nothing of it: `given`
-/// is where [`give_back`] says that it went.
+/// Check both destinations before serving, without rewriting the receipt.
 pub(super) async fn was_given_here(to: &To<'_>, given: &serde_json::Value) -> Result<()> {
     let here = identity(to.graph).await?;
     let there = given["neo4j"].as_str().unwrap_or("unknown");
     ensure!(here == there, "this Neo4j is {here}, that one was {there}");
-    let documents = given["documents"].as_u64().unwrap_or(0);
-    if let Some((url, key)) = to.search.filter(|_| documents > 0) {
-        let indexes = Indexes::at(url, key)?;
-        for index in Index::ALL {
-            if indexes.held(index).await? > 0 {
-                return Ok(());
-            }
-        }
-        anyhow::bail!(
-            "the Meilisearch {url} holds nothing, that one was given {documents} documents"
+    check_search(to.search, given).await
+}
+
+async fn check_search(search: Option<&(String, String)>, given: &serde_json::Value) -> Result<()> {
+    let documents = given["documents"]
+        .as_u64()
+        .context("missing or invalid document count in the return marker")?;
+    let created = given
+        .get("meili_created_at")
+        .map(|dates| serde_json::from_value::<IndexDates>(dates.clone()))
+        .transpose()
+        .context("invalid Meilisearch index creation dates in the return marker")?;
+    if let Some(dates) = &created {
+        ensure!(
+            dates.is_empty() == (documents == 0) && dates.len() as u64 <= documents,
+            "inconsistent Meilisearch index creation dates in the return marker"
         );
     }
-    Ok(())
+    if documents == 0 {
+        return Ok(());
+    }
+    let (url, key) = search.context("the Meilisearch that received the documents must be named")?;
+    let indexes = Indexes::at(url, key)?;
+    if let Some(mut dates) = created {
+        for index in Index::ALL {
+            let name = index.name();
+            if let Some(expected) = dates.remove(&name) {
+                let seen = indexes.created_at(index).await?;
+                ensure!(seen == expected,
+                    "Meilisearch index {name} was created on {seen}, the one given the documents on {expected}");
+            }
+        }
+        ensure!(
+            dates.is_empty(),
+            "unknown Meilisearch index in the return marker"
+        );
+        return Ok(());
+    }
+
+    // Older receipts recorded only the total. Keep their original check:
+    // recording today's dates would falsely vouch for the current destination.
+    tracing::warn!("storage way back: legacy return marker has no Meilisearch index creation dates, only a non-empty index can be checked");
+    for index in Index::ALL {
+        if indexes.held(index).await? > 0 {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("the Meilisearch holds nothing, that one was given {documents} documents")
 }
 
 /// Gives all that the base `store` holds to this Neo4j and, when one is named, this Meilisearch: both must be
@@ -613,9 +663,9 @@ pub(super) async fn give_back(to: &To<'_>, store: &ObrainGraphStore) -> Result<G
         anyhow::bail!("what Neo4j holds is not what it was given (« source »: given) — {why}");
     }
     to.after("the comparison")?;
-    let documents = match search {
+    let (documents, meili_created_at) = match search {
         Some(search) => give_documents(store, &search).await?,
-        None => 0,
+        None => (0, IndexDates::new()),
     };
     to.after("the documents")?;
     let counts = given.counts();
@@ -627,7 +677,7 @@ pub(super) async fn give_back(to: &To<'_>, store: &ObrainGraphStore) -> Result<G
     let neo4j = identity(to.graph).await?;
     Ok(GivenBack {
         counts,
-        to: serde_json::json!({ "neo4j": neo4j, "documents": documents }),
+        to: serde_json::json!({ "neo4j": neo4j, "documents": documents, "meili_created_at": meili_created_at }),
     })
 }
 
@@ -708,5 +758,129 @@ mod tests {
             note.print.iter().any(|(key, _)| *key == "embedding"),
             "it is read back too"
         );
+    }
+}
+
+#[cfg(test)]
+mod search_receipt_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const FIRST: &str = "2026-03-16T08:13:14.123456789Z";
+    const LATER: &str = "2026-03-16T08:13:14.123456790Z";
+
+    async fn stats(server: &MockServer, uid: &str, count: usize) {
+        let answer = json!({"numberOfDocuments": count, "isIndexing": false, "fieldDistribution": {},
+            "numberOfEmbeddings": 0, "numberOfEmbeddedDocuments": 0, "rawDocumentDbSize": 0,
+            "avgDocumentSize": 0});
+        Mock::given(method("GET"))
+            .and(path(format!("/indexes/{uid}/stats")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(server)
+            .await;
+    }
+
+    async fn metadata(server: &MockServer, uid: &str, created: &str, updated: &str) {
+        let answer = json!({"uid":uid,"createdAt":created,"updatedAt":updated,"primaryKey":"id"});
+        Mock::given(method("GET"))
+            .and(path(format!("/indexes/{uid}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn only_populated_indexes_are_recorded_and_later_writes_do_not_invalidate_them() {
+        let server = MockServer::start().await;
+        let search = (server.uri(), "fixture".to_owned());
+        let client = Indexes::at(&search.0, &search.1).unwrap();
+        let given = BTreeMap::from([(Index::Code, 1), (Index::Notes, 2)]);
+        for index in Index::ALL {
+            stats(
+                &server,
+                &index.name(),
+                given.get(&index).copied().unwrap_or_default(),
+            )
+            .await;
+        }
+        metadata(&server, "code", FIRST, FIRST).await;
+        metadata(&server, "notes", FIRST, FIRST).await;
+        let (documents, dates) = verify_documents(&client, &given).await.unwrap();
+        assert_eq!(documents, 3);
+        assert_eq!(json!(dates), json!({"code":FIRST,"notes":FIRST}));
+        let receipt = json!({"documents":documents,"meili_created_at":dates});
+
+        server.reset().await;
+        metadata(&server, "code", FIRST, LATER).await;
+        metadata(
+            &server,
+            "notes",
+            "2026-03-16T09:13:14.123456789+01:00",
+            LATER,
+        )
+        .await;
+        check_search(Some(&search), &receipt).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests
+            .iter()
+            .all(|r| r.method.as_str() == "GET" && !r.url.path().ends_with("/stats")));
+    }
+
+    #[tokio::test]
+    async fn a_matching_first_index_does_not_hide_a_recreated_or_missing_second_one() {
+        let server = MockServer::start().await;
+        let search = (server.uri(), "fixture".to_owned());
+        let receipt = json!({"documents":3,"meili_created_at":{"code":FIRST,"notes":FIRST}});
+        for missing in [false, true] {
+            server.reset().await;
+            stats(&server, "code", 1).await;
+            stats(&server, "notes", 2).await;
+            metadata(&server, "code", FIRST, FIRST).await;
+            if missing {
+                let absent = json!({"message":"absent","code":"index_not_found","type":"invalid_request","link":""});
+                Mock::given(method("GET"))
+                    .and(path("/indexes/notes"))
+                    .respond_with(ResponseTemplate::new(404).set_body_json(absent))
+                    .mount(&server)
+                    .await;
+            } else {
+                metadata(&server, "notes", LATER, LATER).await;
+            }
+            let err = check_search(Some(&search), &receipt).await.unwrap_err();
+            assert!(
+                err.to_string().contains("Meilisearch index notes"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_absent_field_can_use_the_legacy_non_empty_check() {
+        let server = MockServer::start().await;
+        let search = (server.uri(), "fixture".to_owned());
+        let legacy = json!({"documents":3});
+        stats(&server, "code", 1).await;
+        check_search(Some(&search), &legacy).await.unwrap();
+        for dates in [
+            json!(null),
+            json!({}),
+            json!({"notes":"?"}),
+            json!({"elsewhere":FIRST}),
+        ] {
+            let bad = json!({"documents":3,"meili_created_at":dates});
+            assert!(check_search(Some(&search), &bad).await.is_err());
+        }
+        server.reset().await;
+        for index in Index::ALL {
+            stats(&server, &index.name(), 0).await;
+        }
+        assert!(check_search(Some(&search), &legacy).await.is_err());
+        check_search(None, &json!({"documents":0,"meili_created_at":{}}))
+            .await
+            .unwrap();
+        check_search(None, &json!({"documents":0})).await.unwrap();
     }
 }

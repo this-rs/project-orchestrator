@@ -1,0 +1,48 @@
+%% name: po-ecrans
+%% covers: backend:crates/po-contract/src/** backend:src/api/{screens,embedded_frontend}.rs
+%% verified: 1c6fadab
+%% ---
+%% PROUVE : comment les écrans Leptos arrivent dans un navigateur, et comment ce qu'ils montrent reste vrai.
+%%   Ils ne connaissent du serveur que les types de crates/po-contract, que ses routes parlent aussi.
+%%   Une page n'écoute que ce qu'elle montre ; une interruption du flux relit tout ce qui est à l'écran.
+%% ---
+%% SOURCES LUES :
+%%   src/api/screens.rs (Mode::{Mixed,Leptos}, legacy, serve, how_long, attach et leurs essais),
+%%   src/api/routes.rs (attach_frontend), src/lib.rs (start_setup_server), src/api/embedded_frontend.rs ;
+%%   crates/po-contract/src/** ; src/api/front_contract_tests.rs ;
+%%   front/src/{app,shell,session,live,reading,api,nav}.rs, front/src/pages/** ;
+%%   src/modules/live/changes.rs (le flux numéroté), src/modules/notes.rs (la révision d'une liste)
+%% ---
+%% NON ETABLI :
+%%   les écrans ne sont pas encore au détail de ceux de React : docs/migration/LEPTOS-ROUTES.md dit lesquels,
+%%   et ce qui manque à chacun. Le mode par défaut d'une livraison reste Mixed : React sur ses adresses,
+%%   Leptos sous /next/ ;
+%%   seules les notes donnent une révision de leur liste : les autres listes ne se relisent d'un bloc qu'avec leurs
+%%   rangs, leur total et leurs identifiants.
+%% ---
+flowchart TD
+    NAV["navigateur : une adresse"] --> MODE
+
+    subgraph FICHIERS["src/api/screens.rs : la même chose depuis le disque et depuis le binaire"]
+        MODE{"quel mode ?<br/>fixé au démarrage"}
+        MODE -- "Mixed : les deux jeux d'écrans sont là" --> DEUX["React sur ses adresses, Leptos sous /next/"]
+        MODE -- "Leptos : --leptos-only, ou seul installé" --> UN["les anciennes adresses mènent aux nouvelles<br/>le retour d'un fournisseur garde son code dans l'adresse<br/>test: two_indexes_preserve_the_old_entry_point_unless_forced"]
+        DEUX --> CACHE["un nom qui porte une empreinte est gardé pour toujours,<br/>tout le reste est relu"]
+        UN --> CACHE
+    end
+
+    CACHE --> SESSION["front/src/session.rs : qui lit ?<br/>rien n'est demandé au serveur avant de le savoir"]
+    SESSION -- "pas configuré" --> ATTENTE["l'écran d'attente : aucune base, aucune écriture"]
+    SESSION -- "connecté" --> PAGE["une page de front/src/pages/"]
+
+    PAGE -- "reading, listed, One" --> LIT["front/src/reading.rs : lit les pages d'une liste, vérifie rangs, total et doublons<br/>une liste qui a changé pendant la lecture est relue, jamais montrée à moitié"]
+    LIT --> CONTRAT["crates/po-contract : les corps et les réponses<br/>le serveur et les écrans compilent le même"]
+    PAGE -- "écrit" --> CONTRAT
+    CONTRAT --> ROUTES["les routes de PO (po-modules)"]
+    ESSAI["src/api/front_contract_tests.rs : chaque lecture et chaque écriture des écrans,<br/>jouée contre le vrai routeur"] -.-> CONTRAT
+
+    ROUTES -- "après une écriture" --> FLUX["/ws/events : chaque changement porte un numéro"]
+    FLUX --> VIVANT["front/src/live.rs : la page dit ce qu'elle montre (follow)"]
+    VIVANT -- "un changement de ce genre-là" --> LIT
+    VIVANT -- "un numéro manque, la ligne a coupé, ou la page était trop lente" --> TOUT["tout ce qui est à l'écran est relu"]
+    TOUT --> LIT
