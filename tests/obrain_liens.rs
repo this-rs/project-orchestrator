@@ -8,12 +8,15 @@
 //! (`link_checks!`).
 #![cfg(feature = "obrain-backend")]
 
+mod common;
+
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
 use obrain_common::types::{NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
+use project_orchestrator::graph::links::HandLink;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::obrain::{
@@ -359,7 +362,10 @@ async fn what_is_read_through_the_links_survives_a_reopen() {
         .await
         .unwrap();
     store
-        .remove_task_from_workspace_milestone(world.shared.id, world.included.id)
+        .unlink(&HandLink::WorkspaceMilestoneTask {
+            milestone: world.shared.id,
+            task: world.included.id,
+        })
         .await
         .unwrap();
     let after = world.seen(&store).await;
@@ -381,6 +387,8 @@ enum Act {
     UnlinkCommit,
     UnlinkPlan,
     UnlinkSharedTask,
+    UnlinkOwnTask,
+    UnlinkTask,
     UnlinkSharedPlan,
     DeleteRelease,
     DeleteMilestone,
@@ -403,8 +411,19 @@ impl Act {
             Self::UnlinkCommit => s.remove_commit_from_release(release, &w.commit.hash).await,
             Self::UnlinkPlan => s.unlink_plan_from_milestone(w.targeting.id, own).await,
             Self::UnlinkSharedTask => {
-                s.remove_task_from_workspace_milestone(shared, w.included.id)
-                    .await
+                let (milestone, task) = (shared, w.included.id);
+                let link = HandLink::WorkspaceMilestoneTask { milestone, task };
+                s.unlink(&link).await.map(|_| ())
+            }
+            Self::UnlinkOwnTask => {
+                let (milestone, task) = (own, w.included.id);
+                let link = HandLink::MilestoneTask { milestone, task };
+                s.unlink(&link).await.map(|_| ())
+            }
+            Self::UnlinkTask => {
+                let task = w.included.id;
+                let link = HandLink::ReleaseTask { release, task };
+                s.unlink(&link).await.map(|_| ())
             }
             Self::UnlinkSharedPlan => {
                 s.unlink_plan_from_workspace_milestone(w.targeting.id, shared)
@@ -437,6 +456,8 @@ async fn a_write_cut_at_any_engine_write_is_wholly_done_or_not_done() {
         (Act::UnlinkCommit, 1),
         (Act::UnlinkPlan, 1),
         (Act::UnlinkSharedTask, 1),
+        (Act::UnlinkOwnTask, 1),
+        (Act::UnlinkTask, 1),
         (Act::UnlinkSharedPlan, 1),
         // The task and the commit it includes.
         (Act::DeleteRelease, 4),
@@ -1080,5 +1101,85 @@ async fn a_task_never_updated_sorts_after_every_date() {
             .unwrap();
         let ids: Vec<Uuid> = tasks.iter().map(|t| t.task.id).collect();
         assert_eq!(ids, expected, "{order}");
+    }
+}
+
+/// What is taken away does not come back with the next opening; cut before it is, it is still there, and goes when it is
+/// asked again.
+#[tokio::test]
+async fn a_link_that_is_taken_away_stays_away_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    let store = open(&base).await;
+    let world = common::hand_links::World::new(&store).await;
+    let bare = world.seen(&store).await;
+    let links = [world.links(0), world.links(1)].concat();
+    for link in &links {
+        world.set(&store, link).await;
+    }
+    let linked = world.seen(&store).await;
+    drop(store);
+
+    let mut store = open(&base).await;
+    assert_eq!(world.seen(&store).await, linked);
+    for link in &links {
+        store.interrompre_au_prochain(Interruption::AvantEtape(1));
+        assert!(store.unlink(link).await.is_err(), "{link:?} is cut");
+        drop(store);
+        store = open(&base).await;
+        let before = world.seen(&store).await;
+        assert!(store.unlink(link).await.unwrap(), "{link:?} was there");
+        assert_ne!(world.seen(&store).await, before, "{link:?}");
+    }
+    assert_eq!(world.seen(&store).await, bare);
+    drop(store);
+
+    let store = open(&base).await;
+    let report = store.rapport_d_ouverture();
+    assert!(report.en_quarantaine.is_empty(), "{report:?}");
+    assert_eq!(world.seen(&store).await, bare);
+    for link in &links {
+        assert!(!store.unlink(link).await.unwrap(), "{link:?} is gone");
+    }
+}
+
+/// A component that changes project is in one at least, wherever it is cut; asked again, it is in the new one only.
+#[tokio::test]
+async fn a_component_cut_while_it_changes_project_is_not_lost() {
+    // Before the first write, it is where it was; before the second, in both.
+    for (cut, held) in [(1, 1), (2, 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base");
+        let store = open(&base).await;
+        let world = common::hand_links::World::new(&store).await;
+        let ([former, new], component) = (world.projects, world.components[0]);
+        store
+            .map_component_to_project(component, former)
+            .await
+            .unwrap();
+        store.interrompre_au_prochain(Interruption::AvantEtape(cut));
+        let moved = store.map_component_to_project(component, new).await;
+        assert!(moved.is_err(), "cut before write {cut}");
+        drop(store);
+
+        let mut store = open(&base).await;
+        let named = |of: Vec<(ComponentNode, Option<String>, Vec<ComponentDependency>)>| {
+            let its = of.into_iter().filter(|(it, _, _)| it.id == component);
+            its.filter_map(|(_, project, _)| project)
+                .collect::<Vec<_>>()
+        };
+        let seen = store.get_workspace_topology(world.workspace).await;
+        assert_eq!(named(seen.unwrap()).len(), held, "cut before write {cut}");
+        store
+            .map_component_to_project(component, new)
+            .await
+            .unwrap();
+        let its = store.get_project(new).await.unwrap().unwrap().name;
+        for _ in 0..2 {
+            let seen = store.get_workspace_topology(world.workspace).await;
+            assert_eq!(named(seen.unwrap()), [&*its], "cut {cut}");
+            drop(store);
+            store = open(&base).await;
+        }
     }
 }

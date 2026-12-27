@@ -2,26 +2,30 @@
 //!
 //! - `GET/POST          /api/workspaces/{slug}/resources`
 //! - `GET/PATCH/DELETE  /api/resources/{id}`
-//! - `POST              /api/resources/{id}/projects`
+//! - `GET/POST          /api/resources/{id}/projects`
+//! - `DELETE            /api/resources/{id}/projects/{relation}/{project_id}`
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, change, create, delete, list, read, read_id, serve, there, workspace, Thing};
+use super::{
+    add, change, create, delete, list, read, read_id, serve, there, untie, workspace, Thing,
+};
 use super::{
     Add, Change, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::{HandLink, ResourceRelation};
 use crate::neo4j::models::{ResourceNode, ResourceType};
 use crate::neo4j::GraphStore;
 
@@ -47,7 +51,14 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         )
         .with_state(serve(state, Resources(store())));
     let projects = Router::new()
-        .route("/api/resources/{id}/projects", post(add::<Projects>))
+        .route(
+            "/api/resources/{id}/projects",
+            get(list::<Projects>).post(add::<Projects>),
+        )
+        .route(
+            "/api/resources/{id}/projects/{relation}/{project_id}",
+            axum::routing::delete(delete::<Projects>),
+        )
         .with_state(serve(state, Projects(store())));
     let routes = resources.merge(projects);
     vec![Entity::new("resource", "resources", routes)]
@@ -225,7 +236,68 @@ struct Projects(Arc<dyn GraphStore>);
 impl Resource for Projects {
     /// A resource.
     type Parent = String;
-    type Id = String;
+    /// A resource, `implements` or `uses`, and a project: one may do both.
+    type Id = (String, String, String);
+}
+
+fn read_relation(text: &str) -> Result<ResourceRelation> {
+    let why = "Invalid relation type. Use 'implements' or 'uses'";
+    ResourceRelation::read(text).ok_or_else(|| AppError::BadRequest(why.into()))
+}
+
+/// A project that provides a resource, or uses it.
+#[derive(Serialize)]
+struct LinkedProject {
+    id: Uuid,
+    name: String,
+    slug: String,
+    /// `implements` or `uses`
+    relation: &'static str,
+}
+
+impl List for Projects {
+    type Filter = NoFilter;
+    type Answer = Vec<LinkedProject>;
+
+    /// Those that provide it, then those that use it, by name.
+    async fn list(&self, resource: String, _: NoFilter) -> Result<Vec<LinkedProject>> {
+        let resource = read_id(&resource, "resource")?;
+        there(&*self.0, &[(Thing::Resource, resource)]).await?;
+        let mut linked = Vec::new();
+        for relation in ResourceRelation::ALL {
+            let mut projects = match relation {
+                ResourceRelation::Implements => self.0.get_resource_implementers(resource).await?,
+                ResourceRelation::Uses => self.0.get_resource_consumers(resource).await?,
+            };
+            projects.sort_by(|a, b| (&a.name, a.id).cmp(&(&b.name, b.id)));
+            linked.extend(projects.into_iter().map(|project| LinkedProject {
+                id: project.id,
+                name: project.name,
+                slug: project.slug,
+                relation: relation.name(),
+            }));
+        }
+        Ok(linked)
+    }
+}
+
+impl Delete for Projects {
+    async fn delete(
+        &self,
+        (resource, relation, project): (String, String, String),
+    ) -> Result<CrudEvent> {
+        let resource = read_id(&resource, "resource")?;
+        let project = read_id(&project, "project")?;
+        let relation = read_relation(&relation)?;
+        let link = HandLink::ProjectResource {
+            project,
+            resource,
+            relation,
+        };
+        untie(&*self.0, link).await?;
+        let of = json!({ "project_id": project, "link_type": relation.name() });
+        Ok(event(resource, CrudAction::Unlinked).with_payload(of))
+    }
 }
 
 /// Request to link a resource to a project
@@ -243,24 +315,21 @@ impl Add for Projects {
     async fn add(&self, resource: String, req: LinkResourceRequest) -> Result<Vec<CrudEvent>> {
         let resource = read_id(&resource, "resource")?;
         let project = read_id(&req.project_id, "project")?;
-        let relation = req.relation.to_lowercase();
+        let relation = read_relation(&req.relation);
         let store = &self.0;
         let named = [(Thing::Resource, resource), (Thing::Project, project)];
         there(&**store, &named).await?;
-        match relation.as_str() {
-            "implements" => {
+        let relation = relation?;
+        match relation {
+            ResourceRelation::Implements => {
                 store
                     .link_project_implements_resource(project, resource)
                     .await?
             }
-            "uses" => store.link_project_uses_resource(project, resource).await?,
-            _ => {
-                let why = "Invalid relation type. Use 'implements' or 'uses'";
-                return Err(AppError::BadRequest(why.into()));
-            }
+            ResourceRelation::Uses => store.link_project_uses_resource(project, resource).await?,
         }
         Ok(vec![event(resource, CrudAction::Linked).with_payload(
-            json!({ "project_id": project, "link_type": relation }),
+            json!({ "project_id": project, "link_type": relation.name() }),
         )])
     }
 }

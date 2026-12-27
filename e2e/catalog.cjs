@@ -217,7 +217,7 @@ async function switchWorkspace({ page }, fixture, skill) {
       await page.locator('section').filter({ has: link }).locator('button.po-nav-title').click()
     }
     await link.click()
-    await page.waitForURL(target + '/skills')
+    await page.waitForURL(url => url.pathname === target + '/skills')
     await projectSelect(page).waitFor(visible)
     assert.equal(await page.evaluate(() => performance.timeOrigin), origin, 'expected SPA navigation')
     assert.equal(await projectSelect(page).locator('option[value="' + fixture.software.slug + '"]').count(), 0)

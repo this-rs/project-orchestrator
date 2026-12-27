@@ -2,6 +2,7 @@
 //!
 //! - `GET  /api/workspaces/{slug}/objectives`
 //! - `GET  /api/plans/{plan_id}/objectives`
+//! - `GET  /api/tasks/{task_id}/objectives`
 //!
 //! They are written where they are kept (`milestones.rs`, `workspace_milestones.rs`).
 #[allow(unused_imports)]
@@ -20,7 +21,7 @@ use super::{list, serve, there, workspace, Thing};
 use super::{Domain, Entity, List, NoFilter, Resource, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::api::{PaginatedResponse, PaginationParams, SearchFilter, StatusFilter};
-use crate::neo4j::models::{MilestoneNode, MilestoneRef, WorkspaceMilestoneNode};
+use crate::neo4j::models::{MilestoneNode, MilestoneRef, WorksToward, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
@@ -41,7 +42,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let of_plan = Router::new()
         .route("/api/plans/{plan_id}/objectives", get(list::<OfPlan>))
         .with_state(serve(state, OfPlan(store())));
-    let routes = of_workspace.merge(of_plan);
+    let of_task = Router::new()
+        .route("/api/tasks/{task_id}/objectives", get(list::<OfTask>))
+        .with_state(serve(state, OfTask(store())));
+    let routes = of_workspace.merge(of_plan).merge(of_task);
     vec![Entity::new("objective", "objectives", routes)]
 }
 
@@ -156,18 +160,40 @@ impl List for OfPlan {
 
     async fn list(&self, plan: Uuid, _: NoFilter) -> Result<Vec<ObjectiveSeen>> {
         there(&*self.0, &[(Thing::Plan, plan)]).await?;
-        let mut all = Vec::new();
-        for milestone in self.0.list_milestones_of_plan(plan).await? {
-            // One that is gone since is not one of its objectives any more.
-            all.extend(match milestone {
-                MilestoneRef::OfProject(id) => self.0.get_milestone(id).await?.map(of_project),
-                MilestoneRef::OfWorkspace(id) => {
-                    let found = self.0.get_workspace_milestone(id).await?;
-                    found.map(of_workspace)
-                }
-            });
-        }
-        all.sort_by_key(ObjectiveSeen::place);
-        Ok(all)
+        objectives_of(&*self.0, WorksToward::Plan(plan)).await
     }
+}
+
+/// The milestones where a task was put by itself. Those that its plan targets are those of the plan.
+struct OfTask(Arc<dyn GraphStore>);
+
+impl Resource for OfTask {
+    /// A task.
+    type Parent = Uuid;
+    type Id = ();
+}
+
+impl List for OfTask {
+    type Filter = NoFilter;
+    type Answer = Vec<ObjectiveSeen>;
+
+    async fn list(&self, task: Uuid, _: NoFilter) -> Result<Vec<ObjectiveSeen>> {
+        there(&*self.0, &[(Thing::Task, task)]).await?;
+        objectives_of(&*self.0, WorksToward::Task(task)).await
+    }
+}
+
+async fn objectives_of(store: &dyn GraphStore, of: WorksToward) -> Result<Vec<ObjectiveSeen>> {
+    let mut all = Vec::new();
+    for milestone in store.list_milestones_of(of).await? {
+        // One that is gone since is not one of its objectives any more.
+        all.extend(match milestone {
+            MilestoneRef::OfProject(id) => store.get_milestone(id).await?.map(of_project),
+            MilestoneRef::OfWorkspace(id) => {
+                store.get_workspace_milestone(id).await?.map(of_workspace)
+            }
+        });
+    }
+    all.sort_by_key(ObjectiveSeen::place);
+    Ok(all)
 }

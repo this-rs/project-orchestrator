@@ -21,9 +21,11 @@ use po_contract::notes::{
     NoteWritten, NotesAround,
 };
 use po_contract::objectives::{
-    AddPlanRequest, CreateMilestoneRequest, CreateWorkspaceMilestoneRequest, MilestoneStatus,
-    ObjectiveOfProject, ObjectiveOfWorkspace, ObjectiveSeen, UpdateMilestoneRequest,
+    AddPlanRequest, AddTaskRequest, CreateMilestoneRequest, CreateWorkspaceMilestoneRequest,
+    MilestoneStatus, ObjectiveOfProject, ObjectiveOfWorkspace, ObjectiveSeen,
+    UpdateMilestoneRequest,
 };
+use po_contract::operations::{Day, SetDay};
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreatePlanRequest, CreateTaskRequest,
     LinkPlanToProjectRequest, PlanSeen, PlanStatus, PlanWhole, TasksDone, UpdatePlanFullRequest,
@@ -58,12 +60,17 @@ fn sent(with: &impl serde::Serialize) -> Option<Value> {
     Some(serde_json::to_value(with).unwrap())
 }
 
-struct Screens(axum::Router);
+struct Screens(axum::Router, String);
 
 impl Screens {
+    /// One account, for as long as they are looked at.
+    async fn on(graph: Arc<MockGraphStore>) -> Self {
+        Self(router_with_auth(graph).await, test_bearer_token())
+    }
+
     async fn ask(&self, method: &str, at: &str, with: Option<Value>) -> (StatusCode, Vec<u8>) {
         let asked = Request::builder().method(method).uri(at);
-        let asked = asked.header("authorization", test_bearer_token());
+        let asked = asked.header("authorization", &self.1);
         let asked = asked.header("content-type", "application/json");
         let body = with.map_or(Body::empty(), |with| Body::from(with.to_string()));
         let answer = self.0.clone().oneshot(asked.body(body).unwrap()).await;
@@ -111,7 +118,7 @@ async fn the_screens_read_what_the_server_answers() {
     joined.await.unwrap();
     let talk = test_chat_session(Some("alpha"));
     graph.create_chat_session(&talk).await.unwrap();
-    let screens = Screens(router_with_auth(graph).await);
+    let screens = Screens::on(graph).await;
 
     // Who looks, and at which workspace.
     assert!(
@@ -219,7 +226,7 @@ async fn the_notes_are_read_and_written_as_the_screens_do() {
     graph.create_project(&project).await.unwrap();
     let joined = graph.add_project_to_workspace(workspace.id, project.id);
     joined.await.unwrap();
-    let screens = Screens(router_with_auth(graph).await);
+    let screens = Screens::on(graph).await;
 
     let written = |content: &str| NoteWritten {
         project_id: Some(project.id),
@@ -251,6 +258,11 @@ async fn the_notes_are_read_and_written_as_the_screens_do() {
         let page: Counted<NoteSeen> = screens.reads(&format!("{list}{more}")).await;
         assert_eq!((page.items.len(), page.total), (found, found), "{more}");
     }
+    // A provider without a snapshot witness leaves the old JSON unchanged.
+    let old: serde_json::Value = screens.reads(&list).await;
+    let opted: serde_json::Value = screens.reads(&format!("{list}&snapshot=true")).await;
+    assert!(old.get("revision").is_none());
+    assert_eq!(old, opted);
     let alike = format!(
         "/api/notes/search-semantic?query=lock&workspace_slug={}&limit=20",
         workspace.slug
@@ -343,7 +355,7 @@ async fn the_proposals_and_the_documents_are_read_as_the_screens_do() {
         mime_type: None,
     };
     graph.create_document(&document, &[]).await.unwrap();
-    let screens = Screens(router_with_auth(graph).await);
+    let screens = Screens::on(graph).await;
     let of = format!("workspace_slug={}&offset=0&limit=50", workspace.slug);
 
     // A proposal goes on by what the server says can come next, from a list as from its page.
@@ -377,7 +389,7 @@ async fn the_tasks_are_read_and_changed_as_the_screens_do() {
     graph.create_project(&project).await.unwrap();
     let its = graph.add_project_to_workspace(workspace.id, project.id);
     its.await.unwrap();
-    let screens = Screens(router_with_auth(graph.clone()).await);
+    let screens = Screens::on(graph.clone()).await;
     let plan = json!({"title": "Locks", "description": "one writer", "project_id": project.id});
     let plan: Value = screens.writes("/api/plans", plan).await;
     let plan: uuid::Uuid = plan["id"].as_str().unwrap().parse().unwrap();
@@ -488,7 +500,7 @@ async fn the_plans_are_read_and_changed_as_the_screens_do() {
     graph.create_project(&project).await.unwrap();
     let its = graph.add_project_to_workspace(workspace.id, project.id);
     its.await.unwrap();
-    let screens = Screens(router_with_auth(graph.clone()).await);
+    let screens = Screens::on(graph.clone()).await;
 
     let new = CreatePlanRequest {
         title: "Locks".into(),
@@ -592,7 +604,7 @@ async fn the_projects_are_read_and_changed_as_the_screens_do() {
     let graph = Arc::new(MockGraphStore::new());
     let workspace = test_workspace();
     graph.create_workspace(&workspace).await.unwrap();
-    let screens = Screens(router_with_auth(graph.clone()).await);
+    let screens = Screens::on(graph.clone()).await;
 
     // Created, then put in the workspace that one looks at.
     let new = CreateProjectRequest {
@@ -676,8 +688,9 @@ async fn the_objectives_are_read_and_changed_as_the_screens_do() {
         .await
         .unwrap();
     graph.create_plan(&plan).await.unwrap();
-    graph.create_task(plan.id, &test_task()).await.unwrap();
-    let screens = Screens(router_with_auth(graph.clone()).await);
+    let task = test_task();
+    graph.create_task(plan.id, &task).await.unwrap();
+    let screens = Screens::on(graph.clone()).await;
 
     // One for the whole workspace, one for a project.
     let due = "2027-06-21T00:00:00Z".parse().ok();
@@ -739,6 +752,23 @@ async fn the_objectives_are_read_and_changed_as_the_screens_do() {
     let page: ObjectiveOfWorkspace = screens.reads(&at_shared).await;
     assert_eq!(page.plans, []);
 
+    // The page of a task: the objectives where it was put by itself, and not those of its plan.
+    let toward = format!("/api/tasks/{}/objectives", task.id);
+    assert_eq!(screens.reads::<Vec<ObjectiveSeen>>(&toward).await, []);
+    let put = AddTaskRequest {
+        task_id: task.id.to_string(),
+    };
+    for (at, id) in [(&at_own, own.id), (&at_shared, shared.id)] {
+        screens
+            .changes("POST", &format!("{at}/tasks"), sent(&put))
+            .await;
+        let its: Vec<ObjectiveSeen> = screens.reads(&toward).await;
+        assert_eq!(its.iter().map(|it| it.id).collect::<Vec<_>>(), [id]);
+        let one_less = format!("{at}/tasks/{}", task.id);
+        screens.changes("DELETE", &one_less, None).await;
+        assert_eq!(screens.reads::<Vec<ObjectiveSeen>>(&toward).await, []);
+    }
+
     // One that ends is dated. It goes on again, and nobody waits for a day any more.
     for (id, at) in [(own.id, &at_own), (shared.id, &at_shared)] {
         let is_now = |status: MilestoneStatus| UpdateMilestoneRequest {
@@ -764,4 +794,60 @@ async fn the_objectives_are_read_and_changed_as_the_screens_do() {
     }
     let page: Counted<ObjectiveSeen> = screens.reads(&all).await;
     assert_eq!(page.total, 0);
+}
+
+#[tokio::test]
+async fn the_day_is_read_and_ordered_as_the_screens_do() {
+    let graph = Arc::new(MockGraphStore::new());
+    let (workspace, project, mut plan) = (test_workspace(), test_project(), test_plan());
+    plan.project_id = Some(project.id);
+    plan.status = PlanStatus::InProgress;
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    let joined = graph.add_project_to_workspace(workspace.id, project.id);
+    joined.await.unwrap();
+    graph.create_plan(&plan).await.unwrap();
+    let [first, second] = [test_task(), test_task()];
+    for task in [&first, &second] {
+        graph.create_task(plan.id, task).await.unwrap();
+    }
+    let screens = Screens::on(graph).await;
+
+    // What can be started: the next task of each plan in progress.
+    let plans = format!(
+        "/api/plans?workspace_slug={}&status=in_progress&sort_by=priority&limit=20",
+        workspace.slug
+    );
+    let plans: PageOf<PlanSeen> = screens.reads(&plans).await;
+    assert_eq!(plans.items[0].id, plan.id);
+    let next = format!("/api/plans/{}/next-task", plan.id);
+    let next: Option<TaskSeen> = screens.reads(&next).await;
+    assert!([first.id, second.id].contains(&next.unwrap().id));
+
+    // They are put in the day one by one, then in the order that one wants, and taken out of it.
+    let (at, day) = ("/api/day-plan", "2026-12-27");
+    let ids = |day: Day| {
+        let mut tasks = day.tasks;
+        tasks.sort_by_key(|it| it.order);
+        tasks.into_iter().map(|it| it.id).collect::<Vec<_>>()
+    };
+    let of_the_day = format!("{at}?date={day}");
+    for task in [&first, &second] {
+        let one_more = format!("{at}/tasks/{}?date={day}", task.id);
+        screens.changes("POST", &one_more, None).await;
+    }
+    let read: Day = screens.reads(&of_the_day).await;
+    assert_eq!(
+        (read.date.as_str(), ids(read.clone())),
+        (day, vec![first.id, second.id])
+    );
+    let order = SetDay {
+        date: day.to_string(),
+        ids: vec![second.id, first.id],
+    };
+    screens.changes("PUT", at, sent(&order)).await;
+    assert_eq!(ids(screens.reads(&of_the_day).await), order.ids);
+    let one_less = format!("{at}/tasks/{}?date={day}", second.id);
+    screens.changes("DELETE", &one_less, None).await;
+    assert_eq!(ids(screens.reads(&of_the_day).await), [first.id]);
 }

@@ -107,52 +107,7 @@ async function checkLedger(filter={}) {
   for(const n of expected) assert.deepEqual(byId.get(n.id),n,'Obrain data differs from confirmed operations')
   return oracle
 }
-function installGate(page) {
-  const gate={lose:false, types:new Set(['note']), dropped:0, signals:0, auth:0,
-    connections:new Set(), delivered:0, ids:new Set(), checkpoints:0, errors:[]}
-  gate.ready=page.routeWebSocket(/\/ws\/events(?:\?|$)/, client=>{
-    const server=client.connectToServer()
-    const pair={client,server,ready:false,last:'0'};gate.connections.add(pair)
-    if(new URL(client.url()).searchParams.get('continuity')!=='1')gate.errors.push('continuity=1 missing')
-    server.onMessage(msg=>{
-      let data
-      try{data=JSON.parse(String(msg))}catch{client.send(msg);return}
-      if(data.type==='auth_ok'){
-        if(!data.features?.includes('continuity_v1'))gate.errors.push('continuity_v1 missing from auth_ok')
-        gate.auth++;pair.ready=true
-      }
-      if(data.kind==='checkpoint'){
-        if(data.stream_seq!==pair.last) gate.errors.push('checkpoint did not echo the last data sequence')
-        if(gate.lose)return
-        gate.checkpoints++
-        gate.checkpoint=data.stream_seq
-      } else if(data.entity_type || data.kind==='missed'){
-        if(data.stream_seq!==String(BigInt(pair.last)+1n)){
-          gate.errors.push('unsequenced or nonconsecutive upstream data')
-          return
-        }
-        pair.last=data.stream_seq
-        if(gate.lose){
-          if(gate.types.has(data.entity_type)){gate.dropped++;gate.ids.add(data.entity_id)}
-          return
-        }
-        gate.delivered++
-      }
-      client.send(msg)
-    })
-    client.onClose(()=>{gate.connections.delete(pair);server.close()})
-    server.onClose(()=>{gate.connections.delete(pair);client.close()})
-  })
-  gate.miss=()=>{
-    assert(gate.dropped>0,'no actual WS event was dropped')
-    const targets=[...gate.connections].filter(p=>p.ready)
-    assert.equal(targets.length,1,'expected one authenticated WS per screen')
-    assert.equal(gate.auth,gate.epoch,'socket reconnected during a loss')
-    for(const {client,last} of targets) client.send(JSON.stringify({kind:'missed',stream_seq:last,count:gate.dropped}))
-    gate.signals++;gate.lose=false
-  }
-  return gate
-}
+const { installGate } = require('./ws-gate.cjs')
 let pages=[]
 async function open(which, path=routes[which]){
   const page=await context.newPage()
@@ -396,17 +351,25 @@ async function runTests(){
     assert.equal(p.gate.auth,p.gate.epoch)
   })
   record({case:'equal count / different revisions / HTTP-only restart',offsets:lists.map((p,i)=>p.windows.slice(starts[i]).map(w=>w.offset))})
+  // HTTP alone repaired the rows, but the relay is still withholding the
+  // previous sequence. Deliver its real checkpoint and wait for the fresh
+  // first window before isolating the next, single-frame loss.
+  const prior = oracle.rows.find(n=>n.id===first.id)
+  await Promise.all(lists.map(p=>p.gate.recover(slug,first.id,prior.content)))
+  await assertList(l,oracle,priorDepth);await assertList(r,oracle,peerDepth)
   // Drop a final update, then forward only the real checkpoint. No missed
   // message, socket reopen, extra CRUD, reload, or user action may help.
+  await eventually('settled reads before silent tail',async()=>assert(lists.every(p=>p.gate.idle())))
   lose(lists)
   const silent=oracle.rows[0]
-  await change(silent,{content:run+' silent tail\ncheckpoint witness'})
+  const changedTail=await change(silent,{content:run+' silent tail\ncheckpoint witness'})
   await observedLoss(lists,silent.id)
+  for (const {gate} of lists) assert.equal(gate.dropped,1,'expected one missing final note event')
   const controls=lists.map(({gate})=>({auth:gate.auth,delivered:gate.delivered,signals:gate.signals,checkpoints:gate.checkpoints,last:[...gate.connections][0].last}))
   for(const p of lists) {
     assert.equal((await dom(p)).find(row=>row.id===silent.id).title,silent.content.split('\n')[0])
-    p.gate.lose=false
   }
+  await Promise.all(lists.map(p=>p.gate.recover(slug,silent.id,changedTail.content)))
   oracle=await checkLedger()
   await eventually('real checkpoint advertised the lost tail',async()=>{
     lists.forEach(({gate},i)=>{

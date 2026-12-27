@@ -2122,15 +2122,12 @@ pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Res
         );
     }
     if !config.setup_completed {
-        if options.leptos_only {
-            anyhow::bail!("--leptos-only requires a configured server (setup_completed: true)");
-        }
         tracing::info!(
             "Setup not completed — starting minimal setup-only server on port {}",
             config.server_port
         );
         boot::tracker().finish();
-        return start_setup_server(config.server_port, options, stop).await;
+        return start_setup_server(&config, options, stop).await;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -3476,22 +3473,21 @@ async fn bind_engine_listener(
     }
 }
 
-/// Start a minimal server for the setup wizard.
-///
-/// Serves `/health`, `/api/setup-status`, `/auth/providers`, and optionally
-/// the frontend SPA (when `SERVE_FRONTEND=true` and `FRONTEND_PATH` are set).
-/// No database connections are required — it's a lightweight Axum server
-/// that lets the Tauri frontend display the setup wizard.
-///
-/// Without frontend serving, `http://localhost:{port}/` returns 404 (white page).
-/// The Tauri desktop app sets `SERVE_FRONTEND=true` + `FRONTEND_PATH` in the
-/// `setup` callback, so the SPA loads and the React `SetupGuard` redirects to `/setup`.
+/// Serve only the public status routes and the selected frontend before
+/// configuration. No store, authentication flow or write routes are available.
 async fn start_setup_server(
-    port: u16,
+    config: &Config,
     options: EngineOptions,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    let engine = EngineRouter::setup_only();
+    let port = config.server_port;
+    let mut engine = EngineRouter::setup_only();
+    engine.router = api::routes::attach_frontend(
+        engine.router,
+        config.serve_frontend,
+        &config.frontend_path,
+        options.leptos_only,
+    );
     let app = engine.router.clone();
     // Bind before publishing, as the configured engine does: "published" then
     // means "listening" whenever a listener was asked for.
@@ -3524,7 +3520,6 @@ fn setup_router() -> axum::Router {
     use axum::routing::get;
     use serde::Serialize;
     use tower_http::cors::{Any, CorsLayer};
-    use tower_http::services::{ServeDir, ServeFile};
 
     #[derive(Serialize)]
     struct HealthResp {
@@ -3568,35 +3563,11 @@ fn setup_router() -> axum::Router {
         .allow_headers(Any)
         .allow_origin(Any);
 
-    let app = axum::Router::new()
+    axum::Router::new()
         .route("/health", get(health))
         .route("/api/setup-status", get(setup_status))
         .route("/auth/providers", get(auth_providers))
-        .layer(cors);
-
-    // Serve frontend SPA if enabled (Tauri desktop sets SERVE_FRONTEND=true).
-    // This is critical: without it, http://localhost:{port}/ returns 404 → white page.
-    // With it, the React app loads, SetupGuard checks /api/setup-status, and
-    // redirects to /setup (the setup wizard).
-    let serve_frontend = std::env::var("SERVE_FRONTEND")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
-    let frontend_path = std::env::var("FRONTEND_PATH").unwrap_or_else(|_| "./dist".to_string());
-
-    if serve_frontend && std::path::Path::new(&frontend_path).exists() {
-        tracing::info!("Setup server: serving frontend SPA from {}", frontend_path);
-        let index_path = format!("{}/index.html", frontend_path);
-        let serve_dir = ServeDir::new(&frontend_path).fallback(ServeFile::new(index_path));
-        app.fallback_service(serve_dir)
-    } else {
-        if serve_frontend {
-            tracing::warn!(
-                "SERVE_FRONTEND=true but frontend path does not exist: {}",
-                frontend_path
-            );
-        }
-        app
-    }
+        .layer(cors)
 }
 
 // ============================================================================

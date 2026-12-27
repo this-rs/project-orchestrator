@@ -21,6 +21,8 @@ const LOCK: &str = "project-orchestrator-auth-cookie";
 pub enum Session {
     /// Not known yet.
     Opening,
+    /// Only setup status is available. The operator configures the server.
+    Setup,
     /// The server did not answer: nobody was signed out.
     Unreachable,
     /// Nobody: the first screen.
@@ -67,6 +69,17 @@ pub fn using() -> RwSignal<Session> {
 /// Who it is, from the cookie.
 pub async fn open() {
     becomes(Session::Opening);
+    // In setup mode /auth/providers reports anonymous access, but the
+    // workspace API and the OAuth callback do not exist yet.
+    #[derive(serde::Deserialize)]
+    struct Status {
+        configured: bool,
+    }
+    match api::open(Method::GET, "/api/setup-status", None::<&()>).await {
+        Ok(Status { configured: true }) => {}
+        Ok(Status { configured: false }) => return becomes(Session::Setup),
+        Err(_) => return becomes(Session::Unreachable),
+    }
     if window().location().pathname().ok().as_deref() == Some("/auth/callback") {
         if complete_oidc().await.is_err() {
             CALLBACK_FAILED.set(true);

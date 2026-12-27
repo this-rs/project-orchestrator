@@ -65,11 +65,8 @@ fn is_write_method(method: &axum::http::Method) -> bool {
 
 /// Create the API router with public + protected route groups.
 ///
-/// Frontend serving behavior depends on the build:
-/// - **`embedded-frontend` feature ON**: The SPA is baked into the binary via
-///   rust-embed; `serve_frontend` and `frontend_path` are ignored.
-/// - **`embedded-frontend` feature OFF** (default): When `serve_frontend` is true,
-///   a `ServeDir` fallback serves files from `frontend_path` with SPA routing.
+/// When enabled, the SPA comes from the embedded distribution or, by
+/// default, from the configured directory on disk.
 ///
 /// In both cases, Axum's explicit routes (/api/*, /auth/*, /ws/*, /health,
 /// /hooks/*, /internal/*) always take priority — only unmatched paths hit the fallback.
@@ -185,20 +182,31 @@ fn configured(
     let router =
         crate::api::this_mount::mount_if_enabled_with_state(router, this_mount_enabled, &state);
 
-    let mode = super::screens::Mode::detect(&state.frontend_path, leptos_only);
-    attach_frontend(router, &state, mode)
+    attach_frontend(
+        router,
+        state.serve_frontend,
+        &state.frontend_path,
+        leptos_only,
+    )
 }
 
-/// Attach frontend serving to the router.
-///
-/// When the `embedded-frontend` feature is active, the SPA is served from
-/// memory (rust-embed). Otherwise, it's served from the filesystem via ServeDir.
-#[cfg(feature = "embedded-frontend")]
-fn attach_frontend(
+/// Both startup modes use the resolved YAML, environment and CLI choices.
+/// The minimum server has no OrchestratorState until setup is complete.
+pub(crate) fn attach_frontend(
     router: Router,
-    _state: &OrchestratorState,
-    mode: super::screens::Mode,
+    enabled: bool,
+    path: &str,
+    leptos_only: bool,
 ) -> Router {
+    if !enabled {
+        return router;
+    }
+    let mode = super::screens::Mode::detect(path, leptos_only);
+    attach_files(router, path, mode)
+}
+
+#[cfg(feature = "embedded-frontend")]
+fn attach_files(router: Router, _path: &str, mode: super::screens::Mode) -> Router {
     tracing::info!("Frontend serving: embedded (rust-embed, compiled into binary)");
     use axum::handler::HandlerWithoutStateExt;
     super::screens::attach(
@@ -209,51 +217,43 @@ fn attach_frontend(
 }
 
 #[cfg(not(feature = "embedded-frontend"))]
-fn attach_frontend(
-    router: Router,
-    state: &OrchestratorState,
-    mode: super::screens::Mode,
-) -> Router {
-    if state.serve_frontend {
-        // Uses `fallback()` (not `not_found_service()`) to preserve 200 status
-        // on SPA routes — `not_found_service` would force 404 on every fallback.
-        let dist = std::path::PathBuf::from(&state.frontend_path);
+fn attach_files(router: Router, path: &str, mode: super::screens::Mode) -> Router {
+    // Uses `fallback()` (not `not_found_service()`) to preserve 200 status
+    // on SPA routes — `not_found_service` would force 404 on every fallback.
+    let dist = std::path::PathBuf::from(path);
 
-        // SPA fallback: serve index.html for client-side routes, but 404 for a
-        // missing static asset. Serving index.html (text/html) for a *.js/*.css
-        // request makes the browser fail module loading with a cryptic "MIME type
-        // text/html" error that hides the real "frontend out of sync" cause.
-        let fallback = tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
-            let dist = dist.clone();
-            async move {
-                use axum::response::IntoResponse;
-                let path = req.uri().path().trim_start_matches('/').to_string();
-                if is_static_asset(&path) {
-                    return Ok::<_, std::convert::Infallible>(
-                        (axum::http::StatusCode::NOT_FOUND, "Not found").into_response(),
-                    );
-                }
-                match tokio::fs::read(dist.join(page_of(&path))).await {
-                    Ok(data) => Ok::<_, std::convert::Infallible>(
-                        axum::response::Response::builder()
-                            .status(axum::http::StatusCode::OK)
-                            .header(axum::http::header::CONTENT_TYPE, "text/html")
-                            .body(axum::body::Body::from(data))
-                            .unwrap(),
-                    ),
-                    Err(_) => Ok::<_, std::convert::Infallible>(
-                        (axum::http::StatusCode::NOT_FOUND, "Frontend not found").into_response(),
-                    ),
-                }
+    // SPA fallback: serve index.html for client-side routes, but 404 for a
+    // missing static asset. Serving index.html (text/html) for a *.js/*.css
+    // request makes the browser fail module loading with a cryptic "MIME type
+    // text/html" error that hides the real "frontend out of sync" cause.
+    let fallback = tower::service_fn(move |req: axum::http::Request<axum::body::Body>| {
+        let dist = dist.clone();
+        async move {
+            use axum::response::IntoResponse;
+            let path = req.uri().path().trim_start_matches('/').to_string();
+            if is_static_asset(&path) {
+                return Ok::<_, std::convert::Infallible>(
+                    (axum::http::StatusCode::NOT_FOUND, "Not found").into_response(),
+                );
             }
-        });
+            match tokio::fs::read(dist.join(page_of(&path))).await {
+                Ok(data) => Ok::<_, std::convert::Infallible>(
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::OK)
+                        .header(axum::http::header::CONTENT_TYPE, "text/html")
+                        .body(axum::body::Body::from(data))
+                        .unwrap(),
+                ),
+                Err(_) => Ok::<_, std::convert::Infallible>(
+                    (axum::http::StatusCode::NOT_FOUND, "Frontend not found").into_response(),
+                ),
+            }
+        }
+    });
 
-        let serve_dir = ServeDir::new(&state.frontend_path).fallback(fallback);
+    let serve_dir = ServeDir::new(path).fallback(fallback);
 
-        super::screens::attach(router, serve_dir, mode)
-    } else {
-        router
-    }
+    super::screens::attach(router, serve_dir, mode)
 }
 
 /// True when a request path targets a static file (JS/CSS/font/image/manifest…)

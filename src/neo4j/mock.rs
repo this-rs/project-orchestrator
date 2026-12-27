@@ -1616,6 +1616,68 @@ impl MockGraphStore {
 
 #[async_trait]
 impl GraphStore for MockGraphStore {
+    async fn unlink(&self, link: &crate::graph::links::HandLink) -> Result<bool> {
+        use crate::graph::links::{HandLink, ResourceRelation};
+        /// Takes `it` from what `of` holds. Says whether it was there.
+        async fn take<T: PartialEq>(
+            from: &RwLock<HashMap<Uuid, Vec<T>>>,
+            of: &Uuid,
+            it: &T,
+        ) -> bool {
+            let mut links = from.write().await;
+            let Some(held) = links.get_mut(of) else {
+                return false;
+            };
+            let before = held.len();
+            held.retain(|one| one != it);
+            held.len() < before
+        }
+        Ok(match link {
+            HandLink::MilestoneTask { milestone, task } => {
+                take(&self.milestone_tasks, milestone, task).await
+            }
+            HandLink::WorkspaceMilestoneTask { milestone, task } => {
+                take(&self.ws_milestone_tasks, milestone, task).await
+            }
+            HandLink::ReleaseTask { release, task } => {
+                take(&self.release_tasks, release, task).await
+            }
+            HandLink::TaskCommit { task, commit } => take(&self.task_commits, task, commit).await,
+            HandLink::PlanCommit { plan, commit } => take(&self.plan_commits, plan, commit).await,
+            HandLink::ProjectResource {
+                project,
+                resource,
+                relation,
+            } => {
+                let links = match relation {
+                    ResourceRelation::Implements => &self.resource_implementers,
+                    ResourceRelation::Uses => &self.resource_consumers,
+                };
+                take(links, resource, project).await
+            }
+            HandLink::ComponentProject { component } => {
+                let mut links = self.component_projects.write().await;
+                links.remove(component).is_some()
+            }
+            HandLink::SessionTask { session, task } => {
+                let mut links = self.session_links.write().await;
+                links.get_mut(session).is_some_and(|held| {
+                    let before = held.linked_tasks.len();
+                    held.linked_tasks.retain(|it| it.id != *task);
+                    held.linked_tasks.len() < before
+                })
+            }
+            HandLink::SessionPlan { session, plan } => {
+                let mut links = self.session_links.write().await;
+                links.get_mut(session).is_some_and(|held| {
+                    let before = held.linked_plans.len();
+                    held.linked_plans.retain(|it| it.id != *plan);
+                    held.linked_plans.len() < before
+                })
+            }
+        })
+    }
+
     fn capabilities(&self) -> StoreCapabilities {
         StoreCapabilities {
             // mock.rs:7037 — `vector_search_notes` scores every note with
@@ -6977,17 +7039,6 @@ impl WorkspaceStore for MockGraphStore {
         Ok(())
     }
 
-    async fn remove_task_from_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<()> {
-        if let Some(tasks) = self.ws_milestone_tasks.write().await.get_mut(&milestone_id) {
-            tasks.retain(|t| *t != task_id);
-        }
-        Ok(())
-    }
-
     async fn link_plan_to_workspace_milestone(
         &self,
         plan_id: Uuid,
@@ -7134,22 +7185,20 @@ impl WorkspaceStore for MockGraphStore {
         project_id: Uuid,
         resource_id: Uuid,
     ) -> Result<()> {
-        self.resource_implementers
-            .write()
-            .await
-            .entry(resource_id)
-            .or_default()
-            .push(project_id);
+        let mut links = self.resource_implementers.write().await;
+        let links = links.entry(resource_id).or_default();
+        if !links.contains(&project_id) {
+            links.push(project_id);
+        }
         Ok(())
     }
 
     async fn link_project_uses_resource(&self, project_id: Uuid, resource_id: Uuid) -> Result<()> {
-        self.resource_consumers
-            .write()
-            .await
-            .entry(resource_id)
-            .or_default()
-            .push(project_id);
+        let mut links = self.resource_consumers.write().await;
+        let links = links.entry(resource_id).or_default();
+        if !links.contains(&project_id) {
+            links.push(project_id);
+        }
         Ok(())
     }
 
@@ -7357,10 +7406,13 @@ impl WorkspaceStore for MockGraphStore {
     }
 
     async fn map_component_to_project(&self, component_id: Uuid, project_id: Uuid) -> Result<()> {
-        self.component_projects
-            .write()
-            .await
-            .insert(component_id, project_id);
+        // As the others: one end that is not there, and nothing moves.
+        let known = self.components.read().await.contains_key(&component_id)
+            && self.projects.read().await.contains_key(&project_id);
+        if known {
+            let mut links = self.component_projects.write().await;
+            links.insert(component_id, project_id);
+        }
         Ok(())
     }
 
@@ -11520,30 +11572,34 @@ impl ReleaseStore for MockGraphStore {
         Ok(found)
     }
 
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
-        let linked = |links: &HashMap<Uuid, Vec<Uuid>>, is_there: &dyn Fn(&Uuid) -> bool| {
-            let to_it = links.iter().filter(|(_, plans)| plans.contains(&plan_id));
-            let ids = to_it.map(|(milestone, _)| *milestone);
-            let mut ids: Vec<Uuid> = ids.filter(is_there).collect();
+    async fn list_milestones_of(&self, of: WorksToward) -> Result<Vec<MilestoneRef>> {
+        let (id, is_there) = match of {
+            WorksToward::Plan(id) => (id, self.plans.read().await.contains_key(&id)),
+            WorksToward::Task(id) => (id, self.tasks.read().await.contains_key(&id)),
+        };
+        if !is_there {
+            return Ok(Vec::new());
+        }
+        let (of_project, of_workspace) = match of {
+            WorksToward::Plan(_) => (&self.milestone_plans, &self.ws_milestone_plans),
+            WorksToward::Task(_) => (&self.milestone_tasks, &self.ws_milestone_tasks),
+        };
+        let holds = |links: &HashMap<Uuid, Vec<Uuid>>| {
+            let to_it = links.iter().filter(|(_, held)| held.contains(&id));
+            let mut ids: Vec<Uuid> = to_it.map(|(milestone, _)| *milestone).collect();
             ids.sort();
             ids
         };
-        if !self.plans.read().await.contains_key(&plan_id) {
-            return Ok(Vec::new());
-        }
         // An end that is not there links nothing, as the `MATCH` of Neo4j.
         let known = self.milestones.read().await;
-        let of_project = linked(&*self.milestone_plans.read().await, &|id| {
-            known.contains_key(id)
-        });
+        let mut of_project = holds(&*of_project.read().await);
+        of_project.retain(|id| known.contains_key(id));
         let known = self.workspace_milestones.read().await;
-        let of_workspace = linked(&*self.ws_milestone_plans.read().await, &|id| {
-            known.contains_key(id)
-        });
+        let mut of_workspace = holds(&*of_workspace.read().await);
+        of_workspace.retain(|id| known.contains_key(id));
         let of_project = of_project.into_iter().map(MilestoneRef::OfProject);
-        Ok(of_project
-            .chain(of_workspace.into_iter().map(MilestoneRef::OfWorkspace))
-            .collect())
+        let of_workspace = of_workspace.into_iter().map(MilestoneRef::OfWorkspace);
+        Ok(of_project.chain(of_workspace).collect())
     }
 
     async fn get_milestone_details(

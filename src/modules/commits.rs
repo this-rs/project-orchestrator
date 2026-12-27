@@ -3,7 +3,9 @@
 //! - `POST      /api/commits`
 //! - `GET       /api/commits/{commit_sha}/files`
 //! - `GET/POST  /api/tasks/{task_id}/commits`
+//! - `DELETE    /api/tasks/{task_id}/commits/{commit_sha}`
 //! - `GET/POST  /api/plans/{plan_id}/commits`
+//! - `DELETE    /api/plans/{plan_id}/commits/{commit_sha}`
 //! - `GET       /api/files/history`
 //! - `GET       /api/files/co-changers`
 //! - `GET       /api/projects/{project_id}/co-changes`
@@ -21,10 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, create, list, serve, there, Thing};
-use super::{Add, Create, Domain, Entity, List, NoFilter, Resource, Result, Written};
+use super::{add, create, delete, list, serve, there, untie, Thing};
+use super::{Add, Create, Delete, Domain, Entity, List, NoFilter, Resource, Result, Written};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent, EntityType};
+use crate::graph::links::HandLink;
 use crate::graph::ReinforcementPayload;
 use crate::neo4j::models::{
     deserialize_files_changed, CoChangePair, CoChanger, CommitFileInfo, CommitNode,
@@ -53,11 +56,19 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
             "/api/tasks/{task_id}/commits",
             get(list::<OfTask>).post(add::<OfTask>),
         )
+        .route(
+            "/api/tasks/{task_id}/commits/{commit_sha}",
+            axum::routing::delete(delete::<OfTask>),
+        )
         .with_state(serve(state, OfTask(store())));
     let of_plans = Router::new()
         .route(
             "/api/plans/{plan_id}/commits",
             get(list::<OfPlan>).post(add::<OfPlan>),
+        )
+        .route(
+            "/api/plans/{plan_id}/commits/{commit_sha}",
+            axum::routing::delete(delete::<OfPlan>),
         )
         .with_state(serve(state, OfPlan(store())));
     let history = Router::new()
@@ -281,7 +292,8 @@ struct OfTask(Arc<dyn GraphStore>);
 
 impl Resource for OfTask {
     type Parent = Uuid;
-    type Id = Uuid;
+    /// A task, and the hash of a commit.
+    type Id = (Uuid, String);
 }
 
 impl List for OfTask {
@@ -307,11 +319,20 @@ impl Add for OfTask {
     }
 }
 
+impl Delete for OfTask {
+    async fn delete(&self, (task, hash): (Uuid, String)) -> Result<CrudEvent> {
+        let commit = hash.clone();
+        untie(&*self.0, HandLink::TaskCommit { task, commit }).await?;
+        Ok(event(&hash, CrudAction::Unlinked).with_related(EntityType::Task, task.to_string()))
+    }
+}
+
 struct OfPlan(Arc<dyn GraphStore>);
 
 impl Resource for OfPlan {
     type Parent = Uuid;
-    type Id = Uuid;
+    /// A plan, and the hash of a commit.
+    type Id = (Uuid, String);
 }
 
 impl List for OfPlan {
@@ -334,6 +355,14 @@ impl Add for OfPlan {
         Ok(vec![
             event(&hash, CrudAction::Linked).with_related(EntityType::Plan, plan.to_string())
         ])
+    }
+}
+
+impl Delete for OfPlan {
+    async fn delete(&self, (plan, hash): (Uuid, String)) -> Result<CrudEvent> {
+        let commit = hash.clone();
+        untie(&*self.0, HandLink::PlanCommit { plan, commit }).await?;
+        Ok(event(&hash, CrudAction::Unlinked).with_related(EntityType::Plan, plan.to_string()))
     }
 }
 

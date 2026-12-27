@@ -9,7 +9,7 @@ on:
     # which runs everything (build, API, coverage and the parity matrix). See the FULL-tier `if`.
     # ready_for_review: marking a draft PR into main as ready is what starts its FULL tier.
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, "integ/**", "consolidation/**", feat/continuity-notes-obrain, feat/upgrade-obrain-leptos]
+    branches: [main, "integ/**", "consolidation/**"]
   # Cold run: nothing restored from any cache (see "Cache policy" below).
   schedule:
     - cron: "17 3 * * *"

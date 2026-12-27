@@ -108,6 +108,7 @@ use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::Claims;
 use crate::chat::envelope::{identify_caller, session_header, SpawnCaller, THROUGH_TOOLS_HEADER};
 use crate::events::{CrudEvent, EventEmitter, GraphEvent, HybridEmitter};
+use crate::graph::links::HandLink;
 use crate::neo4j::models::WorkspaceNode;
 use crate::neo4j::GraphStore;
 
@@ -578,6 +579,15 @@ struct NoFilter {}
 fn read_id(text: &str, of: &str) -> Result<Uuid> {
     let unread = |_| AppError::BadRequest(format!("Invalid {of} ID"));
     text.parse().map_err(unread)
+}
+
+/// Takes away a link that was set by hand. One that is not there is said, whichever of its ends is missing: whoever
+/// asked had something else in mind.
+async fn untie(store: &dyn GraphStore, link: HandLink) -> Result<()> {
+    match store.unlink(&link).await? {
+        true => Ok(()),
+        false => Err(AppError::NotFound(link.absent())),
+    }
 }
 
 /// Refuses what would go to a project that is not there: it would be found in none, nor among what every project has.

@@ -59,10 +59,12 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::conversations::Cible;
 use super::plan::Entree as EntreePlan;
 use super::task::{self, ecritures, EntreeTache, SUPPRESSION};
-use super::vues::noeud_de_cet_id;
+use super::vues::{aretes_de_type, noeud_de_cet_id};
 use super::{etiquettes, step, Ecriture, Etat, ObrainGraphStore};
+use crate::graph::links::HandLink;
 use crate::neo4j::client::{pascal_to_snake_case, snake_to_pascal_case};
 use crate::neo4j::models::*;
 
@@ -306,6 +308,30 @@ impl IndexLiens {
         }
         let vises = self.porteurs.get(&Lie::Plan(plan)).into_iter().flatten();
         Ok(vises.copied())
+    }
+
+    /// What `tache` was put in by itself. A task has few edges: they are read again, and one that comes from what this
+    /// index does not hold refuses, instead of being left out.
+    fn porteurs_de_la_tache(
+        &self,
+        db: &ObrainDB,
+        tache: Uuid,
+        noeud: NodeId,
+    ) -> Result<Vec<Porteur>> {
+        let porteurs = self.porteurs.get(&Lie::Tache(tache));
+        let porteurs: Vec<Porteur> = porteurs.into_iter().flatten().copied().collect();
+        let lues = porteurs
+            .iter()
+            .filter_map(|p| self.liens.get(p)?.get(&Lie::Tache(tache)));
+        let lues: HashSet<EdgeId> = lues.flatten().copied().collect();
+        let aretes = aretes_de_type(db, noeud, Direction::Incoming, INCLUT_TACHE);
+        if let Some((de, _)) = aretes.iter().find(|(_, arete)| !lues.contains(arete)) {
+            bail!(
+                "tâche {tache} : la base porte un lien que l'index n'a pas pu lire ({INCLUT_TACHE} depuis {de:?}) ; la \
+                 réponse serait partielle, elle est refusée"
+            );
+        }
+        Ok(porteurs)
     }
 }
 
@@ -604,6 +630,29 @@ fn ordre_des_taches(a: &TaskNode, b: &TaskNode, page: &Page) -> Ordering {
     cle.then_with(|| a.id.cmp(&b.id))
 }
 
+/// Deletes these edges, one write each. One that the engine keeps stops everything: it would come back with the next
+/// opening.
+pub(super) fn couper_les_aretes(
+    w: &mut Ecriture<'_>,
+    aretes: impl IntoIterator<Item = EdgeId>,
+) -> Result<()> {
+    for arete in aretes {
+        w.etape()?;
+        if !w.db.delete_edge(arete) {
+            bail!("obrain a refusé la suppression de l'arête {arete:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The edges to delete: those of one type at `pres`, and among them those that go to `loin`, or all.
+pub(super) struct Coupe {
+    pub(super) pres: NodeId,
+    pub(super) sens: Direction,
+    pub(super) relation: &'static str,
+    pub(super) loin: Option<NodeId>,
+}
+
 // ============================================================================
 // The methods (`release.rs`, `workspace.rs` and `mod.rs` delegate to them)
 // ============================================================================
@@ -642,8 +691,8 @@ impl ObrainGraphStore {
         .await
     }
 
-    /// Takes the link away; nothing to do when there is none.
-    pub(super) async fn lien_retirer(&self, porteur: Porteur, lie: Lie) -> Result<()> {
+    /// Takes the link away. Says whether it was there.
+    pub(super) async fn lien_retirer(&self, porteur: Porteur, lie: Lie) -> Result<bool> {
         self.ecrire(
             || (),
             move |(), w: &mut Ecriture<'_>| {
@@ -653,26 +702,76 @@ impl ObrainGraphStore {
                     lie.noeud(&etat)?;
                     match etat.liens.liens.get(&porteur).and_then(|m| m.get(&lie)) {
                         Some(a) => a.clone(),
-                        None => return Ok(()),
+                        None => return Ok(false),
                     }
                 };
-                ecritures(w, |w| {
-                    for arete in aretes {
-                        w.etape()?;
-                        if !w.db.delete_edge(arete) {
-                            bail!(
-                                "obrain a refusé la suppression de l'arête {arete:?} ({porteur})"
-                            );
-                        }
-                    }
-                    Ok(())
-                })?;
+                ecritures(w, |w| couper_les_aretes(w, aretes))?;
                 w.rendre_durable()?;
                 w.index_mut()?.liens.retirer(porteur, &lie);
-                Ok(())
+                Ok(true)
             },
         )
         .await
+    }
+
+    /// Deletes the edges of one type between two nodes, looked for from `pres`, the end that has few of any type. Says
+    /// whether there was one; `oublier` then takes the link from the index.
+    pub(super) async fn couper(
+        &self,
+        trouver: impl FnOnce(&Etat) -> Result<Option<Coupe>> + Send + 'static,
+        oublier: impl FnOnce(&mut Etat) + Send + 'static,
+    ) -> Result<bool> {
+        self.ecrire(
+            || (),
+            move |(), w: &mut Ecriture<'_>| {
+                let Some(coupe) = trouver(&*w.index()?)? else {
+                    return Ok(false);
+                };
+                let mut aretes = aretes_de_type(w.db, coupe.pres, coupe.sens, coupe.relation);
+                aretes.retain(|(autre, _)| coupe.loin.is_none_or(|loin| loin == *autre));
+                if aretes.is_empty() {
+                    return Ok(false);
+                }
+                let aretes = aretes.into_iter().map(|(_, arete)| arete);
+                ecritures(w, |w| couper_les_aretes(w, aretes))?;
+                w.rendre_durable()?;
+                oublier(&mut *w.index_mut()?);
+                Ok(true)
+            },
+        )
+        .await
+    }
+
+    /// Takes away a link that was set by hand. Says whether it was there.
+    pub(super) async fn delier(&self, lien: &HandLink) -> Result<bool> {
+        match lien {
+            HandLink::MilestoneTask { milestone, task } => {
+                self.lien_retirer(Porteur::Jalon(*milestone), Lie::Tache(*task))
+                    .await
+            }
+            HandLink::WorkspaceMilestoneTask { milestone, task } => {
+                self.lien_retirer(Porteur::JalonEspace(*milestone), Lie::Tache(*task))
+                    .await
+            }
+            HandLink::ReleaseTask { release, task } => {
+                self.lien_retirer(Porteur::Release(*release), Lie::Tache(*task))
+                    .await
+            }
+            HandLink::TaskCommit { task, commit } => self.delier_tache_commit(*task, commit).await,
+            HandLink::PlanCommit { plan, commit } => self.delier_plan_commit(*plan, commit).await,
+            HandLink::ProjectResource {
+                project,
+                resource,
+                relation,
+            } => self.delier_ressource(*project, *resource, *relation).await,
+            HandLink::ComponentProject { component } => self.delier_composant(*component).await,
+            HandLink::SessionTask { session, task } => {
+                self.dissocier(*session, Cible::Tache(*task)).await
+            }
+            HandLink::SessionPlan { session, plan } => {
+                self.dissocier(*session, Cible::Plan(*plan)).await
+            }
+        }
     }
 
     /// Reads the tasks of a holder the base holds; `R::default()` when it holds none of this
@@ -859,28 +958,34 @@ impl ObrainGraphStore {
         })
     }
 
-    /// The milestones that a plan targets: those of a project first, then by id.
-    pub(super) fn jalons_vises(&self, plan: Uuid) -> Result<Vec<MilestoneRef>> {
-        self.lire(|_, etat| {
+    /// The milestones that a plan targets, or where a task was put: those of a project first, then by id.
+    pub(super) fn jalons_de(&self, quoi: WorksToward) -> Result<Vec<MilestoneRef>> {
+        self.lire(|db, etat| {
             // One that opening quarantined refuses, by name.
-            if etat.plans.plan(plan)?.is_none() {
-                return Ok(Vec::new());
-            }
-            let mut vises: Vec<(bool, Uuid)> = etat
-                .liens
-                .vises_par(plan)?
+            let porteurs: Vec<Porteur> = match quoi {
+                WorksToward::Plan(plan) => match etat.plans.plan(plan)? {
+                    Some(_) => etat.liens.vises_par(plan)?.collect(),
+                    None => Vec::new(),
+                },
+                WorksToward::Task(tache) => match etat.taches.tache(tache)? {
+                    Some(e) => etat.liens.porteurs_de_la_tache(db, tache, e.noeud)?,
+                    None => Vec::new(),
+                },
+            };
+            let mut jalons: Vec<(bool, Uuid)> = porteurs
+                .into_iter()
                 .filter_map(|porteur| match porteur {
                     Porteur::Jalon(id) => Some((false, id)),
                     Porteur::JalonEspace(id) => Some((true, id)),
                     Porteur::Release(_) => None,
                 })
                 .collect();
-            vises.sort_unstable();
+            jalons.sort_unstable();
             let dit = |(espace, id)| match espace {
                 true => MilestoneRef::OfWorkspace(id),
                 false => MilestoneRef::OfProject(id),
             };
-            Ok(vises.into_iter().map(dit).collect())
+            Ok(jalons.into_iter().map(dit).collect())
         })
     }
 

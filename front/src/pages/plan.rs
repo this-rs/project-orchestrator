@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
-use po_contract::objectives::ObjectiveSeen;
+use po_contract::objectives::{AddPlanRequest, ObjectiveSeen};
 use po_contract::plans::{
     AddConstraintRequest, ConstraintSeen, ConstraintType, CreateTaskRequest, PlanSeen, PlanStatus,
     PlanWhole, TasksDone,
@@ -14,11 +14,12 @@ use uuid::Uuid;
 
 use super::conversations::Conversations;
 use super::notes::tags_in;
-use super::objectives::kind_of;
+use super::objectives::{LinkObjective, kind_of, objective};
 use super::one::{One, Without, named_here};
-use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends};
+use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends, takes_away};
 use super::plans::{Done, Write, at, delete, stands};
 use super::projects::page_of;
+use super::relations::{Linked, unlink};
 use super::tasks::{Edit, TaskBoard, TaskRow, from_one_to_ten, title_of};
 use crate::address::keep;
 use crate::api::{self, encoded};
@@ -76,6 +77,7 @@ enum Doing {
     /// That constraint, again.
     TheConstraint(ConstraintSeen),
     ACommit,
+    AnObjective,
 }
 
 #[component]
@@ -223,6 +225,14 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         Some(view! { <Facts items=all.into() /> })
     };
     let again = Callback::new(move |()| plan.again());
+    let look_again = Callback::new(move |()| toward.again());
+    let goes_toward = move |it: ObjectiveSeen| {
+        let at = format!("{}/plans/{id}", super::objectives::at(&it));
+        objective(
+            it,
+            unlink(at, tr!("front.links.objectiveUnlinked"), look_again),
+        )
+    };
     view! {
         <article class="po-page">
             <header class="po-thing">
@@ -239,8 +249,13 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
             <Tasks id=id tasks=tasks plan=plan on_add=Callback::new(move |()| doing.set(Some(Doing::ATask))) />
             <Constraints constraints=constraints doing=doing again=again />
             <Decisions tasks=tasks />
-            <Commits commits=commits nothing=tr!("planDetail.artefacts.noCommits")
+            <Commits of=at(id) commits=commits nothing=tr!("planDetail.artefacts.noCommits")
                 on_link=Callback::new(move |()| doing.set(Some(Doing::ACommit))) />
+            <Linked title=Concept::Objectives.name() of=toward.state again=look_again
+                nothing=tr!("front.links.noObjectives") row=goes_toward
+                action=ViewFnOnce::from(move || view! {
+                    <AddButton says=tr!("front.links.linkObjective") on_press=move || doing.set(Some(Doing::AnObjective)) />
+                }) />
             <Conversations of="plan" id=id />
             <Section title=tr!("planDetail.details.title")>{details}</Section>
         </article>
@@ -252,6 +267,15 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
                 Doing::ATask => view! { <WriteTask plan=id open=open on_done=again /> }.into_any(),
                 Doing::AConstraint => view! { <WriteConstraint plan=id open=open on_done=again /> }.into_any(),
                 Doing::TheConstraint(it) => view! { <WriteConstraint plan=id constraint=it open=open on_done=again /> }.into_any(),
+                Doing::AnObjective => {
+                    let linked = toward.ready().unwrap_or_default();
+                    let linked = linked.iter().map(|it| it.id).collect();
+                    let asks = move |it: &ObjectiveSeen| {
+                        let plan_id = id.to_string();
+                        (format!("{}/plans", super::objectives::at(it)), AddPlanRequest { plan_id })
+                    };
+                    view! { <LinkObjective linked=linked asks=asks open=open on_done=look_again /> }.into_any()
+                }
                 Doing::ACommit => {
                     let done = Callback::new(move |()| commits.again());
                     view! { <LinkCommit to=at(id) open=open on_done=done /> }.into_any()
@@ -445,16 +469,8 @@ fn Constraints(
     let row = move |it: ConstraintSeen| {
         let (id, edited) = (it.id, it.clone());
         let remove = move || {
-            leptos::task::spawn_local(async move {
-                let at = format!("/api/constraints/{id}");
-                match api::change(Method::DELETE, &at, None::<&()>).await {
-                    Ok(()) => {
-                        again.try_run(());
-                        notices.done(tr!("planDetail.toast.constraintDeleted"));
-                    }
-                    Err(why) => notices.failed(why.said()),
-                }
-            });
+            let done = tr!("planDetail.toast.constraintDeleted");
+            takes_away(notices, format!("/api/constraints/{id}"), done, again);
         };
         let actions = vec![
             Action::new(tr!("tasks.actions.edit"), lu::LuPencil, move || {

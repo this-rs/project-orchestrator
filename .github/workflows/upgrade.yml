@@ -3,22 +3,18 @@ name: Upgrade from PO v0.0.20 and v0.0.21
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/leptos-workspace, feat/leptos-native-upgrade, feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
+    branches: ["consolidation/**", main]
+    # What an upgrade goes through: the copy, the way back, the start of the server and which screens it serves. It takes
+    # an hour and a half: what the screens show is checked by `CI / Front (Leptos)`, or here when one asks for it.
     paths:
       - .github/workflows/upgrade.yml
-      - tests/parite/**
+      - tests/parite/upgrade*
       - src/storage/**
-      - src/obrain/**
-      - src/modules/**
-      - src/lib.rs
+      - src/meilisearch/**
       - src/main.rs
-      - front/**
+      - src/api/screens.rs
       - e2e/**
-      - crates/po-contract/**
-      - src/api/**
       - scripts/build-obrain-leptos.sh
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
 
 permissions:
@@ -26,7 +22,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: upgrade-v21-${{ github.event.pull_request.number || github.run_id }}
+  group: upgrade-recovery-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -57,6 +53,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check that the loss oracle rejects stale responses
+        run: node --test e2e/ws-gate.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
@@ -109,6 +107,12 @@ jobs:
           name: upgrade-v20-results
           path: ${{ runner.temp }}/upgrade-v20.jsonl
           if-no-files-found: warn
+      - name: Check an unconfigured server in automatic, forced, mixed and API-only modes
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
+            | tee "$RUNNER_TEMP/leptos-firstboot.json"
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |
