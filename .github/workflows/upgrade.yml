@@ -2,7 +2,7 @@ name: Upgrade from PO v0.0.20 and v0.0.21
 
 on:
   push:
-    branches: [feat/qualify-leptos-server-lag]
+    branches: [feat/qualify-leptos-settings]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: ["consolidation/**", main]
@@ -109,6 +109,9 @@ jobs:
           name: upgrade-v20-results
           path: ${{ runner.temp }}/upgrade-v20.jsonl
           if-no-files-found: warn
+      - name: Reconcile release manifests with raw indexes and reject damaged reports
+        run: python3 e2e/verify_roundtrip.py "$RUNNER_TEMP" | tee "$RUNNER_TEMP/leptos-migrations.jsonl"
+        shell: bash
       - name: Check an unconfigured server in automatic, forced, mixed and API-only modes
         if: success() || failure()
         run: |
@@ -217,6 +220,82 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/neural-upgrade.cjs > "$RUNNER_TEMP/leptos-neural-upgrade.json"
           cat "$RUNNER_TEMP/leptos-neural-upgrade.json"
+      - name: Reopen the local registry and confirm that a second import is refused
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-registry-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/registry-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Test model policy edits and preserve an unrelated project
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-policy-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/policy-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Check global and project routing after removal of an override
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-routing-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/routing-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Verify note consent and the local retraction receipt with sharing disabled
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-sharing-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/sharing-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Rebuild vectors and synapses from an earlier provider-free database
+        if: success() || failure()
+        env:
+          PO_TEST_SEMANTIC: 1
+          PO_TEST_DELAY_EMBEDDINGS: 1
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/backfill-upgrade.cjs > "$RUNNER_TEMP/leptos-backfill-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-backfill-upgrade.json" >/dev/null
+      - name: Check project maintenance and its global scope with isolated data
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/upkeep-upgrade.cjs > "$RUNNER_TEMP/leptos-upkeep-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-upkeep-upgrade.json" >/dev/null
+      - name: Verify code analysis and the generated plan in a synthetic repository
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/code-analysis-upgrade.cjs > "$RUNNER_TEMP/leptos-code-analysis-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-code-analysis-upgrade.json" >/dev/null
+      - name: Check local routing and an isolated search engine registration
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/search-settings-upgrade.cjs > "$RUNNER_TEMP/leptos-search-settings-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-search-settings-upgrade.json" >/dev/null
+      - name: Preview capabilities and probe the loopback test provider
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/provider-checks-upgrade.cjs > "$RUNNER_TEMP/leptos-provider-checks-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-provider-checks-upgrade.json" >/dev/null
       - name: Reopen a disposable local vault and verify metadata and locking
         if: success() || failure()
         run: |
@@ -256,6 +335,7 @@ jobs:
           name: upgrade-v21-results
           path: |
             ${{ runner.temp }}/upgrade.jsonl
+            ${{ runner.temp }}/leptos-migrations.jsonl
             ${{ runner.temp }}/leptos*.json
           if-no-files-found: warn
       - name: Check comparison reports and temporary UI mounts
@@ -339,8 +419,10 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --no-default-features --features obrain-backend --lib -- \
-            routing_forms_obrain_process_restart runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
+            routing_forms_obrain_process_restart modules::backfills::tests:: runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'stale_cancel_does_not_stop_the_next_batch ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'a_disappearing_local_package_never_triggers_a_remote_import ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
       - uses: ./.github/actions/trunk

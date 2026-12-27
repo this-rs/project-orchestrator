@@ -110,6 +110,48 @@ async function change(page, task, item, method, before) {
   writes.push({ method, path })
 }
 
+// This registers a commit record in the graph only. No Git repository,
+// files or sync request participate in this operation.
+const commit = { hash: '7c03'.repeat(10), author: 'Local test author',
+  message: 'Keep both relationships', timestamp: '2026-01-02T03:04:05Z' }
+const links = task => '/api/tasks/' + task.id + '/commits'
+const commitWrites = []
+async function register(client, task) {
+  const { page, request } = client
+  assert.deepEqual(await request(links(task)), [])
+  await page.getByRole('button', { name: 'Link commit', exact: true }).click()
+  const form = page.locator('dialog[open]')
+  await form.getByLabel('Commit SHA', { exact: true }).fill(commit.hash)
+  await form.getByLabel('Register metadata before linking').check()
+  await form.getByLabel('Message', { exact: true }).fill(commit.message)
+  await form.getByLabel('Author', { exact: true }).fill(commit.author)
+  await form.getByLabel('Commit date (RFC 3339)').fill(commit.timestamp)
+  const watch = path => page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === path)
+  const record = r => {
+    const path = new URL(r.url()).pathname
+    if (r.method() === 'POST' && [links(task), '/api/commits'].includes(path)) commitWrites.push(path)
+  }
+  page.on('request', record)
+  const [created, linked] = await Promise.all([
+    watch('/api/commits'), watch(links(task)), form.getByRole('button', { name: 'Link', exact: true }).click()
+  ])
+  assert.equal(created.status(), 200)
+  assert.deepEqual(created.request().postDataJSON(), commit)
+  assert.deepEqual(await created.json(), { ...commit, sync_triggered: false })
+  assert.equal(linked.status(), 204)
+  assert.deepEqual(linked.request().postDataJSON(), { commit_hash: commit.hash })
+  await form.waitFor({ state: 'hidden' })
+  assert.deepEqual(commitWrites, ['/api/commits', links(task)])
+  page.off('request', record)
+}
+
+async function checkCommit({ page, request }, task) {
+  assert.deepEqual(await request(links(task)), [commit])
+  await page.getByText(commit.message, { exact: true }).waitFor()
+  await page.getByText(commit.author, { exact: true }).waitFor()
+  await page.getByText(commit.hash.slice(0, 7), { exact: true }).waitFor()
+}
+
 async function run(browser) {
   const first = await signIn(browser)
   const project_id = env.PO_TEST_PROJECT
@@ -121,6 +163,8 @@ async function run(browser) {
   assert(!shared.project_id)
   await first.request(api(own) + '/plans', { plan_id: plan.id })
   await open(first.page, task)
+  await register(first, task)
+  await checkCommit(first, task)
   await persisted(first, plan, task, own, [])
 
   const peer = await first.context.newPage()
@@ -174,6 +218,7 @@ async function run(browser) {
   await exec(env.PO_TEST_RESTART, [], { timeout: 190000 })
   const after = await signIn(browser)
   await open(after.page, task)
+  await checkCommit(after, task)
   await persisted(after, plan, task, own, [shared])
   await change(after.page, task, shared, 'DELETE', [shared])
   await persisted(after, plan, task, own, [])
@@ -181,10 +226,11 @@ async function run(browser) {
   await exec(env.PO_TEST_RESTART, [], { timeout: 190000 })
   const last = await signIn(browser)
   await open(last.page, task)
+  await checkCommit(last, task)
   await persisted(last, plan, task, own, [])
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ test: 'direct task objectives independent from plan membership',
-    task: task.id, plan: plan.id, inherited: own.id, writes, losses, restarts: 2 }))
+    commitWrites, commit, task: task.id, plan: plan.id, inherited: own.id, writes, losses, restarts: 2 }))
 }
 
 ;(async () => {

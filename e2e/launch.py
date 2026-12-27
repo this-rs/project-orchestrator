@@ -170,6 +170,14 @@ auth:
         return result
 
     def start(create):
+        # Exercise maintenance on notes written before a vector provider was
+        # configured. Only restarts receive the loopback test provider.
+        boot_env = server_env
+        if create and os.getenv("PO_TEST_DELAY_EMBEDDINGS") == "1":
+            if os.getenv("PO_TEST_SEMANTIC") != "1":
+                raise ValueError("delayed embeddings require the test vector service")
+            boot_env = {**server_env, "EMBEDDING_PROVIDER": "disabled"}
+            boot_env.pop("EMBEDDING_URL", None)
         with log.open("wb") as out:
             command = [args.binary, "serve", "--port", str(port)]
             if args.leptos_only and create:
@@ -178,7 +186,7 @@ auth:
             server = subprocess.Popen(
                 command, cwd=work, stdout=out,
                 stderr=subprocess.STDOUT, start_new_session=True,
-                env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
+                env={**boot_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
         try:
             deadline = time.monotonic() + 120
             while server.poll() is None and time.monotonic() < deadline:
