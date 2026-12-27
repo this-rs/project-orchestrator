@@ -5,7 +5,7 @@ const { chromium } = require('playwright')
 const { installGate } = require('./ws-gate.cjs')
 const { setTimeout: delay } = require('node:timers/promises')
 const assert = require('node:assert/strict')
-const { url, profile, credentials, version, task, note } = JSON.parse(readFileSync(0, 'utf8'))
+const { url, profile, credentials, version, task, rounds } = JSON.parse(readFileSync(0, 'utf8'))
 assert.equal(new URL(url).hostname, '127.0.0.1')
 assert.equal(new URL(url).protocol, 'http:')
 const path = '/workspace/upgrade/tasks/' + task
@@ -24,25 +24,38 @@ async function loseOnMigratedScreen(context) {
   await gate.ready
   const path = '/workspace/upgrade/notes'
   await page.goto(path)
-  const row = page.locator('.po-rows > li .po-row-link[href="/next' + path + '/' + note.id + '"]')
-  await row.waitFor()
-  await until(() => gate.auth === 1 && gate.idle(), 'no ready WebSocket and settled snapshot')
-  assert.equal((await row.innerText()).trim(), note.before)
-  const nav = []
+  const row = id => page.locator('.po-rows > li .po-row-link[href="/next' + path + '/' + id + '"]')
+  const nav = [], evidence = [], errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  for (const change of rounds[0]) await row(change.id).waitFor()
   page.on('framenavigated', frame => nav.push(frame.url()))
-  gate.lose = true
-  const delivered = gate.delivered
-  console.log('ready-for-migrated-note')
-  await until(() => gate.ids.has(note.id), 'the targeted change never reached the relay')
-  assert.equal((await row.innerText()).trim(), note.before, 'screen was not stale')
-  const sequence = await gate.recover('upgrade', note.id, note.after)
-  await row.filter({ hasText: note.after }).waitFor()
-  assert.equal((await row.innerText()).trim(), note.after)
-  assert.deepEqual([gate.auth,gate.delivered,gate.signals], [1,delivered,0])
-  assert.deepEqual(gate.errors, [])
-  assert.deepEqual(nav, [])
-  console.log(JSON.stringify({ phase: 'upgraded-profile', version, task, note: note.id,
-    dropped: gate.dropped, sequence, checkpoint: gate.checkpoint }))
+  for (const [index, changes] of rounds.entries()) {
+    await until(() => gate.auth === 1 && gate.idle(), 'no ready WebSocket and settled snapshot')
+    const before = async () => {
+      for (const {id, previous} of changes) assert.equal((await row(id).innerText()).trim(), previous)
+    }
+    await before()
+    gate.ids.clear()
+    const {dropped, delivered} = gate
+    gate.lose = true
+    console.log('ready-for-migrated-note ' + index)
+    await until(() => changes.every(n => gate.ids.has(n.id)), 'missing targeted data at relay')
+    await before()
+    const [first, ...others] = changes
+    const sequence = await gate.recover('upgrade', first.id, first.content, others)
+    for (const {id, content} of changes) {
+      await row(id).filter({ hasText: content }).waitFor()
+      assert.equal((await row(id).innerText()).trim(), content)
+    }
+    assert.deepEqual([gate.auth,gate.delivered,gate.signals], [1,delivered,0])
+    assert.deepEqual(gate.errors, [])
+    assert.deepEqual(errors, [])
+    assert.deepEqual(nav, [])
+    evidence.push({ids: changes.map(n => n.id), dropped: gate.dropped - dropped,
+      sequence, checkpoint: gate.checkpoint})
+  }
+  console.log(JSON.stringify({phase: 'upgraded-profile', version, task, rounds: evidence,
+    dropped: gate.dropped, sequence: evidence.at(-1).sequence, checkpoint: gate.checkpoint}))
 }
 
 async function run() {

@@ -62,3 +62,16 @@ test('a late successful HTTP response with the previous content fails', async ()
   const { gate } = setup('old')
   await assert.rejects(gate.recover('w', 'n', 'new'), /expected change/)
 })
+
+test('reject a recovery snapshot containing only the first concurrent write', async () => {
+  const { gate } = setup('new')
+  gate.ids.add('other')
+  await assert.rejects(gate.recover('w', 'n', 'new', [{id: 'other', content: 'also new'}]), /expected change/)
+})
+
+test('the previous round cannot stand in for another dropped write', async () => {
+  const { gate } = setup('new')
+  gate.ids.clear()
+  gate.ids.add('other')
+  await assert.rejects(gate.recover('w', 'n', 'new', [{id: 'other', content: 'again'}]), /not dropped/)
+})

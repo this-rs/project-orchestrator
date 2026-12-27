@@ -1,6 +1,8 @@
 //! Optional qualification host compiled only by build.py in its private workspace.
 //! The existing Tauri transport and native cookie jar are used without an HTTP listener.
 mod ipc;
+#[cfg(all(target_os = "macos", feature = "qualification-probe"))]
+mod macos_probe;
 mod ws_bridge;
 
 use project_orchestrator::{runtime, Config, EngineOptions};
@@ -123,6 +125,10 @@ fn main() -> anyhow::Result<()> {
             ws_bridge::po_ws_close,
         ])
         .on_page_load(|view, load| {
+            #[cfg(all(target_os = "macos", feature = "qualification-probe"))]
+            if load.event() == tauri::webview::PageLoadEvent::Finished {
+                macos_probe::start(view.app_handle());
+            }
             if load.event() == tauri::webview::PageLoadEvent::Started {
                 let app = view.app_handle().clone();
                 tauri::async_runtime::spawn(async move {

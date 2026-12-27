@@ -30,6 +30,7 @@ def parse_args():
     parser.add_argument("--po", type=Path, default=HERE.parent,
                         help="PO checkout including tests/parite")
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
+    parser.add_argument("--private-log", action="store_true", help="keep server diagnostics inside the temporary profile")
     parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
     parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
@@ -269,7 +270,7 @@ def main():
             return result
         finally:
             log = work / "po.log"
-            if result and log.is_file():
+            if result and not args.private_log and log.is_file():
                 for line in log.read_text(errors="replace").splitlines()[-25:]:
                     print(line[:500], file=sys.stderr)
 
