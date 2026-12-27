@@ -121,6 +121,14 @@ def expected_tasks(initial, phase_index, core_only):
             for index, task in enumerate(initial)]
 
 
+def verify_later_rejections(middle, last, core_only):
+    # A claim inside a transient result is no substitute for the HTTP log.
+    invalid = dict(method="POST", path="/api/feedback", status=400)
+    expected = [] if core_only else [invalid, invalid]
+    require(middle.get("rejected") == expected, "missing or unexpected feedback refusal")
+    require(last.get("rejected") == [], "unexpected rejected write during final read")
+
+
 def verify(data, core_only=False, react_sha=REACT_SHA, po_sha=PO_SHA):
     require(data["backend"] == "obrain" and data["skipped"] == [], "wrong backend or skipped cases")
     revisions(data, react_sha, po_sha)
@@ -136,6 +144,7 @@ def verify(data, core_only=False, react_sha=REACT_SHA, po_sha=PO_SHA):
         require([s["phase"] for s in run["phases"]] == list(PHASES), "missing phase")
         first, middle, last = run["phases"]
         verify_initial(first)
+        verify_later_rejections(middle, last, core_only)
         plan = first["plan"]
         plans.add(plan["id"])
         require([p["slug"] for p in plan["projects"]] == list(SLUGS), "project identities")

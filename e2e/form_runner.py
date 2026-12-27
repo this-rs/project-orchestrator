@@ -46,7 +46,11 @@ def stop(server, mode="term"):
     return code
 
 
-def run(work, mode, core_only):
+def run(work, mode, core_only, *, skills_only=False, with_import=False):
+    if skills_only and (not core_only or os.environ.get("PO_TEST_SKILLS") != "1"):
+        raise ValueError("the isolated skills suite requires PO_TEST_SKILLS=1")
+    if with_import and not skills_only:
+        raise ValueError("skill import is confined to the skills suite")
     po.COMPTE["password"] = secrets.token_hex(16)
     po.JETON.clear()
     with socket.socket() as sock:
@@ -160,13 +164,21 @@ auth:
                        PO_PROOF_DIR=str(work), TMPDIR=str(work), PO_CORE_ONLY=str(int(core_only)))
             if not core_only and os.environ.get("PO_TEST_SPACES") == "1":
                 env["PO_TEST_SPACES"] = "1"
+            if skills_only:
+                env.update(PO_TEST_SKILLS="1", PO_SKILL_IMPORT=str(int(with_import)))
             # Each phase creates a new browser and performs a new login. No page,
             # service worker, credentials or application cache survives a restart.
+            browser_script = "skills.cjs" if skills_only else "forms.cjs"
             suite = subprocess.run(
-                ["node", HERE / "forms.cjs", phase], env=env, check=True,
+                ["node", HERE / browser_script, phase], env=env, check=True,
                 stdout=subprocess.PIPE, text=True, timeout=540)
             result = json.loads(suite.stdout)
-            if result["phase"] != phase or result["checked_tasks"] != 4:
+            if skills_only:
+                complete = (result.get("checked_skills") == (4 if with_import and not create else 2)
+                            and result.get("with_import") is with_import)
+            else:
+                complete = result.get("checked_tasks") == 4
+            if result["phase"] != phase or not complete:
                 raise RuntimeError("incomplete browser proof")
             if "PO_TEST_SPACES" in env and not result.get("spaces"):
                 raise RuntimeError("missing workspace browser proof")

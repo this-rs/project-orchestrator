@@ -56,6 +56,7 @@ jobs:
           path: ${{ runner.temp }}/core.json
           if-no-files-found: error
       - name: Check all fifteen interactive form operations
+        id: baseline
         run: |
           export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
           python3 e2e/form_runner.py > "$RUNNER_TEMP/forms.json"
@@ -78,6 +79,40 @@ jobs:
         with:
           name: spaces-obrain
           path: ${{ runner.temp }}/expanded.json
+          if-no-files-found: error
+
+      - name: Verify both skill editors
+        id: skills
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        env:
+          PO_TEST_SKILLS: '1'
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          python3 -m unittest discover -s e2e -p 'test_verify_skills.py'
+          python3 e2e/skills_runner.py > "$RUNNER_TEMP/skills.json"
+          python3 e2e/verify_skills.py "$RUNNER_TEMP/skills.json" --po-sha "$GITHUB_SHA" --react-sha "$EXPECTED_REACT_SHA"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.skills.outcome == 'success' }}
+        with:
+          name: skills-obrain
+          path: ${{ runner.temp }}/skills.json
+          if-no-files-found: error
+
+      - name: Verify skill imports with actual exports
+        id: skills_import
+        if: ${{ !cancelled() && steps.baseline.outcome == 'success' }}
+        env:
+          PO_TEST_SKILLS: '1'
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          python3 -m unittest discover -s e2e -p 'test_verify_skills.py'
+          python3 e2e/skills_runner.py --with-import > "$RUNNER_TEMP/skills-import.json"
+          python3 e2e/verify_skills.py "$RUNNER_TEMP/skills-import.json" --with-import --po-sha "$GITHUB_SHA" --react-sha "$EXPECTED_REACT_SHA"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.skills_import.outcome == 'success' }}
+        with:
+          name: skills-import-obrain
+          path: ${{ runner.temp }}/skills-import.json
           if-no-files-found: error
 
   persistence:

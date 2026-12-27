@@ -133,18 +133,24 @@ fn Dimensions(fields: Controls) -> impl IntoView {
         tr!("front.protocolForm.resource"),
         tr!("front.protocolForm.lifecycle"),
     ];
-    labels.into_iter().zip(fields).map(|(label,value)|view!{
-        <label class="po-sheet-text">{label}
-            <input type="range" min="0" max="1" step="0.01"
-                prop:value=move ||value.get().to_string()
-                on:input=move |ev| {
-                    if let Ok(v) = event_target_value(&ev).parse::<f64>() {
-                        value.set(v)
-                    }
-                } />
-            {move ||percent(value.get())}
-        </label>
-    }).collect_view()
+    labels
+        .into_iter()
+        .zip(fields)
+        .map(|(label, value)| {
+            view! {
+                <label class="po-sheet-text">{label}
+                    <input type="range" min="0" max="1" step="0.01"
+                        prop:value=move ||value.get().to_string()
+                        on:input=move |ev| {
+                            if let Ok(v) = event_target_value(&ev).parse::<f64>() {
+                                value.set(v)
+                            }
+                        } />
+                    {move ||percent(value.get())}
+                </label>
+            }
+        })
+        .collect_view()
 }
 
 #[component]

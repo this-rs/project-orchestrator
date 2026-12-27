@@ -1437,7 +1437,10 @@ async fn routing_forms_obrain_process_restart() {
                     String::from_utf8_lossy(&child.stdout),
                     String::from_utf8_lossy(&child.stderr)
                 );
-                assert!(tmp.path().join(step).is_file(), "{mode}/{step} not executed");
+                assert!(
+                    tmp.path().join(step).is_file(),
+                    "{mode}/{step} not executed"
+                );
             }
         }
         return;
@@ -1445,7 +1448,11 @@ async fn routing_forms_obrain_process_restart() {
     assert!(PHASES.contains(&phase.as_str()));
     let dir = PathBuf::from(std::env::var_os("PO_ROUTING_FORM_DIR").unwrap());
     let first = phase == "create";
-    let creation = if first { Creation::Permise } else { Creation::Interdite };
+    let creation = if first {
+        Creation::Permise
+    } else {
+        Creation::Interdite
+    };
     let graph = Arc::new(ObrainGraphStore::open(dir.join("base"), creation).unwrap());
     assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
     if first {
@@ -1511,9 +1518,11 @@ async fn routing_forms_obrain_process_restart() {
         "edit" => {
             put(&app, ALL, &newer, "global").await;
             for uri in [LOCAL, ALL] {
-                for invalid in [json!({"quota_weight": 1.1}), json!({"demote_after": 4}),
-                    json!({"primary":{"provider":"fixture","model":"small","alias":"m"}})]
-                {
+                for invalid in [
+                    json!({"quota_weight": 1.1}),
+                    json!({"demote_after": 4}),
+                    json!({"primary":{"provider":"fixture","model":"small","alias":"m"}}),
+                ] {
                     let (status, _) = call(&app, human("PUT", uri, Some(invalid))).await;
                     assert_eq!(status, StatusCode::BAD_REQUEST);
                 }

@@ -31,6 +31,22 @@ class WorkspaceEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_spaces(self.proof)
 
+    def test_missing_derived_component(self):
+        self.middle["guards"][0]["components"].pop()
+        self.rejected()
+
+    def test_distinguish_manual_from_derived_components(self):
+        self.after["guards"][0]["components"][0]["config"] = None
+        self.rejected()
+
+    def test_wrong_owner_after_restart(self):
+        self.middle["guards"][1]["components"][1]["workspace_id"] = self.start["ids"]["react"]["id"]
+        self.rejected()
+
+    def test_unexpected_component_before_restart(self):
+        self.start["guards"][1]["components"].append(self.middle["guards"][0]["components"][0])
+        self.rejected()
+
     def test_complete(self):
         self.assertEqual(verify_spaces(self.proof), [90, 91, 94, 95])
         self.assertEqual([len(entry["writes"]) for entry in

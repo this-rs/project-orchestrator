@@ -48,6 +48,9 @@ fn sent(with: &impl serde::Serialize) -> Option<Value> {
     Some(serde_json::to_value(with).unwrap())
 }
 
+#[cfg(feature = "obrain-backend")]
+mod providers;
+
 struct Screens(axum::Router);
 
 impl Screens {
@@ -3804,3 +3807,6 @@ async fn event_triggers_on_obrain_survive_reopen() {
     drop(screens);
     graph.close().await.unwrap();
 }
+
+#[cfg(feature = "obrain-backend")]
+mod settings;

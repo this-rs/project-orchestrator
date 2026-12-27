@@ -1,12 +1,25 @@
 """Rejection checks only. These tests never manufacture a successful browser run."""
 import unittest
-from verify_forms import REACT_SHA, PO_SHA, revisions, verify, expected_tasks
+from verify_forms import REACT_SHA, PO_SHA, revisions, verify, expected_tasks, verify_later_rejections
 
 
 class ReportChecks(unittest.TestCase):
     def setUp(self):
         self.pair = dict(react_sha="ee93ee0b7d8ca6f81d22524ef2f1634a8782695b",
                          po_sha="e8e96b1681d2e560bf808feb7b090192440b7539")
+
+    def test_missing_or_unexpected_refusals(self):
+        feedback = dict(method="POST", path="/api/feedback", status=400)
+        for early, late, core in [
+            ([], [], False),
+            ([feedback], [], False),
+            ([feedback, dict(feedback, status=404)], [], False),
+            ([feedback, dict(feedback, path="/api/tasks")], [], False),
+            ([feedback, feedback], [feedback], False),
+            ([feedback], [], True),
+        ]:
+            with self.subTest(early=early, late=late, core=core), self.assertRaises(ValueError):
+                verify_later_rejections(dict(rejected=early), dict(rejected=late), core)
 
     def test_only_extended_edits_persist(self):
         initial = [dict(id=i, title=str(i), tags=["keep"]) for i in range(4)]

@@ -211,10 +211,25 @@ module.exports = async function spaces({ phase, context, api, directory, url }) 
     const guard = { stage, projects, ...project(primary, {
       id: ids.primary, name: 'Forms Proof', slug: 'forms-proof',
     }) }
-    for (const kind of kinds) {
-      guard[kind] = await get(path + '/' + kind)
-      assert.deepEqual(guard[kind], [])
-    }
+    guard.resources = await get(path + '/resources')
+    assert.deepEqual(guard.resources, [])
+    // The primary workspace is seeded after startup. On every subsequent
+    // startup the architecture pass derives one service for each project.
+    const components = await get(path + '/components')
+    const names = phase === 'write' ? []
+      : JSON.parse(process.env.PO_TEST_PROJECTS).map(p => p.name).sort()
+    assert.equal(components.length, names.length, 'unexpected primary component count')
+    assert.equal(new Set(components.map(c => c.id)).size, names.length)
+    guard.components = components.map(component => {
+      const { id, created_at, ...data } = component
+      assert.match(id, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/)
+      assert(Number.isFinite(Date.parse(created_at)))
+      return data
+    }).sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1)
+    assert.deepEqual(guard.components, names.map(name => ({
+      name, workspace_id: ids.primary, component_type: 'Service', runtime: '', description: '',
+      tags: [], config: { derived_from: { file: 'Cargo.toml', line: 0, method: 'project', package: name } },
+    })))
     const list = (await get(base + '?limit=100')).items
     guard.workspaces = list.map(w => w.id).sort()
     assert.deepEqual(guard.workspaces, stage === 'initial' ? [ids.primary]

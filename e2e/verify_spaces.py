@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from uuid import UUID
 
-from verify_forms import PHASES, require, verify
+from verify_forms import PHASES, SLUGS, require, verify
 
 
 OWNERS = ("leptos", "react")
@@ -20,9 +20,16 @@ def expected_phase(phase, ids, projects):
     workspaces = sorted([ids["primary"], *(ids[c]["id"] for c in OWNERS)])
 
     def guard(stage):
+        services = []
+        if phase != "write":
+            for slug in sorted(SLUGS):
+                name = "Form " + slug
+                source = dict(file="Cargo.toml", line=0, method="project", package=name)
+                services.append(dict(name=name, workspace_id=ids["primary"], component_type="Service",
+                                     runtime="", description="", tags=[], config=dict(derived_from=source)))
         result["guards"].append(dict(
             stage=stage, name="Forms Proof", slug="forms-proof", id=ids["primary"],
-            resources=[], components=[], projects=sorted(projects),
+            resources=[], components=services, projects=sorted(projects),
             workspaces=[ids["primary"]] if stage == "initial" else workspaces,
         ))
 
