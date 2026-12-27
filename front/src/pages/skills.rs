@@ -21,6 +21,8 @@ use crate::ui::{
 use crate::{api, live, tr, trn};
 use po_contract::workspaces::ProjectSeen;
 
+mod registry;
+
 const SKILLS: &str = "/api/skills";
 const IMPORT: &str = "/api/skills/import";
 
@@ -66,6 +68,8 @@ fn choices_from(status: &str) -> &'static [&'static str] {
 enum Edit {
     Write(Option<Skill>),
     Import,
+    Publish(Skill),
+    Registry,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -240,7 +244,7 @@ pub fn Skills() -> impl IntoView {
     let valid = Memo::new(move |_| {
         edit.with(|it| match it {
             Some((opened, what)) if opened == &*query.read() => match what {
-                Edit::Write(Some(it)) => items.read().contains(it),
+                Edit::Write(Some(it)) | Edit::Publish(it) => items.read().contains(it),
                 _ => !opened.projects.is_empty(),
             },
             _ => false,
@@ -264,6 +268,12 @@ pub fn Skills() -> impl IntoView {
         valid,
         reload,
     };
+    let receipt = RwSignal::new(None::<(String, Uuid)>);
+    let latest = Memo::new(move |_| {
+        receipt
+            .get()
+            .and_then(|(slug, id)| (slug == here.slug.get()).then_some(id))
+    });
     let row = move |it: Skill| {
         let copy = it.clone();
         let change = Action::new(tr!("projects.common.edit"), lu::LuPencil, move || {
@@ -272,6 +282,19 @@ pub fn Skills() -> impl IntoView {
             }
         });
         let name = it.name.clone();
+        let mut actions = vec![change];
+        if it.project_id.is_some() {
+            let source = it.clone();
+            actions.push(Action::new(
+                tr!("front.registry.publish"),
+                lu::LuShare2,
+                move || {
+                    if submission.get_untracked() == Submission::Ready {
+                        choose(Edit::Publish(source.clone()));
+                    }
+                },
+            ));
+        }
         let status = status_label(&it.status);
         let owner = match it.project_id {
             Some(id) => named(id),
@@ -284,7 +307,7 @@ pub fn Skills() -> impl IntoView {
                     <Fact says=owner /><Fact says=status />
                     {(!tags.is_empty()).then(|| view! { <Fact says=tags /> })}
                 })
-                menu=ViewFnOnce::from(move || view! { <RowMenu of=name actions=vec![change] /> }) />
+                menu=ViewFnOnce::from(move || view! { <RowMenu of=name actions=actions /> }) />
         }
     };
     let again = Callback::new(move |()| {
@@ -333,7 +356,7 @@ pub fn Skills() -> impl IntoView {
         })
     };
     let editor = move || {
-        edit.get().map(|(_, what)| {
+        edit.get().map(|(scope, what)| {
             let open = RwSignal::new(true);
             Effect::new(move |_| {
                 if !open.get() {
@@ -353,13 +376,20 @@ pub fn Skills() -> impl IntoView {
                     .unwrap_or_default(),
             );
             match what {
-            Edit::Write(initial) => view! {
-                <WriteSkill initial=initial open=open projects=projects into=into writes=writes />
-            }.into_any(),
-            Edit::Import => view! {
-                <ImportSkill open=open projects=projects into=into writes=writes />
-            }.into_any(),
-        }
+                Edit::Write(initial) => view! {
+                    <WriteSkill initial=initial open=open projects=projects into=into writes=writes />
+                }.into_any(),
+                Edit::Import => view! {
+                    <ImportSkill open=open projects=projects into=into writes=writes />
+                }.into_any(),
+                Edit::Publish(source) => view! {
+                    <registry::Publish open=open source=source projects=projects writes=writes
+                        receipt=receipt workspace=scope.workspace />
+                }.into_any(),
+                Edit::Registry => view! {
+                    <registry::FromRegistry open=open projects=projects writes=writes recent=latest.get_untracked() />
+                }.into_any(),
+            }
         })
     };
     let none = move || query.read().projects.is_empty() || submission.get() != Submission::Ready;
@@ -367,6 +397,9 @@ pub fn Skills() -> impl IntoView {
         <Page title=tr!("nav.concepts.skills") says=tr!("front.skillsForm.skills.description") count=count
             action=ViewFnOnce::from(move || view! {
                 <div class="po-filters-line">
+                    <button type="button" class="vw-bouton" disabled=none on:click=move |_| choose(Edit::Registry)>
+                        {icon(lu::LuBookOpen)}{tr!("front.registry.local")}
+                    </button>
                     <button type="button" class="vw-bouton" disabled=none on:click=move |_| choose(Edit::Import)>
                         {icon(lu::LuUpload)}{tr!("front.skillsForm.common.import")}
                     </button>
@@ -382,6 +415,9 @@ pub fn Skills() -> impl IntoView {
                 </Show>
             })>
             {uncertain}
+            {move || latest.get().map(|id| view! {
+                <p class="po-hint">{tr!("front.registry.id")}" "<code>{id.to_string()}</code></p>
+            })}
             {list}
         </Page>
         {editor}
@@ -442,7 +478,7 @@ struct Imported {
 
 // An import returns a receipt, whereas create and update return the skill.
 async fn write(method: Method, to: &str, body: &Value) -> api::Asked<(Uuid, String)> {
-    if to == IMPORT {
+    if to.ends_with("/import") {
         let it: Imported = api::write(method, to, body).await?;
         let said = tr!(
             "front.skillsForm.skills.imported",
@@ -481,14 +517,22 @@ impl Saving {
         }
     }
 
-    fn send(self, method: Method, to: String, body: Value, project: Option<Uuid>) {
+    fn begin(self) -> bool {
         let submission = self.writes.submission;
         if !self.writes.valid.get_untracked() || submission.get_untracked() != Submission::Ready {
-            return;
+            return false;
         }
         submission.set(Submission::Sending);
         self.busy.set(true);
         self.error.set(None);
+        true
+    }
+
+    fn send(self, method: Method, to: String, body: Value, project: Option<Uuid>) {
+        if !self.begin() {
+            return;
+        }
+        let submission = self.writes.submission;
         leptos::task::spawn_local(async move {
             match write(method, &to, &body).await {
                 Err(why) => {
@@ -502,7 +546,12 @@ impl Saving {
                     self.busy.try_set(false);
                     // Avoid echoing rejected file content in an import error.
                     let message = match &why {
-                        api::Failure::Refused { status, .. } if to == IMPORT => {
+                        api::Failure::Refused { status: 409, .. }
+                            if to.starts_with("/api/registry/") =>
+                        {
+                            tr!("front.registry.conflict")
+                        }
+                        api::Failure::Refused { status, .. } if to.ends_with("/import") => {
                             format!("{} (HTTP {status})", tr!("front.skillsForm.import.failed"))
                         }
                         _ => why.said(),
@@ -621,6 +670,11 @@ fn package(name: &str, content: &str) -> Result<Value, FileError> {
         return Err(FileError::Extension);
     }
     let data: Value = serde_json::from_str(content).map_err(|_| FileError::Json)?;
+    validate_package(&data)?;
+    Ok(data)
+}
+
+fn validate_package(data: &Value) -> Result<(), FileError> {
     if !matches!(data["schema_version"].as_u64(), Some(1..=3))
         || !data["metadata"].is_object()
         || !data["skill"]["name"]
@@ -643,7 +697,7 @@ fn package(name: &str, content: &str) -> Result<Value, FileError> {
     {
         return Err(FileError::MissingExport);
     }
-    Ok(data)
+    Ok(())
 }
 
 fn import_body(project: Uuid, package: Value, strategy: &str) -> Value {

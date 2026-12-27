@@ -131,21 +131,96 @@ pub fn LinkCommit(
     let notices = use_notices();
     let hash = RwSignal::new(String::new());
     let (wrong, busy) = (RwSignal::new(None), RwSignal::new(false));
+    let register = RwSignal::new(false);
+    let author = RwSignal::new(String::new());
+    let message = RwSignal::new(String::new());
+    let stamp = RwSignal::new(String::new());
     let save = move || {
+        if busy.get_untracked() {
+            return;
+        }
         let Some(commit_hash) = filled(hash) else {
             return wrong.set(Some(tr!("forms.error.required")));
         };
         let at = format!("{to}/commits");
-        let with = LinkCommitRequest { commit_hash };
-        sends(with, Method::POST, at, open, busy, wrong, move || {
+        let done = move || {
             on_done.try_run(());
             notices.done(tr!("taskDetail.toast.commitLinked"));
+        };
+        wrong.set(None);
+        if !register.get_untracked() {
+            return sends(
+                LinkCommitRequest { commit_hash },
+                Method::POST,
+                at,
+                open,
+                busy,
+                wrong,
+                done,
+            );
+        }
+        let (Some(author), Some(message), Some(stamp)) =
+            (filled(author), filled(message), filled(stamp))
+        else {
+            return wrong.set(Some(tr!("forms.error.required")));
+        };
+        let Ok(timestamp) = stamp.parse::<DateTime<Utc>>() else {
+            return wrong.set(Some(tr!("front.commit.date")));
+        };
+        if !matches!(commit_hash.len(), 40 | 64)
+            || !commit_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return wrong.set(Some(tr!("front.tasks.wholeHash")));
+        }
+        let commit = CommitSeen {
+            hash: commit_hash.clone(),
+            message,
+            author,
+            timestamp,
+        };
+        busy.set(true);
+        leptos::task::spawn_local(async move {
+            let response = api::write::<CommitSeen>(Method::POST, "/api/commits", &commit).await;
+            if busy.is_disposed() {
+                return;
+            }
+            match response {
+                Ok(saved) if saved == commit => {
+                    // A failed link can be tried again without rewriting the metadata.
+                    register.set(false);
+                    hash.set(commit_hash.clone());
+                    sends(
+                        LinkCommitRequest { commit_hash },
+                        Method::POST,
+                        at,
+                        open,
+                        busy,
+                        wrong,
+                        done,
+                    );
+                }
+                response => {
+                    busy.set(false);
+                    wrong.set(Some(
+                        response
+                            .err()
+                            .map(|e| e.said())
+                            .unwrap_or_else(|| tr!("front.commit.unverified")),
+                    ));
+                }
+            }
         });
     };
     view! {
         <Form title=tr!("taskDetail.dialog.linkCommit") save=tr!("taskDetail.dialog.link") open=open busy=busy on_save=save>
             <Field label=tr!("tasks.rows.commitSha") value=hash error=wrong autofocus=true />
-            <p class="po-hint">{tr!("front.tasks.wholeHash")}</p>
+            <label><input type="checkbox" disabled=busy prop:checked=register on:change=move |e|register.set(event_target_checked(&e)) />" "{tr!("front.commit.register")}</label>
+            <Show when=move ||register.get() fallback=move||view!{<p class="po-hint">{tr!("front.tasks.wholeHash")}</p>}>
+                <p class="po-hint">{tr!("front.commit.upsert")}</p>
+                <Field label=tr!("siteKnowledge.rfc.author") value=author />
+                <Field label=tr!("front.chat.message") value=message />
+                <Field label=tr!("front.commit.date") value=stamp />
+            </Show>
         </Form>
     }
 }

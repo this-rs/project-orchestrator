@@ -190,6 +190,7 @@ fn Whole(
             <ObjectivesOf project=id />
             <Releases project=id />
             <KnownSoFar slug=slug />
+            {super::settings::administrator().then(||view!{<super::sharing::Policy slug=slug />})}
             <Section title=tr!("projects.detail.details")>{details}</Section>
         </article>
         {move || edits.get().map(|its| {

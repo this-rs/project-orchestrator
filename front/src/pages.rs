@@ -27,6 +27,7 @@ mod proposals;
 mod protocols;
 mod relations;
 mod settings;
+mod sharing;
 mod sign_in;
 mod skills;
 mod task;
