@@ -579,6 +579,55 @@ async fn the_plans_are_read_and_changed_as_the_screens_do() {
     assert_eq!(gone, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn verdicts_follow_the_task_even_after_adding_another_default_to_its_plan() {
+    let graph = Arc::new(MockGraphStore::new());
+    let execution = test_project_named("execution");
+    let primary = test_project_named("primary");
+    graph.create_project(&execution).await.unwrap();
+    graph.create_project(&primary).await.unwrap();
+    let screens = Screens(router_with_auth(graph).await);
+    let p: PlanSeen = screens
+        .writes(
+            "/api/plans",
+            json!({
+                "title":"two projects","description":"feedback","project_id":execution.id
+            }),
+        )
+        .await;
+    let path = format!("/api/plans/{}", p.id);
+    let t: TaskSeen = screens
+        .writes(&format!("{path}/tasks"), json!({"description":"review"}))
+        .await;
+    let target = format!("/api/tasks/{}/execution-project", t.id);
+    screens
+        .changes("PUT", &target, Some(json!({"project_id": execution.id})))
+        .await;
+    screens
+        .changes(
+            "PUT",
+            &format!("{path}/project"),
+            Some(json!({"project_id": primary.id})),
+        )
+        .await;
+    // A task-specific choice overrides the last project added to the plan.
+    // A stale client must never charge that project for a different task.
+    let feedback = "/api/feedback";
+    let history = format!("{feedback}?target_type=task&target_id={}", t.id);
+    let before: Value = screens.reads(&history).await;
+    let mut vote = json!({
+        "target_type": "task", "target_id": t.id, "score": 1.0, "project_id": primary.id
+    });
+    let (status, _) = screens.ask("POST", feedback, Some(vote.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(screens.reads::<Value>(&history).await, before);
+    vote.as_object_mut().unwrap().remove("project_id");
+    let accepted: Value = screens.writes(feedback, vote).await;
+    assert_eq!(accepted["project_id"], json!(execution.id));
+    let recorded: Value = screens.reads(&history).await;
+    assert_eq!(recorded[0]["project_id"], json!(execution.id));
+}
+
 /// The same checked-in JSON is consumed by the React service tests. These are
 /// real handler requests; neither a successful decode nor an echo is enough.
 fn form_cases() -> Value {

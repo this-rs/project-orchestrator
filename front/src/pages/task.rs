@@ -238,7 +238,7 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
                 <section class="po-card po-said" aria-label=tr!("forms.field.description")><Prose text=description /></section>
             </Show>
 
-            <Show when=move || status.read() == TaskStatus::Completed><Verdict id=id place=place /></Show>
+            <Show when=move || status.read() == TaskStatus::Completed><Verdict id=id /></Show>
             <Steps steps=steps task=task doing=doing />
             <Show when=move || !criteria.read().is_empty()>
                 <Section title=tr!("taskDetail.acceptance") count=Signal::derive(move || Some(criteria.read().len()))>
@@ -360,22 +360,42 @@ fn details(its: TaskSeen) -> Vec<(String, AnyView)> {
         .collect()
 }
 
+/// A stale override is not a request to submit a global verdict.
+fn valid_for_feedback(target: &TaskExecutionProject) -> bool {
+    match target.effective_project_id {
+        Some(id) => {
+            target.project_id.is_none_or(|explicit| explicit == id)
+                && target.projects.iter().any(|project| project.id == id)
+        }
+        None => target.project_id.is_none() && target.projects.is_empty(),
+    }
+}
+
 /// Whether it delivered. It is for a person to say: that whoever did it calls it done teaches nothing.
 #[component]
-fn Verdict(id: Uuid, place: Reading<TaskPlace>) -> impl IntoView {
+fn Verdict(id: Uuid) -> impl IntoView {
     let notices = use_notices();
     let (busy, said) = (RwSignal::new(false), RwSignal::new(false));
     let says = move |score: f64| {
         busy.set(true);
-        let opinion = CreateFeedbackRequest {
-            target_type: FeedbackTarget::Task,
-            target_id: id,
-            score,
-            comment: None,
-            project_id: place.ready().and_then(|it| it.project).map(|it| it.id),
-            session_id: None,
-        };
         leptos::task::spawn_local(async move {
+            let path = format!("{}/execution-project", at(id));
+            let target = match api::get::<TaskExecutionProject>(&path).await {
+                Ok(target) if valid_for_feedback(&target) => target,
+                _ => {
+                    busy.try_set(false);
+                    notices.failed(tr!("tasks.verdict.failed"));
+                    return;
+                }
+            };
+            let opinion = CreateFeedbackRequest {
+                target_type: FeedbackTarget::Task,
+                target_id: id,
+                score,
+                comment: None,
+                project_id: target.effective_project_id,
+                session_id: None,
+            };
             match api::change(Method::POST, "/api/feedback", Some(&opinion)).await {
                 Ok(()) => {
                     said.try_set(true);
@@ -966,5 +986,38 @@ fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>)
                 _ => None,
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod feedback_scope {
+    use super::*;
+    use po_contract::plans::PlanProject;
+
+    #[test]
+    fn only_a_member_or_a_truly_global_task_can_receive_feedback() {
+        let id = Uuid::from_u128(1);
+        let mut target = TaskExecutionProject {
+            project_id: None,
+            effective_project_id: None,
+            projects: vec![],
+        };
+        assert!(valid_for_feedback(&target));
+        target.project_id = Some(id);
+        assert!(!valid_for_feedback(&target));
+        target.effective_project_id = Some(id);
+        assert!(!valid_for_feedback(&target));
+        target.projects.push(PlanProject {
+            id,
+            name: "This".into(),
+            slug: "this".into(),
+        });
+        assert!(valid_for_feedback(&target));
+        target.project_id = Some(Uuid::from_u128(2));
+        assert!(!valid_for_feedback(&target));
+        target.project_id = None;
+        assert!(valid_for_feedback(&target));
+        target.effective_project_id = None;
+        assert!(!valid_for_feedback(&target));
     }
 }

@@ -14,7 +14,7 @@ assert.equal(env.PO_ISOLATED_OBRAIN, '1')
 assert.equal(env.PO_TEST_WORKSPACE, 'forms-proof')
 assert.match(env.PO_TEST_URL, /^http:\/\/127\.0\.0\.1:\d+$/)
 const url = env.PO_TEST_URL
-const oracleFile = join(env.PO_PROOF_DIR, 'oracle.json')
+const oracleFile = join(env.PO_PROOF_DIR, phase === 'read-deleted' ? 'edited-plan.json' : 'oracle.json')
 const scope = '/workspace/forms-proof'
 const projects = JSON.parse(env.PO_TEST_PROJECTS)
 assert.deepEqual(projects.map(p => p.slug), ['this', 'this-harness', 'obrain', 'llama-obrain'])
@@ -42,7 +42,7 @@ const exact = name => ({ name, exact: true })
 const field = (root, label) => root.getByLabel(label, { exact: true })
 const button = (root, label) => root.getByRole('button', exact(label))
 
-async function screen(client, path, exercise) {
+async function screen(client, path, exercise, canNavigate = false) {
   const page = await context.newPage()
   const route = (client === 'leptos' ? '/next' : '') + scope + path
   const errors = []
@@ -50,7 +50,7 @@ async function screen(client, path, exercise) {
   page.on('pageerror', err => errors.push(err.message))
   page.on('request', req => {
     const path = new URL(req.url()).pathname
-    if (/^\/api\/(plans|tasks|constraints)\//.test(path) && !['GET', 'OPTIONS'].includes(req.method())) {
+    if (/^\/api\/(plans|tasks|constraints|steps|decisions|notes|documents|feedback)(?:\/|$)/.test(path) && !['GET', 'OPTIONS'].includes(req.method())) {
       mutations.push(req)
     }
   })
@@ -59,7 +59,7 @@ async function screen(client, path, exercise) {
     expectedWrites++
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === url + path && r.request().method() === method),
-      trigger.click(),
+      trigger ? trigger.click() : Promise.resolve(),
     ])
     const req = response.request()
     assert.equal(response.status(), status, method + ' ' + path)
@@ -72,7 +72,10 @@ async function screen(client, path, exercise) {
     console.error(phase, client, route)
     await page.goto(url + route, { waitUntil: 'domcontentloaded' })
     const result = await exercise(page, submit)
-    assert.equal(new URL(page.url()).pathname, route)
+    const current = new URL(page.url())
+    assert.equal(current.origin, url)
+    if (!canNavigate) assert.equal(current.pathname, route.split('?')[0])
+    else assert(current.pathname.startsWith((client === 'leptos' ? '/next' : '') + scope + '/'))
     assert.equal(mutations.length, expectedWrites, 'unexpected or repeated form submission')
     assert.deepEqual(errors, [], 'uncaught browser error')
     return result
@@ -281,6 +284,10 @@ async function main() {
       }
     }
     assert.equal(report.writes.length, { write: 10, 'read-and-clear': 4, 'read-deleted': 0 }[phase])
+    if (env.PO_CORE_ONLY !== '1') await require('./additional.cjs')({
+      phase, plan, projects, report, read, api, call, screen, clients, button, field, exact,
+      directory: env.PO_PROOF_DIR,
+    })
     report.checked_tasks = plan.tasks.length
     report.plan = plan
     console.log(JSON.stringify(report))

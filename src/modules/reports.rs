@@ -119,12 +119,25 @@ async fn judge(
     if !is_there(&*store, &kind, id).await? {
         return Err(AppError::NotFound(format!("No {kind} is {id}")));
     }
+    // A project supplied by a screen can be stale. Never train a different
+    // project from the one that currently owns execution of this task.
+    let project_id = if matches!(kind, FeedbackTarget::Task) {
+        let effective = store.get_project_for_task(id).await?.map(|p| p.id);
+        if said.project_id.is_some() && said.project_id != effective {
+            return Err(AppError::BadRequest(
+                "Feedback project differs from the task execution project".into(),
+            ));
+        }
+        effective
+    } else {
+        said.project_id
+    };
     let who = by.author(&state, "api").await;
     let out_of_range =
         || AppError::BadRequest(format!("Score must be in [-1.0, +1.0], got {score}"));
     let mut opinion = ExplicitFeedback::new(kind, id, score, who).ok_or_else(out_of_range)?;
     opinion.comment = said.comment;
-    opinion.project_id = said.project_id;
+    opinion.project_id = project_id;
     opinion.session_id = said.session_id;
     feedback::learn(store, opinion.clone()).await;
     Ok((StatusCode::CREATED, Json(opinion)))

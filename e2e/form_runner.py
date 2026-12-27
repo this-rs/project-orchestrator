@@ -46,7 +46,7 @@ def stop(server, mode="term"):
     return code
 
 
-def run(work, mode):
+def run(work, mode, core_only):
     po.COMPTE["password"] = secrets.token_hex(16)
     po.JETON.clear()
     with socket.socket() as sock:
@@ -82,7 +82,7 @@ auth:
     }
 
     def request(method, path, body=None):
-        code, result, _ = po.demander(method, url + path, body, delai=30)
+        code, result, _ = po.demander(method, url + path, body, delai=60)
         if not 200 <= code < 300:
             raise RuntimeError(f"{method} {path}: {code}")
         return result
@@ -123,10 +123,26 @@ auth:
                 for slug in PROJECTS:
                     path = work / slug
                     path.mkdir()
+                    if not core_only and slug in PROJECTS[:2]:
+                        # #25 needs a real File node. Only these two synthetic
+                        # sources are visible to the isolated project indexer.
+                        (path / "src").mkdir()
+                        (path / "src" / "lib.rs").write_text("pub fn sample() -> u32 { 42 }\n")
                     name = f"Form {slug}"
                     created = request("POST", "/api/projects", {
                         "name": name, "slug": slug, "root_path": str(path)})
                     projects.append({"id": created["id"], "name": name, "slug": slug})
+                for slug in ([] if core_only else PROJECTS[:2]):
+                    project = f"/api/projects/{slug}"
+                    sync = request("POST", project + "/sync?force=true", {})
+                    if sync.get("status") == "running":
+                        limit = time.monotonic() + 120
+                        while not request("GET", project).get("last_synced"):
+                            if time.monotonic() > limit:
+                                raise RuntimeError(f"index did not finish for {slug}")
+                            time.sleep(.5)
+                    elif sync.get("errors") != 0 or sync.get("files_synced", 0) < 1:
+                        raise RuntimeError(f"file index unavailable for {slug}")
                 request("POST", "/api/workspaces", {"name": "Forms Proof", "slug": SLUG})
                 for project in projects:
                     request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": project["id"]})
@@ -141,7 +157,7 @@ auth:
             env = dict(browser_env, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
                        PO_TEST_PROJECTS=json.dumps(projects), PO_ISOLATED_OBRAIN="1",
                        PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
-                       PO_PROOF_DIR=str(work), TMPDIR=str(work))
+                       PO_PROOF_DIR=str(work), TMPDIR=str(work), PO_CORE_ONLY=str(int(core_only)))
             # Each phase creates a new browser and performs a new login. No page,
             # service worker, credentials or application cache survives a restart.
             suite = subprocess.run(
@@ -160,13 +176,19 @@ auth:
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--core-only", action="store_true")
+    args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     runs = []
     for scenario in ("term", "kill"):
         with tempfile.TemporaryDirectory(prefix="po-form-") as directory:
-            runs.append(run(Path(directory).resolve(), scenario))
+            runs.append(run(Path(directory).resolve(), scenario, args.core_only))
     print(json.dumps({"backend": "obrain", "runs": runs, "skipped": [],
-                      "po_sha": os.environ.get("GITHUB_SHA"),
+                      "run_id": os.environ.get("GITHUB_RUN_ID"),
+                      "po_sha": subprocess.check_output(
+                          ["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip(),
                       "react_sha": subprocess.check_output(
                           ["git", "-C", ROOT / "react", "rev-parse", "HEAD"], text=True).strip()},
                      indent=2))

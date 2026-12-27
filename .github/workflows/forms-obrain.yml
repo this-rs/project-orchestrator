@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      EXPECTED_REACT_SHA: 8a3745222a577e14bd208804be34ef735e84ff73
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
@@ -24,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: this-rs/project-orchestrator-frontend
-          ref: ee93ee0b7d8ca6f81d22524ef2f1634a8782695b
+          ref: ${{ env.EXPECTED_REACT_SHA }}
           path: react
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -38,12 +39,27 @@ jobs:
           (cd front && trunk build --locked --release)
       - name: Build the native Obrain server
         run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
-      - name: Check plan forms and cross-project task routing after SIGTERM and SIGKILL
+      - name: Install Chromium and check the evidence verifier
         run: |
           npm install --prefix "$RUNNER_TEMP/runner" --no-save playwright@1.62.1
           export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
           "$NODE_PATH/.bin/playwright" install --with-deps chromium
+          python3 -m unittest discover -s e2e -p test_verify_forms.py
+      - name: Check tasks and constraints after SIGTERM and SIGKILL
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          python3 e2e/form_runner.py --core-only > "$RUNNER_TEMP/core.json"
+          python3 e2e/verify_forms.py --core-only "$RUNNER_TEMP/core.json" --po-sha "$GITHUB_SHA" --react-sha "$EXPECTED_REACT_SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-obrain
+          path: ${{ runner.temp }}/core.json
+          if-no-files-found: error
+      - name: Check all fifteen interactive form operations
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
           python3 e2e/form_runner.py > "$RUNNER_TEMP/forms.json"
+          python3 e2e/verify_forms.py "$RUNNER_TEMP/forms.json" --po-sha "$GITHUB_SHA" --react-sha "$EXPECTED_REACT_SHA"
       - uses: actions/upload-artifact@v7
         with:
           name: forms-obrain
