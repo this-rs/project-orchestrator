@@ -1,0 +1,93 @@
+// Evaluated in the installed app's main WKWebView. Credentials belong to this
+// ephemeral fixture. No HTTP interception, state injection or replacement IPC.
+(async fixture => {
+  let stage = 'origin'
+  const check = condition => { if (!condition) throw new Error(stage) }
+  const until = async predicate => {
+    const end = Date.now() + 60000
+    do {
+      const current = predicate()
+      if (current) return current
+      await new Promise(resolve => setTimeout(resolve, 100))
+    } while (Date.now() < end)
+    throw new Error(stage)
+  }
+  const find = selector => until(() =>
+    [...document.querySelectorAll(selector)].find(el => !el.disabled && el.getClientRects().length))
+  const link = path => 'a[href="' + path + '"]'
+  const click = async selector => (await find(selector)).click()
+  const fill = async (selector, value) => {
+    const field = await find(selector)
+    field.value = value
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    field.dispatchEvent(new Event('change', { bubbles: true }))
+  }
+  const preferences = saved => {
+    const entries = Object.entries(fixture.preferences)
+    check(Object.keys(saved).length === entries.length && entries.every(([k, v]) => saved[k] === v))
+  }
+
+  try {
+    check(location.protocol === 'tauri:' && location.host === 'localhost')
+    stage = 'login'
+    await fill('input[type=email]', fixture.credentials.email)
+    await fill('input[type=password]', fixture.credentials.password)
+    await click('form button[type=submit]')
+    const workspace = '/next/workspace/upgrade'
+    const original = link(workspace + '/overview')
+    const created = link('/next/workspace/native-desktop/overview')
+    stage = 'migrated workspace'
+    check((await find(original)).innerText.trim() === 'Upgrade')
+
+    stage = 'preferences'
+    await click(link('/next/settings'))
+    const selector = '[data-desktop-preferences="readonly"]'
+    await find(selector + ' [data-preference="port"]')
+    const box = document.querySelector(selector)
+    check(!box.querySelector('input, button, select, textarea, [contenteditable]'))
+    check(!box.innerText.includes('/test-profile/private-path'))
+    preferences(Object.fromEntries([...box.querySelectorAll('[data-preference]')].map(el => {
+      check(el.getClientRects().length && el.innerText.trim())
+      return [el.dataset.preference, JSON.parse(el.dataset.value ?? el.innerText.trim())]
+    })))
+    await click('.po-page-head ' + link('/next/'))
+    await find(original)
+
+    stage = 'workspace ' + fixture.phase
+    if (fixture.phase === 'write') {
+      check(!document.querySelector(created))
+      await click('.po-page-head button')
+      await fill('dialog[open] input', 'Native desktop')
+      await click('dialog[open] button[type=submit]')
+    } else {
+      check(fixture.phase === 'reopen')
+    }
+    check((await find(created)).innerText.trim() === 'Native desktop')
+    check(document.querySelectorAll(created).length === 1)
+    await click(original)
+    stage = 'native connection and project'
+    await find('.po-shell .po-line--open')
+    check((await find(link(workspace + '/projects/fixture'))).innerText.trim() === 'Fixture')
+    const status = await window.__TAURI__.core.invoke('po_transport')
+    check(status.transport === 'ipc' && status.engine === 'ready')
+    check(status.http.enabled === false && status.http.listening === false)
+    preferences(status.preferences)
+
+    stage = 'migrated notes'
+    const path = workspace + '/notes'
+    const notes = await until(() => document.querySelector(link(path)))
+    if (!notes.getClientRects().length) notes.closest('ul').parentElement.querySelector('button').click()
+    await click(link(path))
+    const rows = () => [...document.querySelectorAll('.po-rows > li .po-row-link[href^="' + path + '/"]')]
+    await until(() => rows().length >= fixture.notes.length)
+    check(location.href === 'tauri://localhost' + path)
+    check(rows().length === fixture.notes.length && rows().every((row, i) => {
+      const note = fixture.notes[i]
+      return row.getAttribute('href') === path + '/' + note.id &&
+        row.textContent.trim() === note.title && row.getClientRects().length
+    }))
+    window.__PO_MAC_PROBE__ = 'passed'
+  } catch {
+    window.__PO_MAC_PROBE__ = 'failed ' + stage
+  }
+})

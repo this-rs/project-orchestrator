@@ -30,11 +30,16 @@ def parse_args():
     parser.add_argument("--po", type=Path, default=HERE.parent,
                         help="PO checkout including tests/parite")
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
+    parser.add_argument("--private-log", action="store_true", help="keep server diagnostics inside the temporary profile")
     parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
+    parser.add_argument("--retire-react", action="store_true",
+                        help="replace the temporary mixed mount with Leptos only on the first restart")
     parser.add_argument("--react", type=Path, help="defaults to <po>/../project-orchestrator-frontend/dist")
     parser.add_argument("--next", type=Path, help="defaults to <po>/dist/next")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.retire_react and args.leptos_only:
+        parser.error("--retire-react requires an initial mixed mount")
     args.po = args.po.resolve()
     args.react = args.react or args.po.parent / "project-orchestrator-frontend/dist"
     args.next = args.next or args.po / "dist/next"
@@ -169,6 +174,14 @@ auth:
         return result
 
     def start(create):
+        # Exercise maintenance on notes written before a vector provider was
+        # configured. Only restarts receive the loopback test provider.
+        boot_env = server_env
+        if create and os.getenv("PO_TEST_DELAY_EMBEDDINGS") == "1":
+            if os.getenv("PO_TEST_SEMANTIC") != "1":
+                raise ValueError("delayed embeddings require the test vector service")
+            boot_env = {**server_env, "EMBEDDING_PROVIDER": "disabled"}
+            boot_env.pop("EMBEDDING_URL", None)
         with log.open("wb") as out:
             command = [args.binary, "serve", "--port", str(port)]
             if args.leptos_only and create:
@@ -177,7 +190,7 @@ auth:
             server = subprocess.Popen(
                 command, cwd=work, stdout=out,
                 stderr=subprocess.STDOUT, start_new_session=True,
-                env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
+                env={**boot_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
         try:
             deadline = time.monotonic() + 120
             while server.poll() is None and time.monotonic() < deadline:
@@ -229,7 +242,7 @@ auth:
         check_project()
         env = dict(os.environ, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
                    PO_TEST_PROJECT=project_id, PO_ISOLATED_OBRAIN="1",
-                   PO_LEPTOS_ONLY=str(int(args.leptos_only)),
+                   PO_LEPTOS_ONLY=str(int(args.leptos_only)), PO_RETIRE_REACT=str(int(args.retire_react)),
                    PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
                    PO_TEST_RESTART=str(restart), TMPDIR=str(work))
         env.update(chat_env)
@@ -243,6 +256,12 @@ auth:
                     stop(server)
                     if server.returncode not in (0, -signal.SIGTERM):
                         raise RuntimeError(f"unexpected stop ({server.returncode})")
+                    if args.retire_react and not args.leptos_only:
+                        # Keep the original links intact. No external checkout is modified.
+                        dist.rename(work / "previous-dist")
+                        dist.mkdir()
+                        (dist / "next").symlink_to(args.next.resolve())
+                        args.leptos_only = True
                     server = start(False)
                     check_project()
                     marker.unlink()
@@ -269,7 +288,7 @@ def main():
             return result
         finally:
             log = work / "po.log"
-            if result and log.is_file():
+            if result and not args.private_log and log.is_file():
                 for line in log.read_text(errors="replace").splitlines()[-25:]:
                     print(line[:500], file=sys.stderr)
 

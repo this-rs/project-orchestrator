@@ -5,8 +5,10 @@ Only this invocation's fresh containers and directories are used. No database
 address, credentials, volume, container name or production config is accepted.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -18,8 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 from urllib.request import urlopen
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import serveur_po as po
 
@@ -31,6 +34,18 @@ DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SPACE = "/api/workspaces/upgrade"
 NOTES = "/api/notes"
 FIELDS = ("id", "project_id", "note_type", "content", "tags", "status")
+
+
+def expected_account(email):
+    # Both public releases identify the root account by its configured email.
+    return dict(id=str(uuid5(NAMESPACE_URL, email)), email=email, is_root=True)
+
+
+def check_account(me, email):
+    expected = expected_account(email)
+    require(isinstance(me, dict) and me.get("is_root") is True
+            and all(me.get(k) == v for k, v in expected.items()),
+            "unexpected identity or permissions on /auth/me")
 
 
 def require(ok, message):
@@ -223,6 +238,7 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
             require(expected, f"{phase}: {method} {path}: {status} {str(data)[:180]}")
             return data
 
+        check_account(request("/auth/me"), po.COMPTE["email"])
         request.origin = url
         yield request
         if browser:
@@ -265,9 +281,11 @@ def fields(note):
 def add(read, state, number, text):
     payload = {"project_id": state["project"], "note_type": "tip" if number % 2 else "gotcha",
                "content": text, "tags": ["upgrade", f"case-{number}"]}
-    # Give every note a real target before the background orphan sweep can
-    # add a fallback project link. Keep a multi-target witness on both sides.
-    kinds = ("task", "plan") if number in (27, 29) else ("task" if number % 2 else "plan",)
+    # In the published servers the note and its initial links are separate
+    # transactions. The orphan sweep can link the project between them.
+    # Declare that same link first. Neo4j MERGE makes either ordering identical.
+    kinds = ("project", "task", "plan") if number in (27, 29) else (
+        "project", "task" if number % 2 else "plan")
     anchors = [dict(entity_type=kind, entity_id=state[kind]) for kind in kinds]
     note_id = identifier(read(NOTES, "POST", dict(payload, anchors=anchors)))
     state["anchors"][note_id] = anchors
@@ -312,6 +330,46 @@ def change(read, state):
     state["notes"][changed].update(patch)
     remove(read, state, deleted)
     state["search"]["orchidretour"] = add(read, state, 29, "orchidretour créée sur Obrain")
+
+
+def indexed_notes(response, state):
+    # The PO search endpoint joins hits to live graph nodes. It can hide both
+    # a deleted document and stale content in a surviving document.
+    rows = response["results"]
+    require(response["total"] == len(rows) == len(state["notes"]), "wrong raw notes index size")
+    actual = {row["id"]: fields(row) for row in rows}
+    require(len(actual) == len(rows), "duplicate raw index entry")
+    require(set(actual).isdisjoint(state["deleted"]), "deleted document still indexed")
+    require(actual == state["notes"], "raw index fields differ from the expected notes")
+    return sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest()
+
+
+def verify_index(pair, state, phase):
+    # Only the ephemeral Meilisearch pair from databases(). No PO session
+    # headers, inherited proxies or redirects are involved in this read.
+    target = urlsplit(pair["MEILISEARCH_URL"])
+    require(target.scheme == "http" and target.hostname == LOCAL and target.port,
+            "expected the isolated search service")
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            client = HTTPConnection(LOCAL, target.port, timeout=5)
+            try:
+                client.request("GET", "/indexes/notes/documents?limit=100",
+                               headers={"Authorization": "Bearer " + pair["MEILISEARCH_KEY"]})
+                response = client.getresponse()
+                require(response.status == 200, f"notes index: HTTP {response.status}")
+                digest = indexed_notes(json.load(response), state)
+            finally:
+                client.close()
+            record("search-index", version=state["version"], stage=phase, documents=len(state["notes"]),
+                   absent=len(state["deleted"]), observed_sha256=digest)
+            return digest
+        except AssertionError:
+            # Meilisearch applies submitted updates asynchronously.
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.4)
 
 
 def check_pages(read, expected, kind, snapshot):
@@ -379,6 +437,31 @@ def verify(read, state, phase, snapshot=False):
            decision=state["decision"], verified_sha256=digest)
 
 
+def loss_rounds(state):
+    # One row from the old version and one created on the new engine.
+    ids = {token: state["search"][token] for token in ("orchiddepot", "orchidretour")}
+    require(len(set(ids.values())) == 2, "expected two distinct notes")
+    previous = {i: state["notes"][i]["content"] for i in ids.values()}
+    rounds = []
+    for index in range(1, 4):
+        changes = [dict(id=i, previous=previous[i], content=f"{token} après reprise {index}")
+                   for token, i in ids.items()]
+        rounds.append(changes)
+        previous = {n["id"]: n["content"] for n in changes}
+    return rounds
+
+
+def verify_recovery(report, rounds):
+    require(len(report["rounds"]) == len(rounds) == 3, "missing loss round")
+    last = 0
+    for actual, expected in zip(report["rounds"], rounds):
+        require(actual["ids"] == [n["id"] for n in expected] and actual["dropped"] >= 2,
+                "missing targeted writes")
+        require(actual["sequence"] == actual["checkpoint"] and int(actual["sequence"]) > last,
+                "wrong or repeated recovery checkpoint")
+        last = int(actual["sequence"])
+
+
 def visit_profile(read, profile, state, *, old=False):
     payload = dict(profile=profile, url=read.origin, task=state["task"], version=state["version"])
     script = Path(__file__).resolve().parents[2] / "e2e/profile.cjs"
@@ -386,23 +469,29 @@ def visit_profile(read, profile, state, *, old=False):
         payload["credentials"] = po.COMPTE
         subprocess.run(["node", str(script)], input=json.dumps(payload), text=True, check=True, timeout=90)
         return
-    note_id = state["search"]["orchiddepot"]
-    expected = state["notes"][note_id]
-    after = "orchiddepot après reprise du profil"
-    payload["note"] = dict(id=note_id, before=expected["content"], after=after)
+    payload["account"] = expected_account(po.COMPTE["email"])
+    payload["rounds"] = loss_rounds(state)
+
+    def write(note):
+        read(f"{NOTES}/{note['id']}", "PATCH", {"content": note["content"]})
+
     with subprocess.Popen(["node", str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as child:
         try:
             child.stdin.write(json.dumps(payload))
             child.stdin.close()
-            require(select.select([child.stdout], [], [], 120)[0], "no profile signal")
-            require(child.stdout.readline().strip() == "ready-for-migrated-note", "profile not resumed")
-            read(f"{NOTES}/{note_id}", "PATCH", {"content": after})
-            expected["content"] = after
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for index, changes in enumerate(payload["rounds"]):
+                    require(select.select([child.stdout], [], [], 120)[0], "no profile signal")
+                    require(child.stdout.readline().strip() == f"ready-for-migrated-note {index}",
+                            "wrong profile barrier")
+                    list(pool.map(write, changes))
+                    for change in changes:
+                        state["notes"][change["id"]]["content"] = change["content"]
             require(child.wait(timeout=100) == 0, "migrated screen did not converge")
             report = json.loads(child.stdout.read())
-            require(report["note"] == note_id and report["dropped"] > 0
-                    and report["sequence"] == report["checkpoint"], "missing recovery evidence")
+            verify_recovery(report, payload["rounds"])
+            require(report.get("same_root_account") is True, "browser identity was not checked")
             record(**report)
         finally:
             if child.poll() is None:
@@ -436,6 +525,7 @@ auth:
         with server(root, "legacy", old, before, legacy_version=version) as read:
             state = seed(read, root, version)
             verify(read, state, "legacy")
+            verify_index(before, state, "legacy")
             if browser_dist:
                 visit_profile(read, profile, state, old=True)
         with server(root, "interrupt", candidate, before, backend="obrain", source="default", interrupt=True):
@@ -446,6 +536,7 @@ auth:
         with server(root, "fallback", candidate, before, backend="obrain",
                     source="default", expect_source=True) as read:
             verify(read, state, "fallback")
+            verify_index(before, state, "fallback")
         # A partial directory is operator evidence. Quarantine only our own
         # disposable copy, after all processes have exited, then retry.
         require(not (root / "obrain").exists(), "partial copy became visible")
@@ -465,8 +556,10 @@ auth:
         after = stack.enter_context(databases(version))
         with server(root, "return", candidate, after, source="obrain") as read:
             verify(read, state, "return")
+            verify_index(after, state, "return")
         with server(root, "reopen-return", candidate, after) as read:
             verify(read, state, "reopen-return")
+            verify_index(after, state, "reopen-return")
         with server(root, "wrong-neo4j", candidate, before, refusal="storage way back refused"):
             pass
         # A nonempty search service can belong to a different generation even
@@ -479,6 +572,7 @@ auth:
             pass
         with server(root, "legacy-return", old, after, legacy_version=version) as read:
             verify(read, state, "legacy-return")
+            verify_index(after, state, "legacy-return")
 
 
 if __name__ == "__main__":
