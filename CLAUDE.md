@@ -560,6 +560,7 @@ event: error             → {"message": "..."}
 - `GET /api/documents` — Those of a project, a conversation or an entity
 - `GET /api/documents/{id}`, `/chunks`, `/raw`, `DELETE /api/documents/{id}` — One: what is known of it, its text, its bytes
 - `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
+- `POST /api/figures` — The picture (SVG) of a diagram in the language of Mermaid; 400 says why it is none
 
 ### Events WebSocket
 - Opened by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`); the client says `ready`, and is told `auth_ok`

@@ -229,6 +229,19 @@ fn error(status: StatusCode, message: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
+async fn a_diagram_is_drawn_and_one_that_is_none_says_why() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let draw = |text: &str| api.ask("POST", "/api/figures", Some(json!({ "text": text })));
+    let (status, drawn) = draw("flowchart LR\n A[\"<script>\"] --> B").await;
+    let svg = drawn["svg"].as_str().unwrap_or_default();
+    assert_eq!(status, 200, "{drawn}");
+    assert!(svg.starts_with("<svg") && !svg.contains("<script"), "{svg}");
+    assert!(drawn["width"].as_f64() > Some(1.0) && drawn["height"].as_f64() > Some(1.0));
+    let (status, why) = draw("bonjour").await;
+    assert!(status == 400 && why["error"].is_string(), "{why}");
+}
+
+#[tokio::test]
 async fn the_constraints_of_a_plan() {
     let graph = Arc::new(MockGraphStore::new());
     let plan = test_plan();
