@@ -1857,3 +1857,1943 @@ async fn workspace_asset_forms_on_obrain_survive_reopen() {
     drop(screens);
     graph.close().await.unwrap();
 }
+
+/// Form 12. Two conversations point at the same note. Only the first changes.
+/// No chat manager, provider or external server is required.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn conversation_anchors_on_obrain_survive_reopen() {
+    use crate::chat::anchor::{AnchorRole, AnchorSet, AnchorState, AnchorTargetType};
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over, test_note};
+    use axum::http::header;
+    use po_contract::conversations::SessionSeen;
+    use std::collections::BTreeSet;
+    use uuid::Uuid;
+
+    async fn open(path: &std::path::Path, creation: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, creation).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    fn base(session: Uuid) -> String {
+        format!("/api/chat/sessions/{session}/anchors")
+    }
+
+    // Screens::ask does not carry conditional headers or return response headers.
+    async fn request(
+        screens: &Screens,
+        verb: &str,
+        path: &str,
+        version: Option<u64>,
+        payload: Option<Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let mut request = Request::builder()
+            .method(verb)
+            .uri(path)
+            .header(header::AUTHORIZATION, test_bearer_token());
+        if let Some(version) = version {
+            request = request.header(header::IF_MATCH, format!(r#""{version}""#));
+        }
+        let body = if let Some(payload) = payload {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            Body::from(payload.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = screens
+            .0
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .map(|h| h.to_str().unwrap().to_owned());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{verb} {path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        if status.is_success() || status == StatusCode::CONFLICT {
+            let set = if status == StatusCode::CONFLICT {
+                &answer["current"]
+            } else {
+                &answer
+            };
+            let version = set["version"].as_u64().unwrap();
+            assert_eq!(etag, Some(format!(r#""{version}""#)), "{verb} {path}");
+        }
+        answer
+    }
+
+    async fn read(graph: &ObrainGraphStore, screens: &Screens, session: Uuid) -> AnchorSet {
+        let answer = request(screens, "GET", &base(session), None, None, StatusCode::OK).await;
+        assert_eq!(answer["session_id"], json!(session));
+        let set: AnchorSet = serde_json::from_value(answer).unwrap();
+        assert_eq!(set, graph.get_anchor_set(session).await.unwrap().unwrap());
+        set
+    }
+
+    async fn add(screens: &Screens, session: Uuid, version: u64, note: Uuid, role: &str) -> Uuid {
+        let body = json!({"target_type":"note", "target_id":note, "roles":[role]});
+        let answer = request(
+            screens,
+            "POST",
+            &base(session),
+            Some(version),
+            Some(body),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(answer["created"], true);
+        assert_eq!(answer["changed"], true);
+        assert_eq!(answer["version"], version + 1);
+        assert_eq!(answer["anchor"]["version"], 1);
+        assert_eq!(answer["anchor"]["roles"], json!([role]));
+        assert_eq!(answer["anchor"]["session_id"], json!(session));
+        assert_eq!(answer["anchor"]["target_id"], json!(note));
+        serde_json::from_value(answer["anchor"]["id"].clone()).unwrap()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let (graph, screens) = open(&path, Creation::Permise).await;
+    let workspace = test_workspace();
+    let mut project = test_project_named("anchor-test");
+    project.root_path = temp.path().to_string_lossy().into_owned();
+    graph.create_workspace(&workspace).await.unwrap();
+    graph.create_project(&project).await.unwrap();
+    graph
+        .add_project_to_workspace(workspace.id, project.id)
+        .await
+        .unwrap();
+    let target = test_note(project.id, NoteType::Tip, "A shared discussion topic");
+    let context = test_note(project.id, NoteType::Tip, "Where the discussion began");
+    graph.create_note(&target).await.unwrap();
+    graph.create_note(&context).await.unwrap();
+    let mut first = test_chat_session(Some(&project.slug));
+    let mut second = test_chat_session(Some(&project.slug));
+    for session in [&mut first, &mut second] {
+        session.workspace_slug = Some(workspace.slug.clone());
+        session.cwd = project.root_path.clone();
+        graph.create_chat_session(session).await.unwrap();
+    }
+    let (a, b) = (first.id, second.id);
+    let initial = read(&graph, &screens, a).await;
+    assert_eq!(initial, AnchorSet::default());
+    let link = add(&screens, a, initial.version, target.id, "focus").await;
+    let observed = read(&graph, &screens, a).await;
+    let other_link = add(&screens, b, 0, target.id, "focus").await;
+    assert_ne!(link, other_link);
+    assert_eq!(read(&graph, &screens, b).await.version, 1);
+    // A concurrent edit advances the set, while the first anchor remains at v1.
+    let origin = add(&screens, a, observed.version, context.id, "origin").await;
+    let at = format!("{}/{link}", base(a));
+    let reverse = format!(
+        "/api/chat/anchored-sessions?target_type=note&target_id={}&limit=20",
+        target.id
+    );
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let choices: PageOf<SessionSeen> = screens
+        .reads(&format!(
+            "/api/chat/sessions?workspace_slug={}&offset=0&limit=20",
+            workspace.slug
+        ))
+        .await;
+    assert_eq!(
+        choices.items.iter().map(|s| s.id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([a, b])
+    );
+    // The store writes timestamps at microsecond precision. Compare stable
+    // business values across the first reopen, then retain this disk snapshot.
+    let other = read(&graph, &screens, b).await;
+    assert_eq!((other.version, other.anchors.len()), (1, 1));
+    assert_eq!(other.anchors[0].id, other_link);
+    assert_eq!(other.anchors[0].target_id, target.id.to_string());
+    assert_eq!(other.anchors[0].roles, BTreeSet::from([AnchorRole::Focus]));
+    let promote = json!({"action":"promote","role":"mention"});
+    let conflict = request(
+        &screens,
+        "PATCH",
+        &at,
+        Some(observed.version),
+        Some(promote.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(conflict["code"], "anchor_set_version_conflict");
+    let current = read(&graph, &screens, a).await;
+    assert_eq!(conflict["current"], json!(current));
+    assert_eq!((current.version, current.anchors.len()), (2, 2));
+    let unchanged = current.anchors.iter().find(|it| it.id == link).unwrap();
+    assert_eq!(unchanged.version, 1);
+    assert_eq!(unchanged.roles, BTreeSet::from([AnchorRole::Focus]));
+    assert_eq!(unchanged.target_id, target.id.to_string());
+    // An explicit choice after rereading the set. A focus-only anchor must
+    // gain mention before dropping focus. Chain the two response versions.
+    let both = request(
+        &screens,
+        "PATCH",
+        &at,
+        Some(current.version),
+        Some(promote),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(both["version"], 3);
+    assert_eq!(both["anchor"]["roles"], json!(["focus", "mention"]));
+    let demote = json!({"action":"demote","role":"focus"});
+    let changed = request(
+        &screens,
+        "PATCH",
+        &at,
+        Some(both["version"].as_u64().unwrap()),
+        Some(demote),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(changed["version"], 4);
+    assert_eq!(changed["anchor"]["roles"], json!(["mention"]));
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let now = read(&graph, &screens, a).await;
+    let anchor = now.anchors.iter().find(|it| it.id == link).unwrap();
+    assert_eq!((now.version, anchor.version), (4, 3));
+    assert_eq!(anchor.session_id, a);
+    assert_eq!(anchor.target_type, AnchorTargetType::Note);
+    assert_eq!(anchor.target_id, target.id.to_string());
+    assert_eq!(anchor.roles, BTreeSet::from([AnchorRole::Mention]));
+    assert_eq!(anchor.state, AnchorState::Live);
+    let page: AnchoredPage = screens.reads(&reverse).await;
+    assert_eq!(page.items.len(), 2);
+    let item = page.items.iter().find(|it| it.session.id == a).unwrap();
+    assert_eq!(item.anchor.id, link);
+    assert_eq!(item.anchor.roles, vec!["mention"]);
+    assert_eq!(read(&graph, &screens, b).await, other);
+    // Stale set, wrong conversation, and immutable origin are independent refusals.
+    let conflict = request(
+        &screens,
+        "DELETE",
+        &at,
+        Some(anchor.version),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(conflict["code"], "anchor_set_version_conflict");
+    assert_eq!(conflict["current"], json!(now));
+    request(
+        &screens,
+        "DELETE",
+        &format!("{}/{link}", base(b)),
+        Some(other.version),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let fixed = request(
+        &screens,
+        "DELETE",
+        &format!("{}/{origin}", base(a)),
+        Some(now.version),
+        None,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(fixed["code"], "origin_immutable");
+    let fresh = read(&graph, &screens, a).await;
+    assert_eq!(fresh, now);
+    let removed = request(
+        &screens,
+        "DELETE",
+        &at,
+        Some(fresh.version),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(removed["changed"], true);
+    assert_eq!(removed["version"], 5);
+    assert_eq!(removed["anchor"]["id"], json!(link));
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let last = read(&graph, &screens, a).await;
+    assert_eq!((last.version, last.anchors.len()), (5, 1));
+    assert_eq!(last.anchors[0].id, origin);
+    assert_eq!(last.anchors[0].roles, BTreeSet::from([AnchorRole::Origin]));
+    assert_eq!(read(&graph, &screens, b).await, other);
+    let page: AnchoredPage = screens.reads(&reverse).await;
+    assert_eq!((page.items.len(), page.next_cursor), (1, None));
+    assert_eq!(page.items[0].session.id, b);
+    assert_eq!(page.items[0].anchor.id, other_link);
+    assert_eq!(page.items[0].anchor.roles, vec!["focus"]);
+    assert_eq!(
+        graph.get_note(target.id).await.unwrap().unwrap().content,
+        target.content
+    );
+    // No failed or stale write left a journal entry in either session.
+    let events = graph.list_anchor_events(a).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.seq, e.anchor_id, e.kind.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, link, "added"),
+            (2, origin, "added"),
+            (3, link, "promoted"),
+            (4, link, "demoted"),
+            (5, link, "removed")
+        ]
+    );
+    assert_eq!(graph.list_anchor_events(b).await.unwrap().len(), 1);
+    drop(screens);
+    graph.close().await.unwrap();
+}
+
+#[cfg(feature = "obrain-backend")]
+mod feature_form_contract_on_obrain {
+    use super::*;
+    use crate::neo4j::models::{FeatureGraphDetail, FileNode, FunctionNode, Visibility};
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use uuid::Uuid;
+
+    const ALL: &str = "/api/feature-graphs";
+    const BUILD: &str = "/api/feature-graphs/auto-build";
+
+    struct Site {
+        graph: Arc<ObrainGraphStore>,
+        screens: Screens,
+    }
+
+    struct Code {
+        project: Uuid,
+        path: String,
+        function: &'static str,
+    }
+
+    // Case on the wire differs between POST ("function") and GET ("Function").
+    type Members = BTreeMap<(String, String), Option<String>>;
+    fn members(detail: &FeatureGraphDetail) -> Members {
+        let mut unique = Members::new();
+        for entity in &detail.entities {
+            let key = (
+                entity.entity_type.to_ascii_lowercase(),
+                entity.entity_id.clone(),
+            );
+            assert!(
+                unique.insert(key, entity.role.clone()).is_none(),
+                "duplicate entity {entity:?}"
+            );
+        }
+        unique
+    }
+
+    impl Site {
+        async fn open(root: &Path, mode: Creation) -> Self {
+            let graph = Arc::new(ObrainGraphStore::open(root.join("base"), mode).unwrap());
+            assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+            let mut state = mock_app_state();
+            state.neo4j = graph.clone();
+            Self {
+                graph,
+                screens: Screens(router_over(state).await.0),
+            }
+        }
+
+        async fn close(self) {
+            drop(self.screens);
+            self.graph.close().await.unwrap();
+        }
+
+        async fn reopen(self, root: &Path) -> Self {
+            self.close().await;
+            Self::open(root, Creation::Interdite).await
+        }
+
+        // Two separate project roots each contain a main.rs, with a different function.
+        async fn seed(&self, root: &Path, name: &str, function: &'static str) -> Code {
+            let home = root.join(name);
+            std::fs::create_dir(&home).unwrap();
+            let home = home.canonicalize().unwrap();
+            let mut project = test_project_named(name);
+            project.root_path = home.to_str().unwrap().to_owned();
+            self.graph.create_project(&project).await.unwrap();
+            let path = home.join("main.rs");
+            std::fs::write(&path, format!("pub fn {function}() {{}}\n")).unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            self.graph
+                .upsert_file(&FileNode {
+                    path: path.clone(),
+                    language: "rust".into(),
+                    hash: format!("test-{name}"),
+                    last_parsed: chrono::Utc::now(),
+                    project_id: Some(project.id),
+                })
+                .await
+                .unwrap();
+            self.graph
+                .link_file_to_project(&path, project.id)
+                .await
+                .unwrap();
+            self.graph
+                .upsert_function(&FunctionNode {
+                    name: function.into(),
+                    visibility: Visibility::Public,
+                    params: vec![],
+                    return_type: None,
+                    generics: vec![],
+                    is_async: false,
+                    is_unsafe: false,
+                    complexity: 1,
+                    file_path: path.clone(),
+                    line_start: 1,
+                    line_end: 1,
+                    docstring: None,
+                    owner: None,
+                })
+                .await
+                .unwrap();
+            Code {
+                project: project.id,
+                path,
+                function,
+            }
+        }
+
+        async fn post(&self, at: &str, body: Value, expected: StatusCode) -> Value {
+            let (status, data) = self.screens.ask("POST", at, Some(body)).await;
+            assert_eq!(
+                status,
+                expected,
+                "POST {at}: {}",
+                String::from_utf8_lossy(&data)
+            );
+            if expected.is_success() {
+                serde_json::from_slice(&data).unwrap()
+            } else {
+                Value::Null
+            }
+        }
+
+        async fn listed(&self, project: Uuid, expected: Option<Uuid>) {
+            let page: Value = self
+                .screens
+                .reads(&format!("{ALL}?project_id={project}"))
+                .await;
+            let items = page["feature_graphs"].as_array().unwrap();
+            assert_eq!(page["count"], json!(items.len()));
+            assert_eq!(items.len(), usize::from(expected.is_some()));
+            if let Some(id) = expected {
+                assert_eq!(items[0]["id"], json!(id));
+                assert_eq!(items[0]["project_id"], json!(project));
+            }
+        }
+
+        async fn check(&self, code: &Code, id: Uuid, expected: &Members) -> FeatureGraphDetail {
+            let at = format!("{ALL}/{id}");
+            let stored = self
+                .graph
+                .get_feature_graph_detail(id)
+                .await
+                .unwrap()
+                .unwrap();
+            let read: FeatureGraphDetail = self.screens.reads(&at).await;
+            for detail in [&stored, &read] {
+                assert_eq!(detail.graph.id, id);
+                assert_eq!(detail.graph.project_id, code.project);
+                assert_eq!(&members(detail), expected);
+                for entity in &detail.entities {
+                    if let Some(path) = &entity.file_path {
+                        assert_eq!(path, &code.path);
+                    }
+                }
+            }
+            assert_eq!(read.graph.entity_count, Some(expected.len() as i64));
+            let stats: Value = self.screens.reads(&format!("{at}/statistics")).await;
+            assert_eq!(stats["id"], json!(id));
+            assert_eq!(stats["entity_count"], json!(expected.len()));
+            let counts = stats["entity_breakdown"].as_object().unwrap();
+            assert_eq!(
+                counts.values().map(|n| n.as_u64().unwrap()).sum::<u64>(),
+                expected.len() as u64
+            );
+            self.listed(code.project, Some(id)).await;
+            read
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_graph_and_scoped_additions_survive_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let site = Site::open(root, Creation::Permise).await;
+        let left = site.seed(root, "this", "start_this").await;
+        let right = site.seed(root, "this-harness", "start_harness").await;
+        // #31. Neither a blank title nor a missing project creates a graph.
+        site.post(
+            ALL,
+            json!({"name":" ","project_id":left.project}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        site.post(
+            ALL,
+            json!({"name":"Missing","project_id":Uuid::new_v4()}),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        site.listed(left.project, None).await;
+        let created = site
+            .post(
+                ALL,
+                json!({
+                    "project_id":left.project,"name":"Startup","description":"Entry points"
+                }),
+                StatusCode::OK,
+            )
+            .await;
+        let id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+        assert_eq!(created["entity_count"], 0);
+        let mut expected = Members::new();
+        site.check(&left, id, &expected).await;
+        let site = site.reopen(root).await;
+        let initial = site.check(&left, id, &expected).await;
+        assert_eq!(initial.graph.name, "Startup");
+        assert_eq!(initial.graph.description.as_deref(), Some("Entry points"));
+        assert!(initial.graph.entry_function.is_none());
+
+        // #33. The request names a symbol that exists, but only in the other project.
+        let add = format!("{ALL}/{id}/entities");
+        site.post(
+            &add,
+            json!({"entity_type":"function","entity_id":right.function}),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        site.post(
+            &add,
+            json!({"entity_type":"unknown","entity_id":left.function}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        site.check(&left, id, &expected).await;
+        let function =
+            json!({"entity_type":"function","entity_id":left.function,"role":"entry_point"});
+        let added = site.post(&add, function, StatusCode::OK).await;
+        assert_eq!(
+            added,
+            json!({"added":true,"feature_graph_id":id,"entity_type":"function",
+            "entity_id":left.function,"role":"entry_point"})
+        );
+        expected.insert(
+            ("function".into(), left.function.into()),
+            Some("entry_point".into()),
+        );
+        site.check(&left, id, &expected).await;
+        // A repeated membership without a role keeps the existing role and one edge.
+        site.post(
+            &add,
+            json!({"entity_type":"function","entity_id":left.function}),
+            StatusCode::OK,
+        )
+        .await;
+        site.check(&left, id, &expected).await;
+        let file = site
+            .post(
+                &add,
+                json!({"entity_type":"file","entity_id":"main.rs","role":"support"}),
+                StatusCode::OK,
+            )
+            .await;
+        assert_eq!(file["entity_id"], left.path);
+        assert_ne!(file["entity_id"], right.path);
+        expected.insert(("file".into(), left.path.clone()), Some("support".into()));
+        site.check(&left, id, &expected).await;
+        let site = site.reopen(root).await;
+        site.check(&left, id, &expected).await;
+        site.listed(right.project, None).await;
+        site.close().await;
+    }
+
+    #[tokio::test]
+    async fn build_uses_only_the_selected_project_and_keeps_its_options() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let site = Site::open(root, Creation::Permise).await;
+        let left = site.seed(root, "obrain", "read_memory").await;
+        let right = site.seed(root, "llama-obrain", "read_model").await;
+        // #32. A function present elsewhere cannot be used to seed this project.
+        let around = |project: Uuid, entry: &str| {
+            json!({
+                "name":"Read","project_id":project,"entry_function":entry,
+                "depth":2,"include_relations":["CALLS","IMPORTS"],"filter_community":false
+            })
+        };
+        site.post(
+            BUILD,
+            around(left.project, right.function),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        site.listed(left.project, None).await;
+        site.listed(right.project, None).await;
+        let mut built = Vec::new();
+        for code in [&left, &right] {
+            let body = site
+                .post(BUILD, around(code.project, code.function), StatusCode::OK)
+                .await;
+            let created: FeatureGraphDetail = serde_json::from_value(body).unwrap();
+            let id = created.graph.id;
+            let expected = members(&created);
+            let entry = ("function".to_string(), code.function.to_string());
+            assert_eq!(expected.get(&entry), Some(&Some("entry_point".to_string())));
+            // The one source file may also be included. No other code is in this project.
+            for (kind, key) in expected.keys() {
+                assert!(
+                    (kind == "function" && key == code.function)
+                        || (kind == "file" && key == &code.path)
+                );
+            }
+            site.check(code, id, &expected).await;
+            built.push((code, id, expected));
+        }
+        assert_ne!(built[0].1, built[1].1);
+        let site = site.reopen(root).await;
+        for (code, id, expected) in built {
+            let detail = site.check(code, id, &expected).await;
+            assert_eq!(detail.graph.name, "Read");
+            assert_eq!(detail.graph.entry_function.as_deref(), Some(code.function));
+            assert_eq!(detail.graph.build_depth, Some(2));
+            assert_eq!(detail.graph.filter_community, Some(false));
+            assert_eq!(
+                detail.graph.include_relations,
+                Some(vec!["CALLS".to_string(), "IMPORTS".to_string()])
+            );
+        }
+        site.close().await;
+    }
+}
+
+/// Six form entries share three wire contracts. Use only a temporary store and
+/// an in-process router. Every restart must open the original files.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn neural_maintenance_on_obrain_survives_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over, test_note};
+    use uuid::Uuid;
+
+    const ENERGY: &str = "/api/notes/update-energy";
+    const REINFORCE: &str = "/api/notes/neurons/reinforce";
+    const DECAY: &str = "/api/notes/neurons/decay";
+
+    async fn open(path: &std::path::Path, creation: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, creation).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn post(screens: &Screens, path: &str, body: Value, expected: Value) {
+        let (status, bytes) = screens.ask("POST", path, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            expected,
+            "{path}"
+        );
+    }
+
+    async fn check_notes(
+        graph: &ObrainGraphStore,
+        screens: &Screens,
+        expected: &[(Uuid, Uuid, NoteStatus, f64)],
+        scar: f64,
+    ) {
+        for &(id, project, status, energy) in expected {
+            let note: NoteSeen = screens.reads(&format!("/api/notes/{id}")).await;
+            let stored = graph.get_note(id).await.unwrap().unwrap();
+            assert_eq!(note.id, id);
+            assert_eq!(note.project_id, Some(project));
+            assert_eq!(stored.project_id, Some(project));
+            assert_eq!(note.status, status);
+            assert_eq!(stored.status, status);
+            for intensity in [note.scar_intensity, stored.scar_intensity] {
+                assert!(
+                    (intensity - scar).abs() < 1e-12,
+                    "{id}: scar {intensity}, expected {scar}"
+                );
+            }
+            for found in [note.energy, stored.energy] {
+                assert!(
+                    (found - energy).abs() < 1e-12,
+                    "{id}: energy {found}, expected {energy}"
+                );
+            }
+        }
+    }
+
+    async fn check_pair(graph: &ObrainGraphStore, project: Uuid, a: Uuid, b: Uuid, weight: f64) {
+        // The neighbourhood collapses equal reciprocal links. Count the two
+        // outgoing weights separately to catch a missing direction.
+        let weights = graph.get_all_synapse_weights(Some(project)).await.unwrap();
+        assert_eq!(weights, vec![weight, weight]);
+        assert_eq!(graph.get_synapses(a).await.unwrap(), vec![(b, weight)]);
+        assert_eq!(graph.get_synapses(b).await.unwrap(), vec![(a, weight)]);
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let (graph, screens) = open(&path, Creation::Permise).await;
+    let mut dormant = test_project_named("synthetic-dormant");
+    let mut active = test_project_named("synthetic-active");
+    for project in [&mut dormant, &mut active] {
+        let root = temp.path().join(&project.slug);
+        std::fs::create_dir(&root).unwrap();
+        project.root_path = root.to_string_lossy().into_owned();
+        graph.create_project(project).await.unwrap();
+    }
+    let (p, q) = (dormant.id, active.id);
+    // Creation does not write last_synced. Leave p dormant so that decay
+    // cannot change the measured reinforcement, regardless of test duration.
+    graph.update_project_synced(q).await.unwrap();
+    let mut ids = Vec::new();
+    for (project, content, status, energy) in [
+        (p, "Below the energy floor", NoteStatus::Active, 0.04),
+        (p, "Near saturation", NoteStatus::Active, 0.93),
+        (q, "Second project", NoteStatus::Active, 0.02),
+        (q, "Inactive endpoint", NoteStatus::Archived, 0.03),
+    ] {
+        let mut note = test_note(project, NoteType::Tip, content);
+        note.status = status;
+        note.energy = energy;
+        note.scar_intensity = 0.1;
+        graph.create_note(&note).await.unwrap();
+        ids.push(note.id);
+    }
+    let [a, b, c, d]: [Uuid; 4] = ids.try_into().unwrap();
+    assert_eq!(graph.create_synapses(a, &[(b, 0.4)]).await.unwrap(), 2);
+    assert_eq!(graph.create_synapses(c, &[(d, 0.82)]).await.unwrap(), 2);
+    assert_eq!(graph.count_inactive_synapses(None).await.unwrap(), (2, 0));
+
+    // #9 / #45. With no previous energy stamp, only the 0.05 cut-off
+    // changes energy. It applies across projects and skips archived notes.
+    for count in [2, 0] {
+        post(
+            &screens,
+            ENERGY,
+            json!({}),
+            json!({"notes_updated":count, "half_life_days":90.0}),
+        )
+        .await;
+    }
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let after_energy = [
+        (a, p, NoteStatus::Active, 0.0),
+        (b, p, NoteStatus::Active, 0.93),
+        (c, q, NoteStatus::Active, 0.0),
+        (d, q, NoteStatus::Archived, 0.03),
+    ];
+    check_notes(&graph, &screens, &after_energy, 0.1).await;
+
+    // #10 / #43. Reject invalid selections before even the first boost.
+    for (selection, expected) in [
+        ([a, a], StatusCode::BAD_REQUEST),
+        ([a, c], StatusCode::BAD_REQUEST),
+        ([a, Uuid::new_v4()], StatusCode::NOT_FOUND),
+    ] {
+        let (status, bytes) = screens
+            .ask("POST", REINFORCE, Some(json!({"note_ids":selection})))
+            .await;
+        assert_eq!(status, expected, "{}", String::from_utf8_lossy(&bytes));
+    }
+    check_notes(&graph, &screens, &after_energy, 0.1).await;
+    check_pair(&graph, p, a, b, 0.4).await;
+    check_pair(&graph, q, c, d, 0.82).await;
+    let reinforced = json!({
+        "neurons_boosted":2,"notes_wired":2,"synapses_reinforced":2,
+        "energy_boost":0.2,"synapse_boost":0.05
+    });
+    post(
+        &screens,
+        REINFORCE,
+        json!({"note_ids":[a,b]}),
+        reinforced.clone(),
+    )
+    .await;
+
+    // #11 / #44. The two directions touching the archived note are
+    // eligible regardless of weight. The 5% cap rounds up to one per pass.
+    for walked in [2, 1] {
+        post(
+            &screens,
+            DECAY,
+            json!({}),
+            json!({
+                "synapses_decayed":walked, "synapses_pruned":1,
+                "decay_amount":0.01, "prune_threshold":0.1
+            }),
+        )
+        .await;
+        assert_eq!(
+            graph.count_inactive_synapses(None).await.unwrap(),
+            (walked - 1, 0)
+        );
+        assert_eq!(
+            graph.get_all_synapse_weights(Some(q)).await.unwrap(),
+            vec![0.82; walked - 1]
+        );
+    }
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let boosted = [
+        (a, p, NoteStatus::Active, 0.2),
+        (b, p, NoteStatus::Active, 1.0),
+        after_energy[2],
+        after_energy[3],
+    ];
+    // A pass also heals every note by 0.001, even in a dormant project.
+    check_notes(&graph, &screens, &boosted, 0.098).await;
+    check_pair(&graph, p, a, b, 0.4 + 0.05).await;
+    assert!(graph
+        .get_all_synapse_weights(Some(q))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(graph.get_synapses(c).await.unwrap().is_empty());
+    assert!(graph.get_synapses(d).await.unwrap().is_empty());
+
+    // Restore the endpoint in the fixture. The second reinforcement must
+    // revive the archived 0.82, not create a fresh pair at 0.5.
+    graph
+        .update_note(d, None, None, Some(NoteStatus::Active), None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    post(&screens, REINFORCE, json!({"note_ids":[c,d]}), reinforced).await;
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    check_notes(
+        &graph,
+        &screens,
+        &[
+            boosted[0],
+            boosted[1],
+            (c, q, NoteStatus::Active, 0.2),
+            (d, q, NoteStatus::Active, 0.23),
+        ],
+        0.098,
+    )
+    .await;
+    check_pair(&graph, p, a, b, 0.4 + 0.05).await;
+    check_pair(&graph, q, c, d, 0.82).await;
+    drop(screens);
+    graph.close().await.unwrap();
+}
+
+#[cfg(feature = "obrain-backend")]
+mod persona_form_contract_on_obrain {
+    use super::*;
+    use crate::neo4j::models::{FileNode, FunctionNode, PersonaSubgraph, Visibility};
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::test_helpers::{mock_app_state, router_over, test_note};
+    use std::path::Path;
+    use uuid::Uuid;
+
+    const ALL: &str = "/api/personas";
+    const FILE: &str = "src/oracle/code #1.rs";
+    const ENTRY: &str = "read_context";
+
+    struct Site {
+        graph: Arc<ObrainGraphStore>,
+        screens: Screens,
+    }
+
+    impl Site {
+        async fn open(path: &Path, mode: Creation) -> Self {
+            let graph = Arc::new(ObrainGraphStore::open(path, mode).unwrap());
+            assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+            let mut state = mock_app_state();
+            state.neo4j = graph.clone();
+            Self {
+                graph,
+                screens: Screens(router_over(state).await.0),
+            }
+        }
+
+        async fn close(self) {
+            drop(self.screens);
+            self.graph.close().await.unwrap();
+        }
+
+        async fn reopen(self, path: &Path) -> Self {
+            self.close().await;
+            Self::open(path, Creation::Interdite).await
+        }
+
+        async fn project(&self, name: &str) -> Uuid {
+            let project = test_project_named(name);
+            self.graph.create_project(&project).await.unwrap();
+            project.id
+        }
+
+        async fn send(&self, method: &str, at: &str, data: Value, expected: u16) -> Value {
+            let (status, body) = self.screens.ask(method, at, Some(data)).await;
+            assert_eq!(
+                status.as_u16(),
+                expected,
+                "{method} {at}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            if expected == 204 {
+                assert!(body.is_empty());
+            }
+            if expected == 204 || expected >= 400 {
+                return Value::Null;
+            }
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        async fn read(&self, id: Uuid, expected: &Value) {
+            let stored = self.graph.get_persona(id).await.unwrap().unwrap();
+            let api: Value = self.screens.reads(&format!("{ALL}/{id}")).await;
+            for actual in [serde_json::to_value(stored).unwrap(), api] {
+                assert_eq!(actual["id"], json!(id));
+                fields(&actual, expected);
+            }
+        }
+
+        async fn members(&self, project: Uuid, ids: &[Uuid]) {
+            let at = format!("{ALL}?project_id={project}");
+            let page: Counted<Value> = self.screens.reads(&at).await;
+            assert_eq!((page.total, page.items.len()), (ids.len(), ids.len()));
+            for id in ids {
+                assert_eq!(
+                    page.items
+                        .iter()
+                        .filter(|row| row["id"] == json!(id))
+                        .count(),
+                    1
+                );
+            }
+        }
+
+        async fn code(&self, project: Uuid) {
+            for path in [FILE, "tests/unrelated.rs"] {
+                let file = FileNode {
+                    path: path.into(),
+                    language: "rust".into(),
+                    hash: "fixture".into(),
+                    last_parsed: chrono::Utc::now(),
+                    project_id: Some(project),
+                };
+                self.graph.upsert_file(&file).await.unwrap();
+                self.graph
+                    .link_file_to_project(path, project)
+                    .await
+                    .unwrap();
+            }
+            self.graph
+                .upsert_function(&FunctionNode {
+                    name: ENTRY.into(),
+                    visibility: Visibility::Public,
+                    params: vec![],
+                    return_type: None,
+                    generics: vec![],
+                    is_async: false,
+                    is_unsafe: false,
+                    complexity: 1,
+                    file_path: FILE.into(),
+                    line_start: 1,
+                    line_end: 2,
+                    docstring: None,
+                    owner: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn relations(&self, id: Uuid, file: bool, function: bool) {
+            let at = format!("{ALL}/{id}/subgraph");
+            let api: PersonaSubgraph = self.screens.reads(&at).await;
+            let stored = self.graph.get_persona_subgraph(id).await.unwrap();
+            for graph in [stored, api] {
+                assert_eq!(graph.persona_id, id);
+                for (edges, present, key) in [
+                    (&graph.files, file, FILE),
+                    (&graph.functions, function, ENTRY),
+                ] {
+                    assert_eq!(edges.len(), usize::from(present), "{key} on {id}");
+                    if present {
+                        assert_eq!(edges[0].entity_id, key);
+                        assert_eq!(edges[0].weight, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn fields(actual: &Value, expected: &Value) {
+        for (key, value) in expected.as_object().unwrap() {
+            assert_eq!(actual.get(key), Some(value), "persona field {key}");
+        }
+    }
+
+    fn id_of(value: &Value, key: &str) -> Uuid {
+        value[key].as_str().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_creation_and_partial_edit_survive_two_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("base");
+        let site = Site::open(&path, Creation::Permise).await;
+        let project = site.project("this").await;
+        // #46. Scoped and global personas are listed separately.
+        site.send("POST", ALL, json!({"project_id":project,"name":" "}), 400)
+            .await;
+        let created = site
+            .send(
+                "POST",
+                ALL,
+                json!({"project_id":project,"name":"Reader","description":"Code"}),
+                201,
+            )
+            .await;
+        let id = id_of(&created, "id");
+        let before = json!({"project_id":project,"name":"Reader","description":"Code",
+            "status":"emerging","origin":"manual","energy":0.5,"cohesion":0.0});
+        fields(&created, &before);
+        site.read(id, &before).await;
+        let global = site.send("POST", ALL, json!({"name":"Global"}), 201).await;
+        let outside = id_of(&global, "id");
+        assert_ne!(id, outside);
+        site.members(project, &[id]).await;
+        let site = site.reopen(&path).await;
+        site.read(id, &before).await;
+
+        // #47. A refused PUT cannot change another field. The next PUT changes only status.
+        let at = format!("{ALL}/{id}");
+        site.send("PUT", &at, json!({"name":" ", "description":"lost"}), 400)
+            .await;
+        site.read(id, &before).await;
+        let changes = json!({"name":"Worker","description":"Runs checks","model_preference":"local",
+            "complexity_default":"complex","system_prompt_override":"Read files",
+            "timeout_secs":90,"max_cost_usd":1.25,"energy":0.75,"cohesion":0.25});
+        let answer = site.send("PUT", &at, changes.clone(), 200).await;
+        fields(&answer, &changes);
+        site.read(id, &changes).await;
+        let answer = site.send("PUT", &at, json!({"status":"active"}), 200).await;
+        let mut after = changes;
+        after["status"] = json!("active");
+        after["project_id"] = json!(project);
+        after["origin"] = json!("manual");
+        fields(&answer, &after);
+        site.read(id, &after).await;
+
+        let site = site.reopen(&path).await;
+        site.read(id, &after).await;
+        site.members(project, &[id]).await;
+        site.read(outside, &json!({"project_id":null,"name":"Global"}))
+            .await;
+        let globals: Vec<Value> = site.screens.reads("/api/personas/global").await;
+        assert_eq!(globals.len(), 1);
+        assert_eq!(globals[0]["id"], json!(outside));
+        site.close().await;
+    }
+
+    #[tokio::test]
+    async fn unlinking_file_and_function_preserves_the_other_persona() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("base");
+        let site = Site::open(&path, Creation::Permise).await;
+        let project = site.project("this-harness").await;
+        site.code(project).await;
+        let mut ids = Vec::new();
+        for name in ["Edited", "Untouched"] {
+            let made = site
+                .send("POST", ALL, json!({"name":name,"project_id":project}), 201)
+                .await;
+            let id = id_of(&made, "id");
+            ids.push(id);
+            for (part, data) in [
+                ("files", json!({"file_path":FILE})),
+                ("functions", json!({"function_name":ENTRY})),
+            ] {
+                // A repeated link must still identify exactly one relation.
+                let at = format!("{ALL}/{id}/{part}");
+                site.send("POST", &at, data.clone(), 204).await;
+                site.send("POST", &at, data, 204).await;
+            }
+            site.relations(id, true, true).await;
+        }
+        let site = site.reopen(&path).await;
+        let id = ids[0];
+        site.members(project, &ids).await;
+        site.relations(id, true, true).await;
+        // #48 and #49. Names and paths are in the body, never path segments.
+        site.send(
+            "DELETE",
+            &format!("{ALL}/{id}/files"),
+            json!({"file_path":FILE}),
+            204,
+        )
+        .await;
+        site.relations(id, false, true).await;
+        site.send(
+            "DELETE",
+            &format!("{ALL}/{id}/functions"),
+            json!({"function_name":ENTRY}),
+            204,
+        )
+        .await;
+        site.relations(id, false, false).await;
+        site.relations(ids[1], true, true).await;
+
+        let site = site.reopen(&path).await;
+        site.relations(id, false, false).await;
+        site.relations(ids[1], true, true).await;
+        assert!(site.graph.get_file(FILE).await.unwrap().is_some());
+        site.close().await;
+    }
+
+    #[tokio::test]
+    async fn importing_a_real_export_skips_duplicates_then_replaces_only_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("base");
+        let site = Site::open(&path, Creation::Permise).await;
+        let source = site.project("obrain").await;
+        let destination = site.project("llama-obrain").await;
+        let made = site
+            .send(
+                "POST",
+                ALL,
+                json!({"name":"Expert","project_id":source}),
+                201,
+            )
+            .await;
+        let id = id_of(&made, "id");
+        let note = test_note(source, NoteType::Tip, "Close the fixture");
+        site.graph.create_note(&note).await.unwrap();
+        site.send(
+            "POST",
+            &format!("{ALL}/{id}/notes/{}", note.id),
+            json!({"weight":0.5}),
+            204,
+        )
+        .await;
+        let package: Value = site.screens.reads(&format!("{ALL}/{id}/export")).await;
+        assert_eq!(package["schema_version"], 1);
+        assert_eq!(package["notes"][0]["content"], note.content);
+        // #50. Refusing an unknown destination must not consume the package.
+        let at = "/api/personas/import";
+        let mut body =
+            json!({"project_id":Uuid::new_v4(),"package":package,"conflict_strategy":"skip"});
+        site.send("POST", at, body.clone(), 404).await;
+        body["project_id"] = json!(destination);
+        let receipt = site.send("POST", at, body.clone(), 201).await;
+        let copy = id_of(&receipt, "persona_id");
+        assert_ne!(id, copy);
+        assert_eq!(receipt["notes_imported"], 1);
+        let expected = json!({"project_id":destination,"origin":"imported","name":"Expert"});
+        site.read(copy, &expected).await;
+        let site = site.reopen(&path).await;
+        site.read(copy, &expected).await;
+        let skipped = site.send("POST", at, body.clone(), 200).await;
+        assert_eq!(id_of(&skipped, "persona_id"), copy);
+        assert_eq!(skipped["notes_imported"], 0);
+        site.members(destination, &[copy]).await;
+        let subgraph: PersonaSubgraph = site.screens.reads(&format!("{ALL}/{copy}/subgraph")).await;
+        assert_eq!(subgraph.notes.len(), 1);
+        assert_eq!(subgraph.notes[0].weight, 0.5);
+        let imported = subgraph.notes[0].entity_id.parse::<Uuid>().unwrap();
+        assert_ne!(imported, note.id);
+        let stored = site.graph.get_note(imported).await.unwrap().unwrap();
+        assert_eq!(stored.project_id, Some(destination));
+        assert_eq!(stored.content, note.content);
+
+        body["conflict_strategy"] = json!("replace");
+        body["package"]["persona"]["description"] = json!("Replacement");
+        body["package"]["notes"] = json!([]);
+        let replaced = site.send("POST", at, body, 201).await;
+        let replacement = id_of(&replaced, "persona_id");
+        assert_ne!(replacement, copy);
+        let site = site.reopen(&path).await;
+        site.members(destination, &[replacement]).await;
+        site.members(source, &[id]).await;
+        site.read(
+            replacement,
+            &json!({"description":"Replacement","origin":"imported","project_id":destination}),
+        )
+        .await;
+        assert_eq!(
+            site.screens
+                .ask("GET", &format!("{ALL}/{copy}"), None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(site
+            .graph
+            .get_persona_subgraph(replacement)
+            .await
+            .unwrap()
+            .notes
+            .is_empty());
+        let original = site.graph.get_persona_subgraph(id).await.unwrap();
+        assert_eq!(original.notes.len(), 1);
+        assert_eq!(original.notes[0].entity_id, note.id.to_string());
+        site.close().await;
+    }
+
+    #[tokio::test]
+    async fn building_from_a_pattern_or_entry_function_persists_only_matching_relations() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("base");
+        let site = Site::open(&path, Creation::Permise).await;
+        let project = site.project("this").await;
+        site.code(project).await;
+        // #51. Match one file and leave the unrelated test file out.
+        let at = "/api/personas/auto-build";
+        site.send(
+            "POST",
+            at,
+            json!({"project_id":project,"name":"Missing source"}),
+            400,
+        )
+        .await;
+        site.members(project, &[]).await;
+        let mut ids = Vec::new();
+        for (name, mut body, file) in [
+            ("Pattern", json!({"file_pattern":"src/oracle/*.rs"}), true),
+            ("Entry", json!({"entry_function":ENTRY,"depth":3}), false),
+        ] {
+            body["project_id"] = json!(project);
+            body["name"] = json!(name);
+            body["description"] = json!("Code");
+            let created = site.send("POST", at, body, 201).await;
+            let id = id_of(&created, "id");
+            ids.push(id);
+            fields(
+                &created,
+                &json!({"project_id":project,"name":name,"origin":"auto_build"}),
+            );
+            site.relations(id, file, !file).await;
+        }
+        let site = site.reopen(&path).await;
+        site.members(project, &ids).await;
+        for (i, name) in ["Pattern", "Entry"].into_iter().enumerate() {
+            site.read(ids[i],&json!({"project_id":project,"name":name,"description":"Code","origin":"auto_build"})).await;
+            site.relations(ids[i], i == 0, i == 1).await;
+        }
+        site.close().await;
+    }
+}
+
+/// Forms 35–36. Real REST requests over a fresh Obrain store. Scoring a saved
+/// protocol must not start a run or change the definition that was composed.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn protocol_forms_on_obrain_survive_reopen_without_starting_a_run() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::protocol::routing::{
+        compute_affinity, ContextVector, DimensionWeights, RelevanceVector,
+    };
+    use crate::test_helpers::{mock_app_state, router_over, test_note};
+    use uuid::Uuid;
+
+    const COMPOSE: &str = "/api/protocols/compose";
+    const SIMULATE: &str = "/api/protocols/simulate";
+
+    async fn open(path: &std::path::Path, mode: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, mode).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn listed(screens: &Screens, project: Uuid, protocol: Option<Uuid>, skill: Option<Uuid>) {
+        for (resource, expected) in [("protocols", protocol), ("skills", skill)] {
+            let at = format!("/api/{resource}?project_id={project}&offset=0&limit=100");
+            let page: Counted<Value> = screens.reads(&at).await;
+            let count = usize::from(expected.is_some());
+            assert_eq!((page.total, page.items.len()), (count, count), "{at}");
+            if let Some(id) = expected {
+                assert_eq!(page.items[0]["id"], json!(id));
+                assert_eq!(page.items[0]["project_id"], json!(project));
+            }
+        }
+    }
+
+    fn id(value: &Value) -> Uuid {
+        value.as_str().unwrap().parse().unwrap()
+    }
+
+    async fn check(
+        screens: &Screens,
+        graph: &ObrainGraphStore,
+        body: &Value,
+        protocol: Uuid,
+        skill: Uuid,
+    ) -> Vec<Uuid> {
+        let project = id(&body["project_id"]);
+        listed(screens, project, Some(protocol), Some(skill)).await;
+        let at = format!("/api/protocols/{protocol}");
+        let detail: Value = screens.reads(&at).await;
+        assert_eq!(detail["id"], json!(protocol));
+        assert_eq!(detail["skill_id"], json!(skill));
+        assert_eq!(detail["protocol_category"], body["category"]);
+        for key in ["name", "project_id", "description", "relevance_vector"] {
+            assert_eq!(detail[key], body[key], "{key}");
+        }
+
+        // Match by name, never by the order returned by the storage engine.
+        let mut keys = Vec::new();
+        let mut states = HashMap::new();
+        let found = detail["states"].as_array().unwrap();
+        assert_eq!(found.len(), 3);
+        for asked in body["states"].as_array().unwrap() {
+            let state = found.iter().find(|s| s["name"] == asked["name"]).unwrap();
+            assert_eq!(state["protocol_id"], json!(protocol));
+            for field in ["state_type", "description", "action"] {
+                assert_eq!(state[field], asked[field], "{field}");
+            }
+            let key = id(&state["id"]);
+            assert!(!keys.contains(&key));
+            keys.push(key);
+            states.insert(asked["name"].as_str().unwrap(), key);
+        }
+        assert_eq!(detail["entry_state"], json!(states["ready"]));
+        assert_eq!(detail["terminal_states"], json!([states["done"]]));
+        let edges = detail["transitions"].as_array().unwrap();
+        assert_eq!(edges.len(), 2);
+        for asked in body["transitions"].as_array().unwrap() {
+            let edge = edges
+                .iter()
+                .find(|e| e["trigger"] == asked["trigger"])
+                .unwrap();
+            assert_eq!(edge["protocol_id"], json!(protocol));
+            assert_eq!(edge["guard"], asked["guard"]);
+            for field in ["from_state", "to_state"] {
+                let name = asked[field].as_str().unwrap();
+                assert_eq!(edge[field], json!(states[name]), "{field}");
+            }
+            let key = id(&edge["id"]);
+            assert!(!keys.contains(&key));
+            keys.push(key);
+        }
+
+        let at = format!("/api/skills/{skill}");
+        let saved: Value = screens.reads(&at).await;
+        assert_eq!(saved["id"], json!(skill));
+        assert_eq!(saved["project_id"], json!(project));
+        assert_eq!(saved["name"], "Skill: review");
+        assert_eq!(saved["description"], body["description"]);
+        let stored = graph.get_skill(skill).await.unwrap().unwrap();
+        assert_eq!(stored.status, crate::skills::SkillStatus::Active);
+        let persisted: Value =
+            serde_json::from_slice(&serde_json::to_vec(&stored).unwrap()).unwrap();
+        assert_eq!(saved, persisted);
+
+        // Compose validates each state_name. Only the skill membership is
+        // persisted, so the member list cannot prove a per-state association.
+        let members: Value = screens.reads(&format!("{at}/members")).await;
+        assert_eq!(members["decisions"], json!([]));
+        let notes = members["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        for binding in body["notes"].as_array().unwrap() {
+            let expected = &binding["note_id"];
+            assert_eq!(notes.iter().filter(|n| &n["id"] == expected).count(), 1);
+            let note = notes.iter().find(|n| &n["id"] == expected).unwrap();
+            assert_eq!(note["project_id"], json!(project));
+        }
+
+        let (runs, total) = graph
+            .list_protocol_runs(protocol, None, 100, 0)
+            .await
+            .unwrap();
+        assert!(runs.is_empty());
+        assert_eq!(total, 0);
+        keys
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("base");
+    let project = test_project_named("form-protocols");
+    let other = test_project_named("form-protocols-outside");
+    let first = test_note(project.id, NoteType::Tip, "Inspect the change.");
+    let second = test_note(project.id, NoteType::Gotcha, "Read the tests.");
+    let body = json!({
+        "project_id":project.id, "name":"review", "description":"Review a change", "category":"business",
+        "states":[
+            {"name":"ready","state_type":"start","description":"Pending review"},
+            {"name":"reviewing","state_type":"intermediate","description":"Read the diff","action":"inspect"},
+            {"name":"done","state_type":"terminal","description":"Reviewed"}
+        ],
+        "transitions":[
+            {"from_state":"ready","to_state":"reviewing","trigger":"begin"},
+            {"from_state":"reviewing","to_state":"done","trigger":"accept","guard":"approved"}
+        ],
+        "notes":[{"note_id":first.id,"state_name":"ready"},{"note_id":second.id,"state_name":"reviewing"}],
+        "relevance_vector":{"phase":0.75,"structure":0.5,"domain":0.25,"resource":1.0,"lifecycle":0.5}
+    });
+
+    let (protocol, skill, keys);
+    {
+        let (graph, screens) = open(&path, Creation::Permise).await;
+        graph.create_project(&project).await.unwrap();
+        graph.create_project(&other).await.unwrap();
+        graph.create_note(&first).await.unwrap();
+        graph.create_note(&second).await.unwrap();
+
+        // #35. An invalid second reference must leave neither a partial
+        // protocol nor a skill with just the first note.
+        for (pointer, invalid, expected) in [
+            (
+                "/transitions/1/to_state",
+                json!("missing"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/notes/1/state_name",
+                json!("missing"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/notes/1/note_id",
+                json!(Uuid::new_v4()),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let mut request = body.clone();
+            *request.pointer_mut(pointer).unwrap() = invalid;
+            let (status, reply) = screens.ask("POST", COMPOSE, Some(request)).await;
+            assert_eq!(
+                status,
+                expected,
+                "{pointer} {}",
+                String::from_utf8_lossy(&reply)
+            );
+            listed(&screens, project.id, None, None).await;
+        }
+
+        let (status, reply) = screens.ask("POST", COMPOSE, Some(body.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&reply)
+        );
+        let ack: Value = serde_json::from_slice(&reply).unwrap();
+        protocol = id(&ack["protocol_id"]);
+        skill = id(&ack["skill_id"]);
+        assert_ne!(protocol, skill);
+        assert_eq!(ack["states_created"], 3);
+        assert_eq!(ack["transitions_created"], 2);
+        assert_eq!(ack["notes_linked"], 2);
+        assert_eq!(
+            screens.ask("POST", COMPOSE, Some(body.clone())).await.0,
+            StatusCode::CONFLICT
+        );
+        keys = check(&screens, &graph, &body, protocol, skill).await;
+        listed(&screens, other.id, None, None).await;
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+
+    {
+        let (graph, screens) = open(&path, Creation::Interdite).await;
+        assert_eq!(check(&screens, &graph, &body, protocol, skill).await, keys);
+
+        // #36. Use the actual scorer over the vector sent at creation, not the
+        // vector read back from storage. This catches fallback to defaults.
+        let missing = json!({"protocol_id":Uuid::new_v4(),"context":body["relevance_vector"]});
+        assert_eq!(
+            screens.ask("POST", SIMULATE, Some(missing)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let before = graph.get_protocol(protocol).await.unwrap().unwrap();
+        let skill_before = graph.get_skill(skill).await.unwrap().unwrap();
+        let relevance: RelevanceVector =
+            serde_json::from_value(body["relevance_vector"].clone()).unwrap();
+        for context in [
+            body["relevance_vector"].clone(),
+            json!({"phase":0.25,"structure":0.75,"domain":1.0,"resource":0.25,"lifecycle":0.0}),
+        ] {
+            let request = json!({"protocol_id":protocol,"context":context});
+            let (status, reply) = screens.ask("POST", SIMULATE, Some(request)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            let result: Value = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(result["context_used"], context);
+            let input: ContextVector = serde_json::from_value(context).unwrap();
+            let expected = compute_affinity(&input, &relevance, &DimensionWeights::default());
+            assert!((result["score"].as_f64().unwrap() - expected.score).abs() < 1e-10);
+            assert_eq!(result["would_activate"], json!(expected.score >= 0.6));
+            assert_eq!(result["explanation"], expected.explanation);
+            // Compare via the same JSON wire conversion as the handler.
+            let dimensions: Value =
+                serde_json::from_slice(&serde_json::to_vec(&expected.dimensions).unwrap()).unwrap();
+            assert_eq!(result["dimensions"], dimensions);
+        }
+        let after = graph.get_protocol(protocol).await.unwrap().unwrap();
+        assert_eq!(json!(before), json!(after));
+        let skill_after = graph.get_skill(skill).await.unwrap().unwrap();
+        assert_eq!(json!(skill_before), json!(skill_after));
+        assert_eq!(check(&screens, &graph, &body, protocol, skill).await, keys);
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    assert_eq!(check(&screens, &graph, &body, protocol, skill).await, keys);
+    listed(&screens, other.id, None, None).await;
+    drop(screens);
+    graph.close().await.unwrap();
+}
+
+/// Forms 80–82. Create and edit, reopen for an import from a signed export,
+/// then reopen again to check both projects and the imported membership.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn skill_forms_on_obrain_survive_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::skills::{SkillNode, SkillStatus};
+    use crate::test_helpers::{mock_app_state, router_over, test_note};
+    use uuid::Uuid;
+
+    async fn open(path: &std::path::Path, mode: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, mode).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn check(
+        screens: &Screens,
+        graph: &ObrainGraphStore,
+        project: Uuid,
+        skill: Uuid,
+        status: SkillStatus,
+    ) -> Uuid {
+        let at = format!("/api/skills/{skill}");
+        let stored = graph.get_skill(skill).await.unwrap().unwrap();
+        assert_eq!(stored.project_id, Some(project));
+        assert_eq!(stored.name, "Review");
+        assert_eq!(stored.description, "Review a change");
+        assert_eq!(stored.tags, ["code", "review"]);
+        assert_eq!(stored.status, status);
+        assert_eq!(stored.context_template.as_deref(), Some("Read the diff.\n"));
+        assert_eq!(
+            stored.imported_at.is_some(),
+            status == SkillStatus::Imported
+        );
+        let expected = serde_json::to_value(&stored).unwrap();
+        assert_eq!(screens.reads::<Value>(&at).await, expected);
+        let list = format!("/api/skills?project_id={project}&offset=0&limit=100");
+        let page: Counted<Value> = screens.reads(&list).await;
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items, [expected]);
+
+        let (notes, decisions) = graph.get_skill_members(skill).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(decisions.is_empty());
+        let note = &notes[0];
+        assert_eq!(note.project_id, Some(project));
+        assert_eq!(note.content, "Review the tests.");
+        assert_eq!(
+            note.tags.iter().any(|tag| tag == "imported"),
+            status == SkillStatus::Imported
+        );
+        let members: Value = screens.reads(&format!("{at}/members")).await;
+        assert_eq!(members["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(members["notes"][0]["id"], json!(note.id));
+        assert_eq!(members["decisions"], json!([]));
+        note.id
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("base");
+    let source = test_project_named("form-skills-source");
+    let target = test_project_named("form-skills-target");
+    let (skill, original_note, package);
+    {
+        let (graph, screens) = open(&path, Creation::Permise).await;
+        graph.create_project(&source).await.unwrap();
+        graph.create_project(&target).await.unwrap();
+
+        // #80. The form omits empty optional fields.
+        let empty = json!({"project_id":source.id, "name":" "});
+        assert_eq!(
+            screens.ask("POST", "/api/skills", Some(empty)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let created: SkillNode = screens
+            .writes(
+                "/api/skills",
+                json!({
+                    "project_id":source.id, "name":"Review","tags":["code","review"]
+                }),
+            )
+            .await;
+        skill = created.id;
+        let at = format!("/api/skills/{skill}");
+        assert_eq!(created.status, SkillStatus::Emerging);
+        assert!(created.description.is_empty());
+        assert_eq!(created.project_id, Some(source.id));
+
+        // #81. No project_id on PUT. An invalid transition must not change the name.
+        let invalid = json!({"name":"discard","status":"imported"});
+        assert_eq!(
+            screens.ask("PUT", &at, Some(invalid)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        screens
+            .changes("PUT", &at, Some(json!({"description":"Review a change"})))
+            .await;
+        screens
+            .changes(
+                "PUT",
+                &at,
+                Some(json!({"context_template":"Read the diff.\n"})),
+            )
+            .await;
+        screens
+            .changes("PUT", &at, Some(json!({"status":"active"})))
+            .await;
+
+        // A valid package requires a real note. The test router signs its own exports.
+        let note = test_note(
+            source.id,
+            crate::notes::NoteType::Gotcha,
+            "Review the tests.",
+        );
+        graph.create_note(&note).await.unwrap();
+        original_note = note.id;
+        screens
+            .changes(
+                "POST",
+                &format!("{at}/members"),
+                Some(json!({
+                    "entity_type":"note","entity_id":original_note
+                })),
+            )
+            .await;
+        assert_eq!(
+            check(&screens, &graph, source.id, skill, SkillStatus::Active).await,
+            original_note
+        );
+        package = screens
+            .reads::<Value>(&format!(
+                "{at}/export?source_project_name=form-skills-source"
+            ))
+            .await;
+        assert!(package["signature"].is_object());
+        assert_eq!(package["notes"].as_array().unwrap().len(), 1);
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+
+    let (imported, imported_note);
+    {
+        let (graph, screens) = open(&path, Creation::Interdite).await;
+        assert_eq!(
+            check(&screens, &graph, source.id, skill, SkillStatus::Active).await,
+            original_note
+        );
+
+        // #82. The import receives the complete exported JSON, never a reconstructed subset.
+        let route = "/api/skills/import";
+        let input = json!({"project_id":target.id,"package":package,"conflict_strategy":"skip"});
+        let mut incoherent = input.clone();
+        incoherent["package"]["notes"] = json!([]);
+        assert_eq!(
+            screens.ask("POST", route, Some(incoherent)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            graph
+                .list_skills(Some(target.id), None, 100, 0)
+                .await
+                .unwrap()
+                .1,
+            0
+        );
+        let receipt: Value = screens.writes(route, &input).await;
+        imported = serde_json::from_value::<Uuid>(receipt["skill_id"].clone()).unwrap();
+        assert_ne!(imported, skill);
+        assert_eq!(receipt["notes_created"], 1);
+        assert_eq!(receipt["decisions_imported"], 0);
+        assert_eq!(receipt["was_merged"], false);
+        assert_eq!(
+            screens.ask("POST", route, Some(input)).await.0,
+            StatusCode::CONFLICT
+        );
+        imported_note = check(&screens, &graph, target.id, imported, SkillStatus::Imported).await;
+        assert_ne!(imported_note, original_note);
+        drop(screens);
+        graph.close().await.unwrap();
+    }
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    assert_eq!(
+        check(&screens, &graph, source.id, skill, SkillStatus::Active).await,
+        original_note
+    );
+    assert_eq!(
+        check(&screens, &graph, target.id, imported, SkillStatus::Imported).await,
+        imported_note
+    );
+    drop(screens);
+    graph.close().await.unwrap();
+}
+
+/// #87 and #88. Persist only disabled configurations in a private store.
+/// No provider, chat manager or protocol runner is started.
+#[cfg(feature = "obrain-backend")]
+#[tokio::test]
+async fn event_triggers_on_obrain_survive_reopen() {
+    use crate::obrain::{Creation, ObrainGraphStore};
+    use crate::protocol::{Protocol, ProtocolState};
+    use crate::test_helpers::{mock_app_state, router_over};
+    use std::collections::BTreeSet;
+    use uuid::Uuid;
+
+    const ALL: &str = "/api/event-triggers";
+
+    async fn open(path: &std::path::Path, creation: Creation) -> (Arc<ObrainGraphStore>, Screens) {
+        let graph = Arc::new(ObrainGraphStore::open(path, creation).unwrap());
+        assert!(graph.rapport_d_ouverture().en_quarantaine.is_empty());
+        let mut state = mock_app_state();
+        state.neo4j = graph.clone();
+        let screens = Screens(router_over(state).await.0);
+        (graph, screens)
+    }
+
+    async fn create(screens: &Screens, body: Value) -> Uuid {
+        // Missing enabled would mean true on POST.
+        assert_eq!(body["enabled"], false);
+        let (status, bytes) = screens.ask("POST", ALL, Some(body.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        for (field, expected) in body.as_object().unwrap() {
+            assert_eq!(&answer[field.as_str()], expected, "{field}");
+        }
+        serde_json::from_value(answer["id"].clone()).unwrap()
+    }
+
+    async fn update(screens: &Screens, at: &str, body: Value) {
+        assert!(body.get("enabled").is_none());
+        let (status, bytes) = screens.ask("PUT", at, Some(body)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"ok":true})
+        );
+    }
+
+    async fn check(graph: &ObrainGraphStore, screens: &Screens, id: Uuid, expected: &Value) {
+        let read: Value = screens.reads(&format!("{ALL}/{id}")).await;
+        let stored = graph.get_event_trigger(id).await.unwrap().unwrap();
+        for record in [read, serde_json::to_value(stored).unwrap()] {
+            assert_eq!(record["id"], json!(id));
+            assert_eq!(record["enabled"], false);
+            for (field, wanted) in expected.as_object().unwrap() {
+                // In particular, require an explicit null after clearing.
+                assert_eq!(record.get(field), Some(wanted), "{id} {field}");
+            }
+        }
+    }
+
+    async fn visible(screens: &Screens, project: Uuid, expected: &[Uuid]) {
+        let rows: Vec<Value> = screens.reads(&format!("{ALL}?project_id={project}")).await;
+        assert_eq!(rows.len(), expected.len());
+        let ids = rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row["enabled"], false);
+                serde_json::from_value::<Uuid>(row["id"].clone()).unwrap()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids, expected.iter().copied().collect::<BTreeSet<_>>());
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("base");
+    let (graph, screens) = open(&path, Creation::Permise).await;
+    let mut first = test_project_named("synthetic-trigger-a");
+    let mut second = test_project_named("synthetic-trigger-b");
+    for project in [&mut first, &mut second] {
+        let root = temp.path().join(&project.slug);
+        std::fs::create_dir(&root).unwrap();
+        project.root_path = root.to_string_lossy().into_owned();
+        graph.create_project(project).await.unwrap();
+    }
+    // A global protocol available in both projects, with no executable action.
+    let protocol = Protocol::new(None, "Synthetic inert protocol", Uuid::new_v4());
+    graph.upsert_protocol(&protocol).await.unwrap();
+    let mut state = ProtocolState::new(protocol.id, "inert");
+    state.id = protocol.entry_state;
+    graph.upsert_protocol_state(&state).await.unwrap();
+
+    let malformed = json!({"name":"Invalid", "protocol_id":"invalid", "enabled":false});
+    assert_eq!(
+        screens.ask("POST", ALL, Some(malformed)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let unknown = format!("{ALL}/{}", Uuid::new_v4());
+    assert_eq!(
+        screens
+            .ask("PUT", &unknown, Some(json!({"enabled":false})))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(screens.reads::<Vec<Value>>(ALL).await.is_empty());
+
+    let bare = create(
+        &screens,
+        json!({
+            "name":"Synthetic global","protocol_id":protocol.id,"enabled":false
+        }),
+    )
+    .await;
+    let global = json!({
+        "name":"Synthetic global","protocol_id":protocol.id,"enabled":false,
+        "entity_type_pattern":null,"action_pattern":null,"payload_conditions":null,
+        "cooldown_secs":0,"project_scope":null
+    });
+    let configured = json!({
+        "name":"Synthetic scoped","protocol_id":protocol.id,"enabled":false,
+        "entity_type_pattern":"task","action_pattern":"updated",
+        "payload_conditions":{"status":["completed"],"source":"synthetic"},
+        "cooldown_secs":60,"project_scope":first.id
+    });
+    let id = create(&screens, configured.clone()).await;
+    let at = format!("{ALL}/{id}");
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    check(&graph, &screens, bare, &global).await;
+    check(&graph, &screens, id, &configured).await;
+    visible(&screens, first.id, &[bare, id]).await;
+    visible(&screens, second.id, &[bare]).await;
+    let invalid = json!({"name":"Rejected","project_scope":"invalid"});
+    assert_eq!(
+        screens.ask("PUT", &at, Some(invalid)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    check(&graph, &screens, id, &configured).await;
+    // The form sends only its changed fields. A zero cooldown is a value.
+    update(&screens, &at, json!({"name":"Renamed","cooldown_secs":0})).await;
+    let mut moved = configured.clone();
+    moved["name"] = json!("Renamed");
+    moved["cooldown_secs"] = json!(0);
+    check(&graph, &screens, id, &moved).await;
+    update(&screens, &at, json!({"project_scope":second.id})).await;
+    moved["project_scope"] = json!(second.id);
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    check(&graph, &screens, id, &moved).await;
+    visible(&screens, first.id, &[bare]).await;
+    visible(&screens, second.id, &[bare, id]).await;
+    let clear = json!({
+        "entity_type_pattern":null,"action_pattern":null,
+        "payload_conditions":null,"project_scope":null
+    });
+    update(&screens, &at, clear).await;
+    drop(screens);
+    graph.close().await.unwrap();
+    drop(graph);
+
+    let (graph, screens) = open(&path, Creation::Interdite).await;
+    let mut cleared = global.clone();
+    cleared["name"] = json!("Renamed");
+    check(&graph, &screens, id, &cleared).await;
+    check(&graph, &screens, bare, &global).await;
+    for project in [first.id, second.id] {
+        visible(&screens, project, &[bare, id]).await;
+    }
+    assert!(graph
+        .list_event_triggers(None, true)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        graph
+            .list_protocol_runs(protocol.id, None, 1, 0)
+            .await
+            .unwrap()
+            .1,
+        0
+    );
+    drop(screens);
+    graph.close().await.unwrap();
+}

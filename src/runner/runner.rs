@@ -28,7 +28,7 @@ use crate::runner::persona::{
 #[cfg(test)]
 use crate::runner::prompt::{build_runner_constraints, RunnerPromptContext};
 use crate::runner::pull_request;
-use crate::runner::repositories::RepositoryRun;
+use crate::runner::repositories::{ExpectedMultiProjectScope, RepositoryRun};
 use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunnerState};
 use crate::runner::vector::VectorCollector;
 use crate::runner::verifier::TaskVerifier;
@@ -1315,6 +1315,17 @@ impl PlanRunner {
         // Re-compute waves (task statuses may have changed)
         let waves_result = self.graph.compute_waves(plan_id).await?;
 
+        // An empty recomputation can mean every confirmed task disappeared.
+        // Check before treating it as success or handing a run to an agent.
+        if let Some(routes) = &saved_state.repositories {
+            if let Err(why) = routes
+                .check_resumed_scope(self.graph.as_ref(), plan.project_id, &waves_result.waves)
+                .await
+            {
+                self.interrupt_run(saved_state, &why.to_string()).await?;
+                return Ok(false);
+            }
+        }
         if waves_result.waves.is_empty() {
             info!("Plan {} has no remaining tasks, marking complete", plan_id);
             let mut done_state = saved_state;
@@ -1397,6 +1408,18 @@ impl PlanRunner {
         cwd: String,
         project_slug: Option<String>,
     ) -> Result<StartResult> {
+        self.start_with_scope(plan_id, trigger, cwd, project_slug, None)
+            .await
+    }
+
+    pub(crate) async fn start_with_scope(
+        self: Arc<Self>,
+        plan_id: Uuid,
+        trigger: TriggerSource,
+        cwd: String,
+        project_slug: Option<String>,
+        expected: Option<ExpectedMultiProjectScope>,
+    ) -> Result<StartResult> {
         // 0. One run at a time in this process: held until the new run is in
         //    the globals, so two starts cannot both pass the check.
         let start_guard = RUNNER_START_LOCK.lock().await;
@@ -1444,6 +1467,13 @@ impl PlanRunner {
         )
         .await
         .map_err(|error| RunRefused::Unfit(error.to_string()))?;
+        // Compare the actual manifest before persisting a run, changing plan
+        // status, creating any worktree or starting the execution loop.
+        if let Some(expected) = expected {
+            expected
+                .require(state.repositories.as_mut())
+                .map_err(|error| RunRefused::Unfit(error.to_string()))?;
+        }
         self.goes_with(state.project_id);
 
         // Proof of life from before the PlanRun exists in the graph: the

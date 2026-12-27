@@ -15,6 +15,7 @@ from unittest import mock
 
 import exceptions as admis
 import lectures
+from depot import git, preparer
 from formes import formes, schema
 from lectures import lisible, trie
 from monde import Monde, avec_ses_notes, cas_formulaires, plan_interprojets, verifier_interprojets
@@ -35,6 +36,50 @@ def trouves(*notes_et_chemins):
     hits = [{"document": {"path": chemin, "imports": ["b", "a"]}, "score": note} for note, chemin in notes_et_chemins]
     classes = [{"path": chemin, "rank": n, "score": note} for n, (note, chemin) in enumerate(notes_et_chemins, 1)]
     return {"hits": hits, "ranked": {"items": classes, "total_candidates": len(hits)}}
+
+
+class DepotDuBanc(unittest.TestCase):
+    def test_amont_local_sur_un_checkout_partiel_en_retard(self):
+        with tempfile.TemporaryDirectory() as temporaire:
+            racine = Path(temporaire) / "dossier avec espaces"
+            racine.mkdir()
+            source = racine / "source"
+            checkout = racine / "checkout"
+            git(racine, "init", "-q", "--initial-branch=main", str(source))
+
+            def ajouter(n):
+                (source / "preuve").write_text(str(n))
+                git(source, "add", "preuve")
+                git(source, "-c", "user.name=Banc", "-c", "user.email=banc@example.org",
+                    "commit", "-qm", str(n))
+
+            for n in range(4):
+                ajouter(n)
+            git(racine, "clone", "-q", "--no-local", "--depth=3", str(source), str(checkout))
+            git(checkout, "checkout", "-q", "--detach", "HEAD~1")
+            self.assertEqual(git(checkout, "rev-list", "--count", "HEAD..origin/main"), "1")
+            premier = preparer(checkout, racine)
+            ajouter(4)
+            second = preparer(checkout, racine, retour=True)
+            self.assertNotEqual(premier, second)
+            for depot in (premier, second):
+                git(depot, "fetch", "--quiet")
+                self.assertEqual(git(depot, "rev-list", "--count", "HEAD..origin/main"), "0")
+                self.assertEqual(git(depot, "rev-list", "HEAD"), git(checkout, "rev-list", "HEAD"))
+                self.assertEqual((depot / "preuve").read_text(), "2")
+            self.assertEqual(git(checkout, "rev-list", "--count", "HEAD..origin/main"), "1")
+            git(checkout, "checkout", "-q", "--detach", "origin/main")
+            with self.assertRaises(RuntimeError):
+                preparer(checkout, racine, retour=True)
+
+    def test_une_alerte_qui_change_reste_un_ecart(self):
+        alerte = {"id": "a", "alert_type": "git_drift", "last_seen": "2026-12-27T02:25:30Z"}
+        for champ in ("id", "last_seen"):
+            gauche = lu({"items": [alerte]})
+            droite = lu({"items": [{**alerte, champ: "autre"}]})
+            route = "/api/alerts"
+            verdicts = list(juger({route: gauche}, {route: droite}, [route]))
+            self.assertEqual(verdicts[0][1:3], ("valeur", None))
 
 
 class Interprojets(unittest.TestCase):

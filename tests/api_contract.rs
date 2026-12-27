@@ -1280,6 +1280,7 @@ fn well_asked(path: &str) -> Value {
         "/api/skills/{skill_id}/members" => json!({"entity_type": "note", "entity_id": id()}),
         "/api/tasks/{task_id}/decisions" => json!({"description": "d", "rationale": "r"}),
         "/api/tasks/{task_id}/dependencies" => json!({"depends_on": [id()]}),
+        "/api/tasks/{task_id}/execution-project" => json!({"project_id": id()}),
         "/api/vault/requests/{id}/answer" => json!({"action": "decline"}),
         "/api/vault/secrets/{name}" => json!({"value": "v"}),
         "/api/workspaces/{slug}/components" => json!({"name": "n", "component_type": "Service"}),
@@ -1324,6 +1325,12 @@ async fn nothing_is_done_to_what_is_not_there(state: AppState) {
         });
         let uri = named.collect::<Vec<_>>().join("/");
         let otherwise = SAID_OTHERWISE.iter().find(|(at, _)| *at == path);
+        if path == "/api/tasks/{task_id}/execution-project" && method == "PUT" {
+            // Invalid input is rejected before resolving the task. The valid
+            // request below must still reach the lookup and answer 404.
+            let (malformed, _) = api.ask(method, &uri, Some(json!({}))).await;
+            assert_eq!(malformed, 422);
+        }
         let (status, answer) = api.ask(method, &uri, Some(well_asked(path))).await;
         if status != otherwise.map_or(404, |(_, status)| *status) {
             said.push(format!("{status} {method} {path} {answer}"));

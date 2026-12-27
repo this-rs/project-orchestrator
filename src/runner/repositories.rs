@@ -21,7 +21,7 @@
 //! The run keeps one private branch and linked checkout per target for review.
 //! No checkout, collection of sibling worktrees, push or PR on the main trees.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -65,12 +65,45 @@ fn approved(project: &ProjectNode, grants: &Grants) -> Result<PathBuf> {
     Ok(grant.clone())
 }
 
+/// A caller can narrow a run to the effective routes it reviewed. No paths,
+/// grant or execution policy are supplied by this precondition.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExpectedMultiProjectScope {
+    primary_project_id: Uuid,
+    tasks: Vec<ExpectedTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedTarget {
+    task_id: Uuid,
+    project_id: Uuid,
+}
+
+impl ExpectedMultiProjectScope {
+    pub(super) fn require(self, prepared: Option<&mut RepositoryRun>) -> Result<()> {
+        let routes = prepared.context("expected a multi-project run")?;
+        let tasks = self.tasks.into_iter().map(|t| (t.task_id, t.project_id));
+        routes.check_scope(Some(self.primary_project_id), tasks)?;
+        // The persisted manifest already contains exactly the confirmed map.
+        routes.scope_confirmed = true;
+        Ok(())
+    }
+}
+
+fn unconfirmed(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RepositoryRun {
     owner: Uuid,
     primary: Uuid,
     tasks: BTreeMap<Uuid, Uuid>,
     projects: BTreeMap<Uuid, Checkout>,
+    #[serde(default, skip_serializing_if = "unconfirmed")]
+    scope_confirmed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -165,6 +198,49 @@ impl Checkout {
 }
 
 impl RepositoryRun {
+    fn check_scope(
+        &self,
+        primary: Option<Uuid>,
+        tasks: impl IntoIterator<Item = (Uuid, Uuid)>,
+    ) -> Result<()> {
+        ensure!(primary == Some(self.primary), "primary project changed");
+        let mut remaining = self.tasks.clone();
+        let mut used = BTreeSet::from([self.primary]);
+        for (task, project) in tasks {
+            ensure!(
+                remaining.remove(&task) == Some(project),
+                "unexpected, duplicate or reassigned task {task}"
+            );
+            used.insert(project);
+        }
+        ensure!(remaining.is_empty(), "task set changed");
+        ensure!(
+            used.len() > 1 && used.iter().eq(self.projects.keys()),
+            "expected the same multiple repository targets"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn check_resumed_scope(
+        &self,
+        graph: &dyn GraphStore,
+        primary: Option<Uuid>,
+        waves: &[Wave],
+    ) -> Result<()> {
+        if !self.scope_confirmed {
+            return Ok(());
+        }
+        let mut tasks = Vec::new();
+        for task in waves.iter().flat_map(|w| &w.tasks) {
+            let project = graph
+                .get_project_for_task(task.id)
+                .await?
+                .context("missing task execution project")?;
+            tasks.push((task.id, project.id));
+        }
+        self.check_scope(primary, tasks)
+    }
+
     pub(super) async fn prepare(
         graph: &dyn GraphStore,
         claims: Option<&Claims>,
@@ -211,6 +287,7 @@ impl RepositoryRun {
             primary,
             tasks,
             projects,
+            scope_confirmed: false,
         };
         routes.check_roots()?;
         Ok(Some(routes))
@@ -368,11 +445,123 @@ impl RepositoryRun {
     }
 }
 
+#[cfg(all(test, feature = "obrain-backend", target_os = "linux"))]
+mod obrain_restart;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runner::{RunnerState, TriggerSource};
     use crate::test_helpers::test_project_named;
+
+    // Pure manifest fixtures: no repository, provider or working directory.
+    fn planned(assignments: &[(u128, u128)]) -> RepositoryRun {
+        let primary = Uuid::from_u128(1);
+        let tasks: BTreeMap<_, _> = assignments
+            .iter()
+            .map(|&(task, project)| (Uuid::from_u128(task), Uuid::from_u128(project)))
+            .collect();
+        let projects = tasks
+            .values()
+            .copied()
+            .chain([primary])
+            .map(|id| {
+                let tree = PlannedWorktree {
+                    repository: PathBuf::from(id.to_string()),
+                    base_ref: "HEAD".into(),
+                    base_sha: "a".repeat(40),
+                    branch: id.to_string(),
+                    path: PathBuf::from(id.to_string()),
+                };
+                (
+                    id,
+                    Checkout {
+                        slug: id.to_string(),
+                        tree,
+                    },
+                )
+            })
+            .collect();
+        RepositoryRun {
+            owner: Uuid::from_u128(7),
+            primary,
+            tasks,
+            projects,
+            scope_confirmed: false,
+        }
+    }
+
+    fn expected(assignments: &[(u128, u128)]) -> ExpectedMultiProjectScope {
+        ExpectedMultiProjectScope {
+            primary_project_id: Uuid::from_u128(1),
+            tasks: assignments
+                .iter()
+                .map(|&(task, project)| ExpectedTarget {
+                    task_id: Uuid::from_u128(task),
+                    project_id: Uuid::from_u128(project),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn confirmed_scope_rejects_mono_fallback_and_changes_in_both_directions() {
+        let tasks = [(10, 1), (20, 2)];
+        assert!(expected(&tasks).require(None).is_err());
+        let mut single = planned(&[(10, 1), (20, 1)]);
+        assert!(expected(&[(10, 1), (20, 1)])
+            .require(Some(&mut single))
+            .is_err());
+
+        let mut routes = planned(&tasks);
+        for changed in [
+            vec![(10, 2), (20, 1)],
+            vec![(10, 1)],
+            vec![(10, 1), (20, 2), (30, 2)],
+            vec![(10, 1), (20, 2), (20, 2)],
+            vec![],
+        ] {
+            assert!(expected(&changed).require(Some(&mut routes)).is_err());
+        }
+        let mut wrong_primary = expected(&tasks);
+        wrong_primary.primary_project_id = Uuid::from_u128(2);
+        assert!(wrong_primary.require(Some(&mut routes)).is_err());
+        assert!(!routes.scope_confirmed);
+    }
+
+    #[test]
+    fn confirmed_scope_is_order_independent_and_survives_the_run_round_trip() {
+        let mut routes = planned(&[(10, 1), (20, 2)]);
+        let legacy = serde_json::to_value(&routes).unwrap();
+        assert!(legacy.get("scope_confirmed").is_none());
+        assert_eq!(
+            serde_json::from_value::<RepositoryRun>(legacy).unwrap(),
+            routes
+        );
+        expected(&[(20, 2), (10, 1)])
+            .require(Some(&mut routes))
+            .unwrap();
+        let mut state = RunnerState::new(
+            Uuid::from_u128(8),
+            Uuid::from_u128(9),
+            2,
+            TriggerSource::Manual,
+        );
+        state.repositories = Some(routes);
+        let bytes = serde_json::to_vec(&state).unwrap();
+        let restored = serde_json::from_slice::<RunnerState>(&bytes)
+            .unwrap()
+            .repositories
+            .unwrap();
+        assert!(restored.scope_confirmed);
+        let primary = Some(restored.primary);
+        let routes = restored.tasks.iter().rev().map(|(&task, &to)| (task, to));
+        assert!(restored.check_scope(primary, routes.clone()).is_ok());
+        assert!(restored.check_scope(None, routes).is_err());
+        assert!(restored.check_scope(primary, []).is_err());
+        let moved = restored.tasks.keys().map(|&task| (task, restored.primary));
+        assert!(restored.check_scope(primary, moved).is_err());
+    }
 
     async fn git_at(path: &Path, args: &[&str]) {
         let out = Command::new("git")
@@ -423,6 +612,7 @@ mod tests {
             primary,
             tasks: BTreeMap::new(),
             projects: BTreeMap::new(),
+            scope_confirmed: false,
         };
         for (project, slug) in [(primary, "this"), (secondary, "obrain")] {
             let main = root.join(slug);

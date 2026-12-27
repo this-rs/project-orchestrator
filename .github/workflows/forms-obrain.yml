@@ -65,3 +65,30 @@ jobs:
           name: forms-obrain
           path: ${{ runner.temp }}/forms.json
           if-no-files-found: error
+
+  persistence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Exercise the persisted task routes and form writes
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: \
+            --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
+      - name: Distinguish invalid requests from missing targets on both stores
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features obrain-backend --test api_contract -- \
+            what_is_not_there_is_never_said_to_be_done what_obrain_does_not_have_is_never_said_to_be_done \
+            2>&1 | tee "$RUNNER_TEMP/forms-requests.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/forms-requests.log"
