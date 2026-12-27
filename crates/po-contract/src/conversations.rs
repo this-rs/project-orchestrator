@@ -327,6 +327,9 @@ pub enum Statement {
         stop_reason: Option<String>,
         #[serde(default)]
         error_message: Option<String>,
+        /// What the engine ran into, when it is known: `rate_limited`, `auth_required`…
+        #[serde(default)]
+        error_code: Option<String>,
         #[serde(default)]
         usage: Option<Usage>,
     },
@@ -353,6 +356,11 @@ pub enum Statement {
         policy_mode: Option<String>,
         #[serde(default)]
         capabilities: Option<crate::engines::Capabilities>,
+        /// What this conversation goes without: `images`, `compaction`, `nexus_tools`… None: it did not say.
+        #[serde(default)]
+        degraded_features: Option<Vec<String>>,
+        #[serde(default)]
+        provider: Option<crate::engines::Ran>,
     },
     StreamingStatus {
         is_streaming: bool,
@@ -377,6 +385,49 @@ pub enum Statement {
         reason: String,
         #[serde(default)]
         message: String,
+    },
+    /// The server closed what it ran on: `closed`, `idle`, `error`. The next message opens it again.
+    SessionClosed {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// It goes on with another engine, which was told what was said before.
+    ProviderSwitched {
+        from_provider: String,
+        to_provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        relayed_entries: Option<u64>,
+        /// The oldest ones, which had no room.
+        #[serde(default)]
+        omitted_entries: Option<u64>,
+    },
+    /// The same, when it went on in another conversation: it is said in both.
+    ConversationRelayed {
+        #[serde(default)]
+        to_session_id: String,
+        from_provider: String,
+        to_provider: String,
+        #[serde(default)]
+        relayed_entries: u64,
+        #[serde(default)]
+        omitted_entries: u64,
+        /// `user`, `auto`.
+        #[serde(default)]
+        moved_by: Option<String>,
+    },
+    /// An engine answers nobody any more, or does again.
+    ProviderOutage {
+        provider_id: String,
+        /// `down`, `up`.
+        phase: String,
+        #[serde(default)]
+        cause: Option<String>,
+        #[serde(default)]
+        failures: u32,
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
     ModelChanged {
         model: String,

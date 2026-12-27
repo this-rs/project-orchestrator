@@ -64,7 +64,7 @@ pub fn choices(minutes: &'static [i64], says: fn(String) -> String) -> Signal<Ve
 
 /// The passphrase was not the one, whatever the language of the server.
 pub fn is_wrong_passphrase(why: &Failure) -> bool {
-    matches!(why, Failure::Refused { status: 403, why } if why.to_lowercase().contains("wrong passphrase"))
+    matches!(why, Failure::Refused { status: 403, why, .. } if why.to_lowercase().contains("wrong passphrase"))
 }
 
 /// What was given for the passphrase is worth nothing any more.

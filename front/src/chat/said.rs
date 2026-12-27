@@ -253,6 +253,14 @@ fn Said(
         }
         works
     });
+    // It goes on with another engine: what it runs on is read again.
+    Effect::new(move |before: Option<Option<String>>| {
+        let engine = heard.standing.with(|it| it.engine.clone());
+        if before.is_some_and(|before| before != engine) {
+            session.again();
+        }
+        engine
+    });
     let reads = RwSignal::new(false);
     let more = move |later: bool| {
         if reads.get_untracked() {
@@ -335,12 +343,13 @@ fn Said(
                 })}
                 <demands::Secrets id=id heard=heard />
                 <demands::Places is_held=is_held />
+                <held::Outages heard=heard />
                 <held::Held heard=heard />
                 <around::Around id=id heard=heard seen=session stops=stops />
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
                 // What one was writing, and its files, wait there.
-                <div hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk seen=session /></div>
+                <div class="po-reply" hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk seen=session /></div>
             </Show>
         </Dock>
     }

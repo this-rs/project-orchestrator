@@ -45,6 +45,42 @@ pub struct Engine {
     pub remote: Option<Remote>,
 }
 
+/// Why an engine did not do what it was asked: the body of a refusal, and what a turn that failed says of itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Fault {
+    /// `auth_required`, `credentials_locked`, `rate_limited`… It never changes.
+    pub code: String,
+    /// In the words of the server. No key, no path and no address is in it.
+    #[serde(alias = "error")]
+    pub message: String,
+    pub provider_id: Option<String>,
+    /// The program that is missing.
+    pub program: Option<String>,
+    /// What somebody has to type somewhere else, or where its key is read.
+    #[serde(alias = "login_hint")]
+    pub action: Option<String>,
+    pub retryable: Option<bool>,
+    pub retry_after_ms: Option<u64>,
+    pub detail: Option<String>,
+    pub capability: Option<String>,
+    pub model: Option<String>,
+    pub needed: Option<u64>,
+    pub available: Option<u64>,
+    /// PO could not choose, for the safe is locked. These need no key: the best first.
+    pub fallbacks: Option<Vec<Instead>>,
+    /// Who did not say yes: `project`, `no_project`. None: nobody can, for the address itself is refused.
+    pub consent_scope: Option<String>,
+    /// Those that could answer, when none was chosen.
+    pub candidates: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+pub struct Instead {
+    pub provider_id: String,
+    pub model: String,
+}
+
 /// What is said in a project may go there: `PUT /api/projects/{slug}/llm-consent`, or `/api/chat/llm-consents` for what is
 /// outside of any.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -53,7 +89,7 @@ pub struct Consented<'a> {
     pub origin: &'a str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize)]
 pub struct Health {
     /// `ok`, `auth_required`, `unreachable`, `cli_not_found`, `unknown`.
     pub state: String,
@@ -84,8 +120,37 @@ pub struct Capabilities {
     pub resume: Option<bool>,
     /// The tools of a turn can be stopped without it.
     pub tool_cancel: Option<bool>,
+    pub tools: Option<bool>,
+    /// Who says whether it reads pictures: `catalog`, `reported`, `configured`, `probed`, or `adapter` when nobody asked it.
+    pub images_source: Option<String>,
+    /// It says when what it remembers gets too long.
+    pub compaction_signal: Option<bool>,
+    /// `{"value": 200000}`. None: nobody measured it.
+    pub context_window: Option<Window>,
+    /// The tools of PO can be lent to it, for one conversation.
+    pub per_session_mcp: Option<bool>,
+    /// `in_protocol`: what PO plugs around its calls runs there.
+    pub hooks: Option<String>,
+    /// The same, point by point.
+    pub hook_points: Option<std::collections::BTreeMap<String, bool>>,
+    /// It asks before it calls. Without it, its mode is all that holds it.
+    pub interactive_permissions: Option<bool>,
     /// For how long a call can be allowed there: `session`, `always`. None of them: it reads no rule.
     pub permission_scopes: Option<Vec<String>>,
+}
+
+/// The engine that a conversation began on. None is said of Claude Code.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Ran {
+    pub id: String,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Window {
+    pub value: Option<u64>,
 }
 
 /// What the next turn can carry, once it is known where it can go.
@@ -99,6 +164,10 @@ pub struct Effective {
 #[serde(default)]
 pub struct Verdict {
     pub value: bool,
+    /// `session`, `routing_pool`.
+    pub source: Option<String>,
+    /// `pool_lacks_it`, `pool_unbuilt`, `pool_unavailable`.
+    pub cause: Option<String>,
 }
 
 /// What a conversation runs on, as `GET /api/chat/sessions/{id}` says it. A list does not.

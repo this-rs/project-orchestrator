@@ -32,6 +32,7 @@ mod said;
 mod scope;
 mod stops;
 mod tool;
+mod trouble;
 mod welcome;
 
 use leptos::prelude::*;

@@ -706,6 +706,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Router;
+    use po_contract::vault::{Reader, SecretAnswer, SecretAnswered, VaultSeen};
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use tower::ServiceExt;
@@ -1511,13 +1512,28 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // Wrong passphrase: refused, and the card stays answerable.
+        // The card of the screens, as they read it.
+        let (_, seen) = call(&app, "GET", "/api/vault", &t.human, None).await;
+        let seen: VaultSeen = serde_json::from_str(&seen).unwrap();
+        assert!(seen.initialized && seen.unlocked_until.is_none());
+        let asked = &seen.requests[0];
+        assert_eq!(asked.id.to_string(), id);
+        assert_eq!(
+            (asked.name.as_str(), asked.reason.as_str(), asked.exists),
+            ("gh-token", "push the release", false)
+        );
+
+        // Wrong passphrase: refused, and the card stays answerable. The answer is that of the screens.
         let answer = |pass: &str| {
-            Some(serde_json::json!({
-                "action": "provide",
-                "value": "ghp_0123456789abcdef",
-                "passphrase": pass,
-            }))
+            let answer = SecretAnswer {
+                action: "provide",
+                value: Some("ghp_0123456789abcdef"),
+                scope: Some(Reader::Session(&asked.session_id)),
+                minutes: Some(60),
+                passphrase: Some(pass),
+                unlock_minutes: Some(15),
+            };
+            serde_json::to_value(answer).ok()
         };
         let path = format!("/api/vault/requests/{id}/answer");
         let (s, _) = call(&app, "POST", &path, &t.human, answer("wrong passphrase!!")).await;
@@ -1532,6 +1548,9 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");
         assert!(!body.contains("ghp_0123456789abcdef"));
+        let given: SecretAnswered = serde_json::from_str(&body).unwrap();
+        assert_eq!(given.outcome, "provided");
+        assert!(given.unlock_proof.is_some());
 
         let read = Some(serde_json::json!({"name": "gh-token"}));
         let (s, body) = call(&app, "POST", "/api/vault/agent/read", &t.vault_s1, read).await;

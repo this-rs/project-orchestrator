@@ -4,11 +4,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use gloo_net::http::Method;
 use gloo_timers::callback::Timeout;
 use leptos::html;
 use leptos::prelude::*;
 use po_contract::conversations::{
-    BesideTask, BesideTasks, HistoryEvent, HistoryPage, Statement, Waiting,
+    BesideTask, BesideTasks, HistoryEvent, HistoryPage, Reply, Statement, Waiting,
 };
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
@@ -18,8 +19,9 @@ use super::at;
 use crate::api::{self, Asked, Failure};
 use crate::talk::beside::Under;
 use crate::talk::line::Listens;
+use crate::talk::message::Message;
 use crate::talk::transcript::{
-    Hold, Piece, Question, Standing, Transcript, Turn, Voice, remembers,
+    Hold, Outage, Piece, Question, Standing, Transcript, Turn, Voice, remembers,
 };
 
 /// So many events are read at once, from the end. One of them is a word, a call, or what it gave.
@@ -143,6 +145,8 @@ pub struct Heard {
     pub asked: RwSignal<Option<Question>>,
     /// What the turn under way waits for.
     pub held: RwSignal<Option<Hold>>,
+    /// The engines that answer nobody now.
+    pub outages: RwSignal<Vec<Outage>>,
     /// A secret is asked for, or is not any more: the safe has the list.
     pub secrets: Trigger,
     /// What it runs on, as it last said it.
@@ -181,6 +185,7 @@ impl Heard {
             waiting: RwSignal::new(Vec::new()),
             asked: RwSignal::new(None),
             held: RwSignal::new(None),
+            outages: RwSignal::new(Vec::new()),
             secrets: Trigger::new(),
             standing: RwSignal::new(Standing::default()),
             runs: RwSignal::new(None),
@@ -256,6 +261,9 @@ impl Heard {
             }
             if self.held.with_untracked(|it| it.as_ref() != said.held()) {
                 self.held.set(said.held().cloned());
+            }
+            if self.outages.with_untracked(|it| *it != said.outages) {
+                self.outages.set(said.outages.clone());
             }
             let asked = said.asked();
             if self.asked.with_untracked(|it| it.as_ref() != asked) {
@@ -349,6 +357,30 @@ impl Heard {
             }
         });
         self.said.set_value(now);
+    }
+
+    /// Sends the last message again, with what it was sent with.
+    pub async fn says_again(self) -> Asked<()> {
+        let last = self.said.try_with_value(|said| {
+            let all = said.turns.iter().rev();
+            let mut all = all.filter(|it| it.voice == Voice::Person);
+            all.next()?.pieces.iter().find_map(|it| match &**it {
+                Piece::Text { said, .. } => Some(Message::of(said)),
+                _ => None,
+            })
+        });
+        let Some(last) = last.flatten() else {
+            return Ok(());
+        };
+        let files = last.files.iter().filter_map(|it| it.id.parse().ok());
+        let files: Vec<Uuid> = files.collect();
+        let with = Reply {
+            content: &last.text,
+            attachments: &files,
+            refs: &last.points,
+        };
+        let path = format!("{}/messages", at(self.id));
+        api::change(Method::POST, &path, Some(&with)).await
     }
 
     /// All that was said, from the first word: it is read again, and not drawn.

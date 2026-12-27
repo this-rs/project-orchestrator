@@ -31,6 +31,7 @@ fn made(said: Value) -> ChatEvent {
 
 #[test]
 fn the_screens_read_each_event_that_they_show() {
+    const ID: &str = "0f3c2a10-0000-4000-8000-000000000002";
     let input = json!({"command": "ls"});
     let some = |it: &str| Some(it.to_string());
     let pairs = [
@@ -156,6 +157,7 @@ fn the_screens_read_each_event_that_they_show() {
                 model: some("m"),
                 stop_reason: some("completed"),
                 error_message: None,
+                error_code: None,
                 usage: Some(Usage {
                     input_tokens: Some(20),
                     output_tokens: Some(10),
@@ -191,7 +193,8 @@ fn the_screens_read_each_event_that_they_show() {
         (
             json!({"type": "system_init", "cli_session_id": "c", "model": "m", "tools": ["Bash"],
                 "mcp_servers": [{"name": "po", "status": "connected"}], "permission_mode": "default", "policy_mode": "ask",
-                "capabilities": {"images": false, "tools": true}}),
+                "capabilities": {"images": false, "tools": true, "context_window": {"value": 8000, "source": "probed"}},
+                "degraded_features": ["message_queue"], "provider": {"id": "home", "kind": "openai_compatible"}}),
             Statement::SystemInit {
                 model: some("m"),
                 tools: vec!["Bash".into()],
@@ -200,7 +203,14 @@ fn the_screens_read_each_event_that_they_show() {
                 policy_mode: some("ask"),
                 capabilities: Some(engines::Capabilities {
                     images: Some(false),
+                    tools: Some(true),
+                    context_window: Some(engines::Window { value: Some(8000) }),
                     ..Default::default()
+                }),
+                degraded_features: Some(vec!["message_queue".into()]),
+                provider: Some(engines::Ran {
+                    id: "home".into(),
+                    kind: some("openai_compatible"),
                 }),
             },
         ),
@@ -296,6 +306,71 @@ fn the_screens_read_each_event_that_they_show() {
                     description: "d".into(),
                     started_at: "2026-12-27T00:00:00Z".into(),
                 }],
+            },
+        ),
+        (
+            json!({"type": "secret_request", "id": ID, "name": "KEY", "reason": "publish", "exists": true}),
+            Statement::SecretRequest {
+                id: ID.parse().unwrap(),
+                name: "KEY".into(),
+                reason: "publish".into(),
+                exists: true,
+            },
+        ),
+        (
+            json!({"type": "secret_request_resolved", "id": ID, "outcome": "granted"}),
+            Statement::SecretRequestResolved {
+                id: ID.parse().unwrap(),
+            },
+        ),
+        (
+            json!({"type": "provider_notice", "kind": "model_retry", "code": "overloaded", "message": "again", "severity": "latency",
+                "data": {"attempt": 1, "max_attempts": 5, "delay_ms": 2000}}),
+            Statement::ProviderNotice {
+                kind: "model_retry".into(),
+                code: some("overloaded"),
+                message: "again".into(),
+                severity: "latency".into(),
+                data: Some(json!({"attempt": 1, "max_attempts": 5, "delay_ms": 2000})),
+            },
+        ),
+        (
+            json!({"type": "provider_outage", "provider_id": "home", "phase": "up", "failures": 0,
+                "started_at": "2026-12-27T00:00:00Z", "duration_ms": 65000}),
+            Statement::ProviderOutage {
+                provider_id: "home".into(),
+                phase: "up".into(),
+                cause: None,
+                failures: 0,
+                duration_ms: Some(65_000),
+            },
+        ),
+        (
+            json!({"type": "provider_switched", "session_id": "s", "from_provider": "a", "to_provider": "b", "model": "m", "relayed_entries": 4}),
+            Statement::ProviderSwitched {
+                from_provider: "a".into(),
+                to_provider: "b".into(),
+                model: "m".into(),
+                relayed_entries: Some(4),
+                omitted_entries: None,
+            },
+        ),
+        (
+            json!({"type": "conversation_relayed", "from_session_id": "s", "to_session_id": "t", "from_provider": "a", "to_provider": "b",
+                "relayed_entries": 4, "omitted_entries": 1, "moved_by": "auto"}),
+            Statement::ConversationRelayed {
+                to_session_id: "t".into(),
+                from_provider: "a".into(),
+                to_provider: "b".into(),
+                relayed_entries: 4,
+                omitted_entries: 1,
+                moved_by: some("auto"),
+            },
+        ),
+        (
+            json!({"type": "session_closed", "session_id": "s", "reason": "idle"}),
+            Statement::SessionClosed {
+                reason: some("idle"),
             },
         ),
         // One that they do not show.

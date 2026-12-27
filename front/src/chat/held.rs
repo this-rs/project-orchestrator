@@ -4,12 +4,38 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 
 use super::beside::{now_ms, ticks};
+use super::engine;
 use super::heard::Heard;
 use super::piece::lasts;
 use crate::safe::Opening;
 use crate::talk::transcript::Why;
 use crate::tr;
 use crate::ui::icon;
+
+/// The engines that answer nobody: the turn waits, and goes on when they do.
+#[component]
+pub fn Outages(heard: Heard) -> impl IntoView {
+    move || {
+        let all = heard.outages.get();
+        let first = all.first()?;
+        let name = engine::name_of(&first.engine);
+        let failures = (first.failures > 0)
+            .then(|| tr!("app.chat.providerOutage.failures", n = first.failures));
+        let others =
+            (all.len() > 1).then(|| tr!("app.chat.providerOutage.alsoDown", n = all.len() - 1));
+        let more = failures
+            .into_iter()
+            .chain(others)
+            .chain(first.cause.clone());
+        let more = more.collect::<Vec<_>>().join(" · ");
+        Some(view! {
+            <div class="po-dock-says po-outage" role="alert">
+                {icon(lu::LuCloudOff)}<span><b>{tr!("app.chat.providerOutage.down", provider = name)}</b>" "{tr!("app.chat.providerOutage.banner")}
+                    {(!more.is_empty()).then(|| view! { <small>{more}</small> })}</span>
+            </div>
+        })
+    }
+}
 
 #[component]
 pub fn Held(heard: Heard) -> impl IntoView {

@@ -8,15 +8,16 @@ use po_contract::conversations::{
     Ask, ConversationSeen, Interrupted, QueueChange, Reply as Next, StartConversation,
     StartedConversation, Waiting,
 };
-use po_contract::engines::Move;
+use po_contract::engines::{Fault, Move};
 use uuid::Uuid;
 
-use super::engine::{EngineMenu, ModeMenu, Open, Target};
+use super::engine::{EngineMenu, Lacks, ModeMenu, Open, Target};
 use super::files::{Attach, Attachments, Comes, Files, Ready};
 use super::heard::Heard;
 use super::namer::{self, Namer, Pointing, Proposed};
+use super::trouble::{Trouble, Ways};
 use super::{Chat, SESSIONS, at, scope};
-use crate::api;
+use crate::api::{self, Failure};
 use crate::reading::Reading;
 use crate::shell::Here;
 use crate::talk::line::Talk;
@@ -278,7 +279,7 @@ fn Composer(
             <Show when=move || comes.over.get()>
                 <p class="po-composer-drop">{icon(lu::LuPaperclip)}{tr!("chatA-input.composer.drop")}</p>
             </Show>
-            {move || why_off.get().map(|why| view! { <p class="po-composer-off" role="status">{icon(lu::LuTriangleAlert)}{why}</p> })}
+            {move || why_off.get().filter(|_| target.trouble().is_none()).map(|why| view! { <p class="po-composer-off" role="status">{icon(lu::LuTriangleAlert)}{why}</p> })}
             <Attachments files=files />
             <Pointing namer=namer />
             <textarea node_ref=field rows="1" dir=move || (!is_empty.get()).then_some("auto") aria-label=tr!("front.chat.message")
@@ -295,8 +296,59 @@ fn Composer(
                 <p class="po-composer-hint">{tr!("chatA-input.composer.sendNowHint", key = key)}</p>
             </Show>
             {move || error.get().map(|why| view! { <p class="vw-champ-erreur" role="alert">{why}</p> })}
-            <div class="po-composer-line"><Attach comes=comes /><div class="po-composer-runs"><ModeMenu target=target /><EngineMenu target=target /></div><Go does=does off=off turn=turn /></div>
+            <div class="po-composer-line"><Attach comes=comes /><div class="po-composer-runs"><ModeMenu target=target /><EngineMenu target=target /><Lacks target=target /></div><Go does=does off=off turn=turn /></div>
         </form>
+    }
+}
+
+/// What did not go: what there is to do about it when it is known, else why.
+fn refused(why: &Failure, fault: RwSignal<Option<Fault>>, error: RwSignal<Option<String>>) {
+    match why.fault() {
+        Some(it) => fault.set(Some(it)),
+        None => error.set(Some(why.said())),
+    }
+}
+
+/// What stands in the way of what one writes, over it. The text and its files are still there: what one does about it
+/// sends them again.
+#[component]
+fn Refused(
+    fault: RwSignal<Option<Fault>>,
+    target: Target,
+    on_send: Callback<bool>,
+) -> impl IntoView {
+    let chat = Chat::using();
+    let shown = Memo::new(move |_| match fault.get() {
+        Some(it) => Some((it, true)),
+        None => Some((target.trouble()?, false)),
+    });
+    let again = Callback::new(move |()| {
+        fault.set(None);
+        on_send.run(false);
+    });
+    let to = Callback::new(move |(engine, model): (String, Option<String>)| {
+        target.takes(engine, model);
+        again.run(());
+    });
+    let asks = Callback::new(move |()| {
+        if target.asks_first() {
+            again.run(());
+        }
+    });
+    let begins = Callback::new(move |()| chat.begins());
+    let leaves = Callback::new(move |()| fault.set(None));
+    move || {
+        let (fault, was_sent) = shown.get()?;
+        // Nothing was sent yet: there is nothing to send again.
+        let sent = |it| was_sent.then_some(it);
+        let ways = Ways {
+            again: sent(again),
+            to: was_sent.then_some(to),
+            asks: sent(asks),
+            begins: Some(begins),
+            leaves: sent(leaves),
+        };
+        Some(view! { <Trouble fault=fault ways=ways /> })
     }
 }
 
@@ -304,6 +356,7 @@ fn Composer(
 #[component]
 pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl IntoView {
     let (busy, error) = (RwSignal::new(false), RwSignal::new(None));
+    let fault = RwSignal::new(None::<Fault>);
     let (chat, here) = (Chat::using(), Here::using());
     let project = Signal::derive(move || Uuid::parse_str(&chat.scope.read()).ok());
     let slug = Signal::derive(move || {
@@ -331,6 +384,7 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
         let runs = target.opens();
         busy.set(true);
         error.set(None);
+        fault.set(None);
         sent.set(Some(said.clone()));
         leptos::task::spawn_local(async move {
             let with = StartConversation {
@@ -354,7 +408,7 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
             match opened {
                 Err(why) => {
                     sent.set(None);
-                    error.set(Some(why.said()));
+                    refused(&why, fault, error);
                 }
                 Ok(it) => {
                     goes.clears();
@@ -367,7 +421,10 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
             }
         });
     });
-    view! { <Composer with=goes busy=busy error=error purpose="new" on_send=send turn=None /> }
+    view! {
+        <Refused fault=fault target=target on_send=send />
+        <Composer with=goes busy=busy error=error purpose="new" on_send=send turn=None />
+    }
 }
 
 /// The next message: at the end of the turn when there is one under way.
@@ -390,12 +447,14 @@ pub fn Reply(id: Uuid, heard: Heard, talk: Talk, seen: Reading<ConversationSeen>
     let target = Target::new(slug.into(), Some(open));
     let goes = With::new(text, project, Some(id), target);
     let (busy, error) = (RwSignal::new(false), RwSignal::new(None));
+    let fault = RwSignal::new(None::<Fault>);
     let send = Callback::new(move |at_once: bool| {
         let said = text.get_untracked();
         if busy.get_untracked() || said.trim().is_empty() {
             return;
         }
         error.set(None);
+        fault.set(None);
         if !goes.can_leave(at_once, error) {
             return;
         }
@@ -427,7 +486,7 @@ pub fn Reply(id: Uuid, heard: Heard, talk: Talk, seen: Reading<ConversationSeen>
                         target.moves.set(None);
                         seen.again();
                     }
-                    Err(why) => error.set(Some(why.said())),
+                    Err(why) => refused(&why, fault, error),
                 }
             });
             return;
@@ -460,11 +519,14 @@ pub fn Reply(id: Uuid, heard: Heard, talk: Talk, seen: Reading<ConversationSeen>
             }
             match sent {
                 Ok(()) => goes.clears(),
-                Err(why) => error.set(Some(why.said())),
+                Err(why) => refused(&why, fault, error),
             }
         });
     });
-    view! { <Composer with=goes busy=busy error=error purpose="reply" on_send=send turn=Some(Turn::of(heard)) /> }
+    view! {
+        <Refused fault=fault target=target on_send=send />
+        <Composer with=goes busy=busy error=error purpose="reply" on_send=send turn=Some(Turn::of(heard)) />
+    }
 }
 
 /// The messages that wait for the end of the turn: written again where they are, taken away, first, or at once.

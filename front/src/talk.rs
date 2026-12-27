@@ -3,6 +3,7 @@
 pub mod beside;
 pub mod code;
 pub mod compact;
+pub mod fault;
 pub mod line;
 pub mod message;
 pub mod naming;

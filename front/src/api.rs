@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gloo_net::http::{Method, RequestBuilder, Response};
 use js_sys::Promise;
+use po_contract::engines::Fault;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -12,13 +13,18 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortSignal, Blob, FormData, ProgressEvent, RequestCredentials, XmlHttpRequest};
 
 use crate::session;
+use crate::talk::fault::known;
 use crate::tr;
 
 /// Why something could not be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The server refused, and said why.
-    Refused { status: u16, why: String },
+    /// The server refused, and said why; and what an engine ran into, when it is what it is about.
+    Refused {
+        status: u16,
+        why: String,
+        fault: Option<Box<Fault>>,
+    },
     /// Nobody answered.
     Unreachable,
     /// It went away, and no answer came in time.
@@ -66,6 +72,25 @@ pub type Asked<T> = Result<T, Failure>;
 /// How long a file has to be sent, and read by the server. A proxy that takes it and never answers would let one wait for
 /// ever.
 const FILE_MS: u32 = 180_000;
+
+impl Failure {
+    /// What an engine ran into: there is something to do about it.
+    pub fn fault(&self) -> Option<Fault> {
+        match self {
+            Self::Refused { fault, .. } => fault.as_deref().cloned(),
+            _ => None,
+        }
+    }
+
+    fn refused(status: u16, body: &str) -> Self {
+        let fault = serde_json::from_str::<Fault>(body).ok().and_then(known);
+        Self::Refused {
+            status,
+            why: why(body),
+            fault: fault.map(Box::new),
+        }
+    }
+}
 
 /// How the server says no: `{"error": "…"}`.
 #[derive(Deserialize)]
@@ -165,10 +190,7 @@ async fn refused(answer: Response) -> Asked<Response> {
         return Ok(answer);
     }
     let (status, body) = (answer.status(), answer.text().await.unwrap_or_default());
-    Err(Failure::Refused {
-        status,
-        why: why(&body),
-    })
+    Err(Failure::refused(status, &body))
 }
 
 async fn read<T: DeserializeOwned>(answer: Response, at: &str) -> Asked<T> {
@@ -236,10 +258,7 @@ pub async fn send_file_watched<T: DeserializeOwned>(
     }
     match status {
         200..=299 => parsed(&body, at),
-        _ => Err(Failure::Refused {
-            status,
-            why: why(&body),
-        }),
+        _ => Err(Failure::refused(status, &body)),
     }
 }
 

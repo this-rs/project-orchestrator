@@ -297,7 +297,7 @@ pub fn Panel() -> impl IntoView {
         }
     });
     let begins = move |_| chat.begins();
-    let which = move || match chat.id.get() {
+    let which = move |id: Option<Uuid>| match id {
         Some(id) => view! { <Conversation id=id /> }.into_any(),
         None => view! { <New /> }.into_any(),
     };
@@ -320,7 +320,8 @@ pub fn Panel() -> impl IntoView {
                     </header>
                     <Show when=move || lists.get()><List /></Show>
                 </aside>
-                <div class="po-chat-one">{which}</div>
+                // Each has an owner of its own: what one says to what is in it, the next one would hear, once it is gone.
+                <div class="po-chat-one"><For each=move || [chat.id.get()] key=|id| *id let(id)>{which(id)}</For></div>
             </Show>
         </section>
     }

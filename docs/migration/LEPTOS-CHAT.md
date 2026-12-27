@@ -45,7 +45,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | fait : le coffre s'ouvre dans le menu quand la clé d'un fournisseur y est ; le consentement s'y donne aussi, après avoir lu où part ce qui est dit (React ne le propose qu'une fois le message refusé). Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
 | L'effort de réflexion, dans le même menu | `EffortSection` | fait |
 | Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | fait |
-| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | fait : choisir un autre fournisseur le rallume |
+| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | fait : choisir un autre fournisseur le rallume, et l'on dit où en ajouter un |
 
 ## 4. Lire
 
@@ -71,7 +71,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | fait : le milieu se lit d'un geste, par morceaux de 256 Kio, et tout outil dessine alors sa réponse entière |
 | Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
 | Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
-| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans le fournisseur |
+| Changement de modèle, d'effort, de fournisseur ; fin de session ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | fait |
 | Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
 
 ## 5. Ce qui se passe autour
@@ -88,7 +88,9 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | fait : un mode que personne n'a touché repart tel quel |
 | Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place ; ce qu'un tour muet attend, et depuis quand (le coffre, un modèle qui ne répond pas) | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner`, `ModelWaitBanner` | fait : l'attente se retrouve après un rechargement, et compte depuis son début ; dans React elle est perdue |
 | « Exécuter dans X ? » | `ExecPlaceConfirmTray` | fait : avec la tâche qui le demande et le temps qui reste ; répondue ailleurs, la carte s'en va |
-| Pourquoi une conversation ne s'ouvre pas, et ce qu'on peut y faire ; panne d'un fournisseur ; ce que ce modèle ne sait pas faire | `ProviderStateCard`, `SessionOpenError`, `EngineBanner`, `ProviderOutageBanner` | manque |
+| Pourquoi une conversation ne s'ouvre pas, ou un tour échoue, et ce qu'on peut y faire | `ProviderStateCard`, `SessionOpenError` | fait : au-dessus de ce qu'on écrit, qui reste écrit ; dans le fil, seul le dernier échec propose d'agir, et renvoie le message avec ses fichiers et ses références (React n'en renvoie que le texte, et seulement pour le coffre) |
+| La panne d'un fournisseur ; il est revenu | `ProviderOutageBanner`, `SessionEventBlock` | fait |
+| Ce que cette conversation ne sait pas faire, et à qui la faute : le serveur, le moteur, le modèle, ou personne n'a mesuré | `EngineBanner`, `PolicyOnlyBanner`, `RemoteNoToolsBanner` | fait : une marque à côté du modèle, et le détail quand on la presse ; React l'étale au-dessus de ce qu'on écrit jusqu'à ce qu'on le replie. Sans les raisons d'une route d'images refusée |
 
 ## 6. D'où l'on vient
 

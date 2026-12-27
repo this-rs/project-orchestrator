@@ -862,3 +862,46 @@ p.po-pass-done.po-pass-done { display: flex; align-items: center; gap: 6px; marg
 .po-lasting p > em { color: var(--po-warning); font-style: normal; }
 .po-lasting button { grid-column: 2; grid-row: 1 / 3; }
 .po-lasting--off > code { color: var(--po-ink-3); text-decoration: line-through; }
+
+/* What an engine ran into, and what there is to do about it. */
+.po-trouble { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 10px 12px 12px; border: 1px solid rgba(248, 113, 113, .4); border-radius: 12px;
+  background: color-mix(in srgb, var(--po-danger) 7%, var(--po-card)); color: var(--po-ink-2); font-size: 13px; line-height: 19px; }
+.po-trouble--way { border-color: rgba(251, 191, 36, .45); background: color-mix(in srgb, var(--po-warning) 7%, var(--po-card)); }
+.po-dock .po-trouble { max-height: min(56dvh, 460px); border-radius: 14px; background: color-mix(in srgb, var(--po-danger) 9%, rgba(24, 27, 38, .92)); overflow-y: auto; overscroll-behavior: contain;
+  -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%); box-shadow: 0 8px 24px rgba(0, 0, 0, .28); }
+.po-dock .po-trouble--way { background: color-mix(in srgb, var(--po-warning) 7%, rgba(24, 27, 38, .92)); }
+.po-trouble > p { margin: 0; overflow-wrap: anywhere; }
+.po-trouble-head { display: flex; align-items: flex-start; gap: 8px; min-height: 22px; color: var(--po-ink); }
+.po-trouble-head > .po-icon { flex: none; width: 15px; height: 15px; margin-top: 2px; color: var(--po-danger); }
+.po-trouble--way > .po-trouble-head > .po-icon { color: var(--po-warning); }
+.po-trouble-head > b { flex: 1; min-width: 0; font-weight: 500; }
+.po-trouble-head > .po-icon-button { flex: none; width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+.po-trouble-more { color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-trouble-types { display: flex; align-items: center; gap: 4px; padding: 2px 2px 2px 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .24); }
+.po-trouble-types > code { flex: 1; min-width: 0; font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: all; }
+.po-trouble-types > .po-icon-button { flex: none; width: 32px; height: 32px; }
+.po-trouble ol { display: grid; gap: 5px; margin: 0; padding-inline-start: 18px; }
+.po-trouble pre { max-height: 96px; margin: 0; padding: 7px 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .24); font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.po-trouble .po-link { min-height: 0; padding: 0; font-size: inherit; }
+.po-trouble-does { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; color: var(--po-ink-3); font-size: 12px; }
+.po-trouble-does .vw-bouton { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.po-trouble-line { flex: 1 1 100%; margin: 0; }
+.po-reply:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.po-outage { border-color: rgba(248, 113, 113, .4); }
+.po-outage > .po-icon { color: var(--po-danger); }
+.po-outage b { font-weight: 500; color: var(--po-ink); }
+.po-outage small { display: block; color: var(--po-ink-3); font-size: 11.5px; overflow-wrap: anywhere; }
+.po-word .po-link { min-height: 0; padding: 0; font-size: inherit; }
+
+/* What a conversation goes without: a mark, and the whole of it when one looks. */
+.po-runs.po-runs--lacks { flex: none; width: 28px; padding: 0; justify-content: center; border-color: transparent; color: var(--po-warning); }
+.po-runs.po-runs--lacks > .po-icon:last-child { width: 15px; height: 15px; }
+.po-lacks-title { margin: 0; padding: 11px 14px 9px; border-bottom: 1px solid var(--po-line); font-size: 13px; font-weight: 500; }
+.po-lacks { padding: 9px 14px 11px; }
+.po-lacks + .po-lacks { border-top: 1px solid var(--po-line); }
+.po-lacks > h4 { margin: 0; color: var(--po-ink); font-size: 12.5px; font-weight: 500; }
+.po-lacks > p { margin: 1px 0 6px; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-lacks > ul { margin: 0; padding-inline-start: 16px; list-style: disc; font-size: 12.5px; line-height: 18px; }
+.po-lacks li + li { margin-top: 5px; }
+.po-lacks li::marker { color: var(--po-ink-3); }

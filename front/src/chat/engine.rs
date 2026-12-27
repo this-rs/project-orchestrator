@@ -3,6 +3,7 @@
 //! answers.
 
 pub mod efforts;
+mod lacks;
 mod menu;
 mod modes;
 mod quota;
@@ -14,7 +15,7 @@ use gloo_net::http::Method;
 use leptos::prelude::*;
 use po_contract::conversations::{Ask, ConversationSeen};
 use po_contract::engines::{
-    Capabilities, ClaudeModel, Engine, Engines, Model, PermissionRule, Pick, Route, Think,
+    Capabilities, ClaudeModel, Engine, Engines, Fault, Model, PermissionRule, Pick, Route, Think,
 };
 use uuid::Uuid;
 
@@ -27,6 +28,7 @@ use crate::talk::line::Talk;
 use crate::tr;
 use crate::ui::words;
 
+pub use lacks::Lacks;
 pub use menu::EngineMenu;
 pub use modes::ModeMenu;
 
@@ -114,7 +116,7 @@ enum Listed {
 /// The engines of this server, for the project where one writes. They are read once for all the conversations that one
 /// goes through.
 #[derive(Clone, Copy)]
-struct Known {
+pub struct Known {
     /// By its slug, or none. Until that is known, nothing is read.
     project: RwSignal<Option<Option<String>>>,
     engines: Reading<Engines>,
@@ -213,7 +215,8 @@ fn opening(wants: &Wants, engines: Option<&Engines>, is_claude: bool) -> Opening
     Opening {
         permission_mode: wants.mode.map(|it| it.wire(is_claude)),
         provider: first.as_ref().map(|it| it.provider.clone()),
-        model: first.map(|it| it.model),
+        // Its engine alone was chosen: it takes the one that it has.
+        model: first.map(|it| it.model).filter(|it| !it.is_empty()),
         routing_pool: match routing_mode {
             Some("mixed") => picks,
             _ => Vec::new(),
@@ -228,7 +231,31 @@ pub fn provide() {
     provide_context(Known::new());
 }
 
+/// The project where one is, by its slug.
+pub fn project() -> Option<String> {
+    known().project.get_untracked().flatten()
+}
+
+pub fn known() -> Known {
+    expect_context()
+}
+
+/// An engine of this server, as it was last read.
+pub fn one(id: &str) -> Option<Engine> {
+    known().engine(id)
+}
+
+/// What it is called: by its id when it is not there any more.
+pub fn name_of(id: &str) -> String {
+    one(id).map_or_else(|| id.to_string(), |it| it.label)
+}
+
 impl Known {
+    /// They are not what they were: one was allowed, or its key can be read.
+    pub fn again(self) {
+        self.engines.again();
+    }
+
     fn new() -> Self {
         let project = RwSignal::new(None::<Option<String>>);
         Self {
@@ -586,6 +613,45 @@ impl Target {
         let resumes = seen.runs.capabilities.and_then(|it| it.resume);
         (resumes == Some(false) && !is_there)
             .then(|| tr!("providers.capabilities.resumeUnsupported"))
+    }
+
+    /// The same, when there is something to do about it that is not here.
+    pub fn trouble(self) -> Option<Fault> {
+        self.is_off()?;
+        let seen = self.seen();
+        let code = match self.open {
+            None => "no_provider",
+            Some(_) => {
+                let id = seen.as_ref()?.provider_id.as_ref()?;
+                if self.known.engine(id).is_some() || id == CLAUDE {
+                    return None;
+                }
+                "instance_not_found"
+            }
+        };
+        Some(Fault {
+            code: code.into(),
+            provider_id: seen.and_then(|it| it.provider_id),
+            ..Fault::default()
+        })
+    }
+
+    /// This one, for what comes: one that has not begun is asked of it, and one that is there goes on with it.
+    pub fn takes(self, provider: String, model: Option<String>) {
+        let model = model.unwrap_or_default();
+        let pick = Pick { provider, model };
+        match self.open {
+            Some(_) => self.moves.set(Some(pick)),
+            None => self.wants.update(|it| {
+                it.auto = Some(false);
+                it.picks = vec![pick];
+            }),
+        }
+    }
+
+    /// Its tools ask from now on.
+    pub fn asks_first(self) -> bool {
+        self.sets_mode(Mode::Ask)
     }
 
     pub fn opens(self) -> Opening {

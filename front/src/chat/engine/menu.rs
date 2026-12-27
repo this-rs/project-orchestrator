@@ -7,8 +7,9 @@ use gloo_net::http::Method;
 use gloo_timers::future::TimeoutFuture;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use po_contract::engines::{ClaudeModel, Consented, Engine, Model, Pick};
+use po_contract::engines::{ClaudeModel, Engine, Model, Pick};
 
+use super::super::trouble::allows;
 use super::efforts::{self, AUTO};
 use super::quota::Quota;
 use super::{Known, Listed, Target, distinct, is_claude, unusable};
@@ -507,11 +508,7 @@ fn Allows(known: Known, engine: Engine) -> impl IntoView {
     };
     let says = tr!("providerAdmin.consent.allowBody", provider = engine.label);
     let yes = tr!("providerAdmin.consent.allowConfirm", origin = origin);
-    let at = match &project {
-        Some(slug) => format!("/api/projects/{}/llm-consent", api::encoded(slug)),
-        None => "/api/chat/llm-consents".to_string(),
-    };
-    let given = StoredValue::new((at, engine.id, origin));
+    let given = StoredValue::new((project, engine.id, origin));
     let allows = move |_| {
         if busy.get_untracked() {
             return;
@@ -519,12 +516,8 @@ fn Allows(known: Known, engine: Engine) -> impl IntoView {
         busy.set(true);
         wrong.set(None);
         leptos::task::spawn_local(async move {
-            let (at, id, origin) = given.get_value();
-            let with = Consented {
-                provider_id: &id,
-                origin: &origin,
-            };
-            let answer = api::change(Method::PUT, &at, Some(&with)).await;
+            let (project, id, origin) = given.get_value();
+            let answer = allows(project.as_deref(), &id, &origin).await;
             // What the engine can do is read again, whoever looks at it now.
             if answer.is_ok() {
                 known.engines.again();

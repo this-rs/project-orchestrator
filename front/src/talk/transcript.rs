@@ -9,10 +9,11 @@ use std::sync::Arc;
 use po_contract::conversations::{
     BesideTask, Consent, HistoryEvent, Reference, Statement, Usage, Waiting,
 };
-use po_contract::engines::Capabilities;
+use po_contract::engines::{Capabilities, Fault};
 use serde_json::Value;
 
 use super::beside::{Beside, Kind, Told, Under, first};
+use super::fault;
 
 /// Who speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,28 @@ pub enum Piece {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
     Wrong(String),
+    /// What its engine ran into: there is something to do about it.
+    Fault(Box<Fault>),
+    /// What its engine says while it goes on, and that somebody has to see to.
+    Notice(String),
+    /// It went on with another engine. The other conversation is where it did, when it is not this one.
+    Moved {
+        from: String,
+        to: String,
+        /// What was told again, and what had no room.
+        told: Option<(u64, u64)>,
+        by_itself: bool,
+        there: Option<String>,
+    },
+    /// An engine answers nobody any more, or does again: for how long it did not.
+    Outage {
+        engine: String,
+        is_back: bool,
+        cause: Option<String>,
+        lasted: Option<u64>,
+    },
+    /// The server closed what it ran on, and why. The next message opens it again.
+    Closed(String),
     /// The program that worked is gone. The next message starts another one.
     Gone(String),
     MaxTurns,
@@ -183,6 +206,10 @@ pub struct Standing {
     /// How hard its model thinks. `Some(None)`: it said that it does not know.
     pub effort: Option<Option<String>>,
     pub capabilities: Option<Capabilities>,
+    /// The engine, once it changed.
+    pub engine: Option<String>,
+    /// What it goes without.
+    pub lacks: Vec<String>,
 }
 
 /// Why a turn that is under way says nothing.
@@ -205,6 +232,14 @@ pub struct Again {
     pub in_ms: i64,
 }
 
+/// An engine that answers nobody, since it was last said.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outage {
+    pub engine: String,
+    pub cause: Option<String>,
+    pub failures: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hold {
     pub why: Why,
@@ -220,6 +255,8 @@ pub struct Transcript {
     pub works: bool,
     pub waiting: Vec<Waiting>,
     hold: Option<Hold>,
+    /// The engines that are gone, the first one first.
+    pub outages: Vec<Outage>,
     /// The commands and the monitors that run, as the server follows them. None: it did not say.
     pub runs: Option<Vec<BesideTask>>,
     calls: HashMap<String, Place>,
@@ -456,6 +493,22 @@ impl Transcript {
             }
         }
         Some(rank)
+    }
+
+    /// What went wrong: what there is to do about it, when it is known.
+    fn wrong(&self, code: Option<&str>, says: String) -> Word {
+        let fault = code.and_then(|code| {
+            fault::known(Fault {
+                code: code.to_string(),
+                message: says.clone(),
+                provider_id: self.standing.engine.clone(),
+                ..Fault::default()
+            })
+        });
+        match fault {
+            Some(it) => Word::Fault(Box::new(it)),
+            None => Word::Wrong(says),
+        }
     }
 
     /// What the turn under way waits for, when it said it.
@@ -737,12 +790,23 @@ impl Transcript {
                 model,
                 stop_reason,
                 error_message,
+                error_code,
                 usage,
                 ..
             } => {
                 let turn = self.speaks(said);
                 let stopped = stop_reason.as_deref() == Some("interrupted");
                 self.ends(turn, at);
+                let word = match subtype.as_str() {
+                    "error_max_turns" => Some(Word::MaxTurns),
+                    "error_during_execution"
+                        if !stopped && stop_reason.as_deref() != Some("completed") =>
+                    {
+                        let why = error_message.clone().or_else(|| result_text.clone());
+                        Some(self.wrong(error_code.as_deref(), why.unwrap_or_default()))
+                    }
+                    _ => None,
+                };
                 let it = &mut self.turns[turn];
                 it.end = Some(End {
                     ms: *duration_ms,
@@ -750,16 +814,6 @@ impl Transcript {
                     usd: *cost_usd,
                     model: model.clone(),
                 });
-                let word = match subtype.as_str() {
-                    "error_max_turns" => Some(Word::MaxTurns),
-                    "error_during_execution"
-                        if !stopped && stop_reason.as_deref() != Some("completed") =>
-                    {
-                        let why = error_message.clone().or_else(|| result_text.clone());
-                        Some(Word::Wrong(why.unwrap_or_default()))
-                    }
-                    _ => None,
-                };
                 it.pieces.extend(word.map(|it| Arc::new(Piece::Word(it))));
                 self.kept.clear();
                 Some(turn)
@@ -772,8 +826,74 @@ impl Transcript {
                 self.waiting.clone_from(messages);
                 None
             }
-            Statement::Error { message, .. } => {
-                Some(self.adds(said, None, Piece::Word(Word::Wrong(message.clone()))))
+            Statement::Error { message, code, .. } => {
+                let word = self.wrong(code.as_deref(), message.clone());
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::SessionClosed { reason } => {
+                let why = reason.clone().unwrap_or_else(|| "closed".into());
+                let turn = self.adds(said, None, Piece::Word(Word::Closed(why)));
+                self.ends(turn, at);
+                self.works = false;
+                Some(turn)
+            }
+            Statement::ProviderSwitched {
+                from_provider,
+                to_provider,
+                relayed_entries,
+                omitted_entries,
+                ..
+            } => {
+                self.standing.engine = Some(to_provider.clone());
+                let word = Word::Moved {
+                    from: from_provider.clone(),
+                    to: to_provider.clone(),
+                    told: relayed_entries.map(|it| (it, omitted_entries.unwrap_or_default())),
+                    by_itself: false,
+                    there: None,
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::ConversationRelayed {
+                to_session_id,
+                from_provider,
+                to_provider,
+                relayed_entries,
+                omitted_entries,
+                moved_by,
+            } => {
+                let word = Word::Moved {
+                    from: from_provider.clone(),
+                    to: to_provider.clone(),
+                    told: Some((*relayed_entries, *omitted_entries)),
+                    by_itself: moved_by.as_deref() == Some("auto"),
+                    there: Some(to_session_id.clone()),
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::ProviderOutage {
+                provider_id,
+                phase,
+                cause,
+                failures,
+                duration_ms,
+            } => {
+                let is_back = phase == "up";
+                self.outages.retain(|it| it.engine != *provider_id);
+                if !is_back {
+                    self.outages.push(Outage {
+                        engine: provider_id.clone(),
+                        cause: cause.clone(),
+                        failures: *failures,
+                    });
+                }
+                let word = Word::Outage {
+                    engine: provider_id.clone(),
+                    is_back,
+                    cause: cause.clone(),
+                    lasted: *duration_ms,
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
             }
             Statement::SessionError { message, .. } => {
                 let turn = self.adds(said, None, Piece::Word(Word::Gone(message.clone())));
@@ -788,8 +908,13 @@ impl Transcript {
                 permission_mode,
                 policy_mode,
                 capabilities,
+                degraded_features,
+                ..
             } => {
                 let now = &mut self.standing;
+                if let Some(lacks) = degraded_features {
+                    now.lacks.clone_from(lacks);
+                }
                 let mode = policy_mode.as_ref().or(permission_mode.as_ref());
                 now.mode = mode.or(now.mode.as_ref()).cloned();
                 now.model = model.as_ref().or(now.model.as_ref()).cloned();
@@ -855,7 +980,23 @@ impl Transcript {
                     && (kind == LOCKED || code.as_deref() == Some(LOCKED));
                 let data = data.as_ref().unwrap_or(&Value::Null);
                 self.holds(at, kind, is_locked, message, data);
-                None
+                if severity != "action_required" {
+                    return None;
+                }
+                let says = match is_locked {
+                    true => fault::title(LOCKED).unwrap_or_default(),
+                    false => message.clone(),
+                };
+                // It is said each time that the turn asks: once is enough to know why it waited.
+                let word = Word::Notice(says);
+                let turn = self.turns.last();
+                let is_there = turn.is_some_and(|it| {
+                    let words = it.pieces.iter();
+                    words
+                        .rev()
+                        .any(|it| matches!(&**it, Piece::Word(it) if *it == word))
+                });
+                (!is_there).then(|| self.adds(said, None, Piece::Word(word)))
             }
             // The safe says which ones wait: they are read there.
             Statement::SecretRequest { .. }
