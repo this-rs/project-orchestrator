@@ -458,9 +458,9 @@ fn WriteRelease(
 // What is known of it
 // ============================================================================
 
-/// How much of it is known, and what is to be looked at. What it means layer by layer is still in React.
+/// Project health and access to its graph.
 #[component]
-fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
+pub(super) fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
     let (here, live) = (Here::using(), live::using());
     let known = reading(move || {
         live.follow(EntityType::Project);
@@ -549,15 +549,15 @@ fn KnownSoFar(slug: StoredValue<String>) -> impl IntoView {
     };
     let layers = move || {
         let rest = format!("projects/{}/intelligence", encoded(&slug.read_value()));
-        in_workspace(false, &here.slug.read(), &rest)
+        in_workspace(nav::standalone(), &here.slug.read(), &rest)
     };
     view! {
         <Section title=tr!("projects.common.health") action=ViewFnOnce::from(move || {
-            (!nav::standalone()).then(|| view! {
-                <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers rel="external">
+            view! {
+                <a class="vw-bouton vw-bouton--fantome vw-bouton--petit" href=layers>
                     {icon(lu::LuBrain)}{tr!("front.projects.layers")}
                 </a>
-            })
+            }
         })>{body}</Section>
     }
 }

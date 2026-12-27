@@ -5,7 +5,20 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import check_pages, marker
+from upgrade import check_pages, marker, v20_command
+
+
+class PreviousRelease(unittest.TestCase):
+    def test_v20_cannot_bind_on_the_host_or_use_a_host_database(self):
+        root, binary = Path("/tmp/fixture"), Path("/tmp/release/orchestrator")
+        with self.assertRaisesRegex(AssertionError, "private network"):
+            v20_command(root, binary, 15000, None)
+        cmd = v20_command(root, binary, 15000, "fixture-net")
+        self.assertEqual(cmd[cmd.index("--network") + 1], "fixture-net")
+        self.assertEqual(cmd[cmd.index("--publish") + 1], "127.0.0.1:15000:8080")
+        self.assertIn("NEO4J_URI=bolt://graph:7687", cmd)
+        self.assertIn("MEILISEARCH_URL=http://search:7700", cmd)
+        self.assertEqual(cmd[cmd.index("--entrypoint") + 1], str(binary))
 
 
 class Pages(unittest.TestCase):

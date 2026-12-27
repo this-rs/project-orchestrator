@@ -37,6 +37,9 @@ fn Screens() -> impl IntoView {
         <Router base=crate::nav::BASE>
             <Routes fallback=|| view! { <Elsewhere /> }>
                 <Route path=path!("/") view=Workspaces />
+                <Route path=path!("/settings") view=Settings />
+                <Route path=path!("/providers") view=Providers />
+                <Route path=path!("/vault") view=Vault />
                 <ParentRoute path=path!("/workspace/:slug") view=Workspace>
                     <Route path=path!("/") view=Decisions />
                     <Route path=path!("/overview") view=Overview />
@@ -54,6 +57,9 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/milestones/:id") view=ObjectiveOfWorkspace />
                     <Route path=path!("/project-milestones/:id") view=ObjectiveOfProject />
                     <Route path=path!("/projects") view=Projects />
+                    <Route path=path!("/projects/:id/intelligence/graph") view=Graph />
+                    <Route path=path!("/projects/:id/intelligence/vector-space") view=Vectors />
+                    <Route path=path!("/projects/:id/intelligence") view=Intelligence />
                     <Route path=path!("/projects/:id") view=Project />
                     <Route path=path!("/tasks") view=Tasks />
                     <Route path=path!("/tasks/:id") view=Task />

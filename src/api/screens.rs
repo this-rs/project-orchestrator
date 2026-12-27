@@ -69,9 +69,11 @@ fn legacy(path: &str) -> Option<String> {
         | "/index.html"
         | "/workspace-selector"
         | "/login"
+        | "/setup"
         | "/workspaces"
         | "/next"
         | "/next/index.html" => Some("/next/".to_owned()),
+        "/settings" | "/providers" | "/vault" => Some(format!("/next{path}")),
         "/projects" | "/plans" | "/tasks" | "/notes" | "/milestones" | "/code" | "/today" => {
             Some(format!("/next/?open={}", &path[1..]))
         }
@@ -122,8 +124,10 @@ async fn serve(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if path == "/auth/callback"
-        || (path.starts_with("/next/workspace/") && !super::routes::is_static_asset(path))
+    if matches!(
+        path,
+        "/auth/callback" | "/next/settings" | "/next/providers" | "/next/vault"
+    ) || (path.starts_with("/next/workspace/") && !super::routes::is_static_asset(path))
         || path == "/next/"
     {
         // Keep a single-use provider code in the original browser URL. No
@@ -241,6 +245,12 @@ mod tests {
             ("/", "/next/"),
             ("/next", "/next/"),
             ("/login", "/next/"),
+            ("/setup", "/next/"),
+            ("/settings", "/next/settings"),
+            ("/providers", "/next/providers"),
+            ("/vault", "/next/vault"),
+            ("/code", "/next/?open=code"),
+            ("/today", "/next/?open=today"),
             ("/workspace/acme", "/next/workspace/acme/overview"),
             ("/workspaces/acme", "/next/workspace/acme/overview"),
             (

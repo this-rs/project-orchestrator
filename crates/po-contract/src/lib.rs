@@ -16,12 +16,14 @@ pub mod decisions;
 pub mod documents;
 pub mod events;
 pub mod feedback;
+pub mod intelligence;
 pub mod notes;
 pub mod objectives;
 pub mod operations;
 pub mod plans;
 pub mod projects;
 pub mod rfcs;
+pub mod settings;
 pub mod tasks;
 pub mod workspaces;
 

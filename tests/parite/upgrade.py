@@ -1,4 +1,4 @@
-"""Upgrade an actual v0.0.21 installation, then give its data back to v0.0.21.
+"""Upgrade a published PO installation and give its data back to the same binary.
 
 Pass the released orchestrator and then the candidate. Requires local Docker.
 Only this invocation's fresh containers and directories are used. No database
@@ -26,6 +26,7 @@ import serveur_po as po
 NEO4J = "ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069"
 MEILI = "ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681"
 LOCAL = "127.0.0.1"
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 SPACE = "/api/workspaces/upgrade"
 NOTES = "/api/notes"
 FIELDS = ("id", "project_id", "note_type", "content", "tags", "status")
@@ -42,7 +43,7 @@ def record(phase, **details):
 
 def docker(*args):
     return subprocess.check_output(
-        ["docker", "--host", "unix:///var/run/docker.sock", *args], text=True, timeout=300
+        [*DOCKER, *args], text=True, timeout=300
     ).strip()
 
 
@@ -59,14 +60,27 @@ def container(image, port, *options):
 
 
 @contextmanager
-def databases():
+def databases(version):
     # Build two independent pairs, never clear the old pair to make room.
     key = secrets.token_hex(24)
-    with container(NEO4J, 7687, "-e", "NEO4J_AUTH=none", "-e", 'NEO4J_PLUGINS=["apoc"]',
-                   "-e", "NEO4J_server_memory_heap_max__size=768m",
-                   "-e", "NEO4J_server_memory_pagecache_size=256m") as (graph, bolt), \
-         container(MEILI, 7700, "-e", f"MEILI_MASTER_KEY={key}",
-                   "-e", "MEILI_NO_ANALYTICS=true") as (_, http):
+    with ExitStack() as stack:
+        # v0.0.20 always binds 0.0.0.0. Its two boots need a private bridge
+        # apiece. The candidate still uses the two host loopback publications.
+        network = None
+        if version == "v0.0.20":
+            network = "po-upgrade-" + secrets.token_hex(8)
+            docker("network", "create", network)
+            stack.callback(docker, "network", "rm", network)
+
+        def link(alias):
+            return ["--network", network, "--network-alias", alias] if network else []
+
+        graph, bolt = stack.enter_context(container(
+            NEO4J, 7687, "-e", "NEO4J_AUTH=none", "-e", 'NEO4J_PLUGINS=["apoc"]',
+            "-e", "NEO4J_server_memory_heap_max__size=768m",
+            "-e", "NEO4J_server_memory_pagecache_size=256m", *link("graph")))
+        _, http = stack.enter_context(container(
+            MEILI, 7700, "-e", f"MEILI_MASTER_KEY={key}", "-e", "MEILI_NO_ANALYTICS=true", *link("search")))
         deadline = time.monotonic() + 180
         while True:
             try:
@@ -81,7 +95,19 @@ def databases():
                     raise
                 time.sleep(2)
         yield {"NEO4J_URI": f"bolt://{bolt}", "MEILISEARCH_URL": f"http://{http}",
-               "MEILISEARCH_KEY": key}
+               "MEILISEARCH_KEY": key, "network": network}
+
+
+def v20_command(root, binary, port, network):
+    """Run the release as the unprivileged user in our already pulled, pinned Linux image."""
+    require(network, "v0.0.20 requires its private network")
+    return [*DOCKER, "run", "--rm", "--init", "--pull=never", "--network", network,
+            "--user", f"{os.getuid()}:{os.getgid()}", "--publish", f"{LOCAL}:{port}:8080",
+            "--volume", f"{binary.parent}:{binary.parent}:ro", "--volume", f"{root}:{root}",
+            "--workdir", str(root), "-e", "HOME", "-e", "LD_LIBRARY_PATH", "-e", "RUST_LOG",
+            "-e", "EMBEDDING_PROVIDER", "-e", "PO_UPDATE_CHECK", "-e", "MEILISEARCH_KEY", "-e", "STORAGE_BACKEND",
+            "-e", "NEO4J_URI=bolt://graph:7687", "-e", "MEILISEARCH_URL=http://search:7700",
+            "--entrypoint", str(binary), NEO4J, "serve", "--port", "8080", "--no-frontend"]
 
 
 def marker(base, forward):
@@ -98,7 +124,8 @@ def marker(base, forward):
 
 
 @contextmanager
-def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None, browser=None):
+def server(root, phase, binary, pair, *, backend="default", source=None, refusal=None, browser=None,
+           legacy_version=None):
     """Run each phase in a fresh process, with migration.from present for one boot only."""
     base = root / "obrain"
     with socket.socket() as sock:
@@ -110,16 +137,19 @@ def server(root, phase, binary, pair, *, backend="default", source=None, refusal
            "PO_UPDATE_CHECK": "off", "SERVER_BIND_ADDR": LOCAL, "EMBEDDING_PROVIDER": "disabled",
            "STORAGE_BACKEND": backend, "STORAGE_OBRAIN_PATH": str(base),
            "STORAGE_OBRAIN_CREATE": "0", **pair}
+    network = env.pop("network", None)
     if source:
         env["STORAGE_MIGRATION_FROM"] = source
     flags = ["--no-frontend"]
     if browser:
         dist, state = browser
         flags = ["--leptos-only", "--frontend-path", str(dist.resolve())]
+    command = [binary, "serve", "--port", str(port), *flags]
+    if legacy_version == "v0.0.20":
+        command = v20_command(root, binary, port, network)
     log = root / (phase + ".log")
     with log.open("wb") as stream:
-        process = subprocess.Popen([binary, "serve", "--port", str(port), *flags],
-                                   cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(command, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT)
     try:
         if refusal:
             code = process.wait(timeout=90)
@@ -209,9 +239,9 @@ def remove(read, state, note_id):
     state["deleted"].append(note_id)
 
 
-def seed(read, root):
+def seed(read, root, version):
     workspace = identifier(read("/api/workspaces", "POST", {
-        "name": "Upgrade", "slug": "upgrade", "metadata": {"provenance": "v0.0.21"}}))
+        "name": "Upgrade", "slug": "upgrade", "metadata": {"provenance": version}}))
     project = identifier(read("/api/projects", "POST", {
         "name": "Fixture", "slug": "fixture", "root_path": str(root / "project")}))
     read(SPACE + "/projects", "POST", {"project_id": project})
@@ -223,7 +253,7 @@ def seed(read, root):
     decision = identifier(read(f"/api/tasks/{task}/decisions", "POST", {
         "description": "Conserver les UUID", "rationale": "Références durables",
         "alternatives": ["Recréer les liens"]}))
-    state = dict(workspace=workspace, project=project, plan=plan, task=task, step=step, decision=decision,
+    state = dict(version=version, workspace=workspace, project=project, plan=plan, task=task, step=step, decision=decision,
                  notes={}, deleted=[], search={})
     for n in range(26):
         add(read, state, n, f"Note du dépôt {n} — déjà écrite\nLigne 2")
@@ -262,7 +292,7 @@ def check_pages(read, expected, kind, snapshot):
 
 def verify(read, state, phase, snapshot=False):
     workspace = read(SPACE)
-    require(workspace["id"] == state["workspace"] and workspace["metadata"]["provenance"] == "v0.0.21",
+    require(workspace["id"] == state["workspace"] and workspace["metadata"]["provenance"] == state["version"],
             "workspace changed")
     require([p["id"] for p in read(SPACE + "/projects")] == [state["project"]], "lost membership")
     require(read("/api/projects/fixture")["id"] == state["project"], "project changed")
@@ -291,11 +321,11 @@ def verify(read, state, phase, snapshot=False):
             require(time.monotonic() < deadline, f"missing search document {note_id}")
             time.sleep(.4)
     digest = sha256(json.dumps(state, sort_keys=True).encode()).hexdigest()
-    record(phase, notes=len(state["notes"]), removed=state["deleted"], project=state["project"],
+    record(phase, version=state["version"], notes=len(state["notes"]), removed=state["deleted"], project=state["project"],
            task=state["task"], decision=state["decision"], verified_sha256=digest)
 
 
-def run(old, candidate, browser_dist=None):
+def run(old, candidate, browser_dist=None, version="v0.0.21"):
     require(not old.samefile(candidate), "expected two distinct binaries")
     with tempfile.TemporaryDirectory(prefix="po-upgrade-") as directory, ExitStack() as stack:
         root = Path(directory).resolve()
@@ -315,10 +345,10 @@ auth:
     name: Banc
     password_hash: "{po.COMPTE['password']}"
 """)
-        before = stack.enter_context(databases())
+        before = stack.enter_context(databases(version))
         isolated = {"NEO4J_URI": "bolt://127.0.0.1:1", "MEILISEARCH_URL": "http://127.0.0.1:1"}
-        with server(root, "legacy", old, before) as read:
-            state = seed(read, root)
+        with server(root, "legacy", old, before, legacy_version=version) as read:
+            state = seed(read, root, version)
             verify(read, state, "legacy")
         with server(root, "upgrade", candidate, before, backend="obrain", source="default") as read:
             verify(read, state, "upgrade", snapshot=True)
@@ -329,7 +359,7 @@ auth:
             verify(read, state, "reopen", snapshot=True)
         with server(root, "stale-source", candidate, before, refusal="storage rollback refused"):
             pass
-        after = stack.enter_context(databases())
+        after = stack.enter_context(databases(version))
         with server(root, "return", candidate, after, source="obrain") as read:
             verify(read, state, "return")
         with server(root, "reopen-return", candidate, after) as read:
@@ -339,7 +369,7 @@ auth:
         with server(root, "returned-base", candidate, isolated, backend="obrain",
                     refusal="storage backend refused"):
             pass
-        with server(root, "legacy-return", old, after) as read:
+        with server(root, "legacy-return", old, after, legacy_version=version) as read:
             verify(read, state, "legacy-return")
 
 
@@ -347,6 +377,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--version", choices=("v0.0.20", "v0.0.21"), default="v0.0.21")
     parser.add_argument("--browser-dist", type=Path, help="check the migrated data in dist/next with Chromium")
     args = parser.parse_args()
-    run(args.old.resolve(), args.candidate.resolve(), args.browser_dist)
+    run(args.old.resolve(), args.candidate.resolve(), args.browser_dist, args.version)

@@ -1,9 +1,9 @@
-name: Upgrade from PO v0.0.21
+name: Upgrade from PO v0.0.20 and v0.0.21
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [feat/leptos-native-upgrade, feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
+    branches: [feat/leptos-workspace, feat/leptos-native-upgrade, feat/continuity-notes-obrain, feat/upgrade-obrain-leptos, "consolidation/**", main]
     paths:
       - .github/workflows/upgrade.yml
       - tests/parite/**
@@ -74,6 +74,7 @@ jobs:
           tar -xzf v21.tar.gz
           test -x orchestrator-0.0.21-linux-x86_64/orchestrator
       - uses: docker/login-action@v3
+        id: registry
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -84,6 +85,30 @@ jobs:
           python3 tests/parite/upgrade.py \
             "$RUNNER_TEMP/orchestrator-0.0.21-linux-x86_64/orchestrator" \
             "$RUNNER_TEMP/candidate/orchestrator" --browser-dist "$RUNNER_TEMP/candidate/dist" | tee "$RUNNER_TEMP/upgrade.jsonl"
+      - name: Verify the earlier published archive and repeat with v0.0.20
+        if: "!cancelled() && steps.registry.outcome == 'success'"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          (
+            cd "$RUNNER_TEMP"
+            gh api -H 'Accept: application/octet-stream' \
+              repos/this-rs/project-orchestrator/releases/assets/794043477 > v20.tar.gz
+            echo '06d5696b8a91c9e918e708da110aa324123608fdc956784f1a4095bf02acd9d8  v20.tar.gz' | sha256sum --check
+            tar -xzf v20.tar.gz
+          )
+          unset GH_TOKEN
+          python3 tests/parite/upgrade.py --version v0.0.20 \
+            "$RUNNER_TEMP/orchestrator-0.0.20-linux-x86_64/orchestrator" \
+            "$RUNNER_TEMP/candidate/orchestrator" --browser-dist "$RUNNER_TEMP/candidate/dist" \
+            | tee "$RUNNER_TEMP/upgrade-v20.jsonl"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: upgrade-v20-results
+          path: ${{ runner.temp }}/upgrade-v20.jsonl
+          if-no-files-found: warn
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |
@@ -125,6 +150,12 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/activity.cjs > "$RUNNER_TEMP/leptos-activity.json"
           cat "$RUNNER_TEMP/leptos-activity.json"
+      - name: Reopen personal defaults and loopback provider without grants
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/settings.cjs > "$RUNNER_TEMP/leptos-settings.json"
+          cat "$RUNNER_TEMP/leptos-settings.json"
       - name: Verify the workspace views and all locales
         if: success() || failure()
         working-directory: front

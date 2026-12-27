@@ -48,7 +48,16 @@ pub fn Workspaces() -> impl IntoView {
                 <button type="button" class="vw-bouton vw-bouton--primaire" on:click=move |_| open.set(true)>
                     {tr!("nav.newWorkspace")}
                 </button>
-            })>{list}</Page>
+            })>
+                {nav::standalone().then(||view!{
+                    <nav class="po-thing-does" aria-label=tr!("front.settings.title")>
+                        <a class="vw-bouton" href="/next/settings">{tr!("front.settings.title")}</a>
+                        <a class="vw-bouton" href="/next/providers">{tr!("front.settings.providers")}</a>
+                        <a class="vw-bouton" href="/next/vault">{tr!("front.explore.vault")}</a>
+                    </nav>
+                })}
+                {list}
+            </Page>
             <Show when=move || open.get()>
                 <Write open=open saved=Callback::new(move |()| all.again()) />
             </Show>
