@@ -69,7 +69,7 @@ fn piece(it: &Piece) -> Option<String> {
             Word::Wrong(why) | Word::Gone(why) => quoted(why),
             Word::Model(model) => quoted(model),
             Word::Beside { said, .. } => Some(fenced(&cut(said, LONGEST_RESULT))),
-            Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } => None,
+            Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } | Word::Begins { .. } => None,
         },
     }
 }

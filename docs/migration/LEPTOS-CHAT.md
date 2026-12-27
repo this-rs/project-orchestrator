@@ -52,23 +52,24 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
 | Le direct mot à mot ; l'historique par la fin ; « nouvelle activité » quand on lit plus haut | `ChatMessages`, `useChat` | fait |
-| Les outils d'une même suite se groupent, avec leur nombre et leur durée | `ToolCallGroup` | manque |
-| Une ligne d'outil : un filet de couleur dit l'issue, un glyphe dit lequel, un résumé court, la durée | `ToolCallBlock`, `summaries` | partiel |
-| Bash : un terminal, l'invite, la sortie sans codes ANSI, le code de sortie | `BashToolRenderer` | manque |
-| Edit : les deux côtés, ligne à ligne, numérotés, coloriés ; Write ; Read avec ses lignes | `EditToolRenderer`, `ReadToolRenderer`, `WriteToolRenderer` | partiel : deux blocs |
-| Grep et Glob par fichier et par dossier, le motif surligné ; les trois sorties de Grep | `SearchToolRenderer` | manque |
-| Web : le site, la question, les résultats, marqués comme venant de dehors | `WebToolRenderer` | manque |
-| Listes de tâches cochées, avec leur avancement | `TodoWriteRenderer` | manque |
-| Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | manque |
-| Les images qu'un outil rend | `toolResultImages` | manque |
-| Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | partiel |
-| Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | partiel |
-| Schémas (mermaid), formules, scènes, arbres de raisonnement, graphes d'impact, agrandissables | `viz/**` | manque |
-| Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | manque |
-| Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | manque |
-| Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | partiel : durée et modèle |
-| Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | manque |
-| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel |
+| Les outils d'une même suite se groupent, avec leur nombre et leur durée | `ToolCallGroup` | fait : le filet du groupe montre en plus la part de ce qui a échoué |
+| Une ligne d'outil : un filet de couleur dit l'issue, un glyphe dit lequel, un résumé court, la durée | `ToolCallBlock`, `summaries` | fait |
+| Bash : un terminal, l'invite, la sortie sans codes ANSI, le code de sortie | `BashToolRenderer` | fait |
+| Edit : les deux côtés, ligne à ligne, numérotés, coloriés ; Write ; Read avec ses lignes | `EditToolRenderer`, `ReadToolRenderer`, `WriteToolRenderer` | fait : `apply_patch` et les changements en plusieurs morceaux aussi |
+| Grep et Glob par fichier et par dossier, le motif surligné ; les trois sorties de Grep | `SearchToolRenderer` | fait |
+| Web : le site, la question, les résultats, marqués comme venant de dehors | `WebToolRenderer` | fait |
+| Listes de tâches cochées, avec leur avancement | `TodoWriteRenderer` | fait |
+| Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | partiel : sans le graphe d'appels, ni les arbres de raisonnement |
+| Les images qu'un outil rend | `toolResultImages` | fait dans sa ligne ; l'agrandir manque |
+| Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | partiel : ce qu'on lui a demandé, ce qu'il a fait, sa réponse ; sans sa couleur ni sa conversation |
+| Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | fait : coloré en Rust, sans bibliothèque |
+| Schémas (mermaid), formules, scènes, arbres de raisonnement, graphes d'impact, agrandissables | `viz/**` | partiel : les formules |
+| Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
+| Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | partiel : les références mènent à leur page, les fichiers n'ont que leur nom |
+| Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | partiel : on dit combien il y en a en tout, le milieu ne se lit pas encore |
+| Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
+| Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
+| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans l'effort ni le fournisseur |
 | Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
 
 ## 5. Ce qui se passe autour
@@ -81,7 +82,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | manque |
 | Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | manque |
 | La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
-| Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | partiel : sans « toujours » |
+| Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | fait ; un fournisseur qui ne garde rien pour la session le dit en refusant, et non avant |
 | Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | manque |
 | Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner` | manque |
 | « Exécuter dans X ? » | `ExecPlaceConfirmTray` | manque |
@@ -99,7 +100,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 ## L'ordre
 
 1. **La forme** : le panneau sur toutes les pages, le plein écran, les conversations, l'en-tête, le composeur flottant et son bouton, les brouillons.
-2. **Lire** : outils groupés et dessinés, code colorié, pieds de message, schémas et formules.
+2. **Lire** : outils groupés et dessinés, code colorié, pieds de message ; puis les schémas et ce qui se dessine ; puis arriver sur un message trouvé, et lire en entier une réponse coupée.
 3. **Écrire** : mode, modèle et effort, fichiers, références, file.
 4. **Autour** : ce qui tourne, permissions, secrets, fournisseurs, agents, chronologie.
 5. **D'où l'on vient** : l'accueil, les rattachements, « ajouter au chat ».
