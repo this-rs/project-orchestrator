@@ -135,6 +135,8 @@ jobs:
             --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
           grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
           grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'sync_and_watch_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'registry_publication_and_import_survive_two_reopens ... ok' "$RUNNER_TEMP/forms-tests.log"
       - name: Distinguish invalid requests from missing targets on both stores
         run: |
           set -o pipefail
@@ -142,3 +144,35 @@ jobs:
             what_is_not_there_is_never_said_to_be_done what_obrain_does_not_have_is_never_said_to_be_done \
             2>&1 | tee "$RUNNER_TEMP/forms-requests.log"
           grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/forms-requests.log"
+
+      - name: Check HTTP contracts separately from persistence (isolated fixtures)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            modules::routing::tests::a_human_http_preview_ --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/forms-preview.log"
+          grep -F 'a_human_http_preview_uses_the_cached_current_non_default_model ... ok' "$RUNNER_TEMP/forms-preview.log"
+          cases=(
+            the_code_of_a_project_is_read
+            the_code_that_is_watched
+            what_is_computed_behind_the_answer
+            the_scores_of_a_project_are_computed_again
+            what_a_project_was_never_told_of
+            the_skills_of_a_project_are_kept_up
+            a_server_that_runs_no_conversation
+            how_the_chat_is_set
+            the_processes_that_go_through_the_code
+            the_communities_of_a_project
+            a_change_is_planned
+            the_tools_of_other_servers
+            the_engines_that_somebody_plugs_in
+            a_skill_goes_to_another_project
+            the_secrets_that_somebody_keeps
+          )
+          cargo test --locked --no-default-features --features obrain-backend --test api_contract -- \
+            --exact "${cases[@]}" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-contracts.log"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/forms-contracts.log"
+          done

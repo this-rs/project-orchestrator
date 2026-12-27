@@ -18,8 +18,8 @@ use crate::chat::provider::store;
 use crate::neo4j::traits::*;
 use crate::obrain::{Creation, ObrainGraphStore};
 use crate::test_helpers::{
-    answers, asks, mock_app_state, server_state_with, test_auth_config_with_root, test_project_named,
-    ROOT_EMAIL,
+    answers, asks, mock_app_state, server_state_with, test_auth_config_with_root,
+    test_project_named, ROOT_EMAIL,
 };
 
 const ALL: &str = "/api/chat/providers";

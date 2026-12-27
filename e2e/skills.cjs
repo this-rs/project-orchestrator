@@ -226,7 +226,9 @@ async function transfer(client, i) {
     ids.push({ id, note: members.notes[0].id })
     if (client === 'react') {
       await page.waitForURL(url + route + '/' + id)
-      await page.locator('h1').filter({ hasText: payload(i).name }).waitFor()
+      // The Markdown context template can repeat this name as a level-one heading.
+      // Keep Playwright strict: only the exact heading of the page header counts.
+      await page.locator('header').getByRole('heading', { level: 1, ...exact(payload(i).name) }).waitFor()
       return '/' + id
     }
     await visible(row(page, i + 2), 'Imported')
