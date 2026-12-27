@@ -456,3 +456,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-calls > li > span { color: var(--po-ink-2); }
 .po-switch[aria-checked="true"] > .po-icon { color: var(--po-success); }
 .po-facts .po-icon-button { margin-block: -8px; vertical-align: middle; }
+
+/* The day: which one, and the order of what it holds. */
+.po-day { width: auto; max-width: 100%; margin-top: 10px; }
+.po-day-moves { display: inline-flex; gap: 2px; }
+.po-day-moves > .vw-bouton { padding-inline: 8px; }

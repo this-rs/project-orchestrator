@@ -6,7 +6,7 @@ use leptos_router::hooks::use_query_map;
 use po_contract::{
     events::EntityType,
     operations as op,
-    plans::PlanSeen,
+    plans::{PlanSeen, PlanWhole},
     workspaces::{ProjectProfile, ProjectSeen},
 };
 use serde::de::DeserializeOwned;
@@ -447,7 +447,8 @@ pub fn Admin() -> impl IntoView {
         rows(projects, move |p| {
             let slug = StoredValue::new(p.slug.clone());
             let again = Callback::new(move |()| here.projects.again());
-            let href = super::projects::page_of(&here.slug.read(), &p.slug);
+            let its = p.slug.clone();
+            let href = Signal::derive(move || super::projects::page_of(&here.slug.read(), &its));
             view! { <Row title=p.name href=href facts=ViewFnOnce::from(move ||view!{
                 {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug on_done=again />})}
             }) /> }
@@ -487,15 +488,14 @@ pub fn Runner() -> impl IntoView {
     let read = reading(move || {
         live.follow(EntityType::Plan);
         live.follow(EntityType::Runner);
-        let slug = here.slug.get();
         let wanted = id.get();
         async move {
-            let plans =
-                crate::shell::all_of::<PlanSeen>("/api/plans", &[("workspace_slug", Some(&slug))])
-                    .await?;
-            let Some(plan) = plans.into_iter().find(|it| it.id.to_string() == wanted) else {
-                return Ok(None);
-            };
+            let plan =
+                match api::get::<PlanWhole>(&format!("/api/plans/{}", encoded(&wanted))).await {
+                    Ok(whole) => whole.plan,
+                    Err(why) if why.is_not_there() => return Ok(None),
+                    Err(why) => return Err(why),
+                };
             let at = format!("/api/plans/{}/runs?limit=200", plan.id);
             let mut runs = api::get::<Vec<op::Run>>(&at).await?;
             if runs.iter().any(|it| it.plan_id != plan.id) {

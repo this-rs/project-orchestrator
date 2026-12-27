@@ -4,22 +4,17 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: ["consolidation/**", main]
+    # What an upgrade goes through: the copy, the way back, the start of the server and which screens it serves. It takes
+    # an hour and a half: what the screens show is checked by `CI / Front (Leptos)`, or here when one asks for it.
     paths:
       - .github/workflows/upgrade.yml
-      - tests/parite/**
+      - tests/parite/upgrade*
       - src/storage/**
       - src/meilisearch/**
-      - src/obrain/**
-      - src/modules/**
-      - src/lib.rs
       - src/main.rs
-      - front/**
+      - src/api/screens.rs
       - e2e/**
-      - crates/po-contract/**
-      - src/api/**
       - scripts/build-obrain-leptos.sh
-      - Cargo.toml
-      - Cargo.lock
   workflow_dispatch:
 
 permissions:

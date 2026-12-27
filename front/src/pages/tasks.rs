@@ -219,7 +219,7 @@ fn List(
 
 /// The plan of a task, in a line of facts.
 #[component]
-fn InPlan(id: Uuid, title: String) -> impl IntoView {
+pub fn InPlan(id: Uuid, title: String) -> impl IntoView {
     let here = Here::using();
     let says = tr!("tasks.list.planTitle", title = title);
     view! {

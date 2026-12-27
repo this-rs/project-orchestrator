@@ -85,7 +85,7 @@ async function run(browser) {
   const item = page.locator('.po-page .po-row').filter({ hasText:task.title })
   await item.waitFor(visible)
   assert.equal(await page.getByText(other.title).count(),0)
-  for(const [method,label,expected] of [['POST','Add',[other.id,task.id]],['DELETE','Unlink',[other.id]]]){
+  for(const [method,label,expected] of [['POST','Add to my day',[other.id,task.id]],['DELETE','Remove from my day',[other.id]]]){
     // gloo may terminate an existing query string with an empty parameter.
     const [response] = await Promise.all([
       page.waitForResponse(r => {

@@ -23,6 +23,10 @@ With both frontends installed, mixed mode keeps React on the original paths and 
 | `/projects`, `/plans`, `/tasks`, `/notes`, `/milestones`, `/code` | `/next/?open=<section>` | The user chooses a workspace before opening that section. #1614 checked the `/plans` redirect. |
 | `/workspace/:slug` | `/next/workspace/:slug/overview` | React selected Today. #1614 checked Overview. The direct Leptos index `/next/workspace/:slug` selects Decisions. |
 
+## What `/next/` offers while both clients are installed
+
+The menu of the screens in Leptos leads to React for all that is not at its level of detail yet: `Concept::is_here` (`front/src/nav.rs`) is the list. The other views below are reached there by their address, and by the menu of the standalone package only. A view joins that list when it does what React's does.
+
 ## Workspace paths
 
 Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/` in Leptos. Component names identify implementations. Unless a row cites a successful job, it describes source inspection or a proposed check. The evidence section separates successful steps from failing ones.
@@ -33,13 +37,13 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `projects`, `projects/:projectSlug` | Projects, Project | Software and work project forms. Verify create and edit in each mode. |
 | `milestones`, `milestones/:milestoneId` | Objectives, ObjectiveOfWorkspace | Workspace objective status and plan links. |
 | `project-milestones/:milestoneId` | ObjectiveOfProject | Project milestones use a separate API. |
-| `today` | Today | #1615 checks adding and unlinking tasks while preserving assignments in another workspace. |
+| `today` | Today | The day of the account in the order one wants, what is in progress, the next task of each plan in progress, what is blocked and by what, the other tasks page by page. Reads cost what the day holds, not what the workspace does. Missing from React's page: live agents, plans to launch, charts, the ask bar. |
 | `trajectory` | Trajectory | Plan progress timeline. #1615 checks rendering. Analytics remain unverified. |
 | `architecture` | Architecture | Language and module counts, orphan detection. |
 | `documents` | Documents | Upload, download and deletion. Available parsers depend on binary features. |
 | `deployments` | Deployments | Project environments and latest deployment. Execution remains unverified. |
 | `plans`, `plans/:planId` | Plans, Plan | #1614 checked a migrated plan description and task link. |
-| `plans/:planId/runner` | Runner | Up to 200 scoped runs. #1615 covers an empty list. Active run controls need a populated fixture. |
+| `plans/:planId/runner` | Runner | The last 200 runs of the plan, read from the plan itself. Missing: starting, stopping and following one. |
 | `tasks`, `tasks/:taskId` | Tasks, Task | #1614 checked a migrated step and decision link. Board interactions need separate coverage. |
 | `notes`, `notes/:noteId` | Notes, Note | #1614 checked the ordered list, three details and absence of deleted IDs. Separate loss tests cover pagination, search, filters, stale responses and restart. |
 | `decisions`, `decisions/:decisionId` | Decisions, Decision | #1614 checked a migrated link. Separate loss tests exercised creation and deletion. |
