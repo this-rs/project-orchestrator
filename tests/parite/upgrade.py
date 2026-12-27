@@ -8,6 +8,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 from uuid import UUID
 
@@ -317,6 +319,46 @@ def change(read, state):
     state["search"]["orchidretour"] = add(read, state, 29, "orchidretour créée sur Obrain")
 
 
+def indexed_notes(response, state):
+    # The PO search endpoint joins hits to live graph nodes. It can hide both
+    # a deleted document and stale content in a surviving document.
+    rows = response["results"]
+    require(response["total"] == len(rows) == len(state["notes"]), "wrong raw notes index size")
+    actual = {row["id"]: fields(row) for row in rows}
+    require(len(actual) == len(rows), "duplicate raw index entry")
+    require(set(actual).isdisjoint(state["deleted"]), "deleted document still indexed")
+    require(actual == state["notes"], "raw index fields differ from the expected notes")
+    return sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest()
+
+
+def verify_index(pair, state, phase):
+    # Only the ephemeral Meilisearch pair from databases(). No PO session
+    # headers, inherited proxies or redirects are involved in this read.
+    target = urlsplit(pair["MEILISEARCH_URL"])
+    require(target.scheme == "http" and target.hostname == LOCAL and target.port,
+            "expected the isolated search service")
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            client = HTTPConnection(LOCAL, target.port, timeout=5)
+            try:
+                client.request("GET", "/indexes/notes/documents?limit=100",
+                               headers={"Authorization": "Bearer " + pair["MEILISEARCH_KEY"]})
+                response = client.getresponse()
+                require(response.status == 200, f"notes index: HTTP {response.status}")
+                digest = indexed_notes(json.load(response), state)
+            finally:
+                client.close()
+            record("search-index", version=state["version"], stage=phase, documents=len(state["notes"]),
+                   absent=len(state["deleted"]), observed_sha256=digest)
+            return digest
+        except AssertionError:
+            # Meilisearch applies submitted updates asynchronously.
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.4)
+
+
 def check_pages(read, expected, kind, snapshot):
     query = "workspace_slug=upgrade" + ("&note_type=" + kind if kind else "")
     if snapshot:
@@ -468,6 +510,7 @@ auth:
         with server(root, "legacy", old, before, legacy_version=version) as read:
             state = seed(read, root, version)
             verify(read, state, "legacy")
+            verify_index(before, state, "legacy")
             if browser_dist:
                 visit_profile(read, profile, state, old=True)
         with server(root, "interrupt", candidate, before, backend="obrain", source="default", interrupt=True):
@@ -478,6 +521,7 @@ auth:
         with server(root, "fallback", candidate, before, backend="obrain",
                     source="default", expect_source=True) as read:
             verify(read, state, "fallback")
+            verify_index(before, state, "fallback")
         # A partial directory is operator evidence. Quarantine only our own
         # disposable copy, after all processes have exited, then retry.
         require(not (root / "obrain").exists(), "partial copy became visible")
@@ -497,8 +541,10 @@ auth:
         after = stack.enter_context(databases(version))
         with server(root, "return", candidate, after, source="obrain") as read:
             verify(read, state, "return")
+            verify_index(after, state, "return")
         with server(root, "reopen-return", candidate, after) as read:
             verify(read, state, "reopen-return")
+            verify_index(after, state, "reopen-return")
         with server(root, "wrong-neo4j", candidate, before, refusal="storage way back refused"):
             pass
         # A nonempty search service can belong to a different generation even
@@ -511,6 +557,7 @@ auth:
             pass
         with server(root, "legacy-return", old, after, legacy_version=version) as read:
             verify(read, state, "legacy-return")
+            verify_index(after, state, "legacy-return")
 
 
 if __name__ == "__main__":

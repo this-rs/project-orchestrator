@@ -115,6 +115,14 @@ jobs:
           set -o pipefail
           node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
             | tee "$RUNNER_TEMP/leptos-firstboot.json"
+      - name: Compare the standalone archive and the HTTP responses before and after restart
+        if: success() || failure()
+        run: |
+          python3 -B scripts/check_standalone_test.py
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" python3 -B scripts/check_standalone.py \
+            "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate.tar.gz" --pack --served > "$RUNNER_TEMP/leptos-archive.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive_sha256"])' "$RUNNER_TEMP/leptos-archive.json"
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |
@@ -178,6 +186,24 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/personas-upgrade.cjs > "$RUNNER_TEMP/leptos-personas-upgrade.json"
           cat "$RUNNER_TEMP/leptos-personas-upgrade.json"
+      - name: Reopen the state graph and check both protocol activation outcomes
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/protocols-upgrade.cjs > "$RUNNER_TEMP/leptos-protocols-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-protocols-upgrade.json"
+      - name: Check project scope and entity roles after feature graph generation
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/features-upgrade.cjs > "$RUNNER_TEMP/leptos-features-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-features-upgrade.json"
+      - name: Inspect note energy and synapses after archive and reactivation
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/neural-upgrade.cjs > "$RUNNER_TEMP/leptos-neural-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-neural-upgrade.json"
       - name: Reopen a disposable local vault and verify metadata and locking
         if: success() || failure()
         run: |

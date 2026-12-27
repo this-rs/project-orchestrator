@@ -122,7 +122,7 @@ async function qualify(browser) {
       if (action === 'Lock') requireThat(lock.status() === 204)
       clean(await response.text())
       await main.getByRole('heading', { name: 'Vault', exact: true, level: 1 }).waitFor()
-      await main.getByText(unlocked ? /^Unlocked\s/ : /^Locked$/).waitFor()
+      await main.getByText(unlocked ? /^Unlocked\s/ : /^Locked\s*$/).waitFor()
       await button('Refresh').waitFor()
       await button('Lock').waitFor({ state: unlocked ? 'visible' : 'detached' })
       const rows = main.locator('li.po-row')

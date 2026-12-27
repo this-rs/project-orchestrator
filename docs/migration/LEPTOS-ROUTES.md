@@ -140,12 +140,17 @@ is exercised here.
 The upgrade workflow launches each case on a fresh instance. Read the
 individual JSON files in `upgrade-v21-results` alongside the job status.
 Only the migration and profile cases start on a historical release. The
-following editor scenarios start on native Obrain. Each opens two more
-sessions after stopping and restarting the server.
+following editor scenarios start on native Obrain. The environment, persona, feature, protocol, trigger and vault scenarios
+restart the server twice. The note scenario restarts it three times.
+The conversation case checks both directions of the link in one session.
 
 | Historical operation | Browser action | Independent check |
 | --- | --- | --- |
+| [9–11 and 43–45](../../e2e/neural-upgrade.cjs) | Recompute note energy, reinforce a pair and decay synapses | The six service calls share three routes. Compare weights and archived links with a control project. |
+| [12](../../e2e/activity.cjs) | Link a task, change focus to mention, unlink | Compare the forward and reverse indexes and four successive conditional writes with a loopback provider. |
 | [27–30](../../e2e/environment-records.cjs) | Add and edit an environment and one history entry | Compare typed request fields, environment, record and project matrix by ID. No execution or rollout. |
+| [32](../../e2e/features-upgrade.cjs) | Build feature graphs from indexed functions | Reject a foreign symbol and compare entity roles after restart. |
+| [35–36](../../e2e/protocols-upgrade.cjs) | Compose a protocol and simulate matching and opposite contexts | Check both state IDs, the transition, the linked skill and activation scores. No protocol execution. |
 | [46–51](../../e2e/personas-upgrade.cjs) | Create manually and from code, import, edit and remove file and function links | Inspect the graph, note copy, untouched links and both project scopes. |
 | [87–88](../../e2e/triggers-upgrade.cjs) | Add and edit a disabled trigger with a project scope | Inspect the persisted configuration and filter by project. No scheduled action. |
 | [89](../../e2e/vault-upgrade.cjs) | Read metadata and lock the disposable local vault | Create, update, grant, revoke and delete via API only. The vault is a local file outside Obrain. This case does not establish parity for the historical write forms. |
@@ -154,3 +159,20 @@ The standalone candidate contains only `dist/next`. The external comparison
 clients and the macOS test probe must stay out of distributed packages. A
 green test on the candidate does not qualify the signed release workflow,
 automatic updates, production databases or a user's Keychain.
+
+
+## Independent reads
+
+The [upgrade fixture](../../tests/parite/upgrade.py) fetches the raw notes
+index from each ephemeral Meilisearch service. The normal search API joins
+its hits with the graph and can hide a stale document. The test compares
+all IDs, project IDs, types, tags, contents and statuses in that index. Its
+`observed_sha256` hashes these fields. The different `verified_sha256` in
+other steps fingerprints the reference fixture after the assertions pass.
+
+[The archive check](../../scripts/check_standalone.py) compares the isolated
+candidate against a new local tarball. It verifies the projected Leptos
+files byte by byte over HTTP before and after restart, including old paths
+and missing assets. It rejects a second index, extra loaders and duplicate
+or altered entries. This does not inspect OCI layers or the signed installer.
+The workflow keeps the evidence and never publishes the test archive.

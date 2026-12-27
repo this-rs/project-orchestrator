@@ -7,7 +7,36 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
+from upgrade import indexed_notes
 from upgrade import add, loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class RawIndex(unittest.TestCase):
+    def setUp(self):
+        self.one = dict(id="a", project_id="p", content="changed", tags=["tag"], status="active", note_type="tip")
+        self.two = dict(self.one, id="b", status="needs_review")
+        self.state = {"notes": {"a": self.one, "b": self.two}, "deleted": ["c"]}
+
+    def check(self, *rows, total=2):
+        return indexed_notes({"results": rows, "total": total}, self.state)
+
+    def test_digest_ignores_response_order_and_unused_fields(self):
+        self.assertEqual(self.check(self.one, self.two), self.check(dict(self.two, score=1), self.one))
+
+    def test_rejects_stale_text_and_status_hidden_by_a_graph_join(self):
+        for stale in (dict(self.two, content="previous"), dict(self.two, status="active")):
+            with self.assertRaisesRegex(AssertionError, "fields differ"):
+                self.check(self.one, stale)
+
+    def test_rejects_duplicate_and_deleted_documents_at_equal_count(self):
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            self.check(self.one, self.one)
+        with self.assertRaisesRegex(AssertionError, "deleted"):
+            self.check(self.one, dict(self.two, id="c"))
+
+    def test_rejects_a_truncated_response(self):
+        with self.assertRaisesRegex(AssertionError, "size"):
+            self.check(self.one, self.two, total=3)
 
 
 class InitialLinks(unittest.TestCase):

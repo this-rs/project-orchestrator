@@ -169,6 +169,60 @@ async function qualify(browser) {
   await link.filter({ hasText: title }).click()
   await byHeading(page, title).waitFor()
   await compare(ranks, 2)
+  // A task without prior links. Check both indexes after each editor action,
+  // including the two ordered PATCHes needed to keep at least one role.
+  const plan = await api('POST', '/api/plans', { title: 'Anchor plan', project_id: process.env.PO_TEST_PROJECT, description: 'fixture' })
+  const task = await api('POST', '/api/plans/' + plan.id + '/tasks', { title: 'Anchor task', description: 'fixture' })
+  const anchors = one + '/anchors'
+  const inverse = '/api/chat/anchored-sessions?target_type=task&target_id=' + task.id
+  const before = await api('GET', anchors)
+  const button = name => page.getByRole('button', { name, exact: true })
+  const empty = page.getByText('No conversation is anchored here yet.', { exact: true })
+  const row = page.locator('.po-row').filter({ has: link })
+  const writes = []
+  page.on('request', r => {
+    const path = new URL(r.url()).pathname
+    if (path.startsWith(anchors) && r.method() !== 'GET')
+      writes.push([r.method(), path, r.headers()['if-match'], r.postDataJSON()])
+  })
+  async function checkRole(role) {
+    await row.getByText(role, { exact: true }).waitFor()
+    await link.getByText(title, { exact: true }).waitFor()
+    const forward = await api('GET', anchors)
+    const matching = forward.anchors.filter(a => a.target_type === 'task' && a.target_id === task.id)
+    assert.equal(matching.length, 1)
+    const [anchor] = matching
+    assert.equal(anchor.session_id, id)
+    assert.deepEqual(anchor.roles, [role.toLowerCase()])
+    const reverse = await api('GET', inverse)
+    assert.deepEqual(reverse.items.map(it => [it.session.id, it.anchor]), [[id, anchor]])
+    return anchors + '/' + anchor.id
+  }
+  await page.goto('/next' + prefix + '/tasks/' + task.id)
+  await empty.waitFor()
+  await button('Link conversation').click()
+  await page.locator('.po-row').filter({ hasText: title }).getByRole('button', { name: 'Choose' }).click()
+  await button('Link as focus').click()
+  const anchorPath = await checkRole('Focus')
+  await button('Manage link').click()
+  await button('Change to mention').click()
+  assert.equal(await checkRole('Mention'), anchorPath)
+  await button('Manage link').click()
+  await button('Unlink').click()
+  await page.locator('button.vw-bouton--danger').filter({ hasText: 'Unlink' }).click()
+  await empty.waitFor()
+  assert.equal(await link.count(), 0)
+  const after = await api('GET', anchors)
+  assert.deepEqual(after.anchors, before.anchors)
+  assert.deepEqual((await api('GET', inverse)).items, [])
+  const etag = n => '"' + (before.version + n) + '"'
+  assert.equal(after.version, before.version + 4)
+  assert.deepEqual(writes, [
+    ['POST', anchors, etag(0), { target_type: 'task', target_id: task.id, roles: ['focus'] }],
+    ['PATCH', anchorPath, etag(1), { action: 'promote', role: 'mention' }],
+    ['PATCH', anchorPath, etag(2), { action: 'demote', role: 'focus' }],
+    ['DELETE', anchorPath, etag(3), null],
+  ])
   await page.goto(prefix + '/chat/' + id + '/timeline')
   await byHeading(page, title).waitFor()
   await compare(ranks, 2)
@@ -180,7 +234,7 @@ async function qualify(browser) {
   assert.deepEqual(errors, [])
   assert(scripts.size > 0 && [...scripts].every(p => p.startsWith('/next/') && !p.includes('/assets/')))
   console.log(JSON.stringify({ client: 'leptos', workspace, id, provider: 'local deterministic',
-    turns: 2, ranks, foreignHistoryReads: reads.length, renamed: true, deleted: true, scripts: [...scripts] }))
+    turns: 2, ranks, foreignHistoryReads: reads.length, renamed: true, anchorWrites: writes.length, deleted: true, scripts: [...scripts] }))
 }
 
 ;(async () => {

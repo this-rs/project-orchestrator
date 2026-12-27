@@ -1,12 +1,16 @@
 name: Upgrade the native macOS desktop from v0.0.21
 
 on:
-  pull_request:
-    branches: [feat/leptos-native-desktop]
+  push:
+    branches: [feat/qualify-leptos-integrated]
     paths:
       - desktop/leptos/**
       - desktop/src-tauri/**
       - front/**
+      - src/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
       - tests/parite/upgrade.py
       - .github/workflows/desktop-macos.yml
 
@@ -14,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-macos-upgrade-${{ github.event.pull_request.number }}
+  group: desktop-macos-upgrade-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
