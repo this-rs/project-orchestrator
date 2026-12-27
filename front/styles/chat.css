@@ -219,11 +219,12 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-bubble { display: grid; gap: 8px; max-width: min(88%, 640px); padding: 9px 14px; border: 1px solid rgba(129, 140, 248, .22); border-radius: 14px;
   border-end-end-radius: 4px; background: var(--po-accent-soft); color: var(--po-ink); }
 .po-bubble > p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.po-turn-foot { display: flex; align-items: center; gap: 2px; min-height: 24px; margin: -4px 0 0; color: var(--po-ink-3); font-size: 11px;
+.po-turn-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 0 2px; min-height: 24px; margin: -4px 0 0; color: var(--po-ink-3); font-size: 11px;
   font-variant-numeric: tabular-nums; }
 .po-turn-foot > .po-icon-button { width: 24px; height: 24px; margin-inline-start: -5px; color: var(--po-ink-3); }
 .po-turn-foot > .po-icon-button > .po-icon { width: 13px; height: 13px; }
 .po-turn-foot > .po-icon-button ~ * + :is(span, .po-when)::before { content: "·"; margin-inline: 4px; }
+.po-turn-foot > :is(span, .po-when) { white-space: nowrap; }
 .po-turn .po-prose { overflow-wrap: anywhere; }
 .po-turn .po-prose > :first-child { margin-top: 0; }
 .po-turn .po-prose > :last-child { margin-bottom: 0; }
@@ -238,25 +239,181 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-works > span { margin-inline-start: 6px; }
 @keyframes po-bounce { 0%, 60%, 100% { opacity: .35; } 30% { opacity: 1; transform: translateY(-3px); } }
 
-/* A call takes a line: all of it is under. */
+/* A call takes a line: how it went, what it is, on what; all of it is under. */
 .po-call { min-width: 0; border: 1px solid var(--po-line); border-radius: 10px; background: var(--po-card); }
 .po-call + .po-call { margin-top: -4px; }
-.po-call > summary, .po-thought > summary { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px;
+.po-call > summary, .po-thought > summary { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 12px 0 10px;
   cursor: pointer; list-style: none; }
-.po-call > summary::-webkit-details-marker, .po-thought > summary::-webkit-details-marker { display: none; }
+.po-call > summary::-webkit-details-marker, .po-thought > summary::-webkit-details-marker,
+.po-begins > summary::-webkit-details-marker, .po-agent-asked > summary::-webkit-details-marker { display: none; }
 .po-call > summary:hover, .po-thought > summary:hover { background: var(--po-hover); border-radius: 10px; }
+.po-call > summary > .po-icon, .po-begins > summary > .po-icon, .po-agent-asked > summary > .po-icon { flex: none; width: 14px; height: 14px;
+  color: var(--po-ink-3); transition: rotate var(--po-quick) var(--po-ease); }
+.po-call[open] > summary > .po-icon, .po-begins[open] > summary > .po-icon, .po-agent-asked[open] > summary > .po-icon { rotate: 90deg; }
+[dir="rtl"] :is(.po-call, .po-begins, .po-agent-asked):not([open]) > summary > .po-icon { rotate: 180deg; }
 .po-call > summary > b { flex: 0 1 auto; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.po-call-gist { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--po-ink-3); text-overflow: ellipsis; white-space: nowrap; }
+.po-call-icon { flex: none; display: grid; color: var(--po-ink-3); }
+.po-call-icon > .po-icon { width: 15px; height: 15px; }
+.po-call-icon--runs { color: #e0b252; }
+.po-call-icon--changes { color: #7aa2f7; }
+.po-call-icon--away { color: #4cc3d9; }
+.po-call-icon--ours { color: var(--po-violet); }
+.po-call-gist { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--po-ink-3); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .po-call-took { flex: none; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
-.po-call > :not(summary) { margin: 0 12px 10px; }
-.po-call > .po-link { margin-inline: 8px; }
-.po-call-inside { display: grid; gap: 8px; padding-inline-start: 12px; border-inline-start: 2px solid var(--po-line-strong); }
-.po-code { max-height: 360px; margin: 0; padding: 10px 12px; overflow: auto; border-radius: 8px; background: var(--vw-code-bg);
-  color: var(--po-ink-2); font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: left;
-  white-space: pre-wrap; overflow-wrap: anywhere; }
-.po-code--old { border-inline-start: 2px solid var(--po-danger); }
-.po-code--new { border-inline-start: 2px solid var(--po-success); }
-.po-code-name { color: var(--po-ink-3); font-size: 12px; }
+.po-call-took:empty { display: none; }
+.po-call-whole { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 4px 12px 12px; }
+.po-call-whole > * { margin-block: 0; }
+.po-call-whole > .po-link { justify-self: start; min-height: 24px; margin-top: -4px; font-size: 12px; }
+.po-call-inside { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--po-line-strong); }
+.po-call--many { border-style: dashed; background: none; }
+.po-call--many[open] { border-style: solid; }
+.po-call-all { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 2px 8px 8px; }
+
+/* How it went, before one reads: a line of its colour; for several, as much of each as there are. */
+.po-rail { flex: none; display: block; width: 2px; height: 18px; border-radius: 2px; background: var(--po-line-strong); }
+.po-rail--well { background: var(--po-success); }
+.po-rail--wrong { background: var(--po-danger); }
+.po-rail--asked { background: var(--po-warning); }
+.po-rail--runs { background: var(--po-accent); animation: po-beat 1.4s ease-in-out infinite; }
+.po-rails { flex: none; display: flex; flex-direction: column; gap: 1px; width: 3px; height: 20px; overflow: hidden; border-radius: 2px; }
+.po-rails > .po-rail { width: 100%; height: auto; min-height: 2px; border-radius: 0; }
+
+/* What it says, a small word beside. */
+.po-tag-s { flex: none; display: inline-block; max-width: 100%; padding: 0 6px; overflow: hidden; border-radius: 5px; background: rgba(255, 255, 255, .06);
+  color: var(--po-ink-3); font: 11px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.po-tag-s--good { background: rgba(52, 211, 153, .12); color: var(--po-success); }
+.po-tag-s--bad { background: rgba(248, 113, 113, .14); color: var(--po-danger); }
+.po-tag-s--beside { background: rgba(56, 189, 248, .14); color: var(--po-info); }
+.po-count-diff { flex: none; display: inline-flex; direction: ltr; unicode-bidi: isolate; gap: 6px; font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-count-diff > b { color: var(--po-success); font-weight: 500; }
+.po-count-diff > i { color: var(--po-danger); font-style: normal; }
+.po-tool-wait, .po-tool-more { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--po-ink-3); font-size: 12px; }
+
+/* What a text names, in the line where it is named. */
+.po-prose .po-cited { padding: 1px 5px; border-radius: 5px; background: var(--po-accent-soft); color: var(--po-accent-ink); text-decoration: none; }
+.po-prose .po-cited:hover { text-decoration: underline; }
+.po-cited > .po-icon { width: 13px; height: 13px; margin-inline-end: 4px; vertical-align: -2px; }
+
+/* Code and what a machine wrote: from left to right, whatever the language around. */
+.po-code, .po-term, .po-lines { border-radius: 8px; background: var(--vw-surface-2); color: var(--po-ink-2);
+  font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: left; }
+.po-code { max-height: 360px; margin: 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--po-line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.po-code--wrong { border-color: rgba(248, 113, 113, .35); color: #fca5a5; }
+.po-code-name { margin: 0; color: var(--po-ink-3); font-size: 12px; }
+.po-term { overflow: hidden; border: 1px solid var(--po-line); background: #0b0d12; }
+.po-term--wrong { border-color: rgba(248, 113, 113, .35); }
+.po-term-typed { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; padding: 8px 12px; background: rgba(255, 255, 255, .035); }
+.po-term-typed > code { flex: 1 1 240px; min-width: 0; max-height: 200px; overflow: auto; color: var(--po-ink); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.po-term-typed > code > b { color: var(--po-success); font-weight: 600; user-select: none; }
+.po-term-typed > p { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; margin: 0; }
+.po-term-typed > p:empty { display: none; }
+.po-term > .po-code { border: 0; border-top: 1px solid var(--po-line); border-radius: 0; background: none; }
+.po-term > .po-tool-wait { padding: 8px 12px; border-top: 1px solid var(--po-line); }
+.po-term > .po-link { min-height: 28px; margin: 0 8px 4px; font-size: 12px; }
+
+/* The lines of a file: their number, what became of them, what they say. */
+.po-file { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-file > span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--po-ink-3); direction: rtl; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: plaintext; }
+.po-file > b { flex: 0 0 auto; max-width: 100%; overflow: hidden; color: var(--po-ink); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.po-file > span:first-child:empty { display: none; }
+.po-file > span:first-child:not(:empty) + b { margin-inline-start: -8px; }
+.po-lines { max-height: 420px; padding: 6px 0; overflow: auto; border: 1px solid var(--po-line); }
+.po-l { display: grid; grid-template-columns: calc(var(--po-digits, 3) * 1ch + 20px) minmax(max-content, 1fr); width: max-content; min-width: 100%; white-space: pre; }
+.po-l > u { padding-inline-end: 8px; color: #7d8496; text-align: end; text-decoration: none; user-select: none; }
+.po-l > s { color: var(--po-ink-3); text-decoration: none; user-select: none; }
+.po-l > code { padding-inline-end: 12px; font: inherit; }
+.po-lines--two > .po-l:not(.po-l--gap) { grid-template-columns: repeat(2, calc(var(--po-digits, 3) * 1ch + 14px)) 2ch minmax(max-content, 1fr); }
+.po-l--old { background: rgba(248, 113, 113, .13); }
+.po-l--old > s { color: var(--po-danger); }
+.po-l--new { background: rgba(52, 211, 153, .12); }
+.po-l--new > s { color: var(--po-success); }
+.po-l--gap { display: block; padding-inline-start: 12px; color: var(--po-ink-3); }
+.po-l mark, .po-paths mark { border-radius: 3px; background: rgba(251, 191, 36, .28); color: inherit; }
+.po-picture { display: block; max-width: 100%; max-height: 420px; border: 1px solid var(--po-line); border-radius: 8px; object-fit: contain; }
+
+/* What was looked for, and where it was found. */
+.po-asked { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; margin: 0; color: var(--po-ink-3); font-size: 12px; }
+.po-asked > .po-icon { flex: none; width: 14px; height: 14px; }
+.po-asked > code { min-width: 0; padding: 1px 6px; border-radius: 5px; background: rgba(251, 191, 36, .1); color: #fcd34d; font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-asked > small { font-size: 12px; }
+.po-asked > small:first-of-type { margin-inline-start: auto; }
+.po-paths { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; font: 12px/22px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: left; }
+.po-paths > li { min-width: 0; overflow: hidden; padding-inline-start: 14px; border-inline-start: 1px solid var(--po-line-strong); color: var(--po-ink-2); text-overflow: ellipsis; white-space: nowrap; }
+.po-paths--many { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
+.po-outside { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--po-warning); font-size: 12px; }
+.po-outside > .po-icon { flex: none; width: 14px; height: 14px; }
+.po-from-outside { min-width: 0; padding: 8px 12px; border: 1px solid var(--po-line); border-inline-start: 2px solid var(--po-warning); border-radius: 8px; }
+.po-found-web { display: grid; gap: 8px; margin: 0; padding-inline-start: 20px; color: var(--po-ink-3); }
+.po-found-web a, .po-asked a { color: var(--po-accent-ink); overflow-wrap: anywhere; }
+.po-found-web small { display: block; color: var(--po-ink-3); font-size: 12px; }
+
+/* What it has to do, and who does it for it. */
+.po-todos { display: grid; gap: 8px; }
+.po-todos > ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.po-todos-far { display: flex; align-items: center; gap: 10px; margin: 0; }
+.po-todos-far > span { flex: 1; height: 4px; overflow: hidden; border-radius: 2px; background: var(--po-line-strong); }
+.po-todos-far > span::before { content: ""; display: block; width: var(--po-share, 0%); height: 100%; border-radius: 2px; background: var(--po-success); }
+.po-todos-far > b { flex: none; color: var(--po-ink-3); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.po-todo { display: flex; align-items: flex-start; gap: 8px; padding: 3px 6px; border-radius: 6px; color: var(--po-ink-2); }
+.po-todo > .po-icon { flex: none; width: 15px; height: 15px; margin-top: 3px; color: var(--po-ink-3); }
+.po-todo > span { min-width: 0; overflow-wrap: anywhere; }
+.po-todo--now { background: var(--po-accent-soft); color: var(--po-ink); }
+.po-todo--now > .po-icon { color: var(--po-accent); }
+[dir="rtl"] .po-todo--now > .po-icon { scale: -1 1; }
+.po-todo--done { color: var(--po-ink-3); text-decoration: line-through; text-decoration-color: var(--po-line-strong); }
+.po-todo--done > .po-icon { color: var(--po-success); }
+.po-agent-asked { min-width: 0; }
+.po-agent-asked > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--po-ink-3); cursor: pointer; font-size: 12px; list-style: none; }
+.po-agent-says, .po-ours-says { min-width: 0; padding: 8px 12px; border-inline-start: 2px solid var(--po-line-strong); }
+
+/* What this server answered: its own things, each of which leads to its page. */
+.po-ours { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; overflow: hidden; border: 1px solid var(--po-line); border-radius: 8px; list-style: none; }
+.po-ours > li { display: flex; align-items: flex-start; gap: 10px; min-width: 0; padding: 7px 12px; }
+.po-ours > li + li { border-top: 1px solid var(--po-line); }
+.po-ours > li > .po-icon, .po-ours-one > p > .po-icon { flex: none; width: 15px; height: 15px; margin-top: 3px; color: var(--po-ink-3); }
+.po-ours > li > span { display: grid; min-width: 0; }
+.po-ours bdi, .po-ours-one > p bdi { overflow-wrap: anywhere; }
+.po-ours a, .po-ours-one > p a { color: var(--po-ink); text-decoration: none; }
+.po-ours a:hover, .po-ours-one > p a:hover { color: var(--po-accent-ink); text-decoration: underline; }
+.po-ours small, .po-ours-one > p > small { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; color: var(--po-ink-3); font-size: 12px; }
+.po-ours small:empty, .po-ours-one > p > small:empty { display: none; }
+.po-ours-one { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--po-line); border-radius: 8px; }
+.po-ours-one > p { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px; margin: 0; }
+.po-ours-one > p > b { flex: 1 1 60%; min-width: 0; font-weight: 600; }
+.po-ours-one > h4 { display: flex; gap: 8px; margin: 4px 0 0; color: var(--po-ink-3); font-size: 12px; font-weight: 500; }
+.po-raw { justify-self: start; min-height: 24px; font-size: 12px; }
+
+/* The colours of a code. */
+.po-c-word, .po-c-type, .po-c-call, .po-c-text, .po-c-number, .po-c-remark, .po-c-name, .po-c-added, .po-c-removed, .po-c-place { font-style: normal; }
+.po-c-word { color: #c4a7ff; }
+.po-c-type { color: #7dd3fc; }
+.po-c-call { color: #93b4ff; }
+.po-c-text { color: #9ee6b4; }
+.po-c-number { color: #fdba8c; }
+.po-c-remark { color: #8b93a7; }
+.po-c-name { color: #8ed6e8; }
+.po-c-added { color: var(--po-success); }
+.po-c-removed { color: var(--po-danger); }
+.po-c-place { color: var(--po-info); }
+.po-turn .vw-markdown-code { border-color: var(--po-line); background: var(--vw-surface-2); }
+.po-turn .vw-markdown-code-head { min-height: 32px; background: rgba(255, 255, 255, .035); }
+.po-turn .vw-markdown-copy { min-height: 32px; }
+.po-turn .vw-markdown-code pre { padding: 10px 12px; background: none; text-align: left; }
+.po-turn .vw-markdown-code pre > code { font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* How it began, for whoever wants to know. */
+.po-begins { color: var(--po-ink-3); font-size: 12px; }
+.po-begins > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; list-style: none; }
+.po-begins > summary > span::before { content: "·"; margin-inline-end: 6px; }
+.po-begins > div { display: grid; gap: 4px; padding: 2px 0 6px; padding-inline-start: 20px; }
+.po-begins p { margin: 0; }
+.po-begins ul { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding: 0; list-style: none; }
+.po-begins li { display: flex; align-items: center; gap: 6px; }
+.po-dot--well { background: var(--po-success); }
+.po-dot--wrong { background: var(--po-danger); }
+.po-goes-on { justify-self: start; }
+
 .po-thought > summary { padding: 0; color: var(--po-ink-3); font-size: 12px; }
 .po-thought > summary > .po-icon { width: 14px; height: 14px; }
 .po-thought > .po-prose { padding-inline-start: 12px; border-inline-start: 2px solid var(--po-line-strong); color: var(--po-ink-3); }
@@ -265,13 +422,33 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-word > p { min-width: 0; overflow-wrap: anywhere; }
 .po-word > p > span { display: block; color: var(--po-ink-3); }
 
-/* What waits for whoever reads: it is seen from afar. */
-.po-asks { display: grid; gap: 10px; min-width: 0; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: 12px;
+/* What waits for whoever reads: it is seen from afar, and what it is about is shown whole. */
+.po-asks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: 12px;
   background: var(--po-card); }
-.po-asks--open { border-color: var(--po-warning); }
+.po-asks > * { margin-block: 0; }
+.po-asks--open { border-color: rgba(251, 191, 36, .5); background: color-mix(in srgb, var(--po-warning) 5%, var(--po-card)); }
 .po-asks > .po-status { white-space: normal; }
-.po-asks-gist { color: var(--po-ink-3); overflow-wrap: anywhere; }
+.po-asks-head { display: flex; align-items: center; gap: 8px; color: var(--po-warning); font-size: 13px; }
+.po-asks-head > .po-icon { width: 16px; height: 16px; }
+.po-asks-head > b { font-weight: 600; }
+.po-asks-what { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.po-asks-what > b { flex: none; font-weight: 500; }
+.po-asks-gist { min-width: 0; color: var(--po-ink-3); overflow-wrap: anywhere; }
+.po-asks-path { color: var(--po-ink-3); font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; text-align: left; }
+.po-asks-head code { font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-covers { margin: 0; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-covers code, .po-rule { color: var(--po-ink-2); font: 11.5px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+p.po-covers + p.po-covers { margin-top: -4px; }
+/* All of what is given has to be read: it is not cut at the end of a line. */
+p.po-covers > code { display: block; max-height: 54px; overflow: auto; overflow-wrap: anywhere; }
+.po-rule { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ul.po-covers { display: grid; gap: 2px; padding-inline-start: 18px; list-style: disc; }
+ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
+.po-rule { flex: 0 1 auto; min-width: 0; max-width: 45%; }
+.po-permitted { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; margin: 0; padding: 0 12px 0 10px; font-size: 13px; }
+.po-permitted > .po-status { flex: none; font-size: 12px; }
 .po-asks-answers { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (pointer: fine) { .po-asks-answers > .vw-bouton, .po-goes-on { min-height: 36px; } }
 .po-choices { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .po-choices > legend { margin-bottom: 6px; padding: 0; }
 .po-choice { display: flex; align-items: flex-start; gap: 10px; min-height: 36px; padding: 8px 12px; border: 1px solid var(--po-edge);
@@ -340,5 +517,5 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 }
 @media (prefers-reduced-motion: reduce) {
   .po-chat, .po-main { transition: none; }
-  .po-welcome > *, .po-pulse::after, .po-dot--works, .po-works > i { animation: none; }
+  .po-welcome > *, .po-pulse::after, .po-dot--works, .po-works > i, .po-rail--runs { animation: none; }
 }

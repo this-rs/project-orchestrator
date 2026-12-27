@@ -1,7 +1,7 @@
 //! What the screens in Leptos read of a conversation is what it says, and what they say in it is understood.
 
 use po_contract::conversations::{
-    Ask, HistoryEvent, Permit, QueueChange, Rename, Statement, Waiting,
+    Ask, Consent, HistoryEvent, Permit, QueueChange, Reference, Rename, Statement, Usage, Waiting,
 };
 
 use super::*;
@@ -100,14 +100,32 @@ fn the_screens_read_each_event_that_they_show() {
                 category: None,
                 tool_use_id: some("t"),
                 always: Some(true),
+                consent: None,
             },
         ),
         (
-            json!({"type": "permission_decision", "id": "p", "allow": true, "scope": "session"}),
+            json!({"type": "permission_request", "id": "p", "tool": "WebFetch", "input": input, "category": "web",
+                "consent": {"subject": "https://a.b", "destinations": ["http://a.b", "https://a.b"]}}),
+            Statement::PermissionRequest {
+                id: "p".into(),
+                tool: "WebFetch".into(),
+                input: input.clone(),
+                category: some("web"),
+                tool_use_id: None,
+                always: None,
+                consent: Some(Consent {
+                    subject: "https://a.b".into(),
+                    destinations: vec!["http://a.b".into(), "https://a.b".into()],
+                }),
+            },
+        ),
+        (
+            json!({"type": "permission_decision", "id": "p", "allow": true, "scope": "session", "rule": "Bash: ls"}),
             Statement::PermissionDecision {
                 id: "p".into(),
                 allow: true,
                 scope: some("session"),
+                rule: some("Bash: ls"),
             },
         ),
         (
@@ -121,7 +139,7 @@ fn the_screens_read_each_event_that_they_show() {
         ),
         (
             json!({"type": "result", "session_id": "s", "duration_ms": 12, "cost_usd": 0.5, "subtype": "success", "is_error": false,
-                "model": "m", "stop_reason": "completed"}),
+                "model": "m", "stop_reason": "completed", "usage": {"input_tokens": 20, "output_tokens": 10, "cache_read_tokens": 5}}),
             Statement::Result {
                 duration_ms: 12,
                 cost_usd: Some(0.5),
@@ -131,6 +149,45 @@ fn the_screens_read_each_event_that_they_show() {
                 model: some("m"),
                 stop_reason: some("completed"),
                 error_message: None,
+                usage: Some(Usage {
+                    input_tokens: Some(20),
+                    output_tokens: Some(10),
+                    cache_read_tokens: Some(5),
+                    cache_creation_tokens: None,
+                }),
+            },
+        ),
+        (
+            json!({"type": "cites_resolved", "refs": [
+                {"kind": "plan", "id": "0f3c2a10-0000-4000-8000-000000000000", "status": "ok", "label": "Le chat"}]}),
+            Statement::CitesResolved {
+                refs: vec![Reference {
+                    kind: "plan".into(),
+                    id: "0f3c2a10-0000-4000-8000-000000000000".into(),
+                    status: "ok".into(),
+                    label: some("Le chat"),
+                }],
+            },
+        ),
+        (
+            json!({"type": "refs_resolved", "refs": [
+                {"kind": "task", "id": "0f3c2a10-0000-4000-8000-000000000001", "status": "not_found"}]}),
+            Statement::RefsResolved {
+                refs: vec![Reference {
+                    kind: "task".into(),
+                    id: "0f3c2a10-0000-4000-8000-000000000001".into(),
+                    status: "not_found".into(),
+                    label: None,
+                }],
+            },
+        ),
+        (
+            json!({"type": "system_init", "cli_session_id": "c", "model": "m", "tools": ["Bash"],
+                "mcp_servers": [{"name": "po", "status": "connected"}]}),
+            Statement::SystemInit {
+                model: some("m"),
+                tools: vec!["Bash".into()],
+                mcp_servers: vec![json!({"name": "po", "status": "connected"})],
             },
         ),
         (

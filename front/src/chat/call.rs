@@ -123,7 +123,8 @@ pub fn path(input: &Value) -> Option<&str> {
 }
 
 /// What the command, or the two sides of a change, do not say: a sandbox that is left, a time, every place at once.
-pub fn rest(input: &Value) -> String {
+/// `known` is what is already said beside.
+pub fn rest(input: &Value, known: &[&str]) -> String {
     let said: &[&str] = match (command(input), change(input)) {
         (Some(_), _) => &["command", "cmd", "description"],
         (_, Some(_)) => &[
@@ -136,7 +137,8 @@ pub fn rest(input: &Value) -> String {
         _ => return String::new(),
     };
     let all = input.as_object().into_iter().flatten();
-    let rest = all.filter(|(name, _)| !said.contains(&name.as_str()));
+    let is_said = |name: &str| said.contains(&name) || known.contains(&name);
+    let rest = all.filter(|(name, _)| !is_said(name));
     let rest: serde_json::Map<String, Value> =
         rest.map(|(name, it)| (name.clone(), it.clone())).collect();
     match rest.is_empty() {
@@ -203,12 +205,14 @@ mod tests {
     fn what_it_is_called_with_is_read_as_it_is_written() {
         assert_eq!(whole(&json!({"command": "a\nb", "timeout": 1})), "a\nb");
         // What it does not say is said beside it.
-        let left =
-            rest(&json!({"command": "a", "description": "d", "dangerouslyDisableSandbox": true}));
+        let left = rest(
+            &json!({"command": "a", "description": "d", "dangerouslyDisableSandbox": true}),
+            &[],
+        );
         assert!(left.contains("dangerouslyDisableSandbox") && !left.contains("\"command\""));
-        assert_eq!(rest(&json!({"command": "a"})), "");
-        assert!(rest(&json!({"file_path": "a", "old_string": "x", "new_string": "y", "replace_all": true})).contains("replace_all"));
-        assert_eq!(rest(&json!({"n": 1})), "");
+        assert_eq!(rest(&json!({"command": "a"}), &[]), "");
+        assert!(rest(&json!({"file_path": "a", "old_string": "x", "new_string": "y", "replace_all": true}), &[]).contains("replace_all"));
+        assert_eq!(rest(&json!({"n": 1}), &[]), "");
         assert_eq!(
             path(&json!({"file_path": "/etc/hosts"})),
             Some("/etc/hosts")
