@@ -12,7 +12,10 @@ members = [".", "crates/*", "desktop/src-tauri"]
 # build copies vendor/ for that reason.
 # front/ is the screens in Leptos: they are compiled to WebAssembly, with their own Cargo.lock, so that no server build
 # pulls a web framework.
-exclude = ["xtask", "vendor/neo4rs", "front"]
+exclude = [
+    "xtask", "vendor/neo4rs", "front",
+    "vendor/tauri-plugin-opener", "vendor/tauri-plugin-single-instance",
+]
 resolver = "2"
 
 # =============================================================================
@@ -554,3 +557,6 @@ required-features = ["obrain-backend", "mock-store"]
 # procedure and verification: vendor/neo4rs/PATCH.md.
 [patch.crates-io]
 neo4rs = { path = "vendor/neo4rs" }
+# Keep both desktop D-Bus clients on the fixed zbus line, see vendor/TAURI-ZBUS.md.
+tauri-plugin-opener = { path = "vendor/tauri-plugin-opener" }
+tauri-plugin-single-instance = { path = "vendor/tauri-plugin-single-instance" }
