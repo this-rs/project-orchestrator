@@ -659,6 +659,8 @@ const CLOSED_ROUTE_PREFIXES: &[&str] = &[
     // revising what was assimilated is a person's act, not a restricted token's
     "/api/epistemic",
     "/api/feedback",
+    // the diagrams that the screens draw; no tool asks for one
+    "/api/figures",
     "/api/graph",
     "/api/hooks",
     "/api/progress",
