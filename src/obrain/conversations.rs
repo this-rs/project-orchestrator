@@ -42,10 +42,12 @@ use std::fmt;
 use anyhow::{bail, Result};
 use chrono::Utc;
 use obrain_common::types::{EdgeId, NodeId, Value};
+use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::chat::AreteDeSession;
+use super::liens::Coupe;
 use super::plan::Entree as EntreePlan;
 use super::task::{self, EntreeTache};
 use super::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
@@ -165,6 +167,15 @@ impl IndexConversations {
         self.associees.entry(cible).or_default().insert(session);
     }
 
+    fn dissocier(&mut self, session: Uuid, cible: Cible) {
+        if let Some(siennes) = self.associations.get_mut(&session) {
+            siennes.remove(&cible);
+        }
+        if let Some(sessions) = self.associees.get_mut(&cible) {
+            sessions.remove(&session);
+        }
+    }
+
     fn lier_au_run(&mut self, session: Uuid, run: Uuid, lien: LienDeRun) {
         self.runs.entry(session).or_default().insert(run, lien);
     }
@@ -278,6 +289,23 @@ impl ObrainGraphStore {
                 Ok(true)
             },
         )
+        .await
+    }
+
+    /// A conversation has thousands of edges, a task or a plan has few: the link is looked for from what it is about.
+    pub(super) async fn dissocier(&self, session: Uuid, cible: Cible) -> Result<bool> {
+        let trouver = move |etat: &Etat| {
+            let loin = etat.chat.session(session)?.map(|(_, noeud)| noeud);
+            Ok(cible.noeud(etat)?.zip(loin).map(|(pres, loin)| Coupe {
+                pres,
+                sens: Direction::Incoming,
+                relation: ASSOCIE,
+                loin: Some(loin),
+            }))
+        };
+        self.couper(trouver, move |etat| {
+            etat.conversations.dissocier(session, cible);
+        })
         .await
     }
 

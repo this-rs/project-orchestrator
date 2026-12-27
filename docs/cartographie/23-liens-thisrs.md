@@ -15,6 +15,8 @@ il ne connaît pas notre modèle. Le lui déclarer simplifierait-il l'écran et 
 3. Les routes de liens de this-rs ne peuvent pas servir les nôtres telles quelles : quatre défauts,
    reproduits plus bas, dont un qui enregistre le lien à l'envers en répondant 201.
 
+Les mesures sont celles du jour de l'étude. Ce qui a été corrigé depuis est dit au § 6.
+
 ## 1. Les liens que l'on pose et que l'on retire
 
 28 sortes, 47 opérations REST. Sont exclus la contenance (un plan naît dans son projet), ce qui est
@@ -138,6 +140,51 @@ PO dit lesquels il a et ce qui s'ensuit, Obrain les garde.
 
 **On s'arrête au point 2** si, une fois plan, tâche et objectif faits, un geste s'est perdu ou si le
 code écrit à la main n'a pas baissé. Les 10 retraits, eux, valent d'être faits dans tous les cas.
+
+## 6. Ce qui est fait
+
+**Les 10 retraits.** Chacun des 28 liens a maintenant sa route pour le poser et sa route pour le
+retirer. Ils sont déclarés une fois (`LINKS`, `src/graph/links.rs`), et un test refuse une route qui
+lie sans y être, ou un lien qui ne se retire pas. Les dix passent par un seul geste du magasin
+(`GraphStore::unlink`, un `HandLink` par sorte), essayé pareil sur le mock, Neo4j et Obrain. Le lien
+ressource → projet se relit (`GET /api/resources/{id}/projects`). Retirer un lien qui n'existe pas
+répond 404 ; les retraits qui existaient gardent leur réponse.
+
+La déclaration reste côté serveur. Le § 5 la voulait dans `po-contract` ; la pièce d'écran, une fois
+écrite, n'en lit rien : ce qu'il lui faut (comment dire une ligne, où demander, quoi répondre dans 13
+langues) est propre à chaque lien.
+
+**La pièce « relations »** (`front/src/pages/relations.rs`, 133 lignes) : une liste liée, en lier un de
+plus, en délier un. Elle sert le plan, la tâche, l'objectif, la note et la décision.
+
+| | Avant | Après |
+|---|---|---|
+| Lignes de liens dans ces pages, pièce comprise, mêmes gestes | 302 | ≈ 280 |
+| Une sorte de lien de plus sur une fiche | ≈ 60 | ≈ 20 |
+
+Le code ne fond donc pas, comme prévu : ce que la pièce apporte, ce sont les gestes. Le plan et la
+tâche délient leurs commits, le plan pose et retire ses objectifs, la tâche les siens
+(`GET /api/tasks/{id}/objectives`, qui manquait : le lien ne se voyait que de l'objectif).
+**On ne va pas plus loin** : une fiche engendrée par la déclaration perdrait ces lignes propres à
+chaque lien sans en enlever assez.
+
+**Deux défauts voisins, corrigés avec.** Un composant donné à un second projet restait aussi dans le
+premier : la topologie le montrait deux fois. Un protocole donné à un autre skill gardait dans Neo4j
+son lien vers l'ancien : ses notes continuaient d'atteindre ce que l'ancien connaît.
+
+**this-rs**, quatre PR ouvertes sur son `main`, pas encore fusionnées ni prises par PO :
+
+| Défaut | |
+|---|---|
+| Lier depuis l'autre bout ; délier depuis l'autre bout | this-rs#602 |
+| Une page qui lit tous les liens | this-rs#602 |
+| L'autorisation ne jugeait que le premier bout, et se contournait par une adresse encodée | this-rs#603 |
+| GraphQL : `linkInvoiceToOrder` lisait le lien à l'envers, et échouait ou l'enregistrait ainsi | this-rs#604 |
+
+**Le quatrième défaut reste : un bout doit être un UUID.** C'est voulu. L'autorisation de this-rs juge
+une ressource par l'identifiant de l'adresse ; accepter un chemin ou une empreinte ferait juger sur un
+texte que rien n'a résolu. Côté PO, un fichier et un commit auront un identifiant stable, dérivé du
+chemin ou de l'empreinte.
 
 ## Ce qui n'est pas mesuré
 

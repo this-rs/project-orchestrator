@@ -1688,6 +1688,10 @@ impl GraphStore for ObrainGraphStore {
         interne.disque.de_la_place(&interne.chemin).err()
     }
 
+    async fn unlink(&self, link: &crate::graph::links::HandLink) -> Result<bool> {
+        self.delier(link).await
+    }
+
     async fn get_progress_batch(
         &self,
         kind: ProgressKind,

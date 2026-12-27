@@ -32,6 +32,7 @@ mod feature_graph;
 pub mod file_uid;
 pub mod graph_sampler;
 pub mod graph_schema;
+mod hand_link;
 mod impl_graph_store;
 mod ingress;
 mod lifecycle_hook;

@@ -771,25 +771,6 @@ impl Neo4jClient {
         Ok(())
     }
 
-    /// Remove a task from a workspace milestone
-    pub async fn remove_task_from_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> Result<()> {
-        let q = query(
-            r#"
-            MATCH (wm:WorkspaceMilestone {id: $milestone_id})-[r:INCLUDES_TASK]->(t:Task {id: $task_id})
-            DELETE r
-            "#,
-        )
-        .param("milestone_id", milestone_id.to_string())
-        .param("task_id", task_id.to_string());
-
-        self.graph.run(q).await?;
-        Ok(())
-    }
-
     /// Link a plan to a workspace milestone
     pub async fn link_plan_to_workspace_milestone(
         &self,
@@ -1611,6 +1592,9 @@ impl Neo4jClient {
             r#"
             MATCH (c:Component {id: $component_id})
             MATCH (p:Project {id: $project_id})
+            OPTIONAL MATCH (c)-[former:MAPS_TO_PROJECT]->(other:Project) WHERE other.id <> p.id
+            WITH c, p, collect(former) AS formers
+            FOREACH (former IN formers | DELETE former)
             MERGE (c)-[:MAPS_TO_PROJECT]->(p)
             "#,
         )

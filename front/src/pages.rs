@@ -17,6 +17,7 @@ mod project;
 mod projects;
 mod proposal;
 mod proposals;
+mod relations;
 mod sign_in;
 mod task;
 mod tasks;

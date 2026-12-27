@@ -471,6 +471,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("release", "update", "update_release"),
     ("release", "delete", "delete_release"),
     ("release", "add_task", "add_task_to_release"),
+    ("release", "remove_task", "remove_task_from_release"),
     ("release", "add_commit", "add_commit_to_release"),
     ("release", "remove_commit", "remove_commit_from_release"),
 
@@ -511,13 +512,16 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("milestone", "delete", "delete_milestone"),
     ("milestone", "get_progress", "get_milestone_progress"),
     ("milestone", "add_task", "add_task_to_milestone"),
+    ("milestone", "remove_task", "remove_task_from_milestone"),
     ("milestone", "link_plan", "link_plan_to_milestone"),
     ("milestone", "unlink_plan", "unlink_plan_from_milestone"),
 
     // Commit
     ("commit", "create", "create_commit"),
     ("commit", "link_to_task", "link_commit_to_task"),
+    ("commit", "unlink_from_task", "unlink_commit_from_task"),
     ("commit", "link_to_plan", "link_commit_to_plan"),
+    ("commit", "unlink_from_plan", "unlink_commit_from_plan"),
     ("commit", "get_task_commits", "get_task_commits"),
     ("commit", "get_plan_commits", "get_plan_commits"),
     ("commit", "get_commit_files", "get_commit_files"),
@@ -576,6 +580,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("workspace_milestone", "update", "update_workspace_milestone"),
     ("workspace_milestone", "delete", "delete_workspace_milestone"),
     ("workspace_milestone", "add_task", "add_task_to_workspace_milestone"),
+    ("workspace_milestone", "remove_task", "remove_task_from_workspace_milestone"),
     ("workspace_milestone", "link_plan", "link_plan_to_workspace_milestone"),
     ("workspace_milestone", "unlink_plan", "unlink_plan_from_workspace_milestone"),
     ("workspace_milestone", "get_progress", "get_workspace_milestone_progress"),
@@ -587,6 +592,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("resource", "update", "update_resource"),
     ("resource", "delete", "delete_resource"),
     ("resource", "link_to_project", "link_resource_to_project"),
+    ("resource", "unlink_from_project", "unlink_resource_from_project"),
 
     // Component
     ("component", "list", "list_components"),
@@ -597,6 +603,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("component", "add_dependency", "add_component_dependency"),
     ("component", "remove_dependency", "remove_component_dependency"),
     ("component", "map_to_project", "map_component_to_project"),
+    ("component", "unmap_from_project", "unmap_component_from_project"),
 
     // Chat
     ("chat", "list_sessions", "list_chat_sessions"),
@@ -614,6 +621,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("chat", "get_session_tree", "get_session_tree"),
     ("chat", "get_run_sessions", "get_run_sessions"),
     ("chat", "associate_with", "associate_session"),
+    ("chat", "dissociate_from", "dissociate_session"),
     ("chat", "team_message", "team_message"),
     ("chat", "team_status", "team_status"),
     ("chat", "list_anchors", "list_chat_anchors"),
@@ -627,6 +635,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("feature_graph", "get", "get_feature_graph"),
     ("feature_graph", "list", "list_feature_graphs"),
     ("feature_graph", "add_entity", "add_to_feature_graph"),
+    ("feature_graph", "remove_entity", "remove_from_feature_graph"),
     ("feature_graph", "auto_build", "auto_build_feature_graph"),
     ("feature_graph", "delete", "delete_feature_graph"),
     ("feature_graph", "get_statistics", "get_feature_graph_statistics"),
@@ -719,6 +728,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("protocol", "delete_transition", "delete_protocol_transition"),
     ("protocol", "list_transitions", "list_protocol_transitions"),
     ("protocol", "link_to_skill", "link_protocol_to_skill"),
+    ("protocol", "unlink_from_skill", "unlink_protocol_from_skill"),
     ("protocol", "start_run", "start_protocol_run"),
     ("protocol", "get_run", "get_protocol_run"),
     ("protocol", "list_runs", "list_protocol_runs"),
@@ -2526,6 +2536,18 @@ impl ToolHandler {
                 }))
             }
 
+            "remove_task_from_milestone" => {
+                let milestone = extract_id(args, "milestone_id")?;
+                let task = extract_id(args, "task_id")?;
+                let path = format!("/api/milestones/{milestone}/tasks/{task}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"removed": true})
+                } else {
+                    result
+                }))
+            }
+
             "link_plan_to_milestone" => {
                 let milestone_id = extract_id(args, "milestone_id")?;
                 let plan_id = extract_id(args, "plan_id")?;
@@ -2913,6 +2935,18 @@ impl ToolHandler {
                 }))
             }
 
+            "remove_task_from_release" => {
+                let release = extract_id(args, "release_id")?;
+                let task = extract_id(args, "task_id")?;
+                let path = format!("/api/releases/{release}/tasks/{task}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"removed": true})
+                } else {
+                    result
+                }))
+            }
+
             "add_commit_to_release" => {
                 let release_id = extract_id(args, "release_id")?;
                 let commit_sha = extract_string(args, "commit_sha")?;
@@ -2982,6 +3016,18 @@ impl ToolHandler {
                 }))
             }
 
+            "unlink_commit_from_task" => {
+                let task = extract_id(args, "task_id")?;
+                let commit = extract_string(args, "commit_sha")?;
+                let path = format!("/api/tasks/{task}/commits/{commit}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"unlinked": true})
+                } else {
+                    result
+                }))
+            }
+
             "link_commit_to_plan" => {
                 let plan_id = extract_id(args, "plan_id")?;
                 let commit_sha = extract_string(args, "commit_sha")?;
@@ -2992,6 +3038,18 @@ impl ToolHandler {
                     .await?;
                 Ok(Some(if result.is_null() {
                     json!({"linked": true})
+                } else {
+                    result
+                }))
+            }
+
+            "unlink_commit_from_plan" => {
+                let plan = extract_id(args, "plan_id")?;
+                let commit = extract_string(args, "commit_sha")?;
+                let path = format!("/api/plans/{plan}/commits/{commit}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"unlinked": true})
                 } else {
                     result
                 }))
@@ -4157,6 +4215,18 @@ impl ToolHandler {
                 }))
             }
 
+            "remove_task_from_workspace_milestone" => {
+                let milestone = extract_id(args, "milestone_id")?;
+                let task = extract_id(args, "task_id")?;
+                let path = format!("/api/workspace-milestones/{milestone}/tasks/{task}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"removed": true})
+                } else {
+                    result
+                }))
+            }
+
             "link_plan_to_workspace_milestone" => {
                 let id = extract_id(args, "milestone_id")?;
                 let plan_id = extract_id(args, "plan_id")?;
@@ -4286,6 +4356,19 @@ impl ToolHandler {
                 }))
             }
 
+            "unlink_resource_from_project" => {
+                let id = extract_id(args, "id")?;
+                let project = extract_id(args, "project_id")?;
+                let relation = extract_string(args, "relation")?;
+                let path = format!("/api/resources/{id}/projects/{relation}/{project}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"unlinked": true})
+                } else {
+                    result
+                }))
+            }
+
             // --- Components (8) ---
             "list_components" => {
                 let slug = extract_string(args, "slug")?;
@@ -4405,6 +4488,17 @@ impl ToolHandler {
                     .await?;
                 Ok(Some(if result.is_null() {
                     json!({"mapped": true})
+                } else {
+                    result
+                }))
+            }
+
+            "unmap_component_from_project" => {
+                let id = extract_id(args, "id")?;
+                let path = format!("/api/components/{id}/project");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"unmapped": true})
                 } else {
                     result
                 }))
@@ -4959,6 +5053,19 @@ impl ToolHandler {
                 Ok(Some(result))
             }
 
+            "dissociate_session" => {
+                let session = extract_id(args, "session_id")?;
+                let kind = extract_string(args, "entity_type")?;
+                let of = extract_id(args, "entity_id")?;
+                let path = format!("/api/chat/sessions/{session}/associate/{kind}/{of}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"dissociated": true})
+                } else {
+                    result
+                }))
+            }
+
             // --- Feature Graphs (6) ---
             "create_feature_graph" => {
                 let mut body = serde_json::Map::new();
@@ -5018,6 +5125,21 @@ impl ToolHandler {
                     )
                     .await?;
                 Ok(Some(result))
+            }
+
+            "remove_from_feature_graph" => {
+                let graph = extract_id(args, "feature_graph_id")?;
+                let kind = extract_string(args, "entity_type")?;
+                let entity = extract_string(args, "entity_id")?;
+                // One segment of the path: that of a file has slashes.
+                let entity = urlencoding::encode(&entity);
+                let path = format!("/api/feature-graphs/{graph}/entities/{kind}/{entity}");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"removed": true})
+                } else {
+                    result
+                }))
             }
 
             "auto_build_feature_graph" => {
@@ -6399,6 +6521,17 @@ impl ToolHandler {
                     .post(&format!("/api/protocols/{}/link-skill", protocol_id), &body)
                     .await?;
                 Ok(Some(result))
+            }
+
+            "unlink_protocol_from_skill" => {
+                let protocol = extract_id(args, "protocol_id")?;
+                let path = format!("/api/protocols/{protocol}/link-skill");
+                let result = http.delete(&path).await?;
+                Ok(Some(if result.is_null() {
+                    json!({"unlinked": true})
+                } else {
+                    result
+                }))
             }
 
             // ── Protocol Runs (FSM Runtime) (7 tools) ────────────────────
@@ -9927,6 +10060,69 @@ mod tests {
             .unwrap();
         assert_eq!(result["method"], "DELETE");
         assert!(result["path"].as_str().unwrap().contains("/commits/"));
+    }
+
+    /// Whatever an agent links, it can take away.
+    #[tokio::test]
+    async fn test_http_what_is_linked_is_taken_away() {
+        let (handler, _) = make_http_handler().await;
+        let (one, two) = (UUID1, UUID2);
+        for (action, args, path) in [
+            (
+                "remove_task_from_release",
+                json!({"release_id": one, "task_id": two}),
+                format!("/api/releases/{one}/tasks/{two}"),
+            ),
+            (
+                "remove_task_from_milestone",
+                json!({"milestone_id": one, "task_id": two}),
+                format!("/api/milestones/{one}/tasks/{two}"),
+            ),
+            (
+                "remove_task_from_workspace_milestone",
+                json!({"milestone_id": one, "task_id": two}),
+                format!("/api/workspace-milestones/{one}/tasks/{two}"),
+            ),
+            (
+                "unlink_commit_from_task",
+                json!({"task_id": one, "commit_sha": "abc"}),
+                format!("/api/tasks/{one}/commits/abc"),
+            ),
+            (
+                "unlink_commit_from_plan",
+                json!({"plan_id": one, "commit_sha": "abc"}),
+                format!("/api/plans/{one}/commits/abc"),
+            ),
+            (
+                "unlink_resource_from_project",
+                json!({"id": one, "project_id": two, "relation": "uses"}),
+                format!("/api/resources/{one}/projects/uses/{two}"),
+            ),
+            (
+                "unmap_component_from_project",
+                json!({"id": one}),
+                format!("/api/components/{one}/project"),
+            ),
+            (
+                "dissociate_session",
+                json!({"session_id": one, "entity_type": "Plan", "entity_id": two}),
+                format!("/api/chat/sessions/{one}/associate/Plan/{two}"),
+            ),
+            (
+                "remove_from_feature_graph",
+                json!({"feature_graph_id": one, "entity_type": "file", "entity_id": "src/lib.rs"}),
+                format!("/api/feature-graphs/{one}/entities/file/src%2Flib.rs"),
+            ),
+            (
+                "unlink_protocol_from_skill",
+                json!({"protocol_id": one}),
+                format!("/api/protocols/{one}/link-skill"),
+            ),
+        ] {
+            let result = handler.handle(action, Some(args)).await.unwrap();
+            assert_eq!(result["method"], "DELETE", "{action}");
+            assert_eq!(result["path"], path, "{action}");
+        }
     }
 
     // -- Commits (remaining) ------------------------------------------------

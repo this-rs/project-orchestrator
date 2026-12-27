@@ -285,23 +285,26 @@ impl Neo4jClient {
             .await
             .context("Failed to upsert protocol")?;
 
-        // Link to skill if present
-        if let Some(skill_id) = &protocol.skill_id {
-            let link_q = query(
-                r#"
-                MATCH (proto:Protocol {id: $protocol_id})
-                MATCH (s:Skill {id: $skill_id})
-                MERGE (proto)-[:BELONGS_TO_SKILL]->(s)
-                "#,
-            )
-            .param("protocol_id", protocol.id.to_string())
-            .param("skill_id", skill_id.to_string());
-
-            // Best-effort: don't fail if skill doesn't exist
-            let _ = self.graph.run(link_q).await;
-        }
-
-        Ok(())
+        // The edge says what the property says: it leaves the skill that the protocol is not of any more, whose notes
+        // it went on reaching.
+        let link_q = query(
+            r#"
+            MATCH (proto:Protocol {id: $protocol_id})
+            OPTIONAL MATCH (proto)-[former:BELONGS_TO_SKILL]->(other:Skill)
+            WHERE $skill_id IS NULL OR other.id <> $skill_id
+            WITH proto, collect(former) AS formers
+            FOREACH (former IN formers | DELETE former)
+            WITH proto
+            MATCH (s:Skill {id: $skill_id})
+            MERGE (proto)-[:BELONGS_TO_SKILL]->(s)
+            "#,
+        )
+        .param("protocol_id", protocol.id.to_string())
+        .param("skill_id", protocol.skill_id.map(|id| id.to_string()));
+        self.graph
+            .run(link_q)
+            .await
+            .context("Failed to link the protocol to its skill")
     }
 
     /// Get a protocol by ID.

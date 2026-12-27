@@ -31,6 +31,10 @@ impl GraphStore for Neo4jClient {
     ) -> anyhow::Result<std::collections::HashMap<Uuid, TaskCounts>> {
         self.get_progress_batch(kind, ids).await
     }
+
+    async fn unlink(&self, link: &crate::graph::links::HandLink) -> anyhow::Result<bool> {
+        self.unlink(link).await
+    }
 }
 
 #[async_trait]
@@ -239,15 +243,6 @@ impl WorkspaceStore for Neo4jClient {
         task_id: Uuid,
     ) -> anyhow::Result<()> {
         self.add_task_to_workspace_milestone(milestone_id, task_id)
-            .await
-    }
-
-    async fn remove_task_from_workspace_milestone(
-        &self,
-        milestone_id: Uuid,
-        task_id: Uuid,
-    ) -> anyhow::Result<()> {
-        self.remove_task_from_workspace_milestone(milestone_id, task_id)
             .await
     }
 
@@ -1809,8 +1804,8 @@ impl ReleaseStore for Neo4jClient {
         self.list_plans_of_milestone(milestone).await
     }
 
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> anyhow::Result<Vec<MilestoneRef>> {
-        self.list_milestones_of_plan(plan_id).await
+    async fn list_milestones_of(&self, of: WorksToward) -> anyhow::Result<Vec<MilestoneRef>> {
+        self.list_milestones_of(of).await
     }
 
     async fn get_milestone_details(

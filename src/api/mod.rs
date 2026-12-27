@@ -6,6 +6,8 @@ use crate::neo4j::traits::*;
 mod decision_global_tests;
 pub mod handlers;
 #[cfg(test)]
+mod links_tests;
+#[cfg(test)]
 pub(crate) mod list_routes_tests;
 #[cfg(test)]
 mod note_authors_tests;

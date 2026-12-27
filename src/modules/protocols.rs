@@ -8,7 +8,7 @@
 //! - `GET/POST        /api/protocols/{protocol_id}/{states,transitions}`
 //! - `DELETE          /api/protocols/{protocol_id}/states/{state_id}`
 //! - `DELETE          /api/protocols/{protocol_id}/transitions/{transition_id}`
-//! - `POST            /api/protocols/{protocol_id}/link-skill`
+//! - `POST/DELETE     /api/protocols/{protocol_id}/link-skill`
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -91,7 +91,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let skill = Router::new()
         .route(
             "/api/protocols/{protocol_id}/link-skill",
-            post(create::<ItsSkill>),
+            post(create::<ItsSkill>).delete(delete::<ItsSkill>),
         )
         .with_state(serve(state, ItsSkill(store())));
     let ranked = Router::new()
@@ -718,6 +718,24 @@ impl Create for ItsSkill {
             events: vec![linked.with_related(EntityType::Skill, skill.to_string())],
             answer: now,
         })
+    }
+}
+
+impl Delete for ItsSkill {
+    async fn delete(&self, protocol: Uuid) -> Result<CrudEvent> {
+        let before = named(&*self.0, protocol).await?;
+        let Some(skill) = before.skill_id else {
+            let why = format!("Protocol {protocol} is not linked to any Skill");
+            return Err(AppError::NotFound(why));
+        };
+        let now = Protocol {
+            skill_id: None,
+            updated_at: chrono::Utc::now(),
+            ..before
+        };
+        self.0.upsert_protocol(&now).await?;
+        let unlinked = event(&now, CrudAction::Unlinked);
+        Ok(unlinked.with_related(EntityType::Skill, skill.to_string()))
     }
 }
 

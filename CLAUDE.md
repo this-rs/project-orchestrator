@@ -115,27 +115,27 @@ The MCP server exposes **22 mega-tools**, each with an `action` parameter to sel
 
 | Mega-Tool | Actions | Description |
 |-----------|---------|-------------|
-| `project` | 8 | Project CRUD, sync, roadmap |
-| `plan` | 10 | Plan lifecycle, dependency graph, critical path |
-| `task` | 13 | Task CRUD, dependencies, blockers, context, prompt |
+| `project` | 15 | Project CRUD, sync, roadmap |
+| `plan` | 27 | Plan lifecycle, dependency graph, critical path |
+| `task` | 16 | Task CRUD, dependencies, blockers, context, prompt |
 | `step` | 6 | Step CRUD, progress tracking |
 | `decision` | 12 | Decisions, semantic search, affects tracking, timeline |
 | `constraint` | 5 | Plan constraints (performance, security, style) |
-| `release` | 8 | Release management with tasks and commits |
-| `milestone` | 9 | Milestones with progress and plan linking |
-| `commit` | 7 | Git commit tracking, file history |
-| `note` | 20 | Knowledge notes, semantic search, propagation |
-| `workspace` | 10 | Multi-project workspaces, topology |
-| `workspace_milestone` | 10 | Cross-project milestones |
-| `resource` | 6 | Shared API contracts, schemas |
-| `component` | 8 | Service topology and dependencies |
-| `chat` | 7 | Chat sessions, messages, delegation |
-| `feature_graph` | 6 | Feature graphs, auto-build from code |
+| `release` | 9 | Release management with tasks and commits |
+| `milestone` | 10 | Milestones with progress and plan linking |
+| `commit` | 9 | Git commit tracking, file history |
+| `note` | 29 | Knowledge notes, semantic search, propagation |
+| `workspace` | 12 | Multi-project workspaces, topology |
+| `workspace_milestone` | 11 | Cross-project milestones |
+| `resource` | 7 | Shared API contracts, schemas |
+| `component` | 9 | Service topology and dependencies |
+| `chat` | 23 | Chat sessions, messages, delegation |
+| `feature_graph` | 10 | Feature graphs, auto-build from code |
 | `code` | 54 | Code search, call graphs, impact analysis, communities, health, processes, shape of the files, bridge, topology firewall |
-| `admin` | 25 | Sync, watch, Knowledge Fabric, neural maintenance, skills |
-| `skill` | 12 | Neural skills detection, activation, export/import |
+| `admin` | 44 | Sync, watch, Knowledge Fabric, neural maintenance, skills |
+| `skill` | 15 | Neural skills detection, activation, export/import |
 | `analysis_profile` | 4 | Edge/fusion weight presets for analysis |
-| `protocol` | 20 | Protocol FSM: compose, simulate, run, route, transitions |
+| `protocol` | 27 | Protocol FSM: compose, simulate, run, route, transitions |
 | `reasoning` | 2 | Reasoning trees from knowledge graph |
 
 ### Debug Logging
@@ -287,8 +287,10 @@ tests/
 - `POST /api/commits` - Create/register a commit
 - `GET /api/tasks/{id}/commits` - Get commits linked to a task
 - `POST /api/tasks/{id}/commits` - Link a commit to a task (RESOLVED_BY)
+- `DELETE /api/tasks/{id}/commits/{hash}` - Take it away
 - `GET /api/plans/{id}/commits` - Get commits linked to a plan
 - `POST /api/plans/{id}/commits` - Link a commit to a plan (RESULTED_IN)
+- `DELETE /api/plans/{id}/commits/{hash}` - Take it away
 
 ### Releases
 - `POST /api/projects/{id}/releases` - Create a release for a project
@@ -296,6 +298,7 @@ tests/
 - `GET /api/releases/{id}` - Get release details with tasks and commits
 - `PATCH /api/releases/{id}` - Update release (status, dates, title, description)
 - `POST /api/releases/{id}/tasks` - Add task to release
+- `DELETE /api/releases/{id}/tasks/{task_id}` - Remove it
 - `POST /api/releases/{id}/commits` - Add commit to release
 
 ### Milestones
@@ -304,6 +307,7 @@ tests/
 - `GET /api/milestones/{id}` - Get milestone details with tasks
 - `PATCH /api/milestones/{id}` - Update milestone (status, dates, title, description)
 - `POST /api/milestones/{id}/tasks` - Add task to milestone
+- `DELETE /api/milestones/{id}/tasks/{task_id}` - Remove it
 - `GET /api/milestones/{id}/progress` - Get completion percentage
 
 ### Roadmap
@@ -400,6 +404,7 @@ Workspaces group related projects and provide shared context (cross-project mile
 - `PATCH /api/workspace-milestones/{id}` - Update milestone
 - `DELETE /api/workspace-milestones/{id}` - Delete milestone
 - `POST /api/workspace-milestones/{id}/tasks` - Add task from any project
+- `DELETE /api/workspace-milestones/{id}/tasks/{task_id}` - Remove it
 - `GET /api/workspace-milestones/{id}/progress` - Get completion progress
 
 **Resources (shared contracts/specs):**
@@ -407,7 +412,9 @@ Workspaces group related projects and provide shared context (cross-project mile
 - `POST /api/workspaces/{slug}/resources` - Create resource reference
 - `GET /api/resources/{id}` - Get resource details
 - `DELETE /api/resources/{id}` - Delete resource
+- `GET /api/resources/{id}/projects` - The projects that implement it, and those that use it
 - `POST /api/resources/{id}/projects` - Link project (implements/uses)
+- `DELETE /api/resources/{id}/projects/{implements|uses}/{project_id}` - Unlink it
 
 **Components & Topology:**
 - `GET /api/workspaces/{slug}/components` - List components
@@ -416,7 +423,8 @@ Workspaces group related projects and provide shared context (cross-project mile
 - `DELETE /api/components/{id}` - Delete component
 - `POST /api/components/{id}/dependencies` - Add dependency
 - `DELETE /api/components/{id}/dependencies/{dep_id}` - Remove dependency
-- `PUT /api/components/{id}/project` - Map to project
+- `PUT /api/components/{id}/project` - Map to project: one at most, the former is left
+- `DELETE /api/components/{id}/project` - Unmap
 - `GET /api/workspaces/{slug}/topology` - Full topology graph
 
 **Resource Types:** `ApiContract`, `Protobuf`, `GraphqlSchema`, `JsonSchema`, `DatabaseSchema`, `SharedTypes`, `Config`, `Documentation`, `Other`
