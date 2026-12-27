@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+from upgrade import loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
 
 
 class Interruption(unittest.TestCase):
@@ -113,6 +113,35 @@ class Return(unittest.TestCase):
             file.write_text(json.dumps(data))
             with self.assertRaisesRegex(AssertionError, "notes index"):
                 marker(file.parent, False)
+
+
+class MigratedLoss(unittest.TestCase):
+    def setUp(self):
+        state = {"search": {"orchiddepot": "a", "orchidretour": "b"},
+                 "notes": {"a": {"content": "old"}, "b": {"content": "new"}}}
+        self.rounds = loss_rounds(state)
+        self.report = {"rounds": [dict(ids=["a", "b"], dropped=2, sequence=str(i),
+                                       checkpoint=str(i)) for i in [8, 10, 12]]}
+
+    def test_rounds_need_both_distinct_writes(self):
+        verify_recovery(self.report, self.rounds)
+        for previous, current in zip(self.rounds, self.rounds[1:]):
+            for first, second in zip(previous, current):
+                self.assertEqual(second["previous"], first["content"])
+                self.assertNotEqual(second["content"], second["previous"])
+        self.report["rounds"][1]["ids"] = ["a", "a"]
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
+
+    def test_reused_checkpoint_is_rejected(self):
+        self.report["rounds"][1].update(sequence="8", checkpoint="8")
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
+
+    def test_missing_round_is_rejected(self):
+        self.report["rounds"].pop()
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
 
 
 if __name__ == "__main__":

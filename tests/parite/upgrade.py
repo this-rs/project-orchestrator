@@ -5,6 +5,7 @@ Only this invocation's fresh containers and directories are used. No database
 address, credentials, volume, container name or production config is accepted.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from hashlib import sha256
 import json
@@ -379,6 +380,31 @@ def verify(read, state, phase, snapshot=False):
            decision=state["decision"], verified_sha256=digest)
 
 
+def loss_rounds(state):
+    # One row from the old version and one created on the new engine.
+    ids = {token: state["search"][token] for token in ("orchiddepot", "orchidretour")}
+    require(len(set(ids.values())) == 2, "expected two distinct notes")
+    previous = {i: state["notes"][i]["content"] for i in ids.values()}
+    rounds = []
+    for index in range(1, 4):
+        changes = [dict(id=i, previous=previous[i], content=f"{token} après reprise {index}")
+                   for token, i in ids.items()]
+        rounds.append(changes)
+        previous = {n["id"]: n["content"] for n in changes}
+    return rounds
+
+
+def verify_recovery(report, rounds):
+    require(len(report["rounds"]) == len(rounds) == 3, "missing loss round")
+    last = 0
+    for actual, expected in zip(report["rounds"], rounds):
+        require(actual["ids"] == [n["id"] for n in expected] and actual["dropped"] >= 2,
+                "missing targeted writes")
+        require(actual["sequence"] == actual["checkpoint"] and int(actual["sequence"]) > last,
+                "wrong or repeated recovery checkpoint")
+        last = int(actual["sequence"])
+
+
 def visit_profile(read, profile, state, *, old=False):
     payload = dict(profile=profile, url=read.origin, task=state["task"], version=state["version"])
     script = Path(__file__).resolve().parents[2] / "e2e/profile.cjs"
@@ -386,23 +412,27 @@ def visit_profile(read, profile, state, *, old=False):
         payload["credentials"] = po.COMPTE
         subprocess.run(["node", str(script)], input=json.dumps(payload), text=True, check=True, timeout=90)
         return
-    note_id = state["search"]["orchiddepot"]
-    expected = state["notes"][note_id]
-    after = "orchiddepot après reprise du profil"
-    payload["note"] = dict(id=note_id, before=expected["content"], after=after)
+    payload["rounds"] = loss_rounds(state)
+
+    def write(note):
+        read(f"{NOTES}/{note['id']}", "PATCH", {"content": note["content"]})
+
     with subprocess.Popen(["node", str(script)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as child:
         try:
             child.stdin.write(json.dumps(payload))
             child.stdin.close()
-            require(select.select([child.stdout], [], [], 120)[0], "no profile signal")
-            require(child.stdout.readline().strip() == "ready-for-migrated-note", "profile not resumed")
-            read(f"{NOTES}/{note_id}", "PATCH", {"content": after})
-            expected["content"] = after
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for index, changes in enumerate(payload["rounds"]):
+                    require(select.select([child.stdout], [], [], 120)[0], "no profile signal")
+                    require(child.stdout.readline().strip() == f"ready-for-migrated-note {index}",
+                            "wrong profile barrier")
+                    list(pool.map(write, changes))
+                    for change in changes:
+                        state["notes"][change["id"]]["content"] = change["content"]
             require(child.wait(timeout=100) == 0, "migrated screen did not converge")
             report = json.loads(child.stdout.read())
-            require(report["note"] == note_id and report["dropped"] > 0
-                    and report["sequence"] == report["checkpoint"], "missing recovery evidence")
+            verify_recovery(report, payload["rounds"])
             record(**report)
         finally:
             if child.poll() is None:

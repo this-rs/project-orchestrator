@@ -87,3 +87,35 @@ After a return, tests cross the old and new database pairs. The correct Neo4j wi
 3. Test interruption during return. Qualify first installation, native upgrades, reverse proxies and additional browser engines independently. Apply [the migration gates](GATES.md) to a representative isolated copy before any rollout.
 
 See the [upgrade workflow](../../.github/workflows/upgrade.yml), [standalone checks](../../e2e/leptos.cjs) and [loss scenarios](../../e2e/convergence.cjs) for reproduction.
+
+## Qualification with the write forms
+
+The standalone package still contains only Leptos. The workspace menu opens
+`manage` for component and resource changes. The catalog and trigger views link
+to `skills/manage`, `personas/manage`, `feature-graphs/manage`, `protocols/manage`
+and `triggers/manage`. These paths precede ID routes. Existing bookmarks keep
+the summary, list or detail view. All paths here are workspace-relative.
+
+The upgrade job uses two independent external checkouts for comparisons.
+[The write fixture](../../e2e/forms.md) uses the historical form client at
+`b7c2480c`. [The loss fixture](../../e2e/convergence.md) uses the client with
+continuity support at `b971bbb1`. The two histories diverged. Both are served
+only in disposable mixed-mode roots. Neither checkout is an application
+dependency or included in the candidate.
+
+The upgrade oracle checks three separate loss windows after the old Chromium
+profile resumes. Each window drops the events for two concurrent patches,
+one on a migrated note and one on a new Obrain note. Before release, both
+rendered titles must still be old. A new server checkpoint must precede the
+snapshot containing both changes. Both DOM rows must converge without
+navigation, a new login or a synthetic missed frame. All six expected writes
+are reflected in the final state checked on return to the original binary.
+The separate objective test combines search, status, scope and pagination
+across a page boundary. It exercises both injected missed frames and a real
+checkpoint. These browser relays drop frames after the server sent them.
+They do not measure server queue capacity.
+
+A prepared test or a route is not proof of a successful run. Check the
+revision, skipped arrays, individual job steps and verified reports before
+considering any change of defaults. No private database, updater or keychain
+is exercised here.
