@@ -408,6 +408,7 @@ jobs:
           path: react-continuity
           persist-credentials: false
       - name: Compare one legacy tab with Leptos under the same loss schedule
+        id: comparison
         if: ${{ !cancelled() && steps.continuity.outcome == 'success' }}
         env:
           PO_TEST_DIAGNOSTICS: 1
@@ -429,6 +430,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/verified-writes"
           mv "$RUNNER_TEMP/mixed-loss.json" "$RUNNER_TEMP/verified-writes/"
       - name: Retire the loaded React client on the same origin and reopen in Leptos twice
+        if: "!cancelled() && steps.comparison.outcome == 'success'"
         run: |
           report="$RUNNER_TEMP/retire-react.json"
           python3 e2e/launch.py --retire-react --react react-continuity/dist \
