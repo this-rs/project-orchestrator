@@ -1834,6 +1834,34 @@ impl Neo4jClient {
         Ok(sessions)
     }
 
+    /// How many children each of these has, by the same rule: the edge, else what the session says of itself.
+    pub async fn count_session_children(&self, parents: &[Uuid]) -> Result<HashMap<Uuid, usize>> {
+        let mut many = HashMap::new();
+        if parents.is_empty() {
+            return Ok(many);
+        }
+        let ids: Vec<String> = parents.iter().map(Uuid::to_string).collect();
+        let by_edge = "UNWIND $ids AS id
+             MATCH (p:ChatSession {id: id})<-[:SPAWNED_BY]-(s:ChatSession)
+             RETURN id, count(DISTINCT s) AS many";
+        let by_word = "MATCH (s:ChatSession)
+             WHERE s.spawned_by IS NOT NULL AND s.spawned_by <> ''
+               AND NOT EXISTS { (s)-[:SPAWNED_BY]->(:ChatSession) }
+             UNWIND $ids AS id
+             WITH s, id WHERE s.spawned_by CONTAINS id
+             MATCH (:ChatSession {id: id})
+             RETURN id, count(DISTINCT s) AS many";
+        for asked in [by_edge, by_word] {
+            let asked = query(asked).param("ids", ids.clone());
+            let mut rows = self.graph.execute(asked).await?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get("id")?;
+                *many.entry(id.parse()?).or_insert(0) += row.get::<i64>("many")? as usize;
+            }
+        }
+        Ok(many)
+    }
+
     // ========================================================================
     // Discussion Graph — SPAWNED_BY relations & tree traversal
     // ========================================================================

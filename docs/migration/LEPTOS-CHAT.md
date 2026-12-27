@@ -1,0 +1,105 @@
+# Le chat : ce que fait celui de React, et ce qui est porté
+
+Relevé sur `project-orchestrator-frontend` à `910da57`, fichier par fichier (`src/components/chat/**`, 31 000 lignes, et ce qui l'entoure : `refs`, `anchors`, `discussions`, `timeline`). Le chat est la fonction principale de PO : le menu de la nouvelle interface ne mène au sien que lorsque chaque ligne de cette page est « fait ».
+
+**fait** : au niveau de React, vérifié dans le navigateur. **partiel** : la chose est là, des détails manquent, dits dans la ligne. **manque**.
+
+## 1. Où il est
+
+Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et y reste quand on en change.
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| Un bouton dans l'en-tête de toutes les pages l'ouvre ; il porte ce qui attend une réponse | `layout`, `ChatPanel` | partiel : sans ce qui attend une réponse |
+| Trois formes : fermé, posé à droite (320 à 800 px, à la souris), plein écran ; sur téléphone, plein écran | `ChatPanel` | fait : la largeur se garde, et se règle aussi au clavier |
+| L'adresse le garde (`?chat=<id>&chatView=open`) : un rechargement rouvre la même conversation | `useChatUrlSync`, `chatUrlState` | fait |
+| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans les réglages, rattacher, ni l'arbre des agents ; renommer et supprimer en plus |
+| Le composeur flotte sur la conversation, qui défile dessous ; la dernière ligne reste dégagée | `ComposerDock` | fait |
+| Sur iPhone, le bas suit le clavier | `useVisualViewportHeight` | fait, à voir sur un iPhone |
+| Plein écran : les conversations à gauche, la conversation au milieu, l'arbre ou la chronologie à droite | `timelineRoom` | partiel : sans l'arbre ni la chronologie ; passer d'une forme à l'autre ne relit ni ne redessine rien |
+
+## 2. Les conversations
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| Aujourd'hui, Hier, 7 jours, 30 jours, Plus ancien ; page par page | `SessionList`, `sessionListUtils` | fait |
+| Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | partiel : l'extrait ouvre la conversation, pas encore le message |
+| Filtres : projet, fournisseur, celles des agents | `SessionList` | partiel : sans le fournisseur ; « celles des agents » agit, alors que dans React rien ne les demandait au serveur |
+| Une ligne : titre, heure, ce qu'elle fait (travaille, surveille, attend une réponse, au repos), portée, nombre de messages, fournisseur, modèle, coût, dossier, plans, RFC et tâches liés | `SessionRow`, `sessionActivity` | fait |
+| Ses sous-conversations se déplient ; d'où elle vient (agent, plan, déclencheur) | `ChildrenIndicator`, `spawnLabel` | fait : leur nombre vient avec la liste, elles sont lues quand on les déplie (React les demandait pour chaque ligne) |
+| Renommer sur place, supprimer | `RenameInput` | fait |
+| Une ligne qui change ne redessine pas les autres ; l'activité est relue tant que quelque chose travaille | `SessionRow` | fait |
+
+## 3. Écrire
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| Un seul bouton : envoyer, arrêter, en cours d'arrêt, en attente d'un fichier ; son infobulle dit pourquoi il refuse | `inputAction` | partiel : sans l'attente d'un fichier |
+| Entrée envoie ; pendant une réponse, cela attend son tour ; ⌘/Ctrl + Entrée part tout de suite | `ChatInput`, `sendNowShortcut` | fait |
+| Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
+| La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
+| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | manque |
+| `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | manque |
+| La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | partiel : sans modifier sur place |
+| Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | manque |
+| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | manque |
+| L'effort de réflexion, dans le même menu | `EffortSection` | manque |
+| Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | partiel : dans une carte |
+| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | manque |
+
+## 4. Lire
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| Le direct mot à mot ; l'historique par la fin ; « nouvelle activité » quand on lit plus haut | `ChatMessages`, `useChat` | fait |
+| Les outils d'une même suite se groupent, avec leur nombre et leur durée | `ToolCallGroup` | manque |
+| Une ligne d'outil : un filet de couleur dit l'issue, un glyphe dit lequel, un résumé court, la durée | `ToolCallBlock`, `summaries` | partiel |
+| Bash : un terminal, l'invite, la sortie sans codes ANSI, le code de sortie | `BashToolRenderer` | manque |
+| Edit : les deux côtés, ligne à ligne, numérotés, coloriés ; Write ; Read avec ses lignes | `EditToolRenderer`, `ReadToolRenderer`, `WriteToolRenderer` | partiel : deux blocs |
+| Grep et Glob par fichier et par dossier, le motif surligné ; les trois sorties de Grep | `SearchToolRenderer` | manque |
+| Web : le site, la question, les résultats, marqués comme venant de dehors | `WebToolRenderer` | manque |
+| Listes de tâches cochées, avec leur avancement | `TodoWriteRenderer` | manque |
+| Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | manque |
+| Les images qu'un outil rend | `toolResultImages` | manque |
+| Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | partiel |
+| Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | partiel |
+| Schémas (mermaid), formules, scènes, arbres de raisonnement, graphes d'impact, agrandissables | `viz/**` | manque |
+| Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | manque |
+| Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | manque |
+| Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | partiel : durée et modèle |
+| Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | manque |
+| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel |
+| Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
+
+## 5. Ce qui se passe autour
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| Ce qui tourne, sur une ligne au-dessus du composeur : exécutions, workflows, agents, commandes, moniteurs ; déplié, une ligne chacun, montrer, arrêter celui-là | `ActivityBar`, `runningActivity` | manque |
+| Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | manque |
+| Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | manque |
+| Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | manque |
+| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | manque |
+| La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
+| Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | partiel : sans « toujours » |
+| Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | manque |
+| Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner` | manque |
+| « Exécuter dans X ? » | `ExecPlaceConfirmTray` | manque |
+| Pourquoi une conversation ne s'ouvre pas, et ce qu'on peut y faire ; panne d'un fournisseur ; ce que ce modèle ne sait pas faire | `ProviderStateCard`, `SessionOpenError`, `EngineBanner`, `ProviderOutageBanner` | manque |
+
+## 6. D'où l'on vient
+
+| Ce qu'il fait | Dans React | État |
+|---|---|---|
+| L'accueil : actions rapides (celles du code, ou celles de la vie courante), l'état du projet, le plan en cours, les dernières conversations | `ChatWelcome` | fait |
+| Où elle travaille : tout l'espace, un projet, aucun | `ProjectSelect`, `NeutralPlaceLabel` | fait |
+| À quoi elle est rattachée, en haut ; rattacher, détacher | `SessionAnchorsBar`, `AttachSessionDialog` | manque |
+| « Ajouter au chat » sur chaque ligne et chaque fiche ; demander d'ici | `addToChat`, `AskHerePalette` | manque |
+
+## L'ordre
+
+1. **La forme** : le panneau sur toutes les pages, le plein écran, les conversations, l'en-tête, le composeur flottant et son bouton, les brouillons.
+2. **Lire** : outils groupés et dessinés, code colorié, pieds de message, schémas et formules.
+3. **Écrire** : mode, modèle et effort, fichiers, références, file.
+4. **Autour** : ce qui tourne, permissions, secrets, fournisseurs, agents, chronologie.
+5. **D'où l'on vient** : l'accueil, les rattachements, « ajouter au chat ».

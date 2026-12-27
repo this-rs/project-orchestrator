@@ -1,6 +1,8 @@
 //! What a store keeps of a conversation, on any backend: what it is told once it is open, what it was
 //! started from, its events, its anchors, its segments, and the settings of the models.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, SubsecRound, TimeZone, Utc};
 use project_orchestrator::chat::anchor::*;
 use project_orchestrator::chat::provider::cognitive::segment::{Boundary, Segment};
@@ -360,6 +362,11 @@ pub async fn check_the_lineage_of_a_conversation(store: &dyn GraphStore) {
     assert_eq!(children(linked).await, [grandchild]);
     assert_eq!(children(late).await, [orphan]);
     assert!(children(Uuid::new_v4()).await.is_empty());
+    let nobody = Uuid::new_v4();
+    let asked = [root, linked, late, orphan, nobody];
+    let many = store.count_session_children(&asked).await.unwrap();
+    assert_eq!(many, HashMap::from([(root, 2), (linked, 1), (late, 1)]));
+    assert!(store.count_session_children(&[]).await.unwrap().is_empty());
 
     let tree = |of: Uuid| async move {
         let nodes = store.get_session_tree(&of.to_string()).await.unwrap();

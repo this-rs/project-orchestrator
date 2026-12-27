@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::api::{self, encoded, with_query};
+use crate::chat::{self, Chat};
 use crate::live::{self, Line};
 use crate::nav::{self, BASE, Concept, GROUPS, Group};
 use crate::reading::{Answer, Known, Paged, Pages, Reading, paged, reading};
@@ -200,6 +201,8 @@ pub fn Splash(#[prop(optional)] notice: Option<(String, String)>) -> impl IntoVi
 pub fn Workspace() -> impl IntoView {
     let params = use_params_map();
     let slug = Memo::new(move |_| params.read().get("slug").unwrap_or_default());
+    // The conversation that one reads is not lost when one goes to look at another workspace.
+    Chat::provide();
     // The parent route survives a change of workspace. Keep its child owner only for
     // this slug: previous readings, editors and the socket must all end together.
     view! {
@@ -234,8 +237,9 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
         path.track();
         is_open.set(false);
     });
+    let chat = Chat::using();
     view! {
-        <div class="po-shell" class:po-shell--menu=is_open>
+        <div class="po-shell" class:po-shell--menu=is_open on:click=move |event| chat::opens_what_is_pressed(chat, &event)>
             <Aside />
             <div class="po-veil" on:click=move |_| is_open.set(false)></div>
             <div class="po-main">
@@ -246,9 +250,11 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
                     </button>
                     <LineState line=live.line />
                     <WhereOneIs />
+                    <chat::Toggle />
                 </header>
                 <main class="po-content"><Outlet /></main>
             </div>
+            <chat::Panel />
         </div>
     }
 }

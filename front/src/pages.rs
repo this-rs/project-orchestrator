@@ -3,7 +3,6 @@
 mod activity;
 mod agenda;
 mod catalog;
-mod conversation;
 mod conversations;
 mod decision;
 mod decisions;
@@ -31,12 +30,11 @@ mod tasks;
 mod vault;
 mod workspaces;
 
-pub use activity::Activity;
+pub use activity::{Activity, Conversation};
 pub use agenda::Today;
 pub use catalog::{
     FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols, Skill, Skills,
 };
-pub use conversation::Conversation;
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;

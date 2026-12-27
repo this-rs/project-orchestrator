@@ -1831,6 +1831,10 @@ pub struct EffectiveCapabilities {
     pub images: EffectiveCapability,
 }
 
+fn is_none_of_them(many: &usize) -> bool {
+    *many == 0
+}
+
 /// Chat session metadata (persisted in Neo4j)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -1893,6 +1897,9 @@ pub struct ChatSession {
     /// Origin of the session (runner, sub-conversation, or null for normal)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_by: Option<serde_json::Value>,
+    /// So many conversations were opened from this one. Left off when there is none, and where nobody counted them.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    pub children: usize,
     /// Plans linked to this session (via ASSOCIATED_WITH or AgentExecution)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_plans: Vec<ChatLinkedPlan>,
@@ -3586,6 +3593,7 @@ mod tests {
             permission_mode: None,
             add_dirs: None,
             spawned_by: None,
+            children: 0,
             linked_plans: Vec::new(),
             linked_tasks: Vec::new(),
             linked_rfcs: Vec::new(),
@@ -3837,6 +3845,7 @@ mod tests {
             permission_mode: None,
             add_dirs: Some(vec!["/dir/a".into(), "/dir/b".into()]),
             spawned_by: None,
+            children: 0,
             linked_plans: Vec::new(),
             linked_tasks: Vec::new(),
             linked_rfcs: Vec::new(),
