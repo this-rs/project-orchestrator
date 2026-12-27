@@ -86,9 +86,16 @@ async function run(browser) {
   await item.waitFor(visible)
   assert.equal(await page.getByText(other.title).count(),0)
   for(const [method,label,expected] of [['POST','Add',[other.id,task.id]],['DELETE','Unlink',[other.id]]]){
-    const response = page.waitForResponse(r=>r.url().endsWith(link(task.id)) && r.request().method()===method)
-    await item.getByRole('button',{name:label,exact:true}).click()
-    assert((await response).ok())
+    // gloo may terminate an existing query string with an empty parameter.
+    const [response] = await Promise.all([
+      page.waitForResponse(r => {
+        const url = new URL(r.url())
+        return url.pathname === '/api/day-plan/tasks/' + task.id &&
+          url.searchParams.get('date') === day && r.request().method() === method
+      }),
+      item.getByRole('button', { name: label, exact: true }).click(),
+    ])
+    assert(response.ok())
     const now = await get('day-plan?date='+day)
     assert.deepEqual(now.tasks.map(t=>t.id),expected)
   }

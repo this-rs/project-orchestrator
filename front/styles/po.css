@@ -275,7 +275,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-row-link::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
 .po-row-link:focus-visible { outline: none; }
 .po-row-link:focus-visible::after { outline: 2px solid var(--po-accent); outline-offset: -2px; border-radius: 10px; }
-.po-row-facts > a, .po-row-facts > .po-menu-button, .po-row > .po-menu-button { position: relative; z-index: 1; }
+/* Let row controls receive clicks above the full-row link. */
+.po-row-facts > a, .po-row-facts button, .po-row > button { position: relative; z-index: 1; }
 .po-row-says { margin-top: 2px; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   line-clamp: 2; color: var(--po-ink-3); font-size: 13px; overflow-wrap: anywhere; }
 .po-row-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 4px; color: var(--po-ink-3); font-size: 12px; line-height: 16px; }
