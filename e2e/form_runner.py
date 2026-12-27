@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Real PO + Obrain in a temporary directory, based on the notes fixture in #1610.
+
+Run from the PO checkout after building both clients and the native server.
+Only synthetic data and throwaway processes are used. No service is contacted
+except the local executable spawned here.
+"""
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.request import urlopen
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+HOST = "127.0.0.1"
+SLUG = "forms-proof"
+PROJECTS = ["this", "this-harness", "obrain", "llama-obrain"]
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "tests/parite"))
+import serveur_po as po  # noqa: E402
+
+
+def stop(server, mode="term"):
+    if server.poll() is not None:
+        raise RuntimeError(f"server exited prematurely ({server.returncode})")
+    if mode == "kill":
+        server.kill()
+    else:
+        server.terminate()
+    try:
+        code = server.wait(timeout=45)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+        raise
+    if code not in ((-signal.SIGKILL,) if mode == "kill" else (0, -signal.SIGTERM)):
+        raise RuntimeError(f"unexpected stop code {code} for {mode}")
+    return code
+
+
+def run(work, mode):
+    po.COMPTE["password"] = secrets.token_hex(16)
+    po.JETON.clear()
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    url = f"http://{HOST}:{port}"
+    home, dist, base = work / "home", work / "dist", work / "base"
+    for folder in (home, dist):
+        folder.mkdir()
+    for asset in (ROOT / "react/dist").iterdir():
+        if asset.name != "next":
+            (dist / asset.name).symlink_to(asset)
+    (dist / "next").symlink_to(ROOT / "dist/next")
+    (work / ".env").touch()
+    (work / "config.yaml").write_text(f"""
+setup_completed: true
+server:
+  bind_addr: "{HOST}"
+  port: {port}
+  serve_frontend: true
+  frontend_path: "./dist"
+auth:
+  jwt_secret: "{secrets.token_hex(32)}"
+  root_account:
+    email: "{po.COMPTE['email']}"
+    name: Banc
+    password_hash: "{po.COMPTE['password']}"
+""")
+    server_env = {
+        "PATH": os.environ["PATH"], "HOME": str(home), "TMPDIR": str(work),
+        "STORAGE_BACKEND": "obrain", "STORAGE_OBRAIN_PATH": str(base),
+        "PO_UPDATE_CHECK": "off", "RUST_LOG": "info", "EMBEDDING_PROVIDER": "disabled",
+    }
+
+    def request(method, path, body=None):
+        code, result, _ = po.demander(method, url + path, body, delai=30)
+        if not 200 <= code < 300:
+            raise RuntimeError(f"{method} {path}: {code}")
+        return result
+
+    report = {"mode": mode, "servers": [], "phases": []}
+    projects = []
+    for phase in ("write", "read-and-clear", "read-deleted"):
+        create = phase == "write"
+        log = work / f"{phase}.log"
+        with log.open("wb") as out:
+            server = subprocess.Popen(
+                [ROOT / "target/debug/orchestrator", "serve", "--port", str(port)],
+                cwd=work, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                env={**server_env, "STORAGE_OBRAIN_CREATE": "1" if create else "0"})
+        try:
+            deadline = time.monotonic() + 120
+            while server.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urlopen(url + "/health", timeout=1):
+                        break
+                except OSError:
+                    time.sleep(.15)
+            else:
+                raise RuntimeError(f"native PO startup failed ({server.poll()})")
+            if "storage backend: obrain" not in log.read_text(errors="replace"):
+                raise RuntimeError("no native Obrain startup evidence")
+            for entry in ("po-obrain-base", "substrate.meta"):
+                if not (base / entry).is_file():
+                    raise RuntimeError(f"missing Obrain base file {entry}")
+            if not request("GET", "/auth/providers")["auth_required"]:
+                raise RuntimeError("expected authenticated API")
+            for prefix in ("", "next/"):
+                route = f"/{prefix}workspace/{SLUG}/plans"
+                with urlopen(url + route, timeout=5) as response:
+                    if response.read() != (dist / prefix / "index.html").read_bytes():
+                        raise RuntimeError(f"wrong frontend at {route}")
+            if create:
+                for slug in PROJECTS:
+                    path = work / slug
+                    path.mkdir()
+                    name = f"Form {slug}"
+                    created = request("POST", "/api/projects", {
+                        "name": name, "slug": slug, "root_path": str(path)})
+                    projects.append({"id": created["id"], "name": name, "slug": slug})
+                request("POST", "/api/workspaces", {"name": "Forms Proof", "slug": SLUG})
+                for project in projects:
+                    request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": project["id"]})
+            ids = sorted(p["id"] for p in request("GET", f"/api/workspaces/{SLUG}/projects"))
+            if ids != sorted(p["id"] for p in projects):
+                raise RuntimeError("workspace changed or disappeared on restart")
+            print(f"{mode}/{phase}: pid={server.pid}, backend=obrain create={create}",
+                  file=sys.stderr, flush=True)
+            browser_env = {key: os.environ[key] for key in
+                           ("PATH", "HOME", "LANG", "NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH")
+                           if key in os.environ}
+            env = dict(browser_env, PO_TEST_URL=url, PO_TEST_WORKSPACE=SLUG,
+                       PO_TEST_PROJECTS=json.dumps(projects), PO_ISOLATED_OBRAIN="1",
+                       PO_TEST_EMAIL=po.COMPTE["email"], PO_TEST_PASSWORD=po.COMPTE["password"],
+                       PO_PROOF_DIR=str(work), TMPDIR=str(work))
+            # Each phase creates a new browser and performs a new login. No page,
+            # service worker, credentials or application cache survives a restart.
+            suite = subprocess.run(
+                ["node", HERE / "forms.cjs", phase], env=env, check=True,
+                stdout=subprocess.PIPE, text=True, timeout=540)
+            result = json.loads(suite.stdout)
+            if result["phase"] != phase or result["checked_tasks"] != 4:
+                raise RuntimeError("incomplete browser proof")
+            report["phases"].append(result)
+        finally:
+            code = stop(server, mode if phase != "read-deleted" else "term")
+            report["servers"].append({"pid": server.pid, "create": create, "exit": code})
+    if len({s["pid"] for s in report["servers"]}) != 3:
+        raise RuntimeError("not three distinct processes")
+    return report
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    runs = []
+    for scenario in ("term", "kill"):
+        with tempfile.TemporaryDirectory(prefix="po-form-") as directory:
+            runs.append(run(Path(directory).resolve(), scenario))
+    print(json.dumps({"backend": "obrain", "runs": runs, "skipped": [],
+                      "po_sha": os.environ.get("GITHUB_SHA"),
+                      "react_sha": subprocess.check_output(
+                          ["git", "-C", ROOT / "react", "rev-parse", "HEAD"], text=True).strip()},
+                     indent=2))

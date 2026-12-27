@@ -902,7 +902,7 @@ fn ExecutionProject(id: Uuid, status: Signal<TaskStatus>, on_done: Callback<()>)
                     .map(|p| Choice::new(p.id.to_string(), p.name)),
             );
         }
-        with_all(tr!("forms.inheritExecutionProject"), options.into_iter())
+        with_all(tr!("forms.inheritExecutionProject"), options)
     });
     let save = move |_| {
         if busy.get_untracked() || status.get_untracked() == TaskStatus::InProgress {

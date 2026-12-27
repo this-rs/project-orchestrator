@@ -1028,7 +1028,10 @@ async fn multi_project_obrain_process_restart() {
             .await
             .unwrap();
         assert_eq!(
-            screens.reads::<TaskExecutionProject>(&target).await.project_id,
+            screens
+                .reads::<TaskExecutionProject>(&target)
+                .await
+                .project_id,
             Some(ids[0])
         );
         let record = json!({
@@ -1069,7 +1072,11 @@ async fn multi_project_obrain_process_restart() {
                 let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
                 assert_eq!(
                     full.depends_on,
-                    if i == 0 { vec![] } else { vec![task_ids[i - 1]] }
+                    if i == 0 {
+                        vec![]
+                    } else {
+                        vec![task_ids[i - 1]]
+                    }
                 );
             }
             assert_eq!(whole.constraints.len(), 1);
@@ -1131,7 +1138,11 @@ async fn multi_project_obrain_process_restart() {
                 let full: TaskWhole = screens.reads(&format!("/api/tasks/{task}")).await;
                 assert_eq!(
                     full.depends_on,
-                    if i == 0 { vec![] } else { vec![task_ids[i - 1]] }
+                    if i == 0 {
+                        vec![]
+                    } else {
+                        vec![task_ids[i - 1]]
+                    }
                 );
             }
             assert!(screens.reads::<Vec<PlanProject>>(&at).await.is_empty());

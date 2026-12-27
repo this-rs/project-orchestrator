@@ -172,6 +172,7 @@ def completer(url, monde):
     """Après le démarrage qui range : il a pu dissoudre le skill du monde, et sa décision n'est plus dans aucun. Celui qui
     tient maintenant les notes la reçoit."""
     ids = json.loads(Path(monde).read_text())["ids"]
+    verifier_interprojets(url, ids)
     avec_ses_notes(url, ids)
     adresse = f"{url}/api/skills/{ids['skill']}/members"
     code, dit, _ = demander("POST", adresse, {"entity_type": "decision", "entity_id": ids["decision"]})
@@ -262,6 +263,93 @@ def les_reglages(m):
     m.creer("crochet_commun", "/api/lifecycle-hooks", crochet)
 
 
+def cas_formulaires():
+    return json.loads((Path(__file__).resolve().parents[1] / "fixtures/form-contract.json").read_text())
+
+
+def plan_interprojets(m):
+    """Deux tâches liées. On vérifie les valeurs initiales avant de tester les effacements."""
+    plan = m.creer("plan_multi", "/api/plans", {
+        "title": m.dit("Plan interprojets"), "description": "deux dépôts", "project_id": m.projet,
+    })
+    m.ecrire("PUT", f"/api/plans/{plan}/project", {"project_id": m.ids["voisin"]})
+    route = f"/api/plans/{plan}/tasks"
+    fixe = m.creer("tache_execution", route, {"description": "dépôt explicite", "tags": ["avant"]})
+    herite = m.creer("tache_heritee", route, {"description": "dépôt du plan", "depends_on": [fixe]})
+    for tache in (fixe, herite):
+        m.ecrire("PUT", f"/api/tasks/{tache}/execution-project", {"project_id": m.projet})
+    cas = cas_formulaires()
+    route = f"/api/plans/{plan}/constraints"
+    gardee = m.creer("contrainte_gardee", route, cas["constraint"])
+    effacee = m.creer("contrainte_effacee", route, cas["constraint"])
+    verifier_interprojets(m.url, m.ids, avant=True)
+
+    # La présence d'un champ obsolète doit invalider toute l'écriture.
+    for methode, chemin, corps in (
+        ("POST", route, {**cas["constraint"], "severity": "critical"}),
+        ("PATCH", f"/api/constraints/{gardee}", {"enforced_by": "ne doit pas être écrit", "severity": "high"}),
+    ):
+        code, _, _ = demander(methode, m.url + chemin, corps)
+        if code != 422:
+            m.refuser(f"{methode} avec severity : 422 attendu, reçu {code}")
+    m.ecrire("DELETE", f"/api/tasks/{herite}/execution-project")
+    m.ecrire("PATCH", f"/api/tasks/{fixe}", cas["task_tags_clear"])
+    m.ecrire("PATCH", f"/api/constraints/{effacee}", cas["constraint_clear"])
+    verifier_interprojets(m.url, m.ids)
+
+
+def verifier_interprojets(url, ids, avant=False):
+    """À chaque réouverture et après chaque copie, même si les deux serveurs se trompent de la même façon."""
+    def exiger(ok, objet):
+        if not ok:
+            raise ValueError(f"{url} : contrat interprojets non respecté ({objet})")
+
+    def lire(chemin, genre=dict):
+        code, lu, _ = demander("GET", url + chemin)
+        exiger(code == 200 and isinstance(lu, genre), f"GET {chemin} : {code}, {type(lu).__name__}")
+        return lu
+
+    projet, voisin = ids["projet"], ids["voisin"]
+    plan, fixe, herite = ids["plan_multi"], ids["tache_execution"], ids["tache_heritee"]
+    gardee, effacee = ids["contrainte_gardee"], ids["contrainte_effacee"]
+    cles = (projet, voisin, plan, fixe, herite, gardee, effacee)
+    exiger(all(isinstance(i, str) and i for i in cles) and len(set(cles)) == len(cles), "identifiants du monde")
+
+    def membres(lus):
+        exiger(isinstance(lus, list) and len(lus) == 2 and {p["id"] for p in lus} == {projet, voisin},
+               "deux appartenances distinctes")
+
+    detail = lire(f"/api/plans/{plan}")
+    exiger(detail["plan"]["id"] == plan and detail["plan"]["project_id"] == voisin, "projet principal")
+    membres(lire(f"/api/plans/{plan}/project", list))
+    taches = {t["task"]["id"]: t for t in detail["tasks"]}
+    exiger(len(detail["tasks"]) == 2 and taches.keys() == {fixe, herite}, "tâches du plan")
+    for tache, explicite, dependances in ((fixe, projet, []), (herite, projet if avant else None, [fixe])):
+        route = f"/api/tasks/{tache}"
+        effectif = explicite or voisin
+        choix = lire(route + "/execution-project")
+        membres(choix["projects"])
+        exiger(choix["project_id"] == explicite and choix["effective_project_id"] == effectif, f"cible de {tache}")
+        lieu = lire(route + "/plan")
+        exiger(lieu["task_id"] == tache and lieu["plan_id"] == plan and lieu["project"]["id"] == effectif,
+               f"projet résolu de {tache}")
+        for vue in (lire(route), taches[tache]):
+            exiger(vue["task"]["id"] == tache and vue["depends_on"] == dependances, f"dépendances de {tache}")
+            if tache == fixe:
+                exiger(vue["task"]["tags"] == (["avant"] if avant else []), f"étiquettes de {tache}")
+
+    contraintes = {c["id"]: c for c in detail["constraints"]}
+    exiger(len(detail["constraints"]) == 2 and contraintes.keys() == {gardee, effacee}, "contraintes du plan")
+    modele = cas_formulaires()["constraint"]
+    for cle in (gardee, effacee):
+        attendu = dict(modele, id=cle)
+        if cle == effacee and not avant:
+            attendu["enforced_by"] = None
+        for vue in (lire(f"/api/constraints/{cle}"), contraintes[cle]):
+            exiger(all(vue[k] == v for k, v in attendu.items()) and "severity" not in vue, f"contrainte {cle}")
+    print(f"{url} : plan {plan}, tâches, dépendances et contraintes vérifiés (avant effacement : {avant})")
+
+
 def les_plans(m):
     m.plans, m.taches = [], []
     for n in range(20):
@@ -288,28 +376,7 @@ def les_plans(m):
         corps |= cherche if n == 0 else {}
         m.taches.append(m.creer("tache", f"/api/plans/{m.plans[n % 20]}/tasks", corps))
     m.ids |= {"plan": m.plans[0], "tache": m.taches[0], "tache_suivante": m.taches[20]}
-    # Un plan distinct, couvrant les deux projets, et une tâche qui ne travaille
-    # PAS dans le projet principal. Les propriétés traversent les deux copies.
-    multi = m.creer("plan_multi", "/api/plans", {
-        "title": m.dit("Plan interprojets"), "description": "deux dépôts",
-        "project_id": m.projet,
-    })
-    m.ecrire("PUT", f"/api/plans/{multi}/project", {"project_id": m.ids["voisin"]})
-    cible = m.creer("tache_execution", f"/api/plans/{multi}/tasks", {
-        "description": "la tâche reste dans son dépôt explicite",
-    })
-    adresse = f"/api/tasks/{cible}/execution-project"
-    m.ecrire("PUT", adresse, {"project_id": m.projet})
-    m.ecrire("DELETE", adresse)
-    code, lu, _ = demander("GET", m.url + adresse)
-    if code != 200 or lu.get("project_id") is not None or lu.get("effective_project_id") != m.ids["voisin"]:
-        m.refuser(f"l'héritage du projet principal ne revient pas : {code}, {lu}")
-    m.ecrire("PUT", adresse, {"project_id": m.projet})
-    code, lu, _ = demander("GET", m.url + adresse)
-    if code != 200 or lu.get("project_id") != m.projet or lu.get("effective_project_id") != m.projet:
-        m.refuser(f"le projet d'exécution n'est pas celui écrit : {code}, {lu}")
-    if {p["id"] for p in lu.get("projects", [])} != {m.projet, m.ids["voisin"]}:
-        m.refuser(f"les projets du plan interprojets ne sont pas exacts : {lu}")
+    plan_interprojets(m)
 
     m.ids["etape"] = m.lire(f"/api/tasks/{m.taches[0]}/steps", "steps")[0].get("id")
     m.ecrire("PATCH", f"/api/steps/{m.ids['etape']}", {"status": "completed"})

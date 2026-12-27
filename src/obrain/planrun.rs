@@ -257,6 +257,7 @@ fn lire_run(get: Lecteur) -> Result<RunnerState> {
         project_id: uuid_facultatif(get, "project_id", quoi)?,
         lifecycle_run_id: uuid_facultatif(get, "lifecycle_run_id", quoi)?,
         cwd: None,
+        repositories: None,
     })
 }
 
@@ -1749,6 +1750,32 @@ mod tests {
             let p = plan(&store).await;
             r = run(p.id, 0);
             r.cwd = Some("/tmp/x".into());
+            let primary = Uuid::new_v4();
+            let other = Uuid::new_v4();
+            let checkout = |id: Uuid, slug: &str| {
+                serde_json::json!({
+                    "slug": slug,
+                    "tree": {
+                        "repository": format!("/srv/{slug}"),
+                        "base_ref": "HEAD",
+                        "base_sha": "a".repeat(40),
+                        "branch": format!("runner/{}-{id}", r.run_id),
+                        "path": format!("/tmp/worktrees/{id}")
+                    }
+                })
+            };
+            r.repositories = Some(
+                serde_json::from_value(serde_json::json!({
+                    "owner": Uuid::new_v4(),
+                    "primary": primary,
+                    "tasks": { (tache.to_string()): other },
+                    "projects": {
+                        (primary.to_string()): checkout(primary, "this"),
+                        (other.to_string()): checkout(other, "obrain")
+                    }
+                }))
+                .unwrap(),
+            );
             store.create_plan_run(&r).await.unwrap();
             r.current_task_id = Some(tache);
             r.completed_tasks = vec![tache];
@@ -1773,6 +1800,7 @@ mod tests {
         assert_eq!(lu.completed_tasks, vec![tache]);
         assert_eq!(lu.retry_counts.get(&tache), Some(&2));
         assert_eq!(lu.cwd.as_deref(), Some("/tmp/x"));
+        assert_eq!(lu.repositories, r.repositories);
         assert_eq!(lu.completed_at, Some(a(9)));
         assert_eq!(store.list_plan_runs(r.plan_id, 10).await.unwrap().len(), 1);
         assert_eq!(

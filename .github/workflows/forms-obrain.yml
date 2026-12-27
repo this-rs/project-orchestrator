@@ -1,0 +1,51 @@
+name: Browser forms on Obrain
+on:
+  push:
+    branches: [integ/qualification-formulaires-95-20261227]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forms-obrain-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: this-rs/project-orchestrator-frontend
+          ref: ee93ee0b7d8ca6f81d22524ef2f1634a8782695b
+          path: react
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/trunk
+      - name: Build React and Leptos
+        run: |
+          (cd react && npm ci && npm run build)
+          (cd front && trunk build --locked --release)
+      - name: Build the native Obrain server
+        run: cargo build --locked --no-default-features --features obrain-backend --bin orchestrator
+      - name: Check plan forms and cross-project task routing after SIGTERM and SIGKILL
+        run: |
+          npm install --prefix "$RUNNER_TEMP/runner" --no-save playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps chromium
+          python3 e2e/form_runner.py > "$RUNNER_TEMP/forms.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: forms-obrain
+          path: ${{ runner.temp }}/forms.json
+          if-no-files-found: error

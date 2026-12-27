@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=499 module_routes=499 operations=645 mcp_tools=34 mcp_actions=443 naive_route_occurrences=499
+# counts routes=500 module_routes=500 operations=649 mcp_tools=34 mcp_actions=443 naive_route_occurrences=500
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:857	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:848	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:849	internal=audit_gaps

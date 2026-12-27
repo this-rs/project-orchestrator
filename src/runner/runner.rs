@@ -28,6 +28,7 @@ use crate::runner::persona::{
 #[cfg(test)]
 use crate::runner::prompt::{build_runner_constraints, RunnerPromptContext};
 use crate::runner::pull_request;
+use crate::runner::repositories::RepositoryRun;
 use crate::runner::state::{AttemptCost, BudgetBreach, RunBudget, RunnerState};
 use crate::runner::vector::VectorCollector;
 use crate::runner::verifier::TaskVerifier;
@@ -646,6 +647,8 @@ pub struct PlanRunner {
     /// a synthetic service account — avoids 403 when email domain checks are
     /// configured in the auth middleware.
     user_claims: Option<crate::auth::jwt::Claims>,
+    /// Only present on a worker bound to a frozen multi-project run.
+    repositories: Option<(Uuid, Arc<RepositoryRun>)>,
     /// Provider/model/token budget named by the run request (A16 level "run").
     run_provider: Option<String>,
     run_model: Option<String>,
@@ -962,6 +965,7 @@ impl PlanRunner {
             event_tx,
             event_emitter: None,
             user_claims: None,
+            repositories: None,
             run_provider: None,
             run_model: None,
             run_max_tokens: None,
@@ -1320,6 +1324,18 @@ impl PlanRunner {
             return Ok(false);
         }
 
+        // Rehydrate the authenticated owner, never a service-account fallback.
+        let mut runner = self.as_ref().clone();
+        if let Some(routes) = &saved_state.repositories {
+            match routes.resume_owner(self.graph.as_ref()).await {
+                Ok(owner) => runner.user_claims = Some(owner),
+                Err(error) => {
+                    self.interrupt_run(saved_state, &error.to_string()).await?;
+                    return Ok(false);
+                }
+            }
+        }
+
         // Restore global state, under the start lock as `start` writes it: a
         // run started meanwhile (a trigger firing during the boot) keeps the
         // globals, and this one is interrupted rather than taking them over.
@@ -1357,7 +1373,6 @@ impl PlanRunner {
         });
 
         // Spawn execution in background
-        let runner = self.clone();
         let waves = waves_result.waves;
         tokio::spawn(async move {
             let _live = live;
@@ -1419,6 +1434,16 @@ impl PlanRunner {
         let run_id = Uuid::new_v4();
         let mut state = RunnerState::new(run_id, plan_id, total_tasks, trigger.clone());
         state.project_id = plan.as_ref().and_then(|plan| plan.project_id);
+        state.repositories = RepositoryRun::prepare(
+            self.graph.as_ref(),
+            self.user_claims.as_ref(),
+            run_id,
+            plan_id,
+            state.project_id,
+            &waves_result.waves,
+        )
+        .await
+        .map_err(|error| RunRefused::Unfit(error.to_string()))?;
         self.goes_with(state.project_id);
 
         // Proof of life from before the PlanRun exists in the graph: the
@@ -1848,28 +1873,58 @@ impl PlanRunner {
             }
         };
 
-        // A single-repository run cannot silently route a task in a multi-project
-        // plan to the wrong working tree.
-        for task in waves.iter().flat_map(|wave| &wave.tasks) {
-            if task.status != TaskStatus::Completed {
-                self.check_task_execution_place(plan_id, task.id, &cwd, project_slug.as_deref())
+        let (routes, recovering) = RUNNER_STATE
+            .read()
+            .await
+            .as_ref()
+            .filter(|s| s.run_id == run_id)
+            .map(|s| (s.repositories.clone().map(Arc::new), s.cwd.is_some()))
+            .unwrap_or_default();
+        let finalize_cwd = if let Some(routes) = &routes {
+            routes
+                .open(
+                    self.graph.as_ref(),
+                    run_id,
+                    plan_id,
+                    &waves,
+                    &cwd,
+                    project_slug.as_deref(),
+                    recovering,
+                )
+                .await?;
+            self.persist_run_cwd(run_id, &cwd).await;
+            let stored = self.graph.get_plan_run(run_id).await?;
+            if !stored.is_some_and(|s| {
+                s.cwd.is_some() && s.repositories.as_ref() == Some(routes.as_ref())
+            }) {
+                return Err(anyhow!("run repository manifest not persisted"));
+            }
+            // Never scan, merge or clean up worktrees from a shared parent.
+            None
+        } else {
+            if self.graph.list_plan_project_slugs(plan_id).await?.len() > 1 {
+                return Err(anyhow!("multi-project run has no frozen assignments"));
+            }
+            for task in waves.iter().flat_map(|wave| &wave.tasks) {
+                if task.status != TaskStatus::Completed {
+                    self.check_task_execution_place(
+                        plan_id,
+                        task.id,
+                        &cwd,
+                        project_slug.as_deref(),
+                    )
                     .await?;
+                }
             }
-        }
-
-        // Persist the directory the run really executes in, so a resume after a
-        // restart goes back to the SAME place (and refuses to guess otherwise).
-        self.persist_run_cwd(run_id, &cwd).await;
-
-        // Create a dedicated git branch for this run
-        let branch_name = self.create_git_branch(plan_id, run_id, &cwd).await;
-        if let Some(ref branch) = branch_name {
-            // Store branch name in runner state
-            let mut global = RUNNER_STATE.write().await;
-            if let Some(ref mut s) = *global {
-                s.git_branch = branch.clone();
+            self.persist_run_cwd(run_id, &cwd).await;
+            if let Some(branch) = self.create_git_branch(plan_id, run_id, &cwd).await {
+                let mut global = RUNNER_STATE.write().await;
+                if let Some(ref mut s) = *global {
+                    s.git_branch = branch;
+                }
             }
-        }
+            Some(cwd.as_str())
+        };
 
         let mut run_memory = RunMemory::default();
 
@@ -1904,7 +1959,7 @@ impl PlanRunner {
             // Check cancel flag
             if self.cancel.load(Ordering::SeqCst) {
                 info!("Runner cancelled at wave {}", wave_number);
-                self.finalize_run(run_id, PlanRunStatus::Cancelled, Some(&cwd))
+                self.finalize_run(run_id, PlanRunStatus::Cancelled, finalize_cwd)
                     .await?;
                 return Ok(());
             }
@@ -1930,8 +1985,11 @@ impl PlanRunner {
             // (the wave's base SHA is captured by execute_wave, which verifies
             // each task's work before the retry loop)
             let continuity_context = run_memory.to_markdown();
-            let wave_result = self
-                .execute_wave(
+            let wave_result = if let Some(routes) = &routes {
+                self.execute_repository_wave(run_id, plan_id, wave, routes, &continuity_context)
+                    .await?
+            } else {
+                self.execute_wave(
                     run_id,
                     plan_id,
                     wave,
@@ -1940,13 +1998,14 @@ impl PlanRunner {
                     project_id,
                     &continuity_context,
                 )
-                .await?;
+                .await?
+            };
 
             // If wave was aborted (budget/cancel), finalize accordingly
             if wave_result.aborted {
                 // Check which reason caused the abort
                 if self.cancel.load(Ordering::SeqCst) {
-                    self.finalize_run(run_id, PlanRunStatus::Cancelled, Some(&cwd))
+                    self.finalize_run(run_id, PlanRunStatus::Cancelled, finalize_cwd)
                         .await?;
                 } else {
                     // Budget exceeded
@@ -1965,7 +2024,7 @@ impl PlanRunner {
                         cumulated_tokens: self.config.max_tokens.map(|_| tokens),
                         limit_tokens: self.config.max_tokens,
                     });
-                    self.finalize_run(run_id, PlanRunStatus::BudgetExceeded, Some(&cwd))
+                    self.finalize_run(run_id, PlanRunStatus::BudgetExceeded, finalize_cwd)
                         .await?;
                 }
                 return Ok(());
@@ -1974,7 +2033,7 @@ impl PlanRunner {
             // Post-wave: collect commits from agent worktrees before verification.
             // Agents may have created worktrees for isolation — their commits need
             // to be cherry-picked back onto the run branch.
-            {
+            if routes.is_none() {
                 let run_branch = git::current_branch(&cwd).await.unwrap_or_default();
                 if !run_branch.is_empty() {
                     match git::collect_worktree_commits(&cwd, &run_branch).await {
@@ -2067,6 +2126,10 @@ impl PlanRunner {
                     }
                     Err(_) => (vec![], vec![]),
                 };
+                let title = match &routes {
+                    Some(routes) => routes.label(task_id, &title)?,
+                    None => title,
+                };
                 run_memory.record_completed(task_id, title, wave_number, commits, files);
             }
             for (task_id, reason) in &wave_result.tasks_failed {
@@ -2076,6 +2139,10 @@ impl PlanRunner {
                     .find(|t| t.id == *task_id)
                     .and_then(|t| t.title.clone())
                     .unwrap_or_else(|| format!("Task {}", task_id));
+                let title = match &routes {
+                    Some(routes) => routes.label(*task_id, &title)?,
+                    None => title,
+                };
                 run_memory.record_failed(*task_id, title, wave_number, reason);
             }
         }
@@ -2093,8 +2160,90 @@ impl PlanRunner {
             status
         };
 
-        self.finalize_run(run_id, final_status, Some(&cwd)).await?;
+        self.finalize_run(run_id, final_status, finalize_cwd)
+            .await?;
         Ok(())
+    }
+
+    /// Keep a single global wave barrier, budget and continuity history. Verify
+    /// each task against its own checkout before letting another write there.
+    async fn execute_repository_wave(
+        &self,
+        run_id: Uuid,
+        plan_id: Uuid,
+        wave: &crate::neo4j::plan::Wave,
+        routes: &Arc<RepositoryRun>,
+        continuity: &str,
+    ) -> Result<WaveResult> {
+        let mut result = WaveResult {
+            tasks_completed: vec![],
+            tasks_failed: vec![],
+            wave_cost_usd: 0.0,
+            aborted: false,
+        };
+        for task in eligible_wave_tasks(wave) {
+            {
+                let global = RUNNER_STATE.read().await;
+                let state = global
+                    .as_ref()
+                    .filter(|s| s.run_id == run_id && s.status == PlanRunStatus::Running)
+                    .ok_or_else(|| anyhow!("run is no longer active"))?;
+                if self.cancel.load(Ordering::SeqCst)
+                    || state.budget_breach(&self.run_budget()).is_some()
+                {
+                    result.aborted = true;
+                    break;
+                }
+            }
+            if !self.graph.get_task_blockers(task.id).await?.is_empty() {
+                self.update_task_status_with_event(task.id, TaskStatus::Blocked)
+                    .await?;
+                result
+                    .tasks_failed
+                    .push((task.id, "unfinished dependencies".into()));
+                continue;
+            }
+            let project = routes.project(task.id)?;
+            let checkout = routes.checkout(project)?;
+            let mut worker = self.clone();
+            worker.project = Default::default();
+            worker.goes_with(Some(project));
+            worker.repositories = Some((run_id, Arc::clone(routes)));
+            let cwd = checkout.cwd()?;
+            worker
+                .check_task_execution_place(plan_id, task.id, cwd, Some(&checkout.slug))
+                .await?;
+            let mut routed = task.clone();
+            routed.affected_files = checkout.files(&task.affected_files)?.0;
+            let one = crate::neo4j::plan::Wave {
+                wave_number: wave.wave_number,
+                split_from_conflicts: wave.split_from_conflicts,
+                tasks: vec![routed],
+                task_count: 1,
+            };
+            let part = worker
+                .execute_wave(
+                    run_id,
+                    plan_id,
+                    &one,
+                    cwd,
+                    Some(&checkout.slug),
+                    Some(project),
+                    continuity,
+                )
+                .await?;
+            worker
+                .check_task_execution_place(plan_id, task.id, cwd, Some(&checkout.slug))
+                .await?;
+            result.tasks_completed.extend(part.tasks_completed);
+            result.tasks_failed.extend(part.tasks_failed);
+            result.wave_cost_usd += part.wave_cost_usd;
+            if part.aborted {
+                result.aborted = true;
+                break;
+            }
+        }
+        Ok(result)
     }
 
     /// What is left of the run's budget in marginal USD, `None` when the run
@@ -2372,7 +2521,17 @@ impl PlanRunner {
 
             // Pre-validate affected_files before spawning agent (T4)
             if !wave_task.affected_files.is_empty() {
-                let (valid, missing) = validate_affected_files(&wave_task.affected_files, cwd);
+                let (valid, missing) = if self.repositories.is_some() {
+                    let missing: Vec<_> = wave_task
+                        .affected_files
+                        .iter()
+                        .filter(|file| !Path::new(cwd).join(file).exists())
+                        .cloned()
+                        .collect();
+                    (missing.len() < wave_task.affected_files.len(), missing)
+                } else {
+                    validate_affected_files(&wave_task.affected_files, cwd)
+                };
                 if !valid {
                     warn!(
                         "Task {} ({}) blocked: none of the affected files exist on disk: {:?}",
@@ -3142,6 +3301,10 @@ impl PlanRunner {
                     .map(|s| {
                         s.active_agents
                             .iter()
+                            .filter(|a| {
+                                self.repositories.is_none()
+                                    || wave.tasks.iter().any(|t| t.id == a.task_id)
+                            })
                             .map(|a| (a.task_id, a.task_title.clone()))
                             .collect()
                     })
@@ -3389,8 +3552,7 @@ impl PlanRunner {
         })
     }
 
-    /// Task targets are domain data. Until the runner can persist a branch and
-    /// working tree per target, refuse any execution it cannot place exactly.
+    /// Check assignment, authorization, checkout identity and branch on every attempt.
     async fn check_task_execution_place(
         &self,
         plan_id: Uuid,
@@ -3398,6 +3560,21 @@ impl PlanRunner {
         cwd: &str,
         project_slug: Option<&str>,
     ) -> Result<()> {
+        if let Some((run, routes)) = &self.repositories {
+            let repo = routes.checkout(routes.project(task_id)?)?;
+            if cwd != repo.cwd()? || project_slug != Some(repo.slug.as_str()) {
+                return Err(anyhow!("wrong checkout or project for task {task_id}"));
+            }
+            return routes
+                .check_task(
+                    self.graph.as_ref(),
+                    *run,
+                    plan_id,
+                    task_id,
+                    self.user_claims.as_ref(),
+                )
+                .await;
+        }
         let explicit = self.graph.get_task_execution_project(task_id).await?;
         let members = self.graph.list_plan_project_slugs(plan_id).await?;
         if explicit.is_none() && members.len() <= 1 {
@@ -3569,9 +3746,16 @@ impl PlanRunner {
         // What is known of the task now, and not when somebody prepared it: a constraint or a decision may have come since.
         let context = self.context_builder.build_context(task_id, plan_id).await?;
         let mut prompt = crate::orchestrator::brief::of(&context).build();
-        let names = task_node.as_ref().map(|t| t.affected_files.clone());
-        let (affected_files, in_the_graph) =
-            self.files_of(names.unwrap_or_default(), plan_id).await;
+        let names = task_node
+            .as_ref()
+            .map(|t| t.affected_files.clone())
+            .unwrap_or_default();
+        let (affected_files, in_the_graph) = if let Some((_, routes)) = &self.repositories {
+            prompt.push_str("\nWork only in this linked checkout. Commit locally. Do not push, merge, open a pull request, change branches or publish artifacts.\n");
+            routes.checkout(routes.project(task_id)?)?.files(&names)?
+        } else {
+            self.files_of(names, plan_id).await
+        };
 
         // Build dynamic runner constraints with git branch, wave info, skills, and profile
         let git_branch = git::current_branch(cwd).await.unwrap_or_default();
@@ -3792,7 +3976,11 @@ impl PlanRunner {
             max_tokens: self.run_max_tokens,
             max_cost_usd: None,
             task_class: Some(task_class.clone()),
-            permission_mode: Some("bypassPermissions".to_string()),
+            permission_mode: Some(if self.repositories.is_some() {
+                "acceptEdits".to_string()
+            } else {
+                "bypassPermissions".to_string()
+            }),
             add_dirs: None,
             workspace_slug: None,
             user_claims: Some(self.claims_for_agent(run_id, plan_id).await),
@@ -3825,6 +4013,10 @@ impl PlanRunner {
             .unwrap_or_else(|e| e.into_inner())
             .push(request.clone());
 
+        if self.repositories.is_some() {
+            self.check_task_execution_place(plan_id, task_id, cwd, project_slug)
+                .await?;
+        }
         let spawning_timeout = Duration::from_secs(self.config.spawning_timeout_secs);
         let opened = match tokio::time::timeout(
             spawning_timeout,
@@ -5134,7 +5326,14 @@ impl PlanRunner {
                 // ============================================================
                 // PR decision: evaluate guard and create PR or skip
                 // ============================================================
-                pr_url = if let Some(lc_run_id) = lifecycle_run_id {
+                pr_url = if snap.repositories.is_some() {
+                    // Local branches remain available for independent human review.
+                    if let Some(lc_run_id) = lifecycle_run_id {
+                        self.fire_lifecycle_transition(run_id, lc_run_id, "skip_pr")
+                            .await;
+                    }
+                    None
+                } else if let Some(lc_run_id) = lifecycle_run_id {
                     // Evaluate guard: has_commits && is_implementation
                     let should_pr = self.evaluate_pr_guard(plan_id).await;
                     if should_pr {
@@ -5770,6 +5969,7 @@ impl Clone for PlanRunner {
             event_tx: self.event_tx.clone(),
             event_emitter: self.event_emitter.clone(),
             user_claims: self.user_claims.clone(),
+            repositories: self.repositories.clone(),
             run_provider: self.run_provider.clone(),
             run_model: self.run_model.clone(),
             run_max_tokens: self.run_max_tokens,

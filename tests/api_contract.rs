@@ -600,7 +600,10 @@ async fn the_milestones_of_a_workspace() {
     let rejected = api.ask("POST", of_team, Some(asked)).await;
     assert_eq!(
         rejected,
-        error(StatusCode::BAD_REQUEST, "target_date must be RFC3339 or YYYY-MM-DD")
+        error(
+            StatusCode::BAD_REQUEST,
+            "target_date must be RFC3339 or YYYY-MM-DD"
+        )
     );
     assert_eq!(api.get(of_team).await, (200, page(json!([]))));
     assert!(api.since().is_empty());
