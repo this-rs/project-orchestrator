@@ -150,8 +150,23 @@ lie sans y être, ou un lien qui ne se retire pas. Les dix passent par un seul g
 ressource → projet se relit (`GET /api/resources/{id}/projects`). Retirer un lien qui n'existe pas
 répond 404 ; les retraits qui existaient gardent leur réponse.
 
-La déclaration est côté serveur : elle ira dans `po-contract` avec la pièce « relations », premier
-écran qui la lira.
+La déclaration reste côté serveur. Le § 5 la voulait dans `po-contract` ; la pièce d'écran, une fois
+écrite, n'en lit rien : ce qu'il lui faut (comment dire une ligne, où demander, quoi répondre dans 13
+langues) est propre à chaque lien.
+
+**La pièce « relations »** (`front/src/pages/relations.rs`, 133 lignes) : une liste liée, en lier un de
+plus, en délier un. Elle sert le plan, la tâche, l'objectif, la note et la décision.
+
+| | Avant | Après |
+|---|---|---|
+| Lignes de liens dans ces pages, pièce comprise, mêmes gestes | 302 | ≈ 280 |
+| Une sorte de lien de plus sur une fiche | ≈ 60 | ≈ 20 |
+
+Le code ne fond donc pas, comme prévu : ce que la pièce apporte, ce sont les gestes. Le plan et la
+tâche délient leurs commits, le plan pose et retire ses objectifs, la tâche les siens
+(`GET /api/tasks/{id}/objectives`, qui manquait : le lien ne se voyait que de l'objectif).
+**On ne va pas plus loin** : une fiche engendrée par la déclaration perdrait ces lignes propres à
+chaque lien sans en enlever assez.
 
 **Deux défauts voisins, corrigés avec.** Un composant donné à un second projet restait aussi dans le
 premier : la topologie le montrait deux fois. Un protocole donné à un autre skill gardait dans Neo4j

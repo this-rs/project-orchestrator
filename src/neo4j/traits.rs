@@ -1821,8 +1821,9 @@ pub trait ReleaseStore: Send + Sync {
     /// The plans that are linked to a milestone, whether they have tasks or not: the latest first, then by id
     async fn list_plans_of_milestone(&self, milestone: MilestoneRef) -> Result<Vec<PlanNode>>;
 
-    /// The milestones that a plan is linked to: those of its project first, then by id
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>>;
+    /// The milestones that a plan targets, or where a task was put by itself: those of a project first, then by id. A task
+    /// that is in one by its plan is not told to be there.
+    async fn list_milestones_of(&self, of: WorksToward) -> Result<Vec<MilestoneRef>>;
 
     /// Get milestone details with tasks
     async fn get_milestone_details(

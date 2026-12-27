@@ -1094,6 +1094,11 @@ changed at `/api/workspace-milestones/{id}`; one of a project is at
 The milestones that a plan is linked to, of its project or of a workspace, in
 the same shape and the same order.
 
+### GET /api/tasks/{task_id}/objectives -- Protected
+
+The milestones where a task was put by itself, in the same shape and the same
+order. Those of its plan are not told here, though it counts in them.
+
 ### GET /api/workspaces/{slug}/milestones -- Protected
 
 List workspace milestones for a specific workspace.

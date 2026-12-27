@@ -168,6 +168,12 @@ pub struct AddPlanRequest {
     pub plan_id: String,
 }
 
+/// Request to put a task in an objective by itself, whatever its plan is linked to
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddTaskRequest {
+    pub task_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=509 module_routes=509 operations=658 mcp_tools=34 mcp_actions=453 naive_route_occurrences=509
+# counts routes=510 module_routes=510 operations=659 mcp_tools=34 mcp_actions=453 naive_route_occurrences=510
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:867	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:858	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:859	internal=audit_gaps
@@ -844,7 +844,7 @@ R	/api/plans/{plan_id}/critical-path	GET	src/modules/plans.rs:66	tier=protected	
 R	/api/plans/{plan_id}/dependency-graph	GET	src/modules/plans.rs:75	tier=protected	h=read::<Dependencies>
 R	/api/plans/{plan_id}/enrich	POST	src/modules/briefs.rs:43	tier=protected	h=prepare_all
 R	/api/plans/{plan_id}/next-task	GET	src/modules/plans.rs:63	tier=protected	h=read::<NextTask>
-R	/api/plans/{plan_id}/objectives	GET	src/modules/objectives.rs:42	tier=protected	h=list::<OfPlan>
+R	/api/plans/{plan_id}/objectives	GET	src/modules/objectives.rs:43	tier=protected	h=list::<OfPlan>
 R	/api/plans/{plan_id}/project	DELETE	src/modules/plans.rs:57	tier=protected	h=delete::<ItsProject>
 R	/api/plans/{plan_id}/project	PUT	src/modules/plans.rs:57	tier=protected	h=add::<ItsProject>
 R	/api/plans/{plan_id}/run	POST	src/modules/plan_runs.rs:68	tier=protected	h=sign::<UnderWay>
@@ -1018,6 +1018,7 @@ R	/api/tasks/{task_id}/decisions	POST	src/modules/decisions.rs:54	tier=protected
 R	/api/tasks/{task_id}/dependencies	POST	src/modules/tasks.rs:73	tier=protected	h=add::<Dependencies>
 R	/api/tasks/{task_id}/dependencies/{dep_id}	DELETE	src/modules/tasks.rs:77	tier=protected	h=delete::<Dependencies>
 R	/api/tasks/{task_id}/execution-places	GET	src/modules/delegations.rs:51	tier=protected	h=history
+R	/api/tasks/{task_id}/objectives	GET	src/modules/objectives.rs:46	tier=protected	h=list::<OfTask>
 R	/api/tasks/{task_id}/plan	GET	src/modules/tasks.rs:70	tier=protected	h=read::<ItsPlan>
 R	/api/tasks/{task_id}/sessions	GET	src/modules/chats.rs:79	tier=protected	h=sessions::of_a_task
 R	/api/tasks/{task_id}/steps	GET	src/modules/tasks.rs:97	tier=protected	h=list::<Steps>
@@ -1074,7 +1075,7 @@ R	/api/workspaces/{slug}/graph	GET	src/modules/graphs.rs:57	tier=protected	h=of_
 R	/api/workspaces/{slug}/intelligence/summary	GET	src/modules/overviews.rs:55	tier=protected	h=read::<Together>
 R	/api/workspaces/{slug}/milestones	GET	src/modules/workspace_milestones.rs:52	tier=protected	h=list::<Milestones>
 R	/api/workspaces/{slug}/milestones	POST	src/modules/workspace_milestones.rs:52	tier=protected	h=create::<Milestones>
-R	/api/workspaces/{slug}/objectives	GET	src/modules/objectives.rs:36	tier=protected	h=list::<OfWorkspace>
+R	/api/workspaces/{slug}/objectives	GET	src/modules/objectives.rs:37	tier=protected	h=list::<OfWorkspace>
 R	/api/workspaces/{slug}/overview	GET	src/modules/workspaces.rs:60	tier=protected	h=read::<Overview>
 R	/api/workspaces/{slug}/projects	GET	src/modules/workspaces.rs:69	tier=protected	h=list::<Projects>
 R	/api/workspaces/{slug}/projects	POST	src/modules/workspaces.rs:69	tier=protected	h=add::<Projects>

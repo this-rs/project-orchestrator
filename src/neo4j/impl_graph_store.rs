@@ -1804,8 +1804,8 @@ impl ReleaseStore for Neo4jClient {
         self.list_plans_of_milestone(milestone).await
     }
 
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> anyhow::Result<Vec<MilestoneRef>> {
-        self.list_milestones_of_plan(plan_id).await
+    async fn list_milestones_of(&self, of: WorksToward) -> anyhow::Result<Vec<MilestoneRef>> {
+        self.list_milestones_of(of).await
     }
 
     async fn get_milestone_details(

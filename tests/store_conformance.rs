@@ -108,7 +108,7 @@ pub mod conformance {
         ProjectNode, ProjectProfile, ReleaseNode, ReleaseStatus, ResourceNode, ResourceType,
         SessionLinkKind, SessionLinkRow, SessionWithLinks, StepNode, StepStatus,
         SymbolReferenceNode, TaskDeletion, TaskNode, TaskStatus, TraitNode, TransitiveCoChanger,
-        WorkspaceMilestoneNode, WorkspaceNode,
+        WorksToward, WorkspaceMilestoneNode, WorkspaceNode,
     };
     use project_orchestrator::neo4j::{
         AgentExecutionNode, AgentExecutionStatus, CostGroupBy, ExecutionType, GraphStore,
@@ -10713,6 +10713,12 @@ pub mod conformance {
                 .unwrap();
         }
         store.add_task_to_milestone(unknown, kept.id).await.unwrap();
+        let release = a_release(p.id, "1.0.0", 0);
+        store.create_release(&release).await.unwrap();
+        store
+            .add_task_to_release(release.id, kept.id)
+            .await
+            .unwrap();
         store
             .add_task_to_workspace_milestone(unknown, kept.id)
             .await
@@ -10738,14 +10744,25 @@ pub mod conformance {
             let plans = store.list_plans_of_milestone(of).await.unwrap();
             ids(&plans, |p| p.id)
         };
-        let goals = |of: Uuid| async move { store.list_milestones_of_plan(of).await.unwrap() };
+        let goals = |of: Uuid| async move {
+            let of = WorksToward::Plan(of);
+            store.list_milestones_of(of).await.unwrap()
+        };
+        // Those where a task was put by itself; one that is there by its plan, or in a release, is not.
+        let put_in = |task: Uuid| async move {
+            let of = WorksToward::Task(task);
+            store.list_milestones_of(of).await.unwrap()
+        };
         for of in both {
             assert_eq!(plans(of).await, [empty.id, plan.id], "{of:?}");
         }
         assert_eq!(goals(plan.id).await, both);
         assert_eq!(goals(empty.id).await, both);
+        assert_eq!(put_in(kept.id).await, both);
+        assert!(put_in(of_plan.id).await.is_empty());
         for nothing in [other.id, unknown] {
             assert!(goals(nothing).await.is_empty(), "{nothing}");
+            assert!(put_in(nothing).await.is_empty(), "{nothing}");
             let nowhere = MilestoneRef::OfProject(nothing);
             assert!(plans(nowhere).await.is_empty(), "{nothing}");
         }
@@ -10761,6 +10778,7 @@ pub mod conformance {
             [rest.clone(), rest.clone()]
         );
         store.unlink(&included(kept.id)).await.unwrap();
+        assert_eq!(put_in(kept.id).await, both[..1]);
         assert_eq!(
             held(store, own.id, shared.id).await,
             [rest, vec![of_plan.id]]

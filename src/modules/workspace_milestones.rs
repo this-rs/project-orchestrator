@@ -37,7 +37,7 @@ use crate::graph::links::HandLink;
 use crate::neo4j::models::{MilestoneRef, MilestoneStatus, TaskWithPlan, WorkspaceMilestoneNode};
 use crate::neo4j::GraphStore;
 use po_contract::dates::DateChange;
-use po_contract::objectives::{AddPlanRequest, CreateWorkspaceMilestoneRequest};
+use po_contract::objectives::{AddPlanRequest, AddTaskRequest, CreateWorkspaceMilestoneRequest};
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -407,12 +407,6 @@ impl List for Tasks {
         let milestone = read_id(&milestone, "milestone")?;
         Ok(self.0.get_workspace_milestone_tasks(milestone).await?)
     }
-}
-
-/// Request to add a task to a milestone
-#[derive(Deserialize)]
-pub struct AddTaskRequest {
-    pub task_id: String,
 }
 
 impl Add for Tasks {

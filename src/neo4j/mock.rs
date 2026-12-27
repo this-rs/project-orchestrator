@@ -11572,30 +11572,34 @@ impl ReleaseStore for MockGraphStore {
         Ok(found)
     }
 
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
-        let linked = |links: &HashMap<Uuid, Vec<Uuid>>, is_there: &dyn Fn(&Uuid) -> bool| {
-            let to_it = links.iter().filter(|(_, plans)| plans.contains(&plan_id));
-            let ids = to_it.map(|(milestone, _)| *milestone);
-            let mut ids: Vec<Uuid> = ids.filter(is_there).collect();
+    async fn list_milestones_of(&self, of: WorksToward) -> Result<Vec<MilestoneRef>> {
+        let (id, is_there) = match of {
+            WorksToward::Plan(id) => (id, self.plans.read().await.contains_key(&id)),
+            WorksToward::Task(id) => (id, self.tasks.read().await.contains_key(&id)),
+        };
+        if !is_there {
+            return Ok(Vec::new());
+        }
+        let (of_project, of_workspace) = match of {
+            WorksToward::Plan(_) => (&self.milestone_plans, &self.ws_milestone_plans),
+            WorksToward::Task(_) => (&self.milestone_tasks, &self.ws_milestone_tasks),
+        };
+        let holds = |links: &HashMap<Uuid, Vec<Uuid>>| {
+            let to_it = links.iter().filter(|(_, held)| held.contains(&id));
+            let mut ids: Vec<Uuid> = to_it.map(|(milestone, _)| *milestone).collect();
             ids.sort();
             ids
         };
-        if !self.plans.read().await.contains_key(&plan_id) {
-            return Ok(Vec::new());
-        }
         // An end that is not there links nothing, as the `MATCH` of Neo4j.
         let known = self.milestones.read().await;
-        let of_project = linked(&*self.milestone_plans.read().await, &|id| {
-            known.contains_key(id)
-        });
+        let mut of_project = holds(&*of_project.read().await);
+        of_project.retain(|id| known.contains_key(id));
         let known = self.workspace_milestones.read().await;
-        let of_workspace = linked(&*self.ws_milestone_plans.read().await, &|id| {
-            known.contains_key(id)
-        });
+        let mut of_workspace = holds(&*of_workspace.read().await);
+        of_workspace.retain(|id| known.contains_key(id));
         let of_project = of_project.into_iter().map(MilestoneRef::OfProject);
-        Ok(of_project
-            .chain(of_workspace.into_iter().map(MilestoneRef::OfWorkspace))
-            .collect())
+        let of_workspace = of_workspace.into_iter().map(MilestoneRef::OfWorkspace);
+        Ok(of_project.chain(of_workspace).collect())
     }
 
     async fn get_milestone_details(

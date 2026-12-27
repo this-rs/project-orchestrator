@@ -309,6 +309,30 @@ impl IndexLiens {
         let vises = self.porteurs.get(&Lie::Plan(plan)).into_iter().flatten();
         Ok(vises.copied())
     }
+
+    /// What `tache` was put in by itself. A task has few edges: they are read again, and one that comes from what this
+    /// index does not hold refuses, instead of being left out.
+    fn porteurs_de_la_tache(
+        &self,
+        db: &ObrainDB,
+        tache: Uuid,
+        noeud: NodeId,
+    ) -> Result<Vec<Porteur>> {
+        let porteurs = self.porteurs.get(&Lie::Tache(tache));
+        let porteurs: Vec<Porteur> = porteurs.into_iter().flatten().copied().collect();
+        let lues = porteurs
+            .iter()
+            .filter_map(|p| self.liens.get(p)?.get(&Lie::Tache(tache)));
+        let lues: HashSet<EdgeId> = lues.flatten().copied().collect();
+        let aretes = aretes_de_type(db, noeud, Direction::Incoming, INCLUT_TACHE);
+        if let Some((de, _)) = aretes.iter().find(|(_, arete)| !lues.contains(arete)) {
+            bail!(
+                "tâche {tache} : la base porte un lien que l'index n'a pas pu lire ({INCLUT_TACHE} depuis {de:?}) ; la \
+                 réponse serait partielle, elle est refusée"
+            );
+        }
+        Ok(porteurs)
+    }
 }
 
 /// The tasks of a holder, each one once: those it includes, those of the plans that target it.
@@ -934,28 +958,34 @@ impl ObrainGraphStore {
         })
     }
 
-    /// The milestones that a plan targets: those of a project first, then by id.
-    pub(super) fn jalons_vises(&self, plan: Uuid) -> Result<Vec<MilestoneRef>> {
-        self.lire(|_, etat| {
+    /// The milestones that a plan targets, or where a task was put: those of a project first, then by id.
+    pub(super) fn jalons_de(&self, quoi: WorksToward) -> Result<Vec<MilestoneRef>> {
+        self.lire(|db, etat| {
             // One that opening quarantined refuses, by name.
-            if etat.plans.plan(plan)?.is_none() {
-                return Ok(Vec::new());
-            }
-            let mut vises: Vec<(bool, Uuid)> = etat
-                .liens
-                .vises_par(plan)?
+            let porteurs: Vec<Porteur> = match quoi {
+                WorksToward::Plan(plan) => match etat.plans.plan(plan)? {
+                    Some(_) => etat.liens.vises_par(plan)?.collect(),
+                    None => Vec::new(),
+                },
+                WorksToward::Task(tache) => match etat.taches.tache(tache)? {
+                    Some(e) => etat.liens.porteurs_de_la_tache(db, tache, e.noeud)?,
+                    None => Vec::new(),
+                },
+            };
+            let mut jalons: Vec<(bool, Uuid)> = porteurs
+                .into_iter()
                 .filter_map(|porteur| match porteur {
                     Porteur::Jalon(id) => Some((false, id)),
                     Porteur::JalonEspace(id) => Some((true, id)),
                     Porteur::Release(_) => None,
                 })
                 .collect();
-            vises.sort_unstable();
+            jalons.sort_unstable();
             let dit = |(espace, id)| match espace {
                 true => MilestoneRef::OfWorkspace(id),
                 false => MilestoneRef::OfProject(id),
             };
-            Ok(vises.into_iter().map(dit).collect())
+            Ok(jalons.into_iter().map(dit).collect())
         })
     }
 

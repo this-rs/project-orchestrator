@@ -1538,8 +1538,8 @@ impl ReleaseStore for ObrainGraphStore {
         })
     }
 
-    async fn list_milestones_of_plan(&self, plan_id: Uuid) -> Result<Vec<MilestoneRef>> {
-        self.jalons_vises(plan_id)
+    async fn list_milestones_of(&self, of: WorksToward) -> Result<Vec<MilestoneRef>> {
+        self.jalons_de(of)
     }
 
     async fn get_milestone_details(
