@@ -5,35 +5,56 @@
 //! of the React screens, so that one passes from the ones to the others with the same conversation.
 
 mod address;
+mod anchors;
+mod around;
 mod asks;
+mod attach;
+mod beside;
 mod call;
 mod called;
 mod cited;
+mod compacts;
 mod composer;
+mod demands;
 mod doing;
 mod draft;
+mod engine;
 mod export;
+mod files;
+mod from_here;
+mod given;
 mod head;
 mod heard;
+mod held;
 mod list;
+mod look;
+mod namer;
 mod panel;
 mod permit;
 mod piece;
+mod ran;
 mod rename;
 mod row;
 mod said;
 mod scope;
+mod stops;
+mod times;
 mod tool;
+mod tree;
+mod trouble;
 mod welcome;
 
 use leptos::prelude::*;
 use uuid::Uuid;
 
+use crate::talk::naming;
 use crate::tr;
-use po_contract::conversations::ConversationSeen;
+use crate::ui::things;
+use po_contract::conversations::{ConversationSeen, SessionSeen};
 
 pub use address::{asked, with};
 pub use draft::forget_all as forget_drafts;
+pub use from_here::AskHere;
 pub use list::List;
 pub use panel::{Panel, Toggle, opens_what_is_pressed};
 
@@ -45,12 +66,21 @@ fn at(id: Uuid) -> String {
 
 /// What it is called: by what it began with when nobody named it.
 fn title(it: &ConversationSeen) -> String {
-    let named = it.session.title.clone();
-    let named = named.filter(|it| !it.trim().is_empty());
-    named.unwrap_or_else(|| {
+    title_of(&it.session).unwrap_or_else(|| {
         let id = it.session.id.to_string();
         tr!("siteRest.sessions.untitled", id = &id[..8])
     })
+}
+
+/// The same, for whoever says otherwise that nobody named it.
+pub fn title_of(it: &SessionSeen) -> Option<String> {
+    let named = it.title.as_deref().filter(|it| !it.trim().is_empty())?;
+    Some(bare(named))
+}
+
+/// A line that was made of a message, without the numbers of what it names.
+fn bare(text: &str) -> String {
+    naming::without_numbers(text, things::kind_of)
 }
 
 /// How the chat is seen.
@@ -63,6 +93,18 @@ pub enum View {
     /// Over it: the conversations on one side, the one that is read on the other.
     Whole,
 }
+
+/// What is beside the conversation that is read, when one asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// Those that come from the same one.
+    Tree,
+    /// When everything happened in it.
+    Times,
+}
+
+/// From so wide a window on, there is room for it next to the conversation. Under that, it is over it.
+const ROOM_FOR_ASIDE: f64 = 1180.0;
 
 /// The narrowest and the widest it is beside a page, and how it opens the first time.
 const WIDTHS: (f64, f64, f64) = (320.0, 800.0, 400.0);
@@ -78,8 +120,22 @@ pub struct Chat {
     lists: RwSignal<bool>,
     /// Where one that begins opens: a project, by its id, `none`, or all of the workspace when it is empty.
     scope: RwSignal<String>,
+    /// The message that one looked for in it, until it is there.
+    sought: RwSignal<Option<(Uuid, heard::Sought)>>,
+    /// What the one that begins runs on.
+    wants: RwSignal<engine::Wants>,
     /// Something wrote in the place of whoever writes: the cursor goes there.
     writes: Trigger,
+    /// A thing of the app that goes in what one writes, until it is there.
+    given: RwSignal<Option<given::Thing>>,
+    /// The one that is dragged in this page, and whether it is over the chat.
+    carried: RwSignal<Option<given::Thing>>,
+    over: RwSignal<bool>,
+    /// One asks something from the page: about this, or about nothing of it.
+    asks_about: RwSignal<Option<Option<given::Thing>>>,
+    /// What one asked there, until the conversation that it opens has it.
+    asked: RwSignal<Option<from_here::Question>>,
+    aside: RwSignal<Option<Aside>>,
 }
 
 impl Chat {
@@ -96,7 +152,15 @@ impl Chat {
             width: RwSignal::new(width.clamp(WIDTHS.0, WIDTHS.1)),
             lists: RwSignal::new(false),
             scope: RwSignal::new(String::new()),
+            sought: RwSignal::new(None),
+            wants: RwSignal::new(engine::Wants::default()),
             writes: Trigger::new(),
+            given: RwSignal::new(None),
+            carried: RwSignal::new(None),
+            over: RwSignal::new(false),
+            asks_about: RwSignal::new(None),
+            asked: RwSignal::new(None),
+            aside: RwSignal::new(None),
         };
         provide_context(chat);
         chat
@@ -120,13 +184,40 @@ impl Chat {
         self.shows(Some(id));
     }
 
+    /// On a message of it.
+    fn opens_at(&self, id: Uuid, to: heard::Sought) {
+        self.sought.set(Some((id, to)));
+        self.shows(Some(id));
+    }
+
     pub fn begins(&self) {
         self.shows(None);
+    }
+
+    fn shows_aside(&self, which: Aside) {
+        self.aside
+            .update(|it| *it = (*it != Some(which)).then_some(which));
+    }
+
+    /// It is over the conversation: one that goes to another one wants to read that one.
+    fn leaves_narrow_aside(&self) {
+        let wide = window().inner_width().ok().and_then(|it| it.as_f64());
+        let has_room = wide.is_some_and(|it| it >= ROOM_FOR_ASIDE);
+        if self.view.get_untracked() != View::Whole || !has_room {
+            self.aside.set(None);
+        }
     }
 
     fn is_new(&self) -> bool {
         self.id.read().is_none()
     }
+}
+
+/// What the chat hears of the page that it is beside, for as long as one looks at a workspace.
+pub fn listens_to_the_page(chat: Chat, here: crate::shell::Here) {
+    given::listens(chat, here);
+    given::in_every_menu(chat, here);
+    from_here::opens_with_a_key(chat, here);
 }
 
 /// What this browser keeps for whoever uses it. None: it refuses.

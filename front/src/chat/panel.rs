@@ -1,26 +1,73 @@
 //! The place of the chat: beside the page, or over it. It is the same one in both: passing from the one to the other draws
 //! nothing again, and one stays where one was reading.
 
+use gloo_timers::callback::Interval;
 use icondata_lu as lu;
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::NavigateOptions;
 use leptos_router::hooks::{use_location, use_navigate};
+use po_contract::conversations::AtWork;
+use po_contract::events::EntityType;
 use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::{MediaQueryListEvent, PointerEvent};
 
+use super::engine;
 use super::list::List;
 use super::said::{Conversation, New};
-use super::{Chat, View, WIDTH_KEPT_AT, WIDTHS, asked, storage, with};
+use super::{Chat, View, WIDTH_KEPT_AT, WIDTHS, asked, given, storage, with};
+use crate::live;
 use crate::nav::within;
-use crate::tr;
+use crate::reading::{Answer, reading};
+use crate::shell::Here;
 use crate::ui::icon;
+use crate::{api, tr, trn};
 
-/// What opens the chat, and closes it.
+/// How many conversations wait for an answer: a question, or a call that somebody has to allow. It is asked again when one
+/// of them changes, and from time to time: the word of a change can be lost.
+fn waiting() -> Memo<usize> {
+    const EVERY_MS: u32 = 30_000;
+    let live = live::using();
+    let all = reading(move || {
+        live.follow(EntityType::ChatSession);
+        async { api::get::<AtWork>("/api/chat/live-activity").await }
+    });
+    let every = Interval::new(EVERY_MS, move || {
+        // Nobody looks.
+        if !document().hidden() {
+            all.again();
+        }
+    });
+    let every = StoredValue::new_local(Some(every));
+    on_cleanup(move || drop(every.try_update_value(Option::take)));
+    Memo::new(move |_| {
+        all.state.with(|it| match it {
+            Answer::Ready(all) => {
+                let all = all.sessions.values();
+                all.filter(|it| it.pending_permissions > 0 || it.awaits_an_answer())
+                    .count()
+            }
+            _ => 0,
+        })
+    })
+}
+
+/// What opens the chat, and closes it. It says when something in it waits for whoever is here.
 #[component]
 pub fn Toggle() -> impl IntoView {
     let chat = Chat::using();
+    let waits = waiting();
+    let label = move || {
+        let says = tr!("nav.aria.toggleChat");
+        match waits.get() {
+            0 => says,
+            n => format!(
+                "{says} — {}",
+                trn!("front.chat.waiting.one", "front.chat.waiting.other", n)
+            ),
+        }
+    };
     let is_open = move || chat.view.get() != View::Closed;
     let press = move |_| {
         chat.view.update(|view| {
@@ -32,9 +79,10 @@ pub fn Toggle() -> impl IntoView {
     };
     view! {
         <button type="button" class="po-icon-button po-chat-toggle" class:po-icon-button--on=is_open
-            aria-pressed=move || is_open().to_string() aria-label=tr!("nav.aria.toggleChat") title=tr!("nav.aria.toggleChat")
-            on:click=press>
+            aria-pressed=move || is_open().to_string() aria-label=label title=label
+            on:click=press on:dragenter=move |_| given::opens_for_it(chat)>
             {icon(lu::LuMessageCircle)}
+            <Show when=move || { waits.get() > 0 }><i>{move || waits.get()}</i></Show>
         </button>
     }
 }
@@ -236,6 +284,7 @@ pub fn Panel() -> impl IntoView {
             (has_room.get(), " po-chat--both"),
             (chat.lists.get() && !has_room.get(), " po-chat--lists"),
             (pulled.get(), " po-chat--pulled"),
+            (chat.over.get(), " po-chat--over"),
         ] {
             if is {
                 class += name;
@@ -295,16 +344,31 @@ pub fn Panel() -> impl IntoView {
             let _ = body.toggle_attribute_with_force("data-chat-pulled", pulled.get());
         }
     });
+    // What one drags from the page goes in what one writes, wherever it is dropped in the chat.
+    let here = Here::using();
+    let hovers = move |event: web_sys::DragEvent| chat.hovers(&event);
+    let drops = move |event: web_sys::DragEvent| chat.is_given(here, &event);
+    let leaves = move |event: web_sys::DragEvent| {
+        let to = event.related_target();
+        let to = to.and_then(|it| it.dyn_into::<web_sys::Node>().ok());
+        let panel = panel.get_untracked();
+        let stays = panel.is_some_and(|panel| to.is_some_and(|to| panel.contains(Some(&to))));
+        if !stays && chat.over.get_untracked() {
+            chat.over.set(false);
+        }
+    };
     let begins = move |_| chat.begins();
-    let which = move || match chat.id.get() {
+    let which = move |id: Option<Uuid>| match id {
         Some(id) => view! { <Conversation id=id /> }.into_any(),
         None => view! { <New /> }.into_any(),
     };
     view! {
         <section node_ref=panel class=class style=style aria-label=tr!("chatA-messages.panel.chatTitle") inert=move || !is_open.get()
-            on:keydown=escapes>
+            on:keydown=escapes on:dragenter=hovers on:dragover=hovers on:dragleave=leaves on:drop=drops>
             <Edge pulled=pulled />
             <Show when=move || was_open.get()>
+                {engine::provide()}
+                {crate::safe::provide()}
                 <aside class="po-chat-list" aria-label=tr!("chatA-messages.panel.conversations")>
                     <header class="po-chat-head">
                         <h2>{tr!("chatA-messages.panel.conversations")}</h2>
@@ -317,7 +381,8 @@ pub fn Panel() -> impl IntoView {
                     </header>
                     <Show when=move || lists.get()><List /></Show>
                 </aside>
-                <div class="po-chat-one">{which}</div>
+                // Each has an owner of its own: what one says to what is in it, the next one would hear, once it is gone.
+                <div class="po-chat-one"><For each=move || [chat.id.get()] key=|id| *id let(id)>{which(id)}</For></div>
             </Show>
         </section>
     }

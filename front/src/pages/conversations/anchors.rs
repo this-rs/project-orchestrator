@@ -194,7 +194,7 @@ async fn apply(before: Current, target: Target, action: Action) -> Asked<bool> {
     let mut id = before.id;
     for step in steps {
         let written: Written =
-            api::write_if_match(step.method, &step.path, step.body.as_ref(), version).await?;
+            api::write_if(step.method, &step.path, version, step.body.as_ref()).await?;
         if written.version < version
             || written.anchor.session_id != before.session
             || !written.anchor.points_to(target)

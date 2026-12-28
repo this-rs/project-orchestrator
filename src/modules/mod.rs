@@ -39,6 +39,7 @@ mod epistemic;
 mod event_triggers;
 mod feature_graphs;
 mod federation;
+mod figures;
 mod foundation;
 mod graphs;
 mod hooks;
@@ -174,6 +175,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         neural_routing::domain(state),
         sharing::domain(state),
         documents::domain(state),
+        figures::domain(state),
         refs::domain(state),
         hooks::domain(state),
         delegations::domain(state),

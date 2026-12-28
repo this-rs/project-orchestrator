@@ -19,7 +19,8 @@ pub fn kind_of(wire: &str) -> String {
         "skill" => tr!("forms.entityType.skill"),
         "protocol" => tr!("forms.entityType.protocol"),
         "feature_graph" | "featuregraph" => tr!("forms.entityType.feature_graph"),
-        "note" | "rfc" => tr!("nomenclature.notes.singular"),
+        "note" => tr!("nomenclature.notes.singular"),
+        "rfc" => tr!("nomenclature.proposals.singular"),
         "project" => tr!("nomenclature.projects.singular"),
         "milestone" | "workspace_milestone" => tr!("nomenclature.objectives.singular"),
         "workspace" => tr!("nomenclature.workspaces.singular"),
@@ -33,7 +34,7 @@ pub fn kind_of(wire: &str) -> String {
         "step" => tr!("intelPage.graph.legend.step"),
         "release" => tr!("deployments.deployDialog.version"),
         "commit" => tr!("graph.types.commit"),
-        "chat_session" => tr!("graph.types.chat_session"),
+        "chat_session" | "conversation" => tr!("graph.types.chat_session"),
         _ => wire.replace('_', " "),
     }
 }
@@ -92,7 +93,11 @@ pub fn drawing_of(wire: &str) -> Icon {
         "protocol" => lu::LuWorkflow,
         "feature_graph" | "featuregraph" => lu::LuNetwork,
         "note" => lu::LuFileText,
-        "chat_session" => lu::LuMessageSquare,
+        "chat_session" | "conversation" => lu::LuMessageSquare,
+        "rfc" => lu::LuFilePen,
+        "persona" => lu::LuUserRound,
+        "release" => lu::LuTag,
+        "workspace" => lu::LuLayers,
         "document" => lu::LuFiles,
         _ => lu::LuBox,
     }

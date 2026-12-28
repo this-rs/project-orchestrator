@@ -203,6 +203,14 @@ pub async fn renew() -> Asked<()> {
     .await
 }
 
+/// Whether whoever is here decides for everybody: the account that the server names, or anybody where nobody signs in.
+pub fn decides_for_all() -> bool {
+    match using().get_untracked() {
+        Session::In(user) => user.is_none_or(|account| account.is_root),
+        _ => false,
+    }
+}
+
 /// The server knows this person no longer.
 pub fn over() {
     keep(None);

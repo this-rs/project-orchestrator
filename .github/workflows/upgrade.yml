@@ -60,7 +60,7 @@ jobs:
         with:
           node-version: 24
       - name: Check that the loss oracle rejects stale responses
-        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs e2e/vault-upgrade.test.cjs
+        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs e2e/vault-upgrade.test.cjs e2e/chat-transcript.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1

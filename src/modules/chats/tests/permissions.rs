@@ -223,6 +223,9 @@ async fn a_person_revokes_what_they_allowed_for_good() {
         (StatusCode::OK, &json!(true)),
         "{listed}"
     );
+    let read: po_contract::engines::LastingRules = serde_json::from_value(listed.clone()).unwrap();
+    assert!(read.enabled && read.rules[0].holds);
+    assert_eq!(read.rules[0].id, rule.id);
     let shown = &listed["rules"][0];
     let shown = ["rule", "engine", "project", "holds", "sandbox_disabled"].map(|says| &shown[says]);
     assert_eq!(

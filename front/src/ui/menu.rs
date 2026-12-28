@@ -40,9 +40,13 @@ fn opens(event: &web_sys::Event) -> bool {
 }
 
 /// Under the button, or above it when it is low on the screen. Never out of it.
-fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_end: bool) {
+fn place(
+    menu: &web_sys::HtmlElement,
+    button: &web_sys::HtmlElement,
+    from_the_end: bool,
+    most: f64,
+) {
     const GAP: f64 = 4.0;
-    const WIDTH: f64 = 256.0;
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -54,7 +58,7 @@ fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_en
     } else {
         format!(
             "right:auto;left:{}px",
-            at.left().min(width - WIDTH - 8.0).max(8.0)
+            at.left().min(width - most - 8.0).max(8.0)
         )
     };
     let along = if at.bottom() > height * 0.6 {
@@ -70,7 +74,7 @@ fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_en
             at.bottom() + GAP
         )
     };
-    let _ = menu.set_attribute("style", &format!("{across};{along}"));
+    let _ = menu.set_attribute("style", &format!("--po-panel:{most}px;{across};{along}"));
 }
 
 fn items(menu: &web_sys::HtmlElement) -> Vec<web_sys::HtmlElement> {
@@ -96,6 +100,9 @@ pub fn Menu<F: IntoView + 'static>(
     /// Along the end of the button rather than its start.
     #[prop(optional)]
     from_the_end: bool,
+    /// Just before it opens: what is in it can depend on where the button is.
+    #[prop(optional, into)]
+    before_it_opens: Option<Callback<web_sys::Element>>,
     children: Children,
 ) -> impl IntoView {
     let id = unique("menu");
@@ -105,7 +112,10 @@ pub fn Menu<F: IntoView + 'static>(
 
     let before = move |event: web_sys::Event| {
         if let (true, Some(menu), Some(button)) = (opens(&event), menu.get(), button.get()) {
-            place(&menu, &button, from_the_end);
+            if let Some(before) = before_it_opens {
+                before.run((**button).clone());
+            }
+            place(&menu, &button, from_the_end, 256.0);
         }
     };
     let after = move |event: web_sys::Event| {
@@ -141,6 +151,44 @@ pub fn Menu<F: IntoView + 'static>(
         <div node_ref=menu id=id class="po-menu" popover="auto" role="menu" aria-label=label
             on:keydown=moves on:toggle=after on:beforetoggle=before>
             {children()}
+        </div>
+    }
+}
+
+/// A button, and a panel that it opens. What is in it is made when it opens, and stays while one works in it.
+#[component]
+pub fn Opens<F: IntoView + 'static>(
+    #[prop(into)] label: Signal<String>,
+    face: impl FnOnce() -> F + 'static,
+    #[prop(optional, into)] class: String,
+    /// How wide it is, where there is room.
+    width: f64,
+    children: ChildrenFn,
+) -> impl IntoView {
+    let id = unique("panel");
+    let (panel, button) = (NodeRef::<html::Div>::new(), NodeRef::<html::Button>::new());
+    let is_open = RwSignal::new(false);
+    let before = move |event: web_sys::Event| {
+        if let (true, Some(panel), Some(button)) = (opens(&event), panel.get(), button.get()) {
+            is_open.set(true);
+            place(&panel, &button, false, width);
+        }
+    };
+    let after = move |event: web_sys::Event| {
+        is_open.set(opens(&event));
+        if let Some(panel) = panel.get().filter(|_| opens(&event)) {
+            let _ = panel.focus();
+        }
+    };
+    let children = StoredValue::new(children);
+    view! {
+        <button type="button" node_ref=button class=format!("po-menu-button {class}") popovertarget=id.clone()
+            aria-haspopup="dialog" aria-expanded=move || is_open.get().to_string() aria-label=label title=label>
+            {face()}
+        </button>
+        <div node_ref=panel id=id class="po-menu po-panel" popover="auto" role="dialog" tabindex="-1" aria-label=label
+            on:toggle=after on:beforetoggle=before>
+            <Show when=move || is_open.get()>{children.with_value(|it| it())}</Show>
         </div>
     }
 }
@@ -212,6 +260,11 @@ impl Action {
     }
 }
 
+/// What can be done with anything, wherever it is shown. It is said once for all the menus: each gives the button that
+/// opens it, whose place says what it is about.
+#[derive(Clone, Copy)]
+pub struct WithAnything(pub Callback<web_sys::Element, Vec<Action>>);
+
 /// What can be done with one thing, behind three dots.
 #[component]
 pub fn RowMenu(
@@ -222,8 +275,22 @@ pub fn RowMenu(
 ) -> impl IntoView {
     let asked = RwSignal::new(None::<Action>);
     let label = Signal::derive(move || tr!("ui.actionsFor", name = of.get()));
+    let (anything, everywhere) = (use_context::<WithAnything>(), RwSignal::new(Vec::new()));
+    let before = Callback::new(move |button: web_sys::Element| {
+        if let Some(WithAnything(actions)) = anything {
+            everywhere.set(actions.run(button));
+        }
+    });
+    let also = move || {
+        let all = everywhere.get().into_iter().map(|it| {
+            let run = it.run;
+            view! { <MenuItem on_choice=move || run.run(())>{icon(it.icon)}<span>{it.label}</span></MenuItem> }
+        });
+        all.collect_view()
+    };
     view! {
-        <Menu label=label class="po-row-menu" from_the_end=true face=|| icon(lu::LuEllipsis)>
+        <Menu label=label class="po-row-menu" from_the_end=true before_it_opens=before face=|| icon(lu::LuEllipsis)>
+            {also}
             {actions.into_iter().map(|action| {
                 let (label, drawing, danger) = (action.label.clone(), action.icon, action.confirm.is_some());
                 let choose = move || match action.confirm {

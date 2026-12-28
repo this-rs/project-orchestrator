@@ -1,0 +1,46 @@
+{
+  "agent": {"kind": "group", "sockets": {"beam": [0, 0, -0.3]}, "children": [
+    {"kind": "sphere", "r": 0.27, "at": [0, 0, 0.27]},
+    {"kind": "slab", "size": [0.26, 0.06, 0.1], "at": [0, -0.23, 0.31], "mat": "dark"},
+    {"kind": "slab", "size": [0.18, 0.025, 0.025], "at": [0, -0.275, 0.335], "tone": "indigo", "glow": true},
+    {"kind": "group", "at": [-0.34, 0.2, 0.36], "children": [
+      {"kind": "ring", "r": 0.15, "w": 0.035, "mat": "steelL"},
+      {"kind": "slab", "size": [0.27, 0.045, 0.015], "mat": "graphite", "motion": {"kind": "spin", "period": 12}}]},
+    {"kind": "group", "at": [0.34, 0.2, 0.36], "children": [
+      {"kind": "ring", "r": 0.15, "w": 0.035, "mat": "steelL"},
+      {"kind": "slab", "size": [0.27, 0.045, 0.015], "mat": "graphite", "motion": {"kind": "spin", "period": 12, "phase": 0.5}}]},
+    {"kind": "tube", "at": [0, 0, 0.52], "to": [0, 0, 0.62], "r": 0.011, "mat": "steelL"},
+    {"kind": "sphere", "r": 0.03, "at": [0, 0, 0.64], "tone": "indigo", "glow": true, "motion": {"kind": "pulse", "period": 3}}]},
+  "screen": {"kind": "group", "sockets": {"top": [0, 0, 1.3]}, "children": [
+    {"kind": "slab", "size": [0.5, 0.4, 0.12], "mat": "graphite"},
+    {"kind": "slab", "size": [0.12, 0.12, 0.45], "at": [0, 0, 0.12], "mat": "steelL"},
+    {"kind": "slab", "size": [1.1, 0.12, 0.72], "at": [0, 0, 0.55], "mat": "dark"},
+    {"kind": "slab", "size": [0.96, 0.04, 0.58], "at": [0, -0.07, 0.62], "tone": "accent", "glow": true, "motion": {"kind": "pulse", "period": 2}}]},
+  "chip": {"kind": "group", "sockets": {"top": [0, 0, 0.32]}, "children": [
+    {"kind": "slab", "size": [1.0, 1.0, 0.26], "mat": "dark"},
+    {"kind": "slab", "size": [0.52, 0.52, 0.04], "at": [0, 0, 0.26], "tone": "accent", "glow": true, "motion": {"kind": "pulse", "period": 4}},
+    {"kind": "slab", "size": [0.08, 0.8, 0.06], "at": [0.55, 0, 0.06], "mat": "brassL"},
+    {"kind": "slab", "size": [0.08, 0.8, 0.06], "at": [-0.55, 0, 0.06], "mat": "brassL"}]},
+  "flag": {"kind": "group", "sockets": {"base": [0, 0, 0]}, "children": [
+    {"kind": "tube", "at": [0, 0, 0], "to": [0, 0, 1.3], "r": 0.035, "mat": "steelL"},
+    {"kind": "slab", "size": [0.5, 0.05, 0.3], "at": [-0.26, 0, 0.95], "tone": "accent", "glow": true, "motion": {"kind": "bob", "period": 2, "amount": 0.05}}]},
+  "arrow": {"kind": "group", "children": [
+    {"kind": "tube", "at": [-0.4, 0, 0], "to": [0.25, 0, 0], "r": 0.04, "mat": "steelL"},
+    {"kind": "cone", "r": 0.12, "h": 0.24, "at": [0.22, 0, 0], "rot": [0, 90, 0], "mat": "steelL"}]},
+  "server": {"kind": "group", "sockets": {"top": [0, 0, 1.5]}, "children": [
+    {"kind": "slab", "size": [0.8, 0.75, 1.45], "mat": "graphite"},
+    {"kind": "slab", "size": [0.55, 0.04, 0.07], "at": [0, -0.39, 0.35], "tone": "accent", "glow": true, "motion": {"kind": "pulse", "period": 5}},
+    {"kind": "slab", "size": [0.55, 0.04, 0.07], "at": [0, -0.39, 0.7], "tone": "accent", "glow": true, "motion": {"kind": "pulse", "period": 5, "phase": 0.33}},
+    {"kind": "slab", "size": [0.55, 0.04, 0.07], "at": [0, -0.39, 1.05], "tone": "accent", "glow": true, "motion": {"kind": "pulse", "period": 5, "phase": 0.66}}]},
+  "document": {"kind": "group", "children": [
+    {"kind": "slab", "size": [0.9, 1.15, 0.05], "mat": "porcelain"},
+    {"kind": "slab", "size": [0.62, 0.08, 0.02], "at": [0, 0.3, 0.05], "mat": "graphite"},
+    {"kind": "slab", "size": [0.62, 0.08, 0.02], "at": [0, 0.08, 0.05], "mat": "graphite"},
+    {"kind": "slab", "size": [0.4, 0.08, 0.02], "at": [0.11, -0.14, 0.05], "mat": "graphite"}]},
+  "node": {"kind": "group", "sockets": {"top": [0, 0, 1.05]}, "children": [
+    {"kind": "tube", "at": [0, 0, 0], "to": [0, 0, 0.6], "r": 0.03, "mat": "graphite"},
+    {"kind": "sphere", "r": 0.24, "at": [0, 0, 0.8]}]},
+  "step": {"kind": "group", "sockets": {"top": [0, 0, 0.42]}, "children": [
+    {"kind": "slab", "size": [0.62, 1.2, 0.42]},
+    {"kind": "slab", "size": [0.48, 0.04, 0.08], "at": [0, -0.62, 0.26], "tone": "green", "glow": true}]}
+}

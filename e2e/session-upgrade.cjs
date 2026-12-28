@@ -11,6 +11,7 @@ const { createInterface } = require('node:readline')
 const { setTimeout: delay } = require('node:timers/promises')
 const restart = require('node:util').promisify(execFile)
 const { chromium } = require('playwright')
+const { waitForTranscript } = require('./chat-transcript.cjs')
 const { env } = process
 const baseURL = env.PO_TEST_URL, workspace = env.PO_TEST_WORKSPACE
 const sessions = '/api/chat/sessions', providers = '/api/chat/providers'
@@ -229,14 +230,7 @@ async function visible(page, spoken) {
       turns.push({ voice, text: compact(event.content) })
     }
   }
-  await page.waitForFunction(expected => {
-    if (document.querySelector('.po-works, .po-talk-state')) return false
-    const actual = [...document.querySelectorAll('li[data-chat-voice]')].map(turn => ({
-      voice: turn.dataset.chatVoice,
-      text: [...turn.querySelectorAll(':scope > .po-prose, :scope > .po-bubble > .po-prose')].map(p => p.textContent).join('').replace(/\s+/gu, '')
-    }))
-    return JSON.stringify(actual) === JSON.stringify(expected)
-  }, turns, { timeout: 90000 })
+  await waitForTranscript(page, turns)
 }
 
 function identity(record, before, model, route, by) {

@@ -244,6 +244,7 @@ src/
 └── main.rs              # CLI entry point
 
 crates/po-contract/      # What the server answers, as types shared with the screens in Leptos
+crates/po-scene/         # The 3D scenes that an agent describes (```iso-scene): checked, laid out, told at any moment
 front/                   # The screens in Leptos (WebAssembly, no npm), served under /next/ next to the
                          # React ones they replace one by one. Its own workspace: see front/README.md
 
@@ -489,7 +490,9 @@ Conversational interface with Claude Code CLI via Nexus SDK. Uses WebSocket for 
 **Session management:**
 - `GET /api/chat/sessions` — List sessions (pagination, `project_slug` filter)
 - `GET /api/chat/sessions/{id}` — Get session details
-- `GET /api/chat/sessions/{id}/messages` — List message history
+- `GET /api/chat/sessions/{id}/messages` — List message history (`offset`, or `around` a time)
+- `GET /api/chat/sessions/{id}/work` — The open plans and tasks that it is about, and where they are
+- `GET /api/chat/sessions/{id}/spilled/{key}` — A tool result that was too long for a model, whole
 - `DELETE /api/chat/sessions/{id}` — Delete session (closes active process)
 
 **WebSocket Event types:**
@@ -560,6 +563,7 @@ event: error             → {"message": "..."}
 - `GET /api/documents` — Those of a project, a conversation or an entity
 - `GET /api/documents/{id}`, `/chunks`, `/raw`, `DELETE /api/documents/{id}` — One: what is known of it, its text, its bytes
 - `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
+- `POST /api/figures` — The picture (SVG) of a diagram in the language of Mermaid; 400 says why it is none
 
 ### Events WebSocket
 - Opened by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`); the client says `ready`, and is told `auth_ok`

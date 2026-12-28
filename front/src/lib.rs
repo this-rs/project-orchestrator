@@ -16,6 +16,7 @@ pub mod moment;
 pub mod nav;
 pub mod pages;
 pub mod reading;
+pub mod safe;
 pub mod session;
 pub mod shell;
 pub mod talk;

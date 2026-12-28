@@ -1,6 +1,8 @@
 //! What one began to write and did not send: each conversation has its own, and so has each workspace for the one that has
 //! not begun. They are where the React chat keeps them, written the same way: one finds one's words in the other.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -9,6 +11,7 @@ use crate::api::encoded;
 
 const OF_SESSIONS: &str = "chat-drafts";
 const OF_A_WORKSPACE: &str = "chat-draft-workspace:";
+const OF_THINGS: &str = "po.chat.names";
 /// Past this many, the ones that were written first are forgotten.
 const MOST: usize = 50;
 
@@ -67,12 +70,36 @@ pub fn keep(of: &Of, text: &str) {
     };
 }
 
+/// What the things that the drafts name are called: `plan:0f3c…` and its words.
+pub fn names() -> HashMap<(String, String), String> {
+    let Some(Value::Object(all)) = read(OF_THINGS) else {
+        return HashMap::new();
+    };
+    let one = |(of, name): (String, Value)| {
+        let (kind, id) = of.split_once(':')?;
+        Some((
+            (kind.to_string(), id.to_string()),
+            name.as_str()?.to_string(),
+        ))
+    };
+    all.into_iter().filter_map(one).collect()
+}
+
+pub fn names_one(kind: &str, id: &str, name: &str) {
+    if let Some(storage) = storage() {
+        let all = put(read(OF_THINGS), &format!("{kind}:{id}"), name);
+        let _ = storage.set_item(OF_THINGS, &Value::Object(all).to_string());
+    }
+}
+
 /// When one signs out: what was not sent is not for whoever comes next.
 pub fn forget_all() {
     let Some(storage) = storage() else { return };
     let many = storage.length().unwrap_or(0);
     let names = (0..many).filter_map(|n| storage.key(n).ok().flatten());
-    let ours = |name: &String| name == OF_SESSIONS || name.starts_with(OF_A_WORKSPACE);
+    let ours = |name: &String| {
+        [OF_SESSIONS, OF_THINGS].contains(&name.as_str()) || name.starts_with(OF_A_WORKSPACE)
+    };
     for name in names.filter(ours).collect::<Vec<_>>() {
         let _ = storage.remove_item(&name);
     }

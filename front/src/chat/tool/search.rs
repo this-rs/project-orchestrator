@@ -5,7 +5,8 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 
 use super::files::{file_head, some_lines};
-use super::{answered, first, middle, more_lines, said};
+use super::whole::Middle;
+use super::{answered, first, more_lines, said};
 use crate::talk::transcript::Went;
 use crate::talk::{code, compact};
 use crate::{tr, trn};
@@ -215,7 +216,7 @@ pub fn lines(input: &Value, result: Option<&str>, went: Went) -> AnyView {
         {asked(input, Some(says))}
         {drawn}
         {more_lines(many.saturating_sub(MOST))}
-        {cut.map(|it| view! { <p class="po-tool-more">{middle(it.1)}</p> })}
+        {cut.map(|it| view! { <Middle bytes=it.1.1 /> })}
         {(!other.is_empty()).then(|| view! { <p class="po-tool-more">{other}</p> })}
     }
     .into_any()

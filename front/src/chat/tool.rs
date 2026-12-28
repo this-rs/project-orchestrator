@@ -4,21 +4,24 @@
 //! as it was called and as it answered.
 
 mod files;
+mod known;
 mod ours;
 mod search;
 mod shell;
 mod tasks;
 mod web;
+pub mod whole;
 
 use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use serde_json::Value;
 
+use self::whole::Middle;
 use super::call as named;
 use crate::talk::transcript::{Call, Went};
 use crate::talk::{code, compact};
-use crate::ui::{size, things};
+use crate::ui::things;
 use crate::{tr, trn};
 
 pub use ours::Ours;
@@ -113,6 +116,30 @@ impl Tool {
             Self::Ours(it) => things::drawing_of(it.kind),
             Self::Other => lu::LuWrench,
         }
+    }
+
+    /// The drawing of a call. One that is only named, because nobody said what it was called with, has that of its name.
+    pub fn drawing(&self, call: &Call) -> Icon {
+        let name: String = call
+            .tool
+            .chars()
+            .filter(|it| it.is_alphanumeric())
+            .collect();
+        let known = match (self, name.to_ascii_lowercase().as_str()) {
+            (Self::Other, _) if !call.input.is_null() => return self.icon(),
+            (Self::Other, "bash" | "shell") => Self::Shell,
+            (Self::Other, "read") => Self::Read,
+            (Self::Other, "write") => Self::Write,
+            (Self::Other, "edit" | "multiedit" | "notebookedit") => Self::Edit,
+            (Self::Other, "glob") => Self::Glob,
+            (Self::Other, "grep") => Self::Grep,
+            (Self::Other, "webfetch") => Self::Fetch,
+            (Self::Other, "websearch") => Self::Web,
+            (Self::Other, "todowrite") => Self::Tasks,
+            (Self::Other, "agent" | "task") => Self::Agent,
+            _ => return self.icon(),
+        };
+        known.icon()
     }
 
     /// What it is called, where its drawing does not say it all: in a group, for whoever does not see.
@@ -218,11 +245,25 @@ impl Tool {
 /// What one is not told how to draw: what it was called with, and what it gave.
 fn as_it_is(input: &Value, result: Option<&str>, went: Went) -> AnyView {
     let with = named::whole(input);
+    let pictures = result.map(files::pictures).unwrap_or_default();
+    let gave = match pictures.is_empty() {
+        true => answered(result, went),
+        false => {
+            let said = files::beside_pictures(result.unwrap_or_default());
+            let said = Some(said).filter(|it| !it.trim().is_empty());
+            let name = named::gist(input);
+            view! {
+                {said.map(|it| view! { <Text said=it kind="" /> })}
+                <files::Pictures all=pictures name=name />
+            }
+            .into_any()
+        }
+    };
     view! {
         {(!with.is_empty()).then(|| view! {
             <p class="po-code-name">{tr!("chatA-tools.default.input")}</p><Text said=with kind="json" />
         })}
-        {answered(result, went)}
+        {gave}
     }
     .into_any()
 }
@@ -279,15 +320,16 @@ pub fn Text(
     kind: String,
     #[prop(optional)] wrong: bool,
 ) -> impl IntoView {
-    if let Some((start, bytes, end)) = compact::cut(&said) {
+    if let Some((start, (_, bytes), end)) = compact::cut(&said) {
         let part =
             |said: &str| view! { <Text said=said kind=kind.clone() wrong=wrong /> }.into_any();
         return view! {
-            {part(start)}<p class="po-tool-more">{middle(bytes)}</p>{part(end)}
+            {part(start)}<Middle bytes=bytes />{part(end)}
         }
         .into_any();
     }
-    let whole = RwSignal::new(false);
+    let asked = use_context::<whole::Whole>().is_some_and(whole::Whole::is_read);
+    let whole = RwSignal::new(asked);
     let more = said.chars().count().saturating_sub(named::FOLDED);
     let said = StoredValue::new(said);
     let drawn = move || {
@@ -305,11 +347,6 @@ pub fn Text(
         </Show>
     }
     .into_any()
-}
-
-/// What is said in the place of the middle of an answer that the server kept for itself.
-fn middle(bytes: u64) -> String {
-    tr!("front.chat.middle", size = size(bytes))
 }
 
 /// So many of a long list, and how many are not said. `None`: they are all there.

@@ -764,7 +764,7 @@ fn Talks(id: Uuid) -> impl IntoView {
         async move { api::get::<Vec<WorkedOn>>(&format!("{}/sessions", at(id))).await }
     });
     let row = move |WorkedOn { session, .. }: WorkedOn| {
-        let title = session.title.filter(|it| !it.trim().is_empty());
+        let title = crate::chat::title_of(&session);
         let title = title.unwrap_or_else(|| tr!("anchors.linked.untitled"));
         let works = session.activity.is_some_and(|it| it.streaming);
         let when = session.updated_at.timestamp_millis();

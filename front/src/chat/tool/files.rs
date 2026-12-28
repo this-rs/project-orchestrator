@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use serde_json::Value;
 
 use super::super::call as named;
+use super::super::look::Large;
 use super::super::row::short_path;
 use super::{Text, answered, first, more_lines};
 use crate::talk::code;
@@ -155,6 +156,39 @@ pub fn pictures(result: &str) -> Vec<String> {
     all.iter().filter_map(picture).collect()
 }
 
+/// What it said next to them.
+pub fn beside_pictures(result: &str) -> String {
+    let said = serde_json::from_str::<Value>(result).unwrap_or_default();
+    let all = said.as_array().into_iter().flatten();
+    let all = all.filter(|it| said_is(it, "type") == "text");
+    all.map(|it| said_is(it, "text"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Each as wide as the call, and as large as the page once one presses it.
+#[component]
+pub fn Pictures(all: Vec<String>, name: String) -> impl IntoView {
+    let large = RwSignal::new(None::<String>);
+    let named = StoredValue::new(name);
+    let one = move |src: String| {
+        let label = tr!(
+            "chatA-messages.bubble.openAttachment",
+            name = named.get_value()
+        );
+        let shown = src.clone();
+        view! {
+            <button type="button" class="po-picture-opens" aria-label=label on:click=move |_| large.set(Some(src.clone()))>
+                <img class="po-picture" src=shown alt=named.get_value() loading="lazy" />
+            </button>
+        }
+    };
+    view! {
+        {all.into_iter().map(one).collect_view()}
+        {move || large.get().map(|src| view! { <Large src=src name=named.get_value() on_close=Callback::new(move |()| large.set(None)) /> })}
+    }
+}
+
 fn said_is<'a>(it: &'a Value, name: &str) -> &'a str {
     it.get(name).and_then(Value::as_str).unwrap_or_default()
 }
@@ -169,8 +203,7 @@ pub fn read(input: &Value, result: Option<&str>, went: Went) -> AnyView {
     let pictures = pictures(result);
     if !pictures.is_empty() {
         let name = name(input);
-        let one = move |src: String| view! { <img class="po-picture" src=src alt=name.clone() loading="lazy" /> };
-        return view! { {top}{pictures.into_iter().map(one).collect_view()} }.into_any();
+        return view! { {top}<Pictures all=pictures name=name /> }.into_any();
     }
     if result.trim().is_empty() {
         let says = tr!("siteChat.toolRender.emptyFile");
@@ -514,6 +547,10 @@ mod tests {
         assert_eq!(
             pictures(&of("image/png", "iVBO==")),
             ["data:image/png;base64,iVBO=="]
+        );
+        assert_eq!(
+            beside_pictures(r#"[{"type":"text","text":"1280 × 720"},{"type":"image"}]"#),
+            "1280 × 720"
         );
         assert!(pictures(&of("image/svg+xml", "PHN2Zz4=")).is_empty());
         assert!(pictures(&of("image/png", "\" onerror=\"x")).is_empty());

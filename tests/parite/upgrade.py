@@ -320,7 +320,18 @@ def seed(read, root, version):
         add(read, state, n, f"Note du dépôt {n} — déjà écrite\nLigne 2")
     state["search"]["orchiddepot"] = add(read, state, 27, "orchiddepot témoin historique")
     remove(read, state, add(read, state, 28, "Supprimée avant la migration"))
+    settle_anchors(read, state)
     return state
+
+
+def settle_anchors(read, state):
+    """The published versions write a note, then its links. Their orphan sweep can pass in between and
+    link the note to its project: from then on, that link is a part of what the upgrade must keep."""
+    fallback = dict(entity_type="project", entity_id=state["project"])
+    for note_id, asked in state["anchors"].items():
+        anchors = read(f"{NOTES}/{note_id}")["anchors"]
+        if any(link["entity_type"] == "project" for link in anchors):
+            state["anchors"][note_id] = [*asked, fallback]
 
 
 def change(read, state):

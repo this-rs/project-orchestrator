@@ -1,6 +1,7 @@
 //! What a person said, and what they said it with: the server writes the files and the things that a message names at its
 //! end, in two blocks. Who reads it sees neither.
 
+use po_contract::conversations::Point;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -10,20 +11,17 @@ pub struct File {
     pub id: String,
     #[serde(default)]
     pub filename: String,
-}
-
-/// Something that a message points at.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct Pointed {
-    pub kind: String,
-    pub id: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Message {
     pub text: String,
     pub files: Vec<File>,
-    pub points: Vec<Pointed>,
+    pub points: Vec<Point>,
 }
 
 /// The last block of a text, when it is one: what cannot be read stays in the text.
@@ -64,6 +62,10 @@ mod tests {
         let it = Message::of(said);
         assert_eq!(it.text, "Look at #plan:1");
         assert_eq!(it.files[0].filename, "a.pdf");
+        assert_eq!(
+            (it.files[0].mime_type.as_str(), it.files[0].size_bytes),
+            ("x", Some(3))
+        );
         assert_eq!(
             (it.points[0].kind.as_str(), it.points[0].id.as_str()),
             ("plan", "1")

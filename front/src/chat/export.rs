@@ -2,8 +2,10 @@
 
 use po_contract::conversations::ConversationSeen;
 
+use super::engine::efforts;
 use super::title;
 use crate::moment::{Moment, in_full};
+use crate::talk::fault;
 use crate::talk::message::Message;
 use crate::talk::transcript::{Call, Piece, Transcript, Turn, Voice, Word};
 use crate::tr;
@@ -65,11 +67,34 @@ fn piece(it: &Piece) -> Option<String> {
                     .join("\n"),
             )
         }
+        // What was done, and not each time that it said so.
+        Piece::Beside(it) => {
+            let said = it.lines.join("\n");
+            let title = it.title(None).map(|it| quoted(&it));
+            let said = (!said.trim().is_empty()).then(|| fenced(&cut(&said, LONGEST_RESULT)));
+            let all: Vec<String> = [title.flatten(), said].into_iter().flatten().collect();
+            (!all.is_empty()).then(|| all.join("\n\n"))
+        }
         Piece::Word(it) => match it {
-            Word::Wrong(why) | Word::Gone(why) => quoted(why),
+            Word::Wrong(why) | Word::Gone(why) | Word::Notice(why) => quoted(why),
+            Word::Fault(it) => {
+                let title = fault::named(it, None);
+                let says = [title.as_str(), &it.message].map(str::trim);
+                let says: Vec<_> = says.into_iter().filter(|it| !it.is_empty()).collect();
+                quoted(&says.join("\n"))
+            }
+            Word::Moved { from, to, .. } => quoted(&format!("{from} → {to}")),
+            Word::Outage { .. } | Word::Closed(_) => None,
+            Word::Effort { effort, .. } => {
+                let level = efforts::name(effort.as_deref());
+                quoted(&format!("{} → {level}", tr!("routing.effort.title")))
+            }
             Word::Model(model) => quoted(model),
-            Word::Beside { said, .. } => Some(fenced(&cut(said, LONGEST_RESULT))),
-            Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } | Word::Begins { .. } => None,
+            Word::MaxTurns
+            | Word::Compacted { .. }
+            | Word::Recovered { .. }
+            | Word::Again { .. }
+            | Word::Begins { .. } => None,
         },
     }
 }

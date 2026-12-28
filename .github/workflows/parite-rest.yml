@@ -39,7 +39,9 @@ jobs:
     # vérifiées avant la revue. Les autres brouillons restent inchangés.
     if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/qualify-leptos-cutover')
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # L’exécution 52168826079 a pris 104 min avant les deux répétitions.
+    # Les 120 min ont expiré pendant le dernier retour après 301 lectures.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
@@ -182,5 +184,20 @@ jobs:
         with:
           name: parite-rest
           path: ${{ runner.temp }}/parite/*.*
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Conserver les rapports déjà publiés dans le résumé, même si le dernier
+      # retour est interrompu. Ne pas archiver les copies des bases ni le journal.
+      - name: Garder les mesures des deux répétitions
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: parite-repetitions
+          path: |
+            ${{ runner.temp }}/repetition-sans-journal/repetition.md
+            ${{ runner.temp }}/repetition/repetition.md
+            ${{ runner.temp }}/repetition/rejeu.md
+            ${{ runner.temp }}/repetition/rejeu-retour.md
           retention-days: 7
           if-no-files-found: ignore

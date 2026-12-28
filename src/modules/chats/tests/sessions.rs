@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use po_contract::conversations::{Branch, ConversationSeen};
+
 use super::*;
 use crate::auth::jwt::ANONYMOUS_USER_ID;
 use crate::chat::segment_state::{Reason, Rule, SessionState};
@@ -51,6 +53,15 @@ async fn one_that_runs_says_so() {
         assert_eq!(it.get("activity").is_some(), id == runs, "{it}");
         let tree = read(format!("/api/chat/sessions/{id}/tree")).await;
         assert_eq!(tree[0]["status"], status, "{tree}");
+        // What a list says of it is there too, as the screens read it.
+        let branches: Vec<Branch> = serde_json::from_value(tree).unwrap();
+        let listed: ConversationSeen = serde_json::from_value(it).unwrap();
+        let (branch, listed) = (&branches[0], &listed.session);
+        assert_eq!(
+            (&branch.title, branch.updated_at, &branch.activity),
+            (&listed.title, Some(listed.updated_at), &listed.activity)
+        );
+        assert!(branch.message_count.is_some());
     }
 }
 

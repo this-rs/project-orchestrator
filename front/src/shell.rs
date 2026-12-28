@@ -18,7 +18,7 @@ use crate::reading::{Answer, Known, Paged, Pages, Reading, paged, reading};
 use crate::session::{self, Session};
 use crate::texts::{self, LANGUAGES};
 use crate::tr;
-use crate::ui::{Menu, MenuItem, icon};
+use crate::ui::{Figures, Menu, MenuItem, WideFigure, icon};
 
 /// The workspace that is looked at, and what the menu knows of it.
 #[derive(Clone, Copy)]
@@ -237,9 +237,14 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
         path.track();
         is_open.set(false);
     });
-    let chat = Chat::using();
+    let (chat, figures) = (Chat::using(), Figures::provide());
+    chat::listens_to_the_page(chat, Here::using());
+    let presses = move |event: web_sys::MouseEvent| {
+        chat::opens_what_is_pressed(chat, &event);
+        figures.is_pressed(&event);
+    };
     view! {
-        <div class="po-shell" class:po-shell--menu=is_open on:click=move |event| chat::opens_what_is_pressed(chat, &event)>
+        <div class="po-shell" class:po-shell--menu=is_open on:click=presses>
             <Aside />
             <div class="po-veil" on:click=move |_| is_open.set(false)></div>
             <div class="po-main">
@@ -255,6 +260,8 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
                 <main class="po-content"><Outlet /></main>
             </div>
             <chat::Panel />
+            <chat::AskHere />
+            <WideFigure figures=figures />
         </div>
     }
 }

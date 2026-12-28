@@ -6,6 +6,7 @@ const { existsSync, writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { chromium } = require('playwright')
+const { waitForTranscript } = require('./chat-transcript.cjs')
 
 const baseURL = process.env.PO_TEST_URL
 const workspace = process.env.PO_TEST_WORKSPACE
@@ -223,11 +224,10 @@ async function qualify(browser) {
   // The turns on the screen come from the stream or from the history: both must
   // say what is stored, once, and end when the turn does.
   async function compare(turns) {
-    await page.waitForFunction(expected => {
-      const said = voice => document.querySelectorAll('[data-chat-voice="' + voice + '"]').length
-      return said('person') === expected && said('assistant') === expected &&
-        !document.querySelector('.po-works, .po-talk-state')
-    }, turns, { timeout: 90000 })
+    const expected = prompts.slice(0, turns).flatMap(text => [
+      { voice: 'person', text }, { voice: 'assistant', text: answer }
+    ])
+    await waitForTranscript(page, expected)
     const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
     for (const prompt of prompts.slice(0, turns)) assert.equal(text.split(prompt).length - 1, 1)
     // Markdown can add a paragraph break between two provider chunks.

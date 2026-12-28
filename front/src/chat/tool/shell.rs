@@ -64,9 +64,11 @@ pub fn drawn(input: &Value, result: Option<&str>, went: Went) -> AnyView {
         .is_empty()
         .then(|| tr!("chatA-tools.bash.emptyCommand"));
     let wrong = went == Went::Wrong;
+    // One that was left to itself is not over: what it gave says that it began.
+    let beside = input.get("run_in_background").and_then(Value::as_bool) == Some(true);
     let code = result
         .and_then(|it| code(it, wrong))
-        .or((went == Went::Well).then_some(0));
+        .or((went == Went::Well && !beside).then_some(0));
     let ended = code.map(|code| {
         let class = if code == 0 {
             "po-tag-s po-tag-s--good"
@@ -82,7 +84,6 @@ pub fn drawn(input: &Value, result: Option<&str>, went: Went) -> AnyView {
             ..1_000 => format!("{ms} ms"),
             ms => format!("{} s", ms / 1_000),
         });
-    let beside = input.get("run_in_background").and_then(Value::as_bool) == Some(true);
     let folder = [said(input, "cwd"), said(input, "workdir")];
     let folder = folder
         .into_iter()

@@ -1,7 +1,30 @@
+use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
+use wasm_bindgen::prelude::*;
+use web_sys::{HtmlAnchorElement, Url};
 
 use super::Notices;
+use crate::api::{self, Asked, Failure};
 use crate::tr;
+
+/// The browser keeps what is at this address, under this name.
+pub async fn kept_as(at: &str, name: &str) -> Asked<()> {
+    let bytes = api::file(at).await?;
+    let held = Url::create_object_url_with_blob(&bytes);
+    let held = held.map_err(|_| Failure::Unreachable)?;
+    let link = document().create_element("a");
+    if let Ok(link) = link.map(|it| it.unchecked_into::<HtmlAnchorElement>()) {
+        link.set_href(&held);
+        link.set_download(name);
+        link.click();
+    }
+    // The browser has to have begun to read it.
+    let let_go = move || {
+        let _ = Url::revoke_object_url(&held);
+    };
+    Timeout::new(60_000, let_go).forget();
+    Ok(())
+}
 
 /// Puts a text where one pastes from, and says so.
 pub fn copied(notices: Notices, text: String, done: String) {

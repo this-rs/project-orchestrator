@@ -3,7 +3,7 @@
 mod activity;
 mod agenda;
 mod catalog;
-mod conversations;
+pub mod conversations;
 mod decision;
 mod decisions;
 mod documents;

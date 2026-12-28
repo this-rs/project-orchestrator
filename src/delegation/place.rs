@@ -1038,6 +1038,14 @@ mod tests {
         .unwrap();
         assert_eq!(views.0.len(), 1);
         assert_eq!(views.0[0].placement_id, id);
+        // As the screens read it, and with what they send back: the path, word for word.
+        let seen = serde_json::to_value(&views.0).unwrap();
+        let seen: Vec<po_contract::vault::PlaceAsked> = serde_json::from_value(seen).unwrap();
+        assert_eq!(
+            (seen[0].placement_id, seen[0].path.as_str()),
+            (id, views.0[0].path.as_str())
+        );
+        assert_eq!(seen[0].expires_at, views.0[0].expires_at);
         assert_eq!(views.0[0].owner, LIST_OWNER);
         assert!(views.0[0].expires_at.is_some());
 

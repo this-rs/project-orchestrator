@@ -14,8 +14,10 @@ pub mod conversations;
 pub mod dates;
 pub mod decisions;
 pub mod documents;
+pub mod engines;
 pub mod events;
 pub mod feedback;
+pub mod figures;
 pub mod intelligence;
 pub mod notes;
 pub mod objectives;
@@ -25,6 +27,7 @@ pub mod projects;
 pub mod rfcs;
 pub mod settings;
 pub mod tasks;
+pub mod vault;
 pub mod workspaces;
 
 /// Distinguishes "field absent" from "field set to null".

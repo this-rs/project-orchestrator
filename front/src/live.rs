@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use po_contract::events::{CrudEvent, EntityType};
+use po_contract::events::{CrudAction, CrudEvent, EntityType};
 use serde::Deserialize;
 use this_app::convergence::{Continuity, Decision, Frame as Kind};
 use wasm_bindgen::prelude::*;
@@ -35,7 +35,16 @@ pub struct Live {
     pub line: RwSignal<Line>,
     changed: StoredValue<HashMap<EntityType, ArcTrigger>>,
     all: Trigger,
+    /// A task waits for somebody to say where it may write.
+    places: Trigger,
+    /// What a conversation is anchored on changed.
+    anchors: Trigger,
+    /// The last task that something was linked to: a commit, a note.
+    pub brought: RwSignal<Option<String>>,
 }
+
+/// What a change of a task says when it waits for that.
+const ASKS_A_PLACE: &str = "execution_place_confirmation_required";
 
 struct Wire {
     socket: Option<WebSocket>,
@@ -55,6 +64,9 @@ pub fn provide() -> Live {
         line: RwSignal::new(Line::Opening),
         changed: StoredValue::new(HashMap::new()),
         all: Trigger::new(),
+        places: Trigger::new(),
+        anchors: Trigger::new(),
+        brought: RwSignal::new(None),
     };
     let wire = Rc::new(RefCell::new(Wire {
         socket: None,
@@ -99,6 +111,18 @@ impl Live {
         if let Some(trigger) = trigger {
             trigger.track();
         }
+    }
+
+    /// The same, for the places that somebody has to allow: the other changes of a task say nothing of them.
+    pub fn follow_places(&self) {
+        self.all.track();
+        self.places.track();
+    }
+
+    /// The same, for what conversations are about: they change at each word that is said, and their anchors seldom do.
+    pub fn follow_anchors(&self) {
+        self.all.track();
+        self.anchors.track();
     }
 
     fn tell(&self, what: &EntityType) {
@@ -222,6 +246,19 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         Decision::Apply => {}
     }
     if let Some(event) = event {
+        if event.payload.get("event").and_then(|it| it.as_str()) == Some(ASKS_A_PLACE) {
+            live.places.notify();
+        }
+        if event
+            .payload
+            .get("anchors")
+            .is_some_and(|it| it.is_object())
+        {
+            live.anchors.notify();
+        }
+        if let Some(task) = brought_to(&event) {
+            live.brought.set(Some(task));
+        }
         held.told.push(event.entity_type);
         if held.soon.is_none() {
             let wire = wire.clone();
@@ -244,6 +281,25 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         // A numbered write unknown to this version must not silently disappear.
         drop(held);
         live.all.notify();
+    }
+}
+
+/// The task that a commit or a note was linked to.
+fn brought_to(event: &CrudEvent) -> Option<String> {
+    if event.action != CrudAction::Linked {
+        return None;
+    }
+    let said = |name: &str| event.payload.get(name)?.as_str();
+    match event.entity_type {
+        EntityType::Commit => {
+            let to = event.related.as_ref();
+            to.filter(|it| it.entity_type == EntityType::Task)
+                .map(|it| it.entity_id.clone())
+        }
+        EntityType::Note if said("entity_type")?.eq_ignore_ascii_case("task") => {
+            said("entity_id").map(str::to_string)
+        }
+        _ => None,
     }
 }
 

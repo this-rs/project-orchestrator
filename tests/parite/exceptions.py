@@ -44,6 +44,7 @@ MUETTES = {
 }
 # Le même refus des deux côtés : son code, sa raison.
 NEGATIFS = {
+    "/api/chat/sessions/{id}/spilled/{key}": (404, "aucune réponse n'a été coupée ici : `modules::chats` lit la route"),
     "/api/chat/team": (403, "réservée à une conversation"),
     "/api/epistemic/{id}/journal": (404, SANS_OBSERVATION),
     "/api/epistemic/{id}/standing": (404, SANS_OBSERVATION),
@@ -142,6 +143,7 @@ INSTANTS = {
 ECHELLE = "chaque moteur de recherche a son échelle"
 RANG = "le rang suit l'ordre de la liste"
 ARRONDI = "l'index de vecteurs de Neo4j arrondit, celui d'Obrain compare les vecteurs tels qu'ils sont"
+A_SON_HEURE = "chaque serveur lève ses alertes lui-même, à son heure"
 AU_HASARD = "la projection part de positions tirées au hasard"
 RECOMPOSE = "l'épisode d'un protocole est recomposé à chaque lecture"
 SIGNEE = "la signature couvre l'instant de l'export"
@@ -158,6 +160,12 @@ CHAMPS = {
     "/api/notes/search-semantic": {"[].score": ARRONDI},
     "/api/decisions/search-semantic": {"[].score": ARRONDI},
     "/api/plans/{plan_id}/tasks/{task_id}/context": {".similar_code[].relevance": ECHELLE},
+    # Le battement de cœur de chaque serveur relit le dépôt, et lève ou relève ce qu'il y trouve.
+    "/api/alerts": {
+        ".items[].created_at": A_SON_HEURE, ".items[].first_seen": A_SON_HEURE, ".items[].id": A_SON_HEURE,
+        ".items[].last_seen": A_SON_HEURE, ".items[].occurrence_count": A_SON_HEURE,
+    },
+    "/api/attention": {".thinking[].id": A_SON_HEURE, ".thinking[].since": A_SON_HEURE},
     "/api/episodes": {".episodes[].id": RECOMPOSE, ".episodes[].collected_at": RECOMPOSE},
     "/api/projects/{slug}/embeddings/projection": {
         ".points[].x": AU_HASARD, ".points[].y": AU_HASARD,
