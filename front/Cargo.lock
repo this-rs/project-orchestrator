@@ -1172,6 +1172,7 @@ dependencies = [
  "leptos",
  "leptos_router",
  "po-contract",
+ "po-scene",
  "serde",
  "serde_json",
  "this-app",
@@ -1180,6 +1181,13 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "po-scene"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

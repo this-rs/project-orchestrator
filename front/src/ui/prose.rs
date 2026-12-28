@@ -1,8 +1,13 @@
+use std::any::Any;
+
 use leptos::html;
 use leptos::prelude::*;
 use this_ui::views::{markdown::markdown, markdown_click};
+use wasm_bindgen::JsCast;
+use web_sys::HtmlElement;
 
 use super::figure::{self, Figures};
+use super::scene;
 use crate::talk::code;
 use crate::tr;
 
@@ -18,6 +23,88 @@ fn drawn(text: &str) -> String {
         .replace("<ul>", r#"<ul dir="auto">"#)
         .replace("<ol", r#"<ol dir="auto""#);
     coloured(&drawn, is_in_code(text), figure::html)
+}
+
+/// The place of a scene in a text: it is alive, and put there once the text is.
+const HERE: &str = "data-scene";
+
+/// The scenes of a text. At each word that comes the text is written again, and they are not: each goes back to its place.
+#[derive(Clone, Copy)]
+struct Alive {
+    kept: StoredValue<Vec<Kept>, LocalStorage>,
+    /// What they can use is what the text can.
+    within: StoredValue<Owner>,
+}
+
+struct Kept {
+    source: String,
+    room: HtmlElement,
+    /// It is there for as long as this is.
+    _scene: Box<dyn Any>,
+}
+
+impl Alive {
+    fn new() -> Self {
+        Self {
+            kept: StoredValue::new_local(Vec::new()),
+            within: StoredValue::new(Owner::current().unwrap_or_default()),
+        }
+    }
+
+    /// To be called with what is about to be written in `body`.
+    fn follows(self, html: &str, body: NodeRef<html::Div>) {
+        if html.contains(HERE) || self.kept.with_value(|it| !it.is_empty()) {
+            queue_microtask(move || {
+                if let Some(body) = body.try_get_untracked().flatten() {
+                    self.place(&body);
+                }
+            });
+        }
+    }
+
+    fn place(self, body: &HtmlElement) {
+        let Ok(places) = body.query_selector_all(&format!("[{HERE}]")) else {
+            return;
+        };
+        let Some(mut old) = self.kept.try_update_value(std::mem::take) else {
+            return;
+        };
+        let mut kept = Vec::new();
+        for n in 0..places.length() {
+            let place = places
+                .item(n)
+                .and_then(|it| it.dyn_into::<HtmlElement>().ok());
+            let Some((place, source)) =
+                place.and_then(|it| Some((it.clone(), it.get_attribute(HERE)?)))
+            else {
+                continue;
+            };
+            let it = match old.iter().position(|it| it.source == source) {
+                Some(n) => old.remove(n),
+                None => {
+                    let Ok(room) = document().create_element("div") else {
+                        continue;
+                    };
+                    let room = room.unchecked_into::<HtmlElement>();
+                    let shows = source.clone();
+                    let (within, to) = (self.within.get_value(), room.clone());
+                    let scene = within.with(|| {
+                        leptos::mount::mount_to(to, move || view! { <scene::Shown source=shows /> })
+                    });
+                    Kept {
+                        source,
+                        room,
+                        _scene: Box::new(scene),
+                    }
+                }
+            };
+            if it.room.parent_element().as_ref() != Some(place.as_ref()) {
+                let _ = place.append_child(&it.room);
+            }
+            kept.push(it);
+        }
+        self.kept.set_value(kept);
+    }
 }
 
 /// The text ends in a block of code: it is still being written.
@@ -74,6 +161,8 @@ fn coloured(html: &str, last_is_open: bool, figure: impl Fn(&str, &str) -> Strin
         let is_open = last_is_open && !rest.contains(OPENS);
         out.push_str(&match language {
             "mermaid" if !is_open => figure(&text, &block),
+            "iso-scene" if is_open => scene::comes(),
+            "iso-scene" => format!("<div {HERE}=\"{}\"></div>", figure::escaped(text.trim())),
             _ => block,
         });
     }
@@ -115,9 +204,15 @@ pub fn Prose(#[prop(into)] text: Signal<String>) -> impl IntoView {
         }
     });
     let folded = move || is_tall.get() && !unfolded.get();
+    let alive = Alive::new();
+    let written = move || {
+        let html = drawn(&text.read());
+        alive.follows(&html, body);
+        html
+    };
     view! {
         <div node_ref=body class="po-prose vw-message-body" class=("po-prose--folded", folded)
-            inner_html=move || drawn(&text.read())
+            inner_html=written
             on:click:capture=|event| markdown_click(None, event)></div>
         <Show when=move || is_tall.get()>
             <button type="button" class="po-link" aria-expanded=move || unfolded.get().to_string()
@@ -146,15 +241,18 @@ pub fn Written(
     #[prop(into)] text: Signal<String>,
     #[prop(optional_no_strip)] then: Option<Rewrites>,
 ) -> impl IntoView {
+    let (body, alive) = (NodeRef::<html::Div>::new(), Alive::new());
     let drawn = move || {
         let html = drawn(&text.read());
-        match then {
+        let html = match then {
             Some(then) => then.0.with_value(|then| then(html)),
             None => html,
-        }
+        };
+        alive.follows(&html, body);
+        html
     };
     view! {
-        <div class="po-prose vw-message-body" inner_html=drawn on:click:capture=|event| markdown_click(None, event)></div>
+        <div node_ref=body class="po-prose vw-message-body" inner_html=drawn on:click:capture=|event| markdown_click(None, event)></div>
     }
 }
 
@@ -205,6 +303,19 @@ mod tests {
         ] {
             assert_eq!(is_in_code(text), open, "{text}");
         }
+    }
+
+    #[test]
+    fn a_scene_has_its_place_once_it_is_written() {
+        let html = plain("a\n\n```iso-scene\n{\"title\":\"a < b\"}\n```\n\nb");
+        assert!(
+            html.contains("<div data-scene=\"{&quot;title&quot;:&quot;a &lt; b&quot;}\"></div>"),
+            "{html}"
+        );
+        // While it is being written, what is there so far is not a scene.
+        assert!(!plain("```iso-scene\n{\"title\":").contains("data-scene"));
+        // Nothing of what somebody wrote is alive.
+        assert!(!plain("<div data-scene=\"{}\"></div>").contains("<div data"));
     }
 
     #[test]

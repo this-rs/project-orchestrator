@@ -244,6 +244,7 @@ src/
 └── main.rs              # CLI entry point
 
 crates/po-contract/      # What the server answers, as types shared with the screens in Leptos
+crates/po-scene/         # The 3D scenes that an agent describes (```iso-scene): checked, laid out, told at any moment
 front/                   # The screens in Leptos (WebAssembly, no npm), served under /next/ next to the
                          # React ones they replace one by one. Its own workspace: see front/README.md
 

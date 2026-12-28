@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use po_contract::events::{CrudEvent, EntityType};
+use po_contract::events::{CrudAction, CrudEvent, EntityType};
 use serde::Deserialize;
 use this_app::convergence::{Continuity, Decision, Frame as Kind};
 use wasm_bindgen::prelude::*;
@@ -39,6 +39,8 @@ pub struct Live {
     places: Trigger,
     /// What a conversation is anchored on changed.
     anchors: Trigger,
+    /// The last task that something was linked to: a commit, a note.
+    pub brought: RwSignal<Option<String>>,
 }
 
 /// What a change of a task says when it waits for that.
@@ -64,6 +66,7 @@ pub fn provide() -> Live {
         all: Trigger::new(),
         places: Trigger::new(),
         anchors: Trigger::new(),
+        brought: RwSignal::new(None),
     };
     let wire = Rc::new(RefCell::new(Wire {
         socket: None,
@@ -253,6 +256,9 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         {
             live.anchors.notify();
         }
+        if let Some(task) = brought_to(&event) {
+            live.brought.set(Some(task));
+        }
         held.told.push(event.entity_type);
         if held.soon.is_none() {
             let wire = wire.clone();
@@ -275,6 +281,25 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         // A numbered write unknown to this version must not silently disappear.
         drop(held);
         live.all.notify();
+    }
+}
+
+/// The task that a commit or a note was linked to.
+fn brought_to(event: &CrudEvent) -> Option<String> {
+    if event.action != CrudAction::Linked {
+        return None;
+    }
+    let said = |name: &str| event.payload.get(name)?.as_str();
+    match event.entity_type {
+        EntityType::Commit => {
+            let to = event.related.as_ref();
+            to.filter(|it| it.entity_type == EntityType::Task)
+                .map(|it| it.entity_id.clone())
+        }
+        EntityType::Note if said("entity_type")?.eq_ignore_ascii_case("task") => {
+            said("entity_id").map(str::to_string)
+        }
+        _ => None,
     }
 }
 

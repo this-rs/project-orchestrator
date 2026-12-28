@@ -126,7 +126,7 @@ pub fn title(text: &str) -> Option<String> {
     Some(title.chars().take(MOST).collect())
 }
 
-fn escaped(text: &str) -> String {
+pub(super) fn escaped(text: &str) -> String {
     let text = text.replace('&', "&amp;").replace('<', "&lt;");
     text.replace('>', "&gt;").replace('"', "&quot;")
 }

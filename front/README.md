@@ -34,6 +34,7 @@ cargo test                  # the texts, the dates, the addresses: no browser
 | `src/reading.rs` | something that is read, and read again when it changes |
 | `texts/` | every text, in thirteen languages |
 | `../crates/po-contract` | the types of what the server answers, compiled into both |
+| `../crates/po-scene` | the 3D scenes that an agent describes: read, laid out, and told at any moment to `src/ui/scene/` |
 
 ## Move a screen
 
