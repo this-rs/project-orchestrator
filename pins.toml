@@ -21,7 +21,7 @@ rev  = "4638d3d8cd03e3dc30ef9a863713d07e637c6e8b"
 [repo.obrain]
 path = "obrain/obrain-db"
 url  = "https://github.com/obrain-db/obrain.git"
-rev  = "f0410e797366d27d22b16bba431d3d3568730520"
+rev  = "ac0bb6cc099186400e72e74e508c619d1c0e592b"
 
 [repo.atelier]
 path = "this-rs/atelier"
