@@ -5094,6 +5094,14 @@ impl FeatureGraphStore for Neo4jClient {
     ) -> anyhow::Result<Vec<FeatureGraphNode>> {
         self.list_feature_graphs(project_id).await
     }
+    async fn list_feature_graphs_among(
+        &self,
+        wanted: &FeatureGraphsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<(Vec<FeatureGraphNode>, usize)> {
+        self.list_feature_graphs_among(wanted, limit, offset).await
+    }
     async fn delete_feature_graph(&self, id: Uuid) -> anyhow::Result<bool> {
         self.delete_feature_graph(id).await
     }

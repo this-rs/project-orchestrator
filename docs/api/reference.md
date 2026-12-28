@@ -2863,7 +2863,11 @@ The part of the code of a project that makes a feature.
 
 ### GET /api/feature-graphs -- Protected
 
-`{feature_graphs, count}`, the last changed first; `project_id` for those of one project.
+The feature graphs (`{"feature_graphs": [...], "count": 2, "total": 12}`): of a project (`project_id`), of all the projects of a
+workspace (`workspace_slug`), or all of them when neither is told. Each says how much it includes (`entity_count`). `count` is how
+many are answered, `total` how many there are. `search`: words of the name, of the description or of the entry function.
+`sort_by`: `updated_at` (the last changed first, as it is when nothing is told), `name` or `entities`. `limit` (at most 100) and
+`offset` ask for a page; without `limit`, all of them.
 
 ### POST /api/feature-graphs -- Protected
 

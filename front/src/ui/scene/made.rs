@@ -67,12 +67,16 @@ pub fn Made(
     #[prop(into)]
     it: Signal<Arc<Structure>>,
     #[prop(optional)] acts: Option<Acts>,
+    /// Which one is chosen, when a list beside it says it too.
+    #[prop(optional)]
+    only: Option<RwSignal<Option<usize>>>,
     /// Where one is, over the rest.
     #[prop(optional, into)]
     place: Option<ViewFn>,
 ) -> impl IntoView {
     let first = it.get_untracked();
-    let (hand, clock, changed) = (Hand::new(), Clock::new(), Trigger::new());
+    let (mut hand, clock, changed) = (Hand::new(), Clock::new(), Trigger::new());
+    hand.only = only.unwrap_or(hand.only);
     hand.only.set(first.chosen);
     let held = Rc::new(RefCell::new(Held(first)));
     Effect::new({

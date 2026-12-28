@@ -153,6 +153,61 @@ pub fn spelled(name: &str) -> String {
     capital(said.trim())
 }
 
+/// The last part of a name of the code: `src/a/b.rs` → `b.rs`, `chat::Manager` → `Manager`.
+pub fn last_of(name: &str) -> &str {
+    let name = name.trim();
+    let after = |by: &str| name.rfind(by).map_or(0, |at| at + by.len());
+    let last = &name[after("::").max(after("/"))..];
+    if last.is_empty() { name } else { last }
+}
+
+/// Whether this is a name of the code, and not words that somebody wrote.
+pub fn is_code(name: &str) -> bool {
+    let name = name.trim();
+    let turns = |two: (char, char)| two.0.is_lowercase() && two.1.is_uppercase();
+    !name.contains(char::is_whitespace)
+        && (name.contains(['_', '/'])
+            || name.contains("::")
+            || name.chars().zip(name.chars().skip(1)).any(turns))
+}
+
+/// A name of the code, as words: `build_system_prompt` → `Build system prompt`, `HTTPServer` → `HTTP server`.
+pub fn of_code(name: &str) -> String {
+    let name: Vec<char> = last_of(name).chars().collect();
+    let mut words = vec![String::new()];
+    for (n, letter) in name.iter().enumerate() {
+        if matches!(letter, '_' | '-') {
+            words.push(String::new());
+            continue;
+        }
+        let before = n.checked_sub(1).map(|n| name[n]);
+        let after = name.get(n + 1);
+        // `aB` is two words, and so is `ABc`: its great letters are a word of their own.
+        let begins = letter.is_uppercase()
+            && before.is_some_and(|it| {
+                let is_after = it.is_uppercase() && after.is_some_and(|it| it.is_lowercase());
+                it.is_lowercase() || it.is_numeric() || is_after
+            });
+        if begins {
+            words.push(String::new());
+        }
+        if let Some(word) = words.last_mut() {
+            word.push(*letter);
+        }
+    }
+    let is_short_for = |word: &str| word.len() > 1 && !word.chars().any(char::is_lowercase);
+    let one = |word: String| match is_short_for(&word) {
+        true => word,
+        false => word.to_lowercase(),
+    };
+    let said: Vec<String> = words
+        .into_iter()
+        .filter(|word| !word.is_empty())
+        .map(one)
+        .collect();
+    capital(&said.join(" "))
+}
+
 /// What is left to show under the title: all of it, without what is the title already, as a heading or alone.
 pub fn body(text: &str) -> &str {
     let text = text.trim();
@@ -184,6 +239,25 @@ mod tests {
         assert_eq!(title(text).as_deref(), Some("Un index par domaine"));
         assert_eq!(preview(text), "voir la note let a;");
         assert_eq!(title("  \n"), None);
+    }
+
+    #[test]
+    fn a_name_of_the_code_is_said_in_words() {
+        for (name, said) in [
+            ("build_system_prompt", "Build system prompt"),
+            ("ChatManager", "Chat manager"),
+            ("HTTPServer", "HTTP server"),
+            ("parseURL", "Parse URL"),
+            ("src/a.rs::Foo::on_2ndTry", "On 2nd try"),
+            ("main", "Main"),
+            ("_", ""),
+        ] {
+            assert_eq!(of_code(name), said, "{name}");
+        }
+        assert!(is_code("send_message") && is_code("ChatManager") && is_code("a::b"));
+        assert!(!is_code("Chat streaming") && !is_code("chat") && !is_code("PO"));
+        assert_eq!(last_of("src/chat/manager.rs"), "manager.rs");
+        assert_eq!(last_of("src/chat/"), "src/chat/");
     }
 
     #[test]

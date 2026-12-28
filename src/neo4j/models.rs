@@ -2400,6 +2400,68 @@ pub struct FeatureGraphNode {
     pub filter_community: Option<bool>,
 }
 
+/// What comes first in a list of feature graphs. Of two that are as much, the greatest identifier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeatureGraphSort {
+    /// The last changed.
+    #[default]
+    Changed,
+    /// By their name, whatever the case.
+    Name,
+    /// Those that include the most.
+    Entities,
+}
+
+impl std::str::FromStr for FeatureGraphSort {
+    type Err = String;
+
+    fn from_str(said: &str) -> Result<Self, Self::Err> {
+        match said {
+            "updated_at" => Ok(Self::Changed),
+            "name" => Ok(Self::Name),
+            "entities" => Ok(Self::Entities),
+            _ => Err(format!(
+                "Unknown sort: {said} (updated_at, name or entities)"
+            )),
+        }
+    }
+}
+
+/// Which feature graphs a list holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeatureGraphsWanted<'a> {
+    /// Those of these projects. None: of all of them.
+    pub projects: Option<&'a [Uuid]>,
+    /// What the name, the description or the entry function has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
+    pub sort: FeatureGraphSort,
+}
+
+impl FeatureGraphsWanted<'_> {
+    /// Whether this one is of the list.
+    pub fn holds(&self, graph: &FeatureGraphNode) -> bool {
+        let words = self.words.to_lowercase();
+        let said = |text: &str| text.to_lowercase().contains(&words);
+        let is_said = |text: &Option<String>| text.as_deref().is_some_and(said);
+        self.projects
+            .is_none_or(|all| all.contains(&graph.project_id))
+            && (words.is_empty()
+                || said(&graph.name)
+                || is_said(&graph.description)
+                || is_said(&graph.entry_function))
+    }
+
+    /// Which of two comes first, once what they include is counted.
+    pub fn order(&self, a: &FeatureGraphNode, b: &FeatureGraphNode) -> std::cmp::Ordering {
+        let first = match self.sort {
+            FeatureGraphSort::Changed => b.updated_at.cmp(&a.updated_at),
+            FeatureGraphSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            FeatureGraphSort::Entities => b.entity_count.cmp(&a.entity_count),
+        };
+        first.then_with(|| b.id.cmp(&a.id))
+    }
+}
+
 /// Role of an entity within a feature graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

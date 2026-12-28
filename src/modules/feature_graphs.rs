@@ -19,12 +19,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{act, create, delete, in_a_project, list, read, said, serve};
+use super::{act, create, delete, in_a_project, list, read, said, serve, workspace};
 use super::{Act, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Written};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::events::{CrudAction, CrudEvent};
 use crate::neo4j::models::{
     FeatureGraphComparison, FeatureGraphDetail, FeatureGraphNode, FeatureGraphStatistics,
+    FeatureGraphsWanted,
 };
 use crate::neo4j::GraphStore;
 use crate::orchestrator::features::event;
@@ -107,18 +108,49 @@ impl Resource for Features {
 }
 
 #[derive(Deserialize)]
-struct OfProject {
-    /// All the projects, when it is not said.
+struct Which {
+    /// Those of a project. It goes before the workspace. All the projects, when neither is said.
     project_id: Option<Uuid>,
+    /// Those of all the projects of a workspace.
+    workspace_slug: Option<String>,
+    /// In the name, in the description or in the entry function.
+    search: Option<String>,
+    /// `updated_at` when it is not said, `name` or `entities`.
+    sort_by: Option<String>,
+    /// All of them, when it is not said.
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
 }
 
 impl List for Features {
-    type Filter = OfProject;
+    type Filter = Which;
     type Answer = Value;
 
-    async fn list(&self, (): (), of: OfProject) -> Result<Value> {
-        let features = self.0.list_feature_graphs(of.project_id).await?;
-        Ok(json!({"feature_graphs": features, "count": features.len()}))
+    /// `count`: how many are answered; `total`: how many there are.
+    async fn list(&self, (): (), asked: Which) -> Result<Value> {
+        let sort = asked.sort_by.as_deref().map(str::parse).transpose();
+        let sort = sort.map_err(AppError::BadRequest)?.unwrap_or_default();
+        let projects = match (asked.project_id, &asked.workspace_slug) {
+            (Some(project), _) => Some(vec![project]),
+            (None, Some(slug)) => {
+                let workspace = workspace(&*self.0, slug).await?;
+                let projects = self.0.list_workspace_projects(workspace.id).await?;
+                Some(projects.into_iter().map(|project| project.id).collect())
+            }
+            (None, None) => None,
+        };
+        let wanted = FeatureGraphsWanted {
+            projects: projects.as_deref(),
+            words: asked.search.as_deref().unwrap_or_default().trim(),
+            sort,
+        };
+        let limit = asked.limit.map_or(usize::MAX, |limit| limit.clamp(1, 100));
+        let listed = self
+            .0
+            .list_feature_graphs_among(&wanted, limit, asked.offset);
+        let (features, total) = listed.await?;
+        Ok(json!({"feature_graphs": features, "count": features.len(), "total": total}))
     }
 }
 

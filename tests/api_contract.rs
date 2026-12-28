@@ -10689,7 +10689,7 @@ async fn a_feature_is_made_by_hand() {
         (&json!(1), &json!(2))
     );
     let elsewhere = format!("/api/feature-graphs?project_id={}", Uuid::new_v4());
-    let none = json!({"feature_graphs": [], "count": 0});
+    let none = json!({"feature_graphs": [], "count": 0, "total": 0});
     assert_eq!(api.get(&elsewhere).await, (200, none));
 
     let heard = api.since();

@@ -288,6 +288,60 @@ impl Neo4jClient {
         Ok(graphs)
     }
 
+    pub async fn list_feature_graphs_among(
+        &self,
+        wanted: &FeatureGraphsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FeatureGraphNode>, usize)> {
+        const WANTED: &str = "
+            MATCH (fg:FeatureGraph)
+            WHERE ($every OR fg.project_id IN $projects)
+              AND ($words = ''
+                OR toLower(fg.name) CONTAINS $words
+                OR toLower(coalesce(fg.description, '')) CONTAINS $words
+                OR toLower(coalesce(fg.entry_function, '')) CONTAINS $words)
+            ";
+        let projects = wanted.projects.unwrap_or_default().iter();
+        let projects: Vec<String> = projects.map(Uuid::to_string).collect();
+        let asked = |rest: &str| {
+            query(&format!("{WANTED}{rest}"))
+                .param("every", wanted.projects.is_none())
+                .param("projects", projects.clone())
+                .param("words", wanted.words.to_lowercase())
+        };
+        let counted = asked("RETURN count(fg) AS total");
+        let counted = self.execute_with_params(counted).await?;
+        let total = match counted.first() {
+            Some(row) => row.get::<i64>("total")?,
+            None => 0,
+        };
+        if total == 0 {
+            return Ok((vec![], 0));
+        }
+        let order = match wanted.sort {
+            FeatureGraphSort::Changed => "fg.updated_at DESC",
+            FeatureGraphSort::Name => "toLower(fg.name)",
+            FeatureGraphSort::Entities => "entity_count DESC",
+        };
+        let most = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let page = asked(&format!(
+            "RETURN fg, COUNT {{ (fg)-[:INCLUDES_ENTITY]->() }} AS entity_count
+             ORDER BY {order}, fg.id DESC
+             SKIP $offset LIMIT $limit"
+        ));
+        let page = page
+            .param("offset", most(offset))
+            .param("limit", most(limit));
+        let rows = self.execute_with_params(page).await?;
+        let graphs = rows.iter().map(|row| {
+            let mut graph = self.node_to_feature_graph(&row.get("fg")?)?;
+            graph.entity_count = Some(row.get("entity_count")?);
+            Ok(graph)
+        });
+        Ok((graphs.collect::<Result<_>>()?, total as usize))
+    }
+
     pub async fn delete_feature_graph(&self, id: Uuid) -> Result<bool> {
         let q = query(
             "MATCH (fg:FeatureGraph {id: $id})

@@ -90,13 +90,17 @@ pub fn HowItWorks(#[prop(into)] says: String) -> impl IntoView {
 #[component]
 pub fn ListGroup(
     #[prop(into)] title: String,
+    /// What the name means, for whoever stops on it.
+    #[prop(optional, into)]
+    says: String,
     #[prop(into)] count: Signal<usize>,
     /// It folds, and this says when it is open: what is over is there for whoever asks for it.
     #[prop(optional, into)]
     open: Option<Signal<bool>>,
     children: Children,
 ) -> impl IntoView {
-    let head = view! { <h2>{title.clone()}<span>{count}</span></h2> };
+    let says = (!says.is_empty()).then_some(says);
+    let head = view! { <h2 title=says>{title.clone()}<span>{count}</span></h2> };
     let rows = view! { <Rows label=title>{children()}</Rows> };
     match open {
         None => view! { <section class="po-group">{head}{rows}</section> }.into_any(),
