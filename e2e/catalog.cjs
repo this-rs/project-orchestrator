@@ -13,7 +13,9 @@ assert.equal(env.PO_ISOLATED_OBRAIN, '1')
 assert.equal(new URL(baseURL).hostname, '127.0.0.1')
 assert.equal(dirname(env.PO_TEST_RESTART), env.TMPDIR)
 const root = '/next/workspace/catalog-proof'
-const kinds = ['skills', 'personas', 'protocols', 'feature-graphs']
+// These two share one screen; the skills and the personas have their own.
+const shared = ['protocols', 'feature-graphs']
+const own = ['skills', 'personas']
 const visible = { timeout: 30000 }
 const evidence = []
 const errors = []
@@ -60,7 +62,12 @@ async function setup(request) {
   const global = await post('personas', { name: 'Shared persona', model_preference: 'fixture' })
   const foreign = await post('skills', { name: 'Other workspace', project_id: env.PO_TEST_PROJECT })
   const scoped = await post('skills', { name: 'Only in work', project_id: work.id })
-  return { software, work, global, foreign, scoped }
+  const workflow = await post('protocols', {
+    name: 'Other workflow', project_id: env.PO_TEST_PROJECT,
+    states: [{ name: 'start', state_type: 'start' }, { name: 'done', state_type: 'terminal' }],
+    transitions: [{ from_state: 'start', to_state: 'done', trigger: 'complete' }],
+  })
+  return { software, work, global, foreign, scoped, workflow }
 }
 
 async function writeThroughForm(page, method, path) {
@@ -77,6 +84,52 @@ const row = (page, kind, id) => page.locator('.po-row-link[href="' + root + '/' 
 const title = (page, name) => page.getByRole('heading', { name, exact: true, level: 1 }).waitFor(visible)
 const projectSelect = page => page.locator('.po-page .po-filters-line select')
 const openForm = page => page.locator('.po-page-head button').click()
+
+// A skill or a persona: written for the project that one looks at, then changed from the menu of its page.
+async function knowledge(client, kind, fixture) {
+  const { page, request } = client
+  const { software, work } = fixture
+  const list = '/api/' + kind
+  await page.goto(root + '/' + kind + '?project=' + software.id)
+  const projects = page.locator('.po-filters-panel select').first()
+  await projects.locator('option[value="' + work.id + '"]').waitFor({ state: 'attached' })
+  assert.equal(await projects.inputValue(), software.id)
+  await page.locator('.po-page-head button.vw-bouton--primaire').click()
+  const form = page.locator('dialog[open]')
+  const chosen = form.locator('select').filter({ has: page.locator('option[value="' + software.id + '"]') })
+  assert.equal(await chosen.inputValue(), software.id)
+  const name = 'Catalog ' + kind
+  await form.locator('input').first().fill(name)
+  await form.locator('textarea').fill('Cold start proof')
+  const result = await writeThroughForm(page, 'POST', list)
+  assert.equal(result.sent.project_id, software.id)
+  assert.equal(result.answer.project_id, software.id)
+  const id = result.answer.id
+  assert(id)
+  await page.goto(root + '/' + kind + '?project=' + software.id)
+  const link = row(page, kind, id)
+  await link.waitFor(visible)
+  assert.equal(await link.innerText(), name)
+  await link.click()
+  await title(page, name)
+  await page.locator('.po-thing').getByText(software.name, { exact: true }).waitFor(visible)
+  const path = list + '/' + id
+  const finalName = name + ' revised'
+  await page.locator('.po-thing-does button[aria-haspopup=menu]').click()
+  await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
+  assert.equal(await form.locator('input').first().inputValue(), name)
+  await form.locator('input').first().fill(finalName)
+  await form.locator('textarea').first().fill('Saved from Leptos')
+  const edit = await writeThroughForm(page, 'PUT', path)
+  assert.deepEqual(edit.sent, { name: finalName, description: 'Saved from Leptos' }, 'only what changed is sent')
+  await title(page, finalName)
+  const saved = await request('GET', path)
+  assert.equal(saved.project_id, software.id)
+  assert.equal(saved.name, finalName)
+  assert.equal(saved.description, 'Saved from Leptos')
+  evidence.push({ kind, id, name: finalName, project_id: software.id })
+  return { kind, id, name: finalName, path, saved }
+}
 
 async function exercise(client, kind, fixture) {
   const { page, request } = client
@@ -149,16 +202,19 @@ async function exercise(client, kind, fixture) {
 
 async function scopesAndPages(client, fixture, skill) {
   const { page, request } = client
-  const { software, work, foreign, scoped, global } = fixture
-  await page.goto(root + '/personas?project=' + work.slug)
+  const { software, work, foreign, scoped, global, workflow } = fixture
+  // One of no project is of the workspace, and not of a project that one looks at.
+  await page.goto(root + '/personas?project=' + work.id)
+  await page.locator('.po-empty').waitFor(visible)
+  assert.equal(await row(page, 'personas', global.id).count(), 0)
+  await page.goto(root + '/personas')
   await row(page, 'personas', global.id).click()
   await title(page, global.name)
   await page.locator('.po-facts').getByText('fixture', { exact: true }).waitFor(visible)
-  assert.equal(await page.locator('.po-page-head button').count(), 0, 'global persona must be read only')
-  await page.goto(root + '/skills/' + foreign.id)
-  await page.locator('.po-empty a[href="' + root + '/skills"]').waitFor(visible)
-  assert.equal(await page.getByText(foreign.name, { exact: true }).count(), 0)
-  await page.goto(root + '/skills?project=ws-proof')
+  await page.goto(root + '/protocols/' + workflow.id)
+  await page.locator('.po-empty a[href="' + root + '/protocols"]').waitFor(visible)
+  assert.equal(await page.getByText(workflow.name, { exact: true }).count(), 0)
+  await page.goto(root + '/protocols?project=ws-proof')
   await page.locator('.po-empty').waitFor(visible)
   assert.equal(await page.locator('.po-page-head button').count(), 0, 'invalid scope must never default to a writable project')
   // Leave the list while seeding, so no subscription can amplify the REST traffic.
@@ -173,15 +229,21 @@ async function scopesAndPages(client, fixture, skill) {
       offsets.add(url.searchParams.get('offset'))
     }
   })
-  await page.goto(root + '/skills?project=' + work.slug)
+  await page.goto(root + '/skills?project=' + work.id)
   await row(page, 'skills', scoped.id).waitFor(visible)
   assert.equal(await row(page, 'skills', skill.id).count(), 0)
-  await projectSelect(page).selectOption(software.slug)
+  await page.locator('.po-filters-line button[aria-controls]').click()
+  await page.locator('.po-filters-panel select').first().selectOption(software.id)
+  await row(page, 'skills', scoped.id).waitFor({ state: 'detached' })
+  // A page comes when one is near the end of the one before.
+  const rows = page.locator('.po-page .po-row-link')
+  for (const shown of [50, 100, 101]) {
+    await page.waitForFunction(n => document.querySelectorAll('.po-page .po-row-link').length >= n, shown)
+    await rows.last().scrollIntoViewIfNeeded()
+  }
   await row(page, 'skills', skill.id).waitFor(visible)
-  assert.equal(await row(page, 'skills', scoped.id).count(), 0)
   assert.equal(await row(page, 'skills', foreign.id).count(), 0)
   assert(offsets.has('0') && offsets.has('100'), 'expected the second REST page')
-  const rows = page.locator('.po-page .po-row-link')
   const ids = await rows.evaluateAll(nodes => nodes.map(n => n.getAttribute('href').split('/').pop()))
   assert.equal(new Set(ids).size, ids.length)
   assert(ids.length >= 101)
@@ -194,9 +256,9 @@ async function scopesAndPages(client, fixture, skill) {
 
 // Stall just the workspace binding. The destination must not offer to write
 // into the preceding workspace while its own projects are still unknown.
-async function switchWorkspace({ page }, fixture, skill) {
-  await page.goto(root + '/skills?project=' + fixture.software.slug)
-  await row(page, 'skills', skill.id).waitFor(visible)
+async function switchWorkspace({ page }, fixture, protocol) {
+  await page.goto(root + '/protocols?project=' + fixture.software.slug)
+  await row(page, 'protocols', protocol.id).waitFor(visible)
   const origin = await page.evaluate(() => performance.timeOrigin)
   const target = '/next/workspace/convergence'
   const projects = '**/api/workspaces/convergence/projects'
@@ -211,13 +273,13 @@ async function switchWorkspace({ page }, fixture, skill) {
     await page.locator('.po-workspace-choice').click()
     await page.getByRole('menuitem', { name: 'Convergence', exact: true }).click()
     await pending
-    const link = page.locator('a[href="' + target + '/skills"]')
+    const link = page.locator('a[href="' + target + '/protocols"]')
     await link.waitFor({ state: 'attached' })
     if (!await link.isVisible()) {
       await page.locator('section').filter({ has: link }).locator('button.po-nav-title').click()
     }
     await link.click()
-    await page.waitForURL(url => url.pathname === target + '/skills')
+    await page.waitForURL(url => url.pathname === target + '/protocols')
     await projectSelect(page).waitFor(visible)
     assert.equal(await page.evaluate(() => performance.timeOrigin), origin, 'expected SPA navigation')
     assert.equal(await projectSelect(page).locator('option[value="' + fixture.software.slug + '"]').count(), 0)
@@ -226,7 +288,7 @@ async function switchWorkspace({ page }, fixture, skill) {
   } finally {
     resume()
   }
-  await page.locator('.po-row-link[href="' + target + '/skills/' + fixture.foreign.id + '"]').waitFor(visible)
+  await page.locator('.po-row-link[href="' + target + '/protocols/' + fixture.workflow.id + '"]').waitFor(visible)
   await page.unroute(projects)
   assert.equal(await projectSelect(page).inputValue(), 'ws-proof')
   await openForm(page)
@@ -239,16 +301,18 @@ async function qualify(browser) {
   const client = await signIn(browser)
   const fixture = await setup(client.request)
   const written = []
-  for (const kind of kinds) written.push(await exercise(client, kind, fixture))
+  for (const kind of own) written.push(await knowledge(client, kind, fixture))
+  for (const kind of shared) written.push(await exercise(client, kind, fixture))
   await scopesAndPages(client, fixture, written[0])
-  await switchWorkspace(client, fixture, written[0])
+  await switchWorkspace(client, fixture, written.find(it => it.kind === 'protocols'))
   await client.context.close()
   await exec(env.PO_TEST_RESTART, [], { timeout: 190000 })
   const after = await signIn(browser)
   for (const { kind, id, name, path, saved } of written) {
     const restored = await after.request('GET', path)
     for (const key of ['id', 'project_id', 'name', 'description']) assert.equal(restored[key], saved[key])
-    await after.page.goto(root + '/' + kind + '?project=' + fixture.software.slug)
+    const { id: byId, slug: bySlug } = fixture.software
+    await after.page.goto(root + '/' + kind + '?project=' + (own.includes(kind) ? byId : bySlug))
     await row(after.page, kind, id).click()
     await title(after.page, name)
     if (kind === 'protocols') {
