@@ -51,8 +51,7 @@ impl ObrainSearchStore {
         limite: usize,
         filtre: impl Fn(&Cles) -> bool + Send + 'static,
     ) -> MemoryResult<Vec<SearchHit<MessageDocument>>> {
-        const METHODE: &str = "MemoryProvider::search_messages";
-        let trouves = self.chercher(METHODE, requete, limite, Box::new(filtre));
+        let trouves = self.chercher(requete, limite, Box::new(filtre));
         trouves.await.map_err(erreur)
     }
 }

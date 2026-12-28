@@ -651,7 +651,7 @@ async fn finish_copy(dest: &Path, expected: &Prints, nodes: u64, links: u64) -> 
     tokio::task::spawn_blocking(move || crate::obrain::write_base_marker(&marked)).await??;
     let opened = dest.clone();
     let report = tokio::task::spawn_blocking(move || target::opening_report(&opened)).await??;
-    if report != crate::obrain::RapportOuverture::default() {
+    if !report.est_net() {
         let _ = std::fs::remove_file(dest.join(crate::obrain::MARQUEUR_PO));
         anyhow::bail!(
             "the copy is not clean when PO opens it — quarantined nodes: [{}]; opening report: \
@@ -662,7 +662,8 @@ async fn finish_copy(dest: &Path, expected: &Prints, nodes: u64, links: u64) -> 
     tracing::info!(
         nodes,
         links,
-        "storage migration: content fingerprint verified, PO opens the copy with an empty report"
+        steps_without_a_task = ?report.etapes_sans_tache,
+        "storage migration: content fingerprint verified, PO opens the copy with nothing to repair"
     );
     Ok(())
 }
@@ -753,7 +754,8 @@ impl Migrator for Neo4jToObrain {
         tracing::info!(
             ?written,
             messages,
-            events,
+            events = events.lus,
+            events_without_a_conversation = events.sans_conversation,
             "storage migration: the search is built from the copy, with what was said"
         );
         Ok(())
@@ -892,6 +894,49 @@ mod tests {
             !dest.join(crate::obrain::MARQUEUR_PO).exists(),
             "a refused copy is not marked as PO's"
         );
+    }
+
+    /// A base of ten months held both: a step whose task went without it, and projects with no
+    /// codebase from before `declared_path`. Neither is a loss, and neither stops the copy.
+    #[tokio::test]
+    async fn a_step_without_a_task_and_a_project_without_a_codebase_are_copied_as_they_are() {
+        use obrain_common::types::Value;
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("base");
+        let text = |k: &'static str, v: &str| (k, Value::String(v.into()));
+        let step = uuid::Uuid::new_v4().to_string();
+        let created = text("created_at", "2026-02-17T04:09:02.350079Z");
+        let project = |slug: &str| {
+            vec![
+                text("id", &uuid::Uuid::new_v4().to_string()),
+                text("name", slug),
+                text("slug", slug),
+                created.clone(),
+            ]
+        };
+        let mut empty_root = project("empty-root");
+        empty_root.push(text("root_path", ""));
+        let nodes: Vec<(&'static str, Props)> = vec![
+            (
+                "Step",
+                vec![
+                    text("id", &step),
+                    text("description", "done long ago"),
+                    text("status", "Completed"),
+                    ("order", Value::Int64(0)),
+                    created.clone(),
+                ],
+            ),
+            ("Project", project("no-root")),
+            ("Project", empty_root),
+        ];
+        let expected = write_base(&dest, &nodes);
+        finish_copy(&dest, &expected, 3, 0).await.unwrap();
+        let report = target::opening_report(&dest).unwrap();
+        assert_eq!(report.etapes_sans_tache, [step]);
+        // Opened twice by PO, and nothing was written: it is still what was copied.
+        let read = target::read_back(&dest, 3, 0).unwrap();
+        assert_eq!(expected.first_difference(&read), None);
     }
 
     #[tokio::test]

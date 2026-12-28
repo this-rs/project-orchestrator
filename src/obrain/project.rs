@@ -243,11 +243,12 @@ impl IndexProjets {
 
             // A torn path trio. `root_path` is the commit point of an update, and
             // `declared_path` the first thing an update writes: any interruption
-            // leaves them disagreeing. Both checks are pure (no filesystem).
+            // leaves them disagreeing. Both checks are pure (no filesystem). A project with
+            // no codebase may say so with an empty root or with none.
             let declare = get("declared_path").and_then(|v| v.as_str().map(str::to_string));
             let canonique = get("canonical_path").and_then(|v| v.as_str().map(str::to_string));
             let attendu = declared_root_of(&projet.root_path);
-            let dechire = declare.as_deref() != Some(attendu.as_str())
+            let dechire = declare.as_deref().unwrap_or("") != attendu
                 || (!attendu.is_empty() && canonique.as_deref().unwrap_or("").is_empty());
             if dechire {
                 // Recomputed from `root_path`: the one value every state agrees on.
