@@ -173,7 +173,7 @@ body[data-chat-pulled] { cursor: col-resize; user-select: none; }
 .po-found .po-found-more { padding-block: 2px; padding-inline-start: 24px; color: var(--po-ink-3); font-size: 11px; }
 
 /* 4. -------------------------------------------------------------------------------------------- */
-.po-welcome { display: grid; gap: 24px; max-width: 512px; margin: 0 auto; padding-block: 24px 8px; }
+.po-welcome { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; max-width: 512px; margin: 0 auto; padding-block: 24px 8px; }
 .po-welcome > * { animation: po-comes 300ms ease-out backwards; }
 .po-welcome > :nth-child(2) { animation-delay: 80ms; }
 .po-welcome > :nth-child(3) { animation-delay: 160ms; }
@@ -579,10 +579,10 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
 .po-composer-gap { flex: 1; }
 .po-composer-line > .po-icon-button { width: 32px; height: 32px; }
 .po-composer-line > .po-icon-button > .po-icon { width: 16px; height: 16px; }
-.po-composer-drop { position: absolute; z-index: 3; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0;
+.po-composer-drop { position: absolute; z-index: 3; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; margin: 0; padding: 0 20px;
   border: 1.5px dashed var(--po-accent); border-radius: 13px; background: color-mix(in srgb, var(--po-over) 88%, var(--po-accent)); color: var(--po-accent-ink);
   font-size: 13px; font-weight: 500; pointer-events: none; }
-.po-composer-drop > .po-icon { width: 15px; height: 15px; }
+.po-composer-drop > .po-icon { flex: none; width: 15px; height: 15px; }
 
 /* What it runs on: the one line of what one writes says it, and is cut before what one presses. */
 .po-composer-runs { container: runs / inline-size; flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; }
@@ -970,3 +970,71 @@ p.po-pass-done.po-pass-done { display: flex; align-items: center; gap: 6px; marg
 .po-elders > b { flex: none; max-width: 200px; overflow: hidden; color: var(--po-ink-2); font-weight: 500; text-overflow: ellipsis; }
 .po-elders > .po-icon { color: var(--po-ink-3); }
 [dir="rtl"] .po-elders > .po-icon { scale: -1 1; }
+
+/* What is held over the chat goes in the message. */
+.po-chat--over > .po-chat-one { box-shadow: inset 0 0 0 2px var(--po-accent); }
+.po-row-link, .po-board-card, .po-chats-name { -webkit-touch-callout: none; }
+
+/* What it is about: one line, and each of them under it. */
+.po-anchors { flex: none; padding: 2px 16px; border-bottom: 1px solid var(--po-line); font-size: 12px; }
+.po-anchors-line { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 28px; padding: 0; border: 0; background: none; color: var(--po-ink-3); font: inherit; text-align: start; cursor: pointer; }
+.po-anchors-line:hover { color: var(--po-ink-2); }
+.po-anchors-line > * { flex: none; }
+.po-anchors-line > .po-icon { width: 13px; height: 13px; transition: rotate .15s; }
+.po-anchors-line[aria-expanded="true"] > .po-icon { rotate: 90deg; }
+[dir="rtl"] .po-anchors-line[aria-expanded="false"] > .po-icon { rotate: 180deg; }
+.po-anchors-line > i { font-style: normal; font-variant-numeric: tabular-nums; }
+.po-anchors-line > .po-anchors-names { flex: 1; min-width: 0; overflow: hidden; color: var(--po-ink-2); text-overflow: ellipsis; white-space: nowrap; }
+.po-anchors ul { display: grid; margin: 0; padding: 0 0 6px; list-style: none; }
+.po-anchors li { display: flex; align-items: center; gap: 10px; min-height: 32px; min-width: 0; }
+.po-anchor-name { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; color: var(--po-ink); font-size: 13px; text-decoration: none; }
+a.po-anchor-name:hover { text-decoration: underline; }
+.po-anchor-name > .po-icon { flex: none; width: 14px; height: 14px; color: var(--po-ink-3); }
+.po-anchor-name > bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-anchor-name--gone > bdi { text-decoration: line-through; }
+.po-anchor-role { flex: none; color: var(--po-ink-3); }
+.po-anchors .po-status { flex: none; font-size: 12px; }
+.po-anchor-fixed { display: grid; place-items: center; width: 28px; height: 28px; color: var(--po-ink-3); }
+.po-anchor-fixed > .po-icon { width: 12px; height: 12px; }
+@media (prefers-reduced-motion: reduce) { .po-anchors-line > .po-icon { transition: none; } }
+
+/* A question from the page. */
+.po-ask fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.po-ask legend { padding: 0; }
+.po-ask-keys { margin: 4px 0 0; font-size: 12px; }
+.po-ask-about { display: flex; align-items: center; gap: 10px; min-height: 48px; margin-top: 6px; padding: 6px 12px; border: 1px solid var(--po-line); border-radius: 10px; background: var(--po-card); cursor: pointer; }
+.po-ask-about:hover { border-color: var(--po-line-strong); }
+.po-ask-about > input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--po-accent); }
+.po-ask-about > .po-icon { flex: none; width: 16px; height: 16px; color: var(--po-ink-3); }
+.po-ask-about > span { display: grid; min-width: 0; }
+.po-ask-about bdi { overflow: hidden; text-overflow: ellipsis; }
+.po-ask-about small { color: var(--po-ink-3); font-size: 12px; }
+.po-ask-leaves { margin-top: 6px; color: var(--po-ink-3); font-size: 12px; }
+.po-ask-leaves > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; cursor: pointer; list-style: none; }
+.po-ask-leaves > summary::-webkit-details-marker { display: none; }
+.po-ask-leaves > summary > .po-icon { width: 13px; height: 13px; }
+.po-ask-leaves[open] > summary > .po-icon { rotate: 90deg; }
+[dir="rtl"] .po-ask-leaves:not([open]) > summary > .po-icon { rotate: 180deg; }
+.po-ask-leaves > dl { display: grid; gap: 2px; margin: 2px 0 6px; padding: 8px 12px; border-radius: 8px; background: rgba(0, 0, 0, .2); }
+.po-ask-leaves dl > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 8px; }
+.po-ask-leaves dd { margin: 0; color: var(--po-ink-2); overflow-wrap: anywhere; }
+.po-ask-leaves > p { margin: 4px 0 0; }
+
+/* What it belongs to. */
+.po-attach > p { margin: 0; }
+.po-attach ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.po-attach-linked { gap: 4px; }
+.po-attach-linked > li { display: flex; align-items: center; gap: 8px; min-height: 36px; min-width: 0; padding-inline: 12px 4px; border: 1px solid var(--po-line); border-radius: 8px; background: var(--po-card); }
+.po-attach-linked > li > a { flex: 1; min-width: 0; overflow: hidden; color: var(--po-ink); text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+.po-attach-linked > li > a:hover { text-decoration: underline; }
+.po-attach-linked > li > .po-icon, .po-attach-found .po-icon { flex: none; width: 15px; height: 15px; color: var(--po-ink-3); }
+.po-attach-found { max-height: min(340px, 45dvh); overflow-y: auto; overscroll-behavior: contain; }
+.po-attach-found button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 5px 10px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.po-attach-found button:hover:not(:disabled), .po-attach-found button:focus-visible { background: var(--po-hover); }
+.po-attach-found button:disabled { cursor: default; opacity: .6; }
+.po-attach-found button > span:first-of-type { display: grid; flex: 1; min-width: 0; }
+.po-attach-found bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-attach-found small { display: flex; min-width: 0; color: var(--po-ink-3); font-size: 12px; }
+
+/* What it names, and cannot be read from here. */
+.po-cited--unread, .po-fact--unread { color: var(--po-ink-3); font-style: italic; }

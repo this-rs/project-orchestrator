@@ -5,6 +5,7 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::conversations::ConversationSeen;
 
+use super::attach::Attach;
 use super::export::markdown;
 use super::heard::Heard;
 use super::rename::Renames;
@@ -95,9 +96,11 @@ pub fn Head(
     open: Open,
     /// What it is called from now on.
     on_name: Callback<String>,
+    /// What it belongs to changed.
+    on_links: Callback<()>,
 ) -> impl IntoView {
     let (chat, here, notices) = (Chat::using(), Here::using(), use_notices());
-    let renames = RwSignal::new(false);
+    let (renames, attaches) = (RwSignal::new(false), RwSignal::new(false));
     let named = Signal::derive(move || match gone.get() {
         true => tr!("front.chat.notFound"),
         false => it.read().as_ref().map(title).unwrap_or_default(),
@@ -162,6 +165,11 @@ pub fn Head(
             lu::LuPencil,
             move || renames.set(true),
         )];
+        all.push(Action::new(
+            tr!("siteChat.attach.title"),
+            lu::LuLink2,
+            move || attaches.set(true),
+        ));
         if !whole {
             all.push(Action::new(
                 tr!("chatA-messages.panel.copyChat"),
@@ -197,5 +205,6 @@ pub fn Head(
             <State open=open />
             <div class="po-chat-title">{name}{place}</div>
         </Bar>
+        <Attach id=id it=it open=attaches on_change=on_links />
     }
 }

@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::doing::{self, Now};
 use super::heard::Sought;
 use super::row::{Providers, Row};
-use super::{Chat, SESSIONS, storage};
+use super::{Chat, SESSIONS, bare, storage};
 use crate::address::settle;
 use crate::api::{self, with_query};
 use crate::moment::{Moment, Recency, by_recency};
@@ -239,6 +239,7 @@ fn Said(words: RwSignal<String>, project: RwSignal<String>) -> impl IntoView {
             return None;
         };
         let named = it.session_title.filter(|it| !it.trim().is_empty());
+        let named = named.map(|it| bare(&it));
         let named = named.unwrap_or_else(|| {
             tr!(
                 "siteRest.sessions.untitled",

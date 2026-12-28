@@ -1260,7 +1260,7 @@ impl Transcript {
     fn knows(&mut self, voice: Voice, refs: &[Reference]) -> Option<usize> {
         let turn = self.turns.iter().rposition(|it| it.voice == voice)?;
         let known = &mut self.turns[turn].known;
-        for it in refs.iter().filter(|it| it.is_read()) {
+        for it in refs {
             if !known.contains(it) {
                 known.push(it.clone());
             }

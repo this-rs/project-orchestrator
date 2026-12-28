@@ -83,6 +83,61 @@ pub struct AnchorSeen {
     pub state: String,
 }
 
+/// What one conversation is anchored on: `/api/chat/sessions/{id}/anchors`. A change names the version that it read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnchorSet {
+    pub version: u64,
+    pub anchors: Vec<AnchorPlaced>,
+}
+
+/// One of them, with the thing that it is on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnchorPlaced {
+    #[serde(flatten)]
+    pub anchor: AnchorSeen,
+    pub target_type: String,
+    pub target_id: String,
+    /// `user`, `agent`, `system`.
+    #[serde(default)]
+    pub by: String,
+    /// What it was called when it was placed.
+    #[serde(default)]
+    pub snapshot_name: Option<String>,
+}
+
+/// A new one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AnchorAsked {
+    pub target_type: String,
+    pub target_id: String,
+    pub roles: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_name: Option<String>,
+}
+
+/// What came of a change: the version that the set has from then on.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct AnchorChanged {
+    pub version: u64,
+}
+
+/// `promote`, `demote`: it has a role, or has it no more.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct AnchorRoleChange {
+    pub action: &'static str,
+    pub role: &'static str,
+}
+
+/// A plan or a task that a conversation belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Associate {
+    /// `Plan`, `Task`.
+    pub entity_type: &'static str,
+    pub entity_id: Uuid,
+    /// `manual`: somebody said so.
+    pub source: &'static str,
+}
+
 /// A conversation in a workspace, as returned by both session reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationSeen {

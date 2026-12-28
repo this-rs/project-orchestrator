@@ -5,20 +5,22 @@ use icondata_lu as lu;
 use leptos::html;
 use leptos::prelude::*;
 use po_contract::conversations::{
-    Ask, ConversationSeen, Interrupted, QueueChange, Reply as Next, StartConversation,
-    StartedConversation, Waiting,
+    AnchorAsked, Ask, ConversationSeen, Interrupted, Point, QueueChange, Reply as Next,
+    StartConversation, StartedConversation, Waiting,
 };
 use po_contract::engines::{Fault, Move};
 use uuid::Uuid;
 
 use super::engine::{EngineMenu, Lacks, ModeMenu, Open, Target};
 use super::files::{Attach, Attachments, Comes, Files, Ready};
+use super::from_here::Question;
+use super::given::Thing;
 use super::heard::Heard;
 use super::namer::{self, Namer, Pointing, Proposed};
 use super::trouble::{Trouble, Ways};
 use super::{Chat, SESSIONS, at, scope};
 use crate::api::{self, Failure};
-use crate::reading::Reading;
+use crate::reading::{Answer, Reading};
 use crate::shell::Here;
 use crate::talk::line::Talk;
 use crate::talk::message::Message;
@@ -223,6 +225,15 @@ fn Composer(
             let _ = field.set_selection_range(end, end);
         });
     });
+    // Something of the app was given: one can name it once one knows what the server knows.
+    Effect::new(move |_| {
+        if namer.is_ready()
+            && let Some(it) = chat.given.get()
+        {
+            chat.given.set(None);
+            namer.takes_in(it);
+        }
+    });
     let is_empty = Memo::new(move |_| text.read().trim().is_empty());
     let submit = move |event: web_sys::SubmitEvent| {
         event.prevent_default();
@@ -279,6 +290,15 @@ fn Composer(
             <Show when=move || comes.over.get()>
                 <p class="po-composer-drop">{icon(lu::LuPaperclip)}{tr!("chatA-input.composer.drop")}</p>
             </Show>
+            <Show when=move || chat.over.get()>
+                <p class="po-composer-drop">{icon(lu::LuMessageSquarePlus)}<span>{move || {
+                    let name = chat.carried.read().as_ref().and_then(|it| it.name.clone());
+                    match name {
+                        Some(name) => tr!("front.chat.given.dropOne", name = name),
+                        None => tr!("front.chat.given.drop"),
+                    }
+                }}</span></p>
+            </Show>
             {move || why_off.get().filter(|_| target.trouble().is_none()).map(|why| view! { <p class="po-composer-off" role="status">{icon(lu::LuTriangleAlert)}{why}</p> })}
             <Attachments files=files />
             <Pointing namer=namer />
@@ -299,6 +319,14 @@ fn Composer(
             <div class="po-composer-line"><Attach comes=comes /><div class="po-composer-runs"><ModeMenu target=target /><EngineMenu target=target /><Lacks target=target /></div><Go does=does off=off turn=turn /></div>
         </form>
     }
+}
+
+/// After what is written already: neither is lost.
+fn add(text: &mut String, said: &str) {
+    if !text.trim().is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(said);
 }
 
 /// What did not go: what there is to do about it when it is known, else why.
@@ -368,19 +396,19 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
     });
     let target = Target::new(slug, None);
     let goes = With::new(text, project, None, target);
-    let send = Callback::new(move |at_once| {
-        let said = text.get_untracked();
-        if busy.get_untracked() || said.trim().is_empty() {
-            return;
-        }
+    // What one asked from a page is about it from its first word.
+    let about = StoredValue::new(None::<AnchorAsked>);
+    let notices = use_notices();
+    // `own`: it is what one wrote here, and it is not to be written again once it is sent.
+    let leaves = move |said: String,
+                       files: Vec<Uuid>,
+                       points: Vec<Point>,
+                       project: Option<Uuid>,
+                       own: bool| {
         // Where it opens is not known yet: it would open elsewhere than where one asks.
-        let Some(place) = scope::asked(chat, here) else {
+        let Some(place) = scope::asked(chat, here, project) else {
             return;
         };
-        if !goes.can_leave(at_once, error) {
-            return;
-        }
-        let (files, points) = (goes.files.ids(), goes.namer.points());
         let runs = target.opens();
         busy.set(true);
         error.set(None);
@@ -402,16 +430,35 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
                 effort: runs.effort.as_deref(),
             };
             let opened = api::write::<StartedConversation>(Method::POST, SESSIONS, &with).await;
+            if let (Ok(it), Some(anchor)) = (&opened, about.try_get_value().flatten()) {
+                let is_named = points.iter().any(|it| it.id == anchor.target_id);
+                if is_named {
+                    let path = format!("{}/anchors", at(it.session_id));
+                    leptos::task::spawn_local(async move {
+                        let placed = api::change(Method::POST, &path, Some(&anchor)).await;
+                        if placed.is_err() {
+                            notices.but(tr!("anchors.ask.anchorsFailed"));
+                        }
+                    });
+                }
+            }
             if busy.try_set(false).is_some() {
                 return;
             }
             match opened {
                 Err(why) => {
                     sent.set(None);
+                    // It was not written here yet: it is there now, for whoever tries again.
+                    if !own {
+                        text.update(|text| add(text, &said));
+                    }
                     refused(&why, fault, error);
                 }
                 Ok(it) => {
-                    goes.clears();
+                    about.set_value(None);
+                    if own {
+                        goes.clears();
+                    }
                     target.begun();
                     // One that went to another conversation meanwhile stays there: this one is in the list.
                     if chat.id.get_untracked().is_none() {
@@ -420,6 +467,51 @@ pub fn First(text: RwSignal<String>, sent: RwSignal<Option<String>>) -> impl Int
                 }
             }
         });
+    };
+    let send = Callback::new(move |at_once| {
+        let said = text.get_untracked();
+        if busy.get_untracked() || said.trim().is_empty() {
+            return;
+        }
+        if goes.can_leave(at_once, error) {
+            leaves(said, goes.files.ids(), goes.namer.points(), None, true);
+        }
+    });
+    // A question that was asked from a page leaves by itself, once one knows where it opens and how things are named.
+    Effect::new(move |_| {
+        let is_known = !matches!(&*here.projects.state.read(), Answer::Waiting);
+        if !is_known || !goes.namer.is_ready() || busy.get() {
+            return;
+        }
+        let Some(Question {
+            said,
+            about: thing,
+            anchor,
+            project,
+        }) = chat.asked.get()
+        else {
+            return;
+        };
+        chat.asked.set(None);
+        let named = thing.as_ref().and_then(|it| goes.namer.name_of(it));
+        let points = thing.filter(|_| named.is_some());
+        let points = points.map(|Thing { kind, id, .. }| Point { kind, id });
+        let said = match named {
+            Some(name) => format!("{said} {name}"),
+            None => said,
+        };
+        about.set_value(anchor);
+        match untrack(move || target.is_off()) {
+            // Nobody is there to answer: it waits where one writes, and why is said over it.
+            Some(_) => text.update(|text| add(text, &said)),
+            None => leaves(
+                said,
+                Vec::new(),
+                points.into_iter().collect(),
+                project,
+                false,
+            ),
+        }
     });
     view! {
         <Refused fault=fault target=target on_send=send />

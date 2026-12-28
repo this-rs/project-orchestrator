@@ -32,7 +32,7 @@ pub use filters::{Choice, FilterBar, Search, Select};
 pub use gauge::{Gauge, Gauges, percent};
 pub use icon::icon;
 pub use listing::Listing;
-pub use menu::{Action, Confirm, Menu, MenuItem, Opens, RowMenu};
+pub use menu::{Action, Confirm, Menu, MenuItem, Opens, RowMenu, WithAnything};
 pub use more::More;
 pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
 pub use page::{

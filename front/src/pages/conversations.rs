@@ -33,17 +33,15 @@ pub fn Conversations(
         let at = with_query("/api/chat/anchored-sessions", &query);
         async move { api::get::<AnchoredPage>(&at).await }
     });
-    let role = |role: &String| match role.as_str() {
-        "focus" => tr!("anchors.role.focus"),
-        "mention" => tr!("anchors.role.mention"),
-        "origin" => tr!("anchors.role.origin"),
-        _ => role.clone(),
-    };
     let row = move |Anchored { session, anchor }: Anchored| {
-        let title = session.title.filter(|it| !it.trim().is_empty());
+        let title = crate::chat::title_of(&session);
         let title = title.unwrap_or_else(|| tr!("anchors.linked.untitled"));
         let AnchorSeen { roles, state, .. } = anchor;
-        let roles = roles.iter().map(role).collect::<Vec<_>>().join(" · ");
+        let roles = roles
+            .iter()
+            .map(|it| role(it))
+            .collect::<Vec<_>>()
+            .join(" · ");
         let works = session.activity.is_some_and(|it| it.streaming);
         let ms = session.updated_at.timestamp_millis();
         let (tone, state) = anchor_state(&state);
@@ -85,7 +83,17 @@ pub fn Conversations(
     }
 }
 
-fn anchor_state(state: &str) -> (Tone, String) {
+/// In what way a conversation is about it.
+pub fn role(role: &str) -> String {
+    match role {
+        "focus" => tr!("anchors.role.focus"),
+        "mention" => tr!("anchors.role.mention"),
+        "origin" => tr!("anchors.role.origin"),
+        _ => role.to_string(),
+    }
+}
+
+pub fn anchor_state(state: &str) -> (Tone, String) {
     match state {
         "live" => (Tone::Success, tr!("anchors.state.live")),
         "moved" => (Tone::Info, tr!("anchors.state.moved")),

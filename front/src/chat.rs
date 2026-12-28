@@ -5,8 +5,10 @@
 //! of the React screens, so that one passes from the ones to the others with the same conversation.
 
 mod address;
+mod anchors;
 mod around;
 mod asks;
+mod attach;
 mod beside;
 mod call;
 mod called;
@@ -19,6 +21,8 @@ mod draft;
 mod engine;
 mod export;
 mod files;
+mod from_here;
+mod given;
 mod head;
 mod heard;
 mod held;
@@ -40,11 +44,14 @@ mod welcome;
 use leptos::prelude::*;
 use uuid::Uuid;
 
+use crate::talk::naming;
 use crate::tr;
-use po_contract::conversations::ConversationSeen;
+use crate::ui::things;
+use po_contract::conversations::{ConversationSeen, SessionSeen};
 
 pub use address::{asked, with};
 pub use draft::forget_all as forget_drafts;
+pub use from_here::AskHere;
 pub use list::List;
 pub use panel::{Panel, Toggle, opens_what_is_pressed};
 
@@ -56,12 +63,21 @@ fn at(id: Uuid) -> String {
 
 /// What it is called: by what it began with when nobody named it.
 fn title(it: &ConversationSeen) -> String {
-    let named = it.session.title.clone();
-    let named = named.filter(|it| !it.trim().is_empty());
-    named.unwrap_or_else(|| {
+    title_of(&it.session).unwrap_or_else(|| {
         let id = it.session.id.to_string();
         tr!("siteRest.sessions.untitled", id = &id[..8])
     })
+}
+
+/// The same, for whoever says otherwise that nobody named it.
+pub fn title_of(it: &SessionSeen) -> Option<String> {
+    let named = it.title.as_deref().filter(|it| !it.trim().is_empty())?;
+    Some(bare(named))
+}
+
+/// A line that was made of a message, without the numbers of what it names.
+fn bare(text: &str) -> String {
+    naming::without_numbers(text, things::kind_of)
 }
 
 /// How the chat is seen.
@@ -95,6 +111,15 @@ pub struct Chat {
     wants: RwSignal<engine::Wants>,
     /// Something wrote in the place of whoever writes: the cursor goes there.
     writes: Trigger,
+    /// A thing of the app that goes in what one writes, until it is there.
+    given: RwSignal<Option<given::Thing>>,
+    /// The one that is dragged in this page, and whether it is over the chat.
+    carried: RwSignal<Option<given::Thing>>,
+    over: RwSignal<bool>,
+    /// One asks something from the page: about this, or about nothing of it.
+    asks_about: RwSignal<Option<Option<given::Thing>>>,
+    /// What one asked there, until the conversation that it opens has it.
+    asked: RwSignal<Option<from_here::Question>>,
 }
 
 impl Chat {
@@ -114,6 +139,11 @@ impl Chat {
             sought: RwSignal::new(None),
             wants: RwSignal::new(engine::Wants::default()),
             writes: Trigger::new(),
+            given: RwSignal::new(None),
+            carried: RwSignal::new(None),
+            over: RwSignal::new(false),
+            asks_about: RwSignal::new(None),
+            asked: RwSignal::new(None),
         };
         provide_context(chat);
         chat
@@ -150,6 +180,13 @@ impl Chat {
     fn is_new(&self) -> bool {
         self.id.read().is_none()
     }
+}
+
+/// What the chat hears of the page that it is beside, for as long as one looks at a workspace.
+pub fn listens_to_the_page(chat: Chat, here: crate::shell::Here) {
+    given::listens(chat, here);
+    given::in_every_menu(chat, here);
+    from_here::opens_with_a_key(chat, here);
 }
 
 /// What this browser keeps for whoever uses it. None: it refuses.

@@ -157,9 +157,19 @@ async fn session_scope(graph: &dyn GraphStore, id: uuid::Uuid) -> anyhow::Result
             .get_project_by_slug(slug)
             .await?
             .ok_or_else(|| anyhow::anyhow!("project of the session is gone"))?;
+        let own = graph.get_project_workspace(project.id).await?;
+        // Opened on a whole workspace, a session still has a project: the one whose folder it runs in, inferred from its
+        // `cwd` so that it has a context (`create_session`). It says where it works, and not where it is held: what one
+        // names of another project of that workspace is read too.
+        if own
+            .as_ref()
+            .is_some_and(|own| scope.workspace == Some(own.id))
+        {
+            return Ok(scope);
+        }
         scope.project = Some(project.id);
-        if let Some(ws) = graph.get_project_workspace(project.id).await? {
-            scope.workspace = Some(ws.id);
+        if let Some(own) = own {
+            scope.workspace = Some(own.id);
         }
     }
     Ok(scope)
@@ -947,6 +957,20 @@ The user attached these items to their message with #. Each line is a pointer (n
         assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
         let mine = session_in(&w, None, Some("po")).await;
         assert_eq!(status_of_plan_a_in(&mine, &w).await, RefStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn a_session_of_a_workspace_reads_all_its_projects_whatever_folder_it_runs_in() {
+        let w = world().await;
+        // `beta` is the project of its folder: the workspace is what was asked for.
+        let s = session_in(&w, Some("beta"), Some("po")).await;
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::Ok);
+        // The folder of another workspace opens nothing of this one.
+        let mut other = crate::test_helpers::test_workspace();
+        other.slug = "elsewhere".into();
+        w.graph.create_workspace(&other).await.unwrap();
+        let s = session_in(&w, Some("beta"), Some("elsewhere")).await;
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
     }
 
     #[tokio::test]

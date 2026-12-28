@@ -166,10 +166,14 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
         }
         let point = move |it: Point| {
             let drawing = things::drawing_of(&it.kind);
-            let says =
-                named(&it).map_or_else(|| things::short(&it.kind, &it.id), |it| cited::name(&it));
-            let (kind, to) = (things::kind_of(&it.kind), here.leads_to(&it.kind, &it.id));
-            view! { <a class="po-fact po-fact--leads" href=move || to.get() title=kind>{icon(drawing)}<bdi>{says}</bdi></a> }
+            let (known, kind) = (named(&it), things::kind_of(&it.kind));
+            if known.as_ref().is_some_and(|it| !it.is_read()) {
+                let says = format!("{kind} — {}", cited::unread());
+                return view! { <span class="po-fact po-fact--unread">{icon(drawing)}<bdi>{says}</bdi></span> }.into_any();
+            }
+            let says = known.map_or_else(|| things::short(&it.kind, &it.id), |it| cited::name(&it));
+            let to = here.leads_to(&it.kind, &it.id);
+            view! { <a class="po-fact po-fact--leads" href=move || to.get() title=kind>{icon(drawing)}<bdi>{says}</bdi></a> }.into_any()
         };
         let points = points.into_iter().map(point).collect_view();
         Some(view! { <p class="po-typed-with">{points}</p> })

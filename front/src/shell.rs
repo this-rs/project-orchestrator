@@ -238,6 +238,7 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
         is_open.set(false);
     });
     let (chat, figures) = (Chat::using(), Figures::provide());
+    chat::listens_to_the_page(chat, Here::using());
     let presses = move |event: web_sys::MouseEvent| {
         chat::opens_what_is_pressed(chat, &event);
         figures.is_pressed(&event);
@@ -259,6 +260,7 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
                 <main class="po-content"><Outlet /></main>
             </div>
             <chat::Panel />
+            <chat::AskHere />
             <WideFigure figures=figures />
         </div>
     }

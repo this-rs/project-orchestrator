@@ -10,8 +10,10 @@ use po_contract::conversations::Point;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::draft;
+use super::given::Thing;
 use crate::api::{self, with_query};
-use crate::reading::reading;
+use crate::reading::{Answer, reading};
 use crate::shell::Here;
 use crate::talk::naming::{self, Asked, Kind, MOST, Named, byte_at, units_before};
 use crate::ui::{icon, stands, things, words};
@@ -26,27 +28,29 @@ struct Kinds {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-struct Within {
-    name: String,
+pub struct Within {
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    pub name: String,
 }
 
 /// Something that the server found.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-struct Seen {
-    kind: String,
-    id: String,
-    label: String,
+pub struct Seen {
+    pub kind: String,
+    pub id: String,
+    pub label: String,
     #[serde(default)]
-    subtitle: Option<String>,
+    pub subtitle: Option<String>,
     #[serde(default)]
-    project: Option<Within>,
+    pub project: Option<Within>,
     #[serde(default)]
-    entity_status: Option<String>,
+    pub entity_status: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct SeenPage {
-    items: Vec<Seen>,
+pub struct SeenPage {
+    pub items: Vec<Seen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -64,6 +68,8 @@ pub struct Namer {
     text: RwSignal<String>,
     field: NodeRef<html::Textarea>,
     kinds: Memo<Vec<Kind>>,
+    /// Whether one knows which ones the server has: they were read, or they cannot be.
+    are_read: Memo<bool>,
     /// Where one writes, in bytes.
     at: RwSignal<usize>,
     /// The sign that one said no to.
@@ -95,6 +101,7 @@ impl Namer {
                 .filter(|it| it.searchable)
                 .collect::<Vec<_>>()
         });
+        let are_read = Memo::new(move |_| !matches!(&*read.state.read(), Answer::Waiting));
         let (at, left) = (RwSignal::new(0), RwSignal::new(None));
         let asked = Memo::new(move |_| {
             let asked = naming::asked(&text.read(), at.get(), &kinds.read())?;
@@ -108,13 +115,14 @@ impl Namer {
             text,
             field,
             kinds,
+            are_read,
             at,
             left,
             only: RwSignal::new(None),
             chosen: RwSignal::new(0),
             found: RwSignal::new(Found::Nothing),
             asked,
-            called: RwSignal::new(HashMap::new()),
+            called: RwSignal::new(draft::names()),
             says: RwSignal::new(None),
             project,
         };
@@ -229,6 +237,54 @@ impl Namer {
         });
     }
 
+    /// Whether a name can go in what one writes. It is asked again when one knows.
+    pub fn is_ready(self) -> bool {
+        self.are_read.get()
+    }
+
+    /// How a thing is named in a text. None: the server does not know such things.
+    pub fn name_of(self, it: &Thing) -> Option<String> {
+        self.kinds.with_untracked(|all| {
+            let kind = all.iter().find(|one| one.kind == it.kind)?;
+            Some(format!("{}{}:{}", kind.sigil, it.kind, it.id))
+        })
+    }
+
+    /// What one began to write is there again after a reload, and so is what it names.
+    fn is_called(self, kind: String, id: String, name: String) {
+        draft::names_one(&kind, &id, &name);
+        self.called.update(|all| {
+            all.insert((kind, id), name);
+        });
+    }
+
+    /// Something of the app goes in what one writes, at its end.
+    pub fn takes_in(self, it: Thing) {
+        let Some(name) = self.name_of(&it) else {
+            return self.says.set(Some(tr!("front.chat.given.unknown")));
+        };
+        let label = it.name.unwrap_or_else(|| things::short(&it.kind, &it.id));
+        let points = self.points();
+        let is_there = points
+            .iter()
+            .any(|one| one.kind == it.kind && one.id.eq_ignore_ascii_case(&it.id));
+        if !is_there && points.len() >= MOST {
+            return self
+                .says
+                .set(Some(tr!("chatA-input.composer.maxRefs", max = MOST)));
+        }
+        self.says
+            .set(is_there.then(|| tr!("chatA-input.composer.alreadyIn", label = label)));
+        self.is_called(it.kind, it.id, label);
+        let text = self.text.get_untracked();
+        let text = match is_there {
+            true => text,
+            false => naming::with_one_more(&text, &name),
+        };
+        let end = text.len();
+        self.writes(text, end);
+    }
+
     fn picks(self, it: Seen) {
         let Some(asked) = self.asked.get_untracked() else {
             return;
@@ -252,9 +308,7 @@ impl Namer {
         let (text, at) = self
             .text
             .with_untracked(|text| naming::with_name(text, &asked, &name));
-        self.called.update(|all| {
-            all.insert((it.kind, it.id), it.label);
-        });
+        self.is_called(it.kind, it.id, it.label);
         self.writes(text, at);
     }
 

@@ -312,6 +312,40 @@ pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
     (concept.copied(), parts.next().is_some())
 }
 
+/// What an address shows, by its kind and its name on the wire: the other way round of [`of_entity`]. A project and a
+/// workspace are called there by their slug. None: it is a list, or nothing that has a name of its own.
+pub fn entity_at(path: &str) -> Option<(&'static str, String)> {
+    let path = path.split(['?', '#']).next()?;
+    let rest = within(path).strip_prefix("/workspace/")?;
+    let parts: Vec<_> = rest.split('/').filter(|it| !it.is_empty()).collect();
+    let (list, id) = match parts[..] {
+        [slug, list] if list == Overview.segment() => {
+            return Some(("workspace", crate::api::decoded(slug)));
+        }
+        [_, list, id] => (list, id),
+        _ => return None,
+    };
+    let kind = match list {
+        OF_A_PROJECT => "milestone",
+        "chat" | "activity" => "conversation",
+        _ => {
+            let kinds = [
+                (Decisions, "decision"),
+                (Notes, "note"),
+                (Proposals, "rfc"),
+                (Tasks, "task"),
+                (Plans, "plan"),
+                (Personas, "persona"),
+                (Skills, "skill"),
+                (Protocols, "protocol"),
+                (Projects, "project"),
+            ];
+            kinds.into_iter().find(|it| it.0.segment() == list)?.1
+        }
+    };
+    Some((kind, crate::api::decoded(id)))
+}
+
 /// Where a thing is shown, by what it is called on the wire. None: it has no screen (a function, a trait).
 pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
     let segment = match kind.to_ascii_lowercase().as_str() {
@@ -406,6 +440,41 @@ mod tests {
         );
         assert_eq!(of("Skill", "s").as_deref(), Some("/workspace/w/skills/s"));
         assert_eq!(of("Function", "main"), None);
+    }
+
+    #[test]
+    fn an_address_leads_back_to_the_thing_that_it_shows() {
+        for kind in [
+            "decision",
+            "note",
+            "rfc",
+            "task",
+            "plan",
+            "milestone",
+            "skill",
+        ] {
+            let at = of_entity("a b", kind, "x/y").unwrap();
+            assert_eq!(entity_at(&at), Some((kind, "x/y".to_string())), "{at}");
+        }
+        let at = |path: &str| entity_at(path);
+        let one = |kind, id: &str| Some((kind, id.to_string()));
+        assert_eq!(at("/workspace/w/chat/c?x=1#fin"), one("conversation", "c"));
+        assert_eq!(at("/next/workspace/w/projects/po"), one("project", "po"));
+        assert_eq!(
+            at("/next/workspace/a%20b/overview"),
+            one("workspace", "a b")
+        );
+        // A list, a part of a thing, an objective of a workspace, and what is not one of these addresses.
+        for path in [
+            "/workspace/w/plans",
+            "/workspace/w/plans/p/runner",
+            "/workspace/w/milestones/m",
+            "/workspaces",
+            "/",
+            "",
+        ] {
+            assert_eq!(at(path), None, "{path}");
+        }
     }
 
     #[test]

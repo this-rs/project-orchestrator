@@ -37,6 +37,8 @@ pub struct Live {
     all: Trigger,
     /// A task waits for somebody to say where it may write.
     places: Trigger,
+    /// What a conversation is anchored on changed.
+    anchors: Trigger,
 }
 
 /// What a change of a task says when it waits for that.
@@ -61,6 +63,7 @@ pub fn provide() -> Live {
         changed: StoredValue::new(HashMap::new()),
         all: Trigger::new(),
         places: Trigger::new(),
+        anchors: Trigger::new(),
     };
     let wire = Rc::new(RefCell::new(Wire {
         socket: None,
@@ -111,6 +114,12 @@ impl Live {
     pub fn follow_places(&self) {
         self.all.track();
         self.places.track();
+    }
+
+    /// The same, for what conversations are about: they change at each word that is said, and their anchors seldom do.
+    pub fn follow_anchors(&self) {
+        self.all.track();
+        self.anchors.track();
     }
 
     fn tell(&self, what: &EntityType) {
@@ -236,6 +245,13 @@ fn heard(live: Live, wire: &Shared, said: &str) {
     if let Some(event) = event {
         if event.payload.get("event").and_then(|it| it.as_str()) == Some(ASKS_A_PLACE) {
             live.places.notify();
+        }
+        if event
+            .payload
+            .get("anchors")
+            .is_some_and(|it| it.is_object())
+        {
+            live.anchors.notify();
         }
         held.told.push(event.entity_type);
         if held.soon.is_none() {

@@ -2,6 +2,7 @@
 
 use leptos::prelude::*;
 use po_contract::workspaces::ProjectSeen;
+use uuid::Uuid;
 
 use super::Chat;
 use super::row::short_path;
@@ -45,15 +46,18 @@ fn place(workspace: &str, projects: &[ProjectSeen], chosen: &str) -> Place {
     }
 }
 
-/// `None`: the projects are not known yet, and it would open elsewhere than where one asks.
-pub fn asked(chat: Chat, here: Here) -> Option<Place> {
+/// Where one opens: in `project`, or where one chose. `None`: the projects are not known yet, and it would open elsewhere
+/// than where one asks.
+pub fn asked(chat: Chat, here: Here, project: Option<Uuid>) -> Option<Place> {
     let projects = match here.projects.state.get_untracked() {
         crate::reading::Answer::Waiting => return None,
         crate::reading::Answer::Ready(all) => all,
         crate::reading::Answer::Failed(_) => Vec::new(),
     };
     let slug = here.slug.get_untracked();
-    Some(place(&slug, &projects, &chat.scope.get_untracked()))
+    let project = project.map(|it| it.to_string());
+    let chosen = project.unwrap_or_else(|| chat.scope.get_untracked());
+    Some(place(&slug, &projects, &chosen))
 }
 
 #[component]
