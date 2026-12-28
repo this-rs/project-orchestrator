@@ -2482,8 +2482,16 @@ async fn the_personas() {
     assert_eq!((status, &whole["persona_name"]), (200, &json!("store")));
     assert_eq!(whole["files"], weighs("file", "src/obrain/a.rs", 1.0));
     assert_eq!(whole["functions"], weighs("function", "open", 1.0));
-    assert_eq!(whole["notes"], weighs("note", &note.id.to_string(), 0.5));
-    assert_eq!(whole["decisions"], weighs("decision", &decision, 0.5));
+    // The code says its name in its identifier; the rest is told how one calls it.
+    let called = |mut told: Value, name: &str, detail: &str| {
+        told[0]["name"] = json!(name);
+        told[0]["detail"] = json!(detail);
+        told
+    };
+    let its_note = weighs("note", &note.id.to_string(), 0.5);
+    assert_eq!(whole["notes"], called(its_note, "close the base", "gotcha"));
+    let its_decision = weighs("decision", &decision, 0.5);
+    assert_eq!(whole["decisions"], called(its_decision, "obrain", "it"));
     assert_eq!(whole["skills"][0]["entity_id"], json!(skill));
     assert_eq!(whole["protocols"][0]["entity_id"], json!(protocol));
     assert_eq!(whole["parents"][0]["entity_id"], global["id"]);
@@ -2635,7 +2643,7 @@ async fn the_personas() {
     assert_eq!(whole["files"].as_array().map(Vec::len), Some(2));
     assert_eq!(whole["functions"], weighs("function", "main", 1.0));
     let nothing = json!({"project_id": project.id, "name": "api"});
-    let why = "at least one of file_pattern or entry_function is required";
+    let why = "at least one of file_pattern, entry_function or community_id is required";
     let refused = api.ask("POST", &build, Some(nothing)).await;
     assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
     let here = format!("project_id={}", project.id);

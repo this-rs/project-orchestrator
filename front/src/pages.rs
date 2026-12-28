@@ -16,6 +16,8 @@ mod objectives;
 mod one;
 mod operations;
 mod parts;
+mod persona;
+mod personas;
 mod plan;
 mod plans;
 mod project;
@@ -34,7 +36,7 @@ mod workspaces;
 
 pub use activity::{Activity, Conversation};
 pub use agenda::Today;
-pub use catalog::{FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols};
+pub use catalog::{FeatureGraph, FeatureGraphs, Protocol, Protocols};
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -48,6 +50,8 @@ pub use operations::{
     Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Runner,
     Sharing, Trajectory, Triggers,
 };
+pub use persona::Persona;
+pub use personas::Personas;
 pub use plan::Plan;
 pub use plans::Plans;
 pub use project::Project;

@@ -28,6 +28,7 @@ use crate::skills::{ActivatedSkillContext, SkillNode, SkillStatus, SkillsWanted}
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// What a call names is not there, and nothing was written. The API answers 404 with these words, where any other failure of
@@ -4416,6 +4417,13 @@ pub trait PersonaStore: Send + Sync {
     /// Delete a persona and all its relationships.
     /// Returns true if the persona existed and was deleted.
     async fn delete_persona(&self, id: Uuid) -> Result<bool>;
+    /// A page of the personas that are wanted, and how many there are in all.
+    async fn list_personas_among(
+        &self,
+        wanted: &PersonasWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<PersonaNode>, usize)>;
     /// List personas for a project with optional status filter and pagination.
     /// Returns (personas, total_count).
     async fn list_personas(
@@ -4424,9 +4432,31 @@ pub trait PersonaStore: Send + Sync {
         status: Option<PersonaStatus>,
         limit: usize,
         offset: usize,
-    ) -> Result<(Vec<PersonaNode>, usize)>;
+    ) -> Result<(Vec<PersonaNode>, usize)> {
+        let wanted = PersonasWanted {
+            projects: &[project_id],
+            status,
+            ..Default::default()
+        };
+        self.list_personas_among(&wanted, limit, offset).await
+    }
     /// List global personas (project_id IS NULL) — portable personas.
-    async fn list_global_personas(&self) -> Result<Vec<PersonaNode>>;
+    async fn list_global_personas(&self) -> Result<Vec<PersonaNode>> {
+        let wanted = PersonasWanted {
+            global: true,
+            ..Default::default()
+        };
+        // Neo4j counts in i64.
+        let (all, _) = self
+            .list_personas_among(&wanted, i64::MAX as usize, 0)
+            .await?;
+        Ok(all)
+    }
+    /// How much each of these knows. One that is not there is not in the answer.
+    async fn what_personas_know(&self, personas: &[Uuid]) -> Result<HashMap<Uuid, Knows>>;
+    /// The files of a project that its analysis put together, by path.
+    async fn get_community_files(&self, project_id: Uuid, community_id: i64)
+        -> Result<Vec<String>>;
     /// Add MASTERS relation: Persona -> Skill
     async fn add_persona_skill(&self, persona_id: Uuid, skill_id: Uuid) -> Result<()>;
     /// Remove MASTERS relation: Persona -> Skill

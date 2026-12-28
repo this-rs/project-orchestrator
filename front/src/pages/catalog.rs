@@ -5,9 +5,7 @@ mod editor;
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
-use po_contract::catalog::{
-    FeatureGraphSeen, FeatureGraphsSeen, Heading, PersonaSeen, ProtocolSeen,
-};
+use po_contract::catalog::{FeatureGraphSeen, FeatureGraphsSeen, Heading, ProtocolSeen};
 use po_contract::events::EntityType;
 use po_contract::workspaces::ProjectProfile;
 use serde::Serialize;
@@ -31,14 +29,12 @@ use crate::ui::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Catalog {
-    Personas,
     Protocols,
     FeatureGraphs,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
 enum Item {
-    Persona(PersonaSeen),
     Protocol(ProtocolSeen),
     Graph(FeatureGraphSeen),
 }
@@ -52,7 +48,6 @@ impl Known for Item {
 impl Item {
     fn heading(&self) -> &Heading {
         match self {
-            Self::Persona(it) => &it.heading,
             Self::Protocol(it) => &it.heading,
             Self::Graph(it) => &it.heading,
         }
@@ -74,11 +69,6 @@ impl Item {
 
     fn summary(&self) -> String {
         match self {
-            Self::Persona(it) => format!(
-                "{} · {}",
-                it.status,
-                it.model_preference.as_ref().unwrap_or(&it.origin)
-            ),
             Self::Protocol(it) => format!("{} · {}", it.protocol_category, it.trigger_mode),
             Self::Graph(it) => it
                 .entity_count
@@ -91,7 +81,6 @@ impl Item {
 impl Catalog {
     fn concept(self) -> Concept {
         match self {
-            Self::Personas => Concept::Personas,
             Self::Protocols => Concept::Protocols,
             Self::FeatureGraphs => Concept::FeatureGraphs,
         }
@@ -99,7 +88,6 @@ impl Catalog {
 
     fn event(self) -> EntityType {
         match self {
-            Self::Personas => EntityType::Persona,
             Self::Protocols => EntityType::Protocol,
             Self::FeatureGraphs => EntityType::FeatureGraph,
         }
@@ -107,7 +95,6 @@ impl Catalog {
 
     fn path(self) -> &'static str {
         match self {
-            Self::Personas => "/api/personas",
             Self::Protocols => "/api/protocols",
             Self::FeatureGraphs => "/api/feature-graphs",
         }
@@ -129,17 +116,6 @@ impl Catalog {
         let query = [("project_id", Some(id.as_str()))];
         let at = self.path();
         let mut items: Vec<Item> = match self {
-            Self::Personas => {
-                // Protocols already include global entries. Personas expose a separate route.
-                let mut people = all_of::<PersonaSeen>(at, &query).await?;
-                let global = api::get::<Vec<PersonaSeen>>("/api/personas/global").await?;
-                people.extend(
-                    global
-                        .into_iter()
-                        .filter(|it| it.heading.project_id.is_none()),
-                );
-                people.into_iter().map(Item::Persona).collect()
-            }
             Self::Protocols => all_of(at, &query)
                 .await?
                 .into_iter()
@@ -160,21 +136,12 @@ impl Catalog {
     async fn one(self, id: Uuid) -> Asked<Item> {
         let at = format!("{}/{id}", self.path());
         match self {
-            Self::Personas => api::get(&at).await.map(Item::Persona),
             Self::Protocols => api::get(&at).await.map(Item::Protocol),
             Self::FeatureGraphs => api::get(&at).await.map(Item::Graph),
         }
     }
 }
 
-#[component]
-pub fn Personas() -> impl IntoView {
-    catalog(Catalog::Personas)
-}
-#[component]
-pub fn Persona() -> impl IntoView {
-    detail(Catalog::Personas)
-}
 #[component]
 pub fn Protocols() -> impl IntoView {
     catalog(Catalog::Protocols)
@@ -421,7 +388,6 @@ fn detail(kind: Catalog) -> impl IntoView {
                             {match item {
                                 Item::Protocol(protocol) => workflow(protocol).into_any(),
                                 Item::Graph(graph) => entities(graph).into_any(),
-                                _ => ().into_any(),
                             }}
                         </Page>
                     }
@@ -465,30 +431,7 @@ fn facts(here: Here, item: &Item) -> Vec<(String, AnyView)> {
         }
     };
     let mut facts = vec![(tr!("forms.field.project"), project)];
-    let activity = |status: &str, energy: f64, count: i64| {
-        [
-            (
-                tr!("planDetail.details.status"),
-                status.to_owned().into_any(),
-            ),
-            (
-                tr!("siteKnowledge.note.energy"),
-                format!("{energy:.2}").into_any(),
-            ),
-            (
-                tr!("front.catalog.activations"),
-                count.to_string().into_any(),
-            ),
-        ]
-    };
     match item {
-        Item::Persona(it) => {
-            facts.extend(activity(&it.status, it.energy, it.activation_count));
-            facts.push((tr!("anchors.role.origin"), it.origin.clone().into_any()));
-            if let Some(model) = &it.model_preference {
-                facts.push((tr!("front.catalog.model"), model.clone().into_any()));
-            }
-        }
         Item::Protocol(it) => {
             facts.push((
                 tr!("forms.field.type"),
@@ -590,11 +533,7 @@ mod tests {
     fn catalogs_enforce_workspace_membership_and_graph_profile() {
         let here = Uuid::from_u128(1);
         let elsewhere = Uuid::from_u128(2);
-        for kind in [
-            Catalog::Personas,
-            Catalog::Protocols,
-            Catalog::FeatureGraphs,
-        ] {
+        for kind in [Catalog::Protocols, Catalog::FeatureGraphs] {
             assert!(kind.accepts(ProjectProfile::Software));
             assert!(kind.in_scope(Some(here), [here].into_iter()));
             assert!(!kind.in_scope(Some(elsewhere), [here].into_iter()));

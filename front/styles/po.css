@@ -191,6 +191,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-page-head p { margin-top: 2px; color: var(--po-ink-3); }
 .po-page-head + .po-rows, .po-page-head + .po-empty { margin-top: 20px; }
 .po-explained { margin: 4px 0 14px; }
+.po-explained + .po-explained { margin-top: -10px; }
+.po-explained p { max-width: 75ch; padding: 4px 0; color: var(--po-ink-2); font-size: 13px; line-height: 21px; }
 .po-explained summary { display: inline-flex; align-items: center; min-height: 32px; color: var(--po-ink-2);
   list-style: none; cursor: pointer; }
 .po-explained summary::-webkit-details-marker { display: none; }
@@ -550,6 +552,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-views > button[aria-pressed="true"] { background: var(--po-raised); color: var(--po-ink); }
 .po-thing-says { max-width: 90ch; margin-top: 4px; color: var(--po-ink-2); white-space: pre-line; overflow-wrap: anywhere; }
 .po-level-word { color: var(--tone, inherit); }
+.po-paths { min-width: 0; max-width: 100%; overflow: hidden; color: var(--po-ink-3); text-overflow: ellipsis; white-space: nowrap; }
 .po-to-be-found { width: min(100%, 280px); margin: 14px auto 0; font-size: 12px; }
 .po-to-be-found > p:first-child { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
 .po-drop { display: grid; place-items: center; gap: 6px; width: 100%; min-height: 96px; padding: 18px 16px; border: 1px dashed var(--po-line-strong);

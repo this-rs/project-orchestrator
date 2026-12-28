@@ -16,17 +16,6 @@ pub struct Heading {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct PersonaSeen {
-    #[serde(flatten)]
-    pub heading: Heading,
-    pub status: String,
-    pub energy: f64,
-    pub activation_count: i64,
-    pub model_preference: Option<String>,
-    pub origin: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct ProtocolSeen {
     #[serde(flatten)]
     pub heading: Heading,

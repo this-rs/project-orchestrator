@@ -57,6 +57,7 @@ pub use draft::forget_all as forget_drafts;
 pub use from_here::AskHere;
 pub use list::List;
 pub use panel::{Panel, Toggle, opens_what_is_pressed};
+pub use piece::lasts;
 
 const SESSIONS: &str = "/api/chat/sessions";
 

@@ -3126,6 +3126,42 @@ curl -H "Authorization: Bearer <JWT>" \
 
 ---
 
+## Personas -- Protected
+
+Who an agent can be: what it knows first, and how it works.
+
+### GET /api/personas
+
+Of a project (`project_id`), or of all the projects of a workspace (`workspace_slug`): those that are of no project come with
+these. One of the two is required.
+
+| Parameter | |
+|-----------|---|
+| `status` | `active`, `emerging`, `dormant`, `archived` |
+| `search` | In the name or in the description, whatever the case |
+| `sort_by=status` | Those that serve first, the archived ones last; else, the most alive first |
+| `with=knows` | Each says how much it knows: `"knows": {"files": 12, "first_files": ["src/api/routes.rs"], "skills": 1}` |
+| `limit`, `offset` | |
+
+### PUT /api/personas/{persona_id}
+
+What is told changes, the rest stays. `complexity_default`, `timeout_secs`, `max_cost_usd`, `model_preference` and
+`system_prompt_override` told `null` go back to what is usual.
+
+### POST /api/personas/auto-build
+
+One that begins with what a part of the code is: `{project_id, name, description?}` and at least one of `entry_function` (and
+what it calls, `depth` calls away), `file_pattern` (`src/api/**`), `community_id` (files that the analysis of the code put
+together, as `POST /api/personas/detect?project_id=` proposes them; `404` when the project has none of this number).
+
+### GET /api/personas/{persona_id}/subgraph
+
+All that it is linked to: `files`, `functions`, `notes`, `decisions`, `skills`, `protocols`, `parents`, `children`, each with
+its `weight`. What an identifier does not name is told by its `name` (the first 300 characters of a note or of a decision) and
+a `detail`: the type of a note, what a decision chose, the status of a skill.
+
+---
+
 ## Sync & Watch
 
 ### POST /api/sync -- Protected

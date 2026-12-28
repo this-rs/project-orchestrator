@@ -28,7 +28,7 @@ use crate::ui::{
 };
 use crate::{tr, trn};
 
-pub use self::write::{Rewrite, Template};
+pub use self::write::{Rewrite, Template, first_of, projects};
 
 /// How many are read at once.
 const AT_ONCE: usize = 50;

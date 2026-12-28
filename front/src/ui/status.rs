@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
 use po_contract::objectives::MilestoneStatus;
+use po_contract::personas::PersonaStatus;
 use po_contract::plans::PlanStatus;
 use po_contract::projects::ReleaseStatus;
 use po_contract::rfcs::RfcStatus;
@@ -284,6 +285,30 @@ impl Status for ReleaseStatus {
             Self::InProgress => tr!("ui.status.in_progress"),
             Self::Released => tr!("ui.status.released"),
             Self::Cancelled => tr!("ui.status.cancelled"),
+        }
+    }
+}
+
+impl Status for PersonaStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Active => Tone::Success,
+            Self::Emerging => Tone::Info,
+            Self::Dormant => Tone::Neutral,
+            Self::Archived => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Active => tr!("ui.status.active"),
+            Self::Emerging => tr!("ui.status.emerging"),
+            Self::Dormant => tr!("ui.status.dormant"),
+            Self::Archived => tr!("ui.status.archived"),
         }
     }
 }

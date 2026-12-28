@@ -16,7 +16,7 @@ use super::notes::{self, Kind, Tags};
 use super::one::{One, Without, named_here};
 use super::parts::filled;
 use super::projects::page_of;
-use super::relations::unlink;
+use super::relations::{Several, unlink};
 use super::skills::{Rewrite, Template, at, cohesion, ends, energy, rate, stands};
 use crate::api;
 use crate::live;
@@ -25,9 +25,9 @@ use crate::nav::{self, Concept};
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::{
-    Action, Each, Empty, Fact, Facts, Field, Form, Gauge, Gauges, ListGroup, Prose, RelativeTime,
-    Row, RowMenu, Rows, RowsToCome, Section, StatusChoice, Tone, TryAgain, copied, icon, percent,
-    saved, shown, use_notices, words,
+    Action, Empty, Fact, Facts, Field, Form, Gauge, Gauges, Prose, RelativeTime, Row, RowMenu,
+    Rows, RowsToCome, Section, StatusChoice, Tone, TryAgain, copied, icon, percent, saved, shown,
+    use_notices, words,
 };
 use crate::{tr, trn};
 
@@ -324,36 +324,6 @@ fn Health(id: Uuid, it: Memo<Option<SkillSeen>>) -> impl IntoView {
 // ============================================================================
 // What it knows
 // ============================================================================
-
-/// Some rows of a long list, then the others when one asks for them.
-#[component]
-fn Several<T, V>(
-    #[prop(into)] title: String,
-    of: Signal<Vec<T>>,
-    row: impl Fn(T) -> V + Copy + Send + Sync + 'static,
-) -> impl IntoView
-where
-    T: serde::Serialize + Clone + Send + Sync + 'static,
-    V: IntoView + 'static,
-{
-    const AT_ONCE: usize = 20;
-    let most = RwSignal::new(AT_ONCE);
-    let count = Signal::derive(move || of.read().len());
-    let seen = Signal::derive(move || {
-        let of = of.read();
-        of.iter().take(most.get()).cloned().collect::<Vec<_>>()
-    });
-    view! {
-        <Show when=move || count.get() != 0>
-            <ListGroup title=title.clone() count=count><Each of=seen row=row /></ListGroup>
-            <Show when=move || count.get().gt(&most.get())>
-                <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
-                    {tr!("ui.loadMore.more")}
-                </button>
-            </Show>
-        </Show>
-    }
-}
 
 #[component]
 fn Members(id: Uuid, it: Memo<Option<SkillSeen>>) -> impl IntoView {

@@ -7,6 +7,7 @@ use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::notes::{EntityType, Note, NoteStatus};
 use uuid::Uuid;
 
+use super::analysis::ranked;
 use super::code_graph::{id_of, touched, CodeBase};
 use super::feature_graphs::a_feature_graph;
 use super::knowledge::{a_dated_decision, a_full_note, relative};
@@ -156,6 +157,34 @@ pub async fn check_a_persona_is_linked_to_what_it_knows(store: &dyn GraphStore) 
         told(&whole.decisions),
         [format!("decision:{}=0.5", decision.id)]
     );
+    // Each says what one calls it, but for the code, that its identifier names.
+    let called = |all: &[PersonaWeightedRelation]| -> Vec<(String, Option<String>)> {
+        let called = |it: &PersonaWeightedRelation| Some((it.name.clone()?, it.detail.clone()));
+        all.iter().filter_map(called).collect()
+    };
+    let note = |note: &Note| (note.content.clone(), Some(note.note_type.to_string()));
+    assert_eq!(called(&whole.notes), [note(&heavy), note(&light)]);
+    let chosen = decision.chosen_option.clone();
+    assert_eq!(
+        called(&whole.decisions),
+        [(decision.description.clone(), chosen)]
+    );
+    let skill = store.get_skill(id(EntityType::Skill)).await.unwrap();
+    let skill = skill.unwrap();
+    assert_eq!(
+        called(&whole.skills),
+        [(skill.name, Some(skill.status.to_string()))]
+    );
+    assert_eq!(called(&whole.protocols).len(), 1);
+    assert_eq!(
+        called(&whole.parents),
+        [
+            (parent.name.clone(), None),
+            (grandparent.name.clone(), None)
+        ]
+    );
+    assert!(called(&whole.files).is_empty() && called(&whole.functions).is_empty());
+
     let mastered = [format!("skill:{}=1", e.id(&EntityType::Skill))];
     assert_eq!(told(&whole.skills), mastered);
     let followed = [format!("protocol:{}=1", e.id(&EntityType::Protocol))];
@@ -170,6 +199,7 @@ pub async fn check_a_persona_is_linked_to_what_it_knows(store: &dyn GraphStore) 
     );
     let of_parent = store.get_persona_subgraph(parent.id).await.unwrap();
     assert_eq!(told(&of_parent.children), [format!("persona:{}=1", p.id)]);
+    assert_eq!(called(&of_parent.children), [(p.name.clone(), None)]);
     assert_eq!(whole.stats.total_entities, 10);
 
     // What does not hold any more is not told.
@@ -224,6 +254,125 @@ pub async fn check_a_persona_is_linked_to_what_it_knows(store: &dyn GraphStore) 
     }
     store.delete_decision(decision.id).await.unwrap();
     store.delete_feature_graph(scope.id).await.unwrap();
+    e.remove(store).await;
+}
+
+/// A list holds the personas of some projects, those of none when it is asked, by what they are called and where they
+/// stand; each with how much it knows. And the files that an analysis put together are told by path.
+pub async fn check_a_list_of_personas_is_the_one_asked(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.write(store).await.unwrap();
+    let e = LinkedEntities::new("list");
+    e.create(store).await;
+    let word = Uuid::new_v4().simple().to_string();
+    let make = |project: Option<Uuid>, name: &str, status, energy| PersonaNode {
+        project_id: project,
+        status,
+        energy,
+        ..a_persona(c.project.id, &format!("{name} {word}"))
+    };
+    let (mine, other) = (Some(c.project.id), Some(c.other.id));
+    let active = make(mine, "Active", PersonaStatus::Active, 0.2);
+    let dormant = make(mine, "Dormant", PersonaStatus::Dormant, 0.9);
+    let elsewhere = make(other, "Elsewhere", PersonaStatus::Emerging, 0.5);
+    let global = make(None, "Global", PersonaStatus::Active, 0.7);
+    let all = [&active, &dormant, &elsewhere, &global];
+    for persona in all {
+        store.create_persona(persona).await.unwrap();
+    }
+    let both = [c.project.id, c.other.id];
+    let list = |wanted: PersonasWanted<'static>, limit, offset| async move {
+        let (page, total) = store
+            .list_personas_among(&wanted, limit, offset)
+            .await
+            .unwrap();
+        let names = page
+            .iter()
+            .map(|p| p.name.split(' ').next().unwrap().to_string());
+        (names.collect::<Vec<_>>(), total)
+    };
+    // The tests of the other checks have global ones: this word is of these alone.
+    let word: &'static str = word.leak();
+    let these: &'static [Uuid] = both.to_vec().leak();
+    let wanted = PersonasWanted {
+        projects: these,
+        global: true,
+        words: word,
+        ..Default::default()
+    };
+    let names = |all: &[&str]| all.iter().map(|it| it.to_string()).collect::<Vec<_>>();
+    let by_energy = names(&["Dormant", "Global", "Elsewhere", "Active"]);
+    assert_eq!(list(wanted, 10, 0).await, (by_energy, 4));
+    let by_status = PersonasWanted {
+        by_status: true,
+        ..wanted
+    };
+    let served = names(&["Global", "Active", "Elsewhere", "Dormant"]);
+    assert_eq!(list(by_status, 10, 0).await, (served, 4));
+    assert_eq!(list(by_status, 2, 1).await.0, ["Active", "Elsewhere"]);
+    let of_projects = PersonasWanted {
+        global: false,
+        ..wanted
+    };
+    assert_eq!(list(of_projects, 10, 0).await.1, 3);
+    let one = PersonasWanted {
+        projects: &these[..1],
+        status: Some(PersonaStatus::Dormant),
+        ..of_projects
+    };
+    assert_eq!(list(one, 10, 0).await, (names(&["Dormant"]), 1));
+    // Whatever the case, in the name or in what is said of it.
+    let said = format!("DORMANT {}, A PERSONA", word.to_uppercase()).leak();
+    let said = PersonasWanted {
+        words: said,
+        ..wanted
+    };
+    assert_eq!(list(said, 10, 0).await, (names(&["Dormant"]), 1));
+    let (of_one, total) = store
+        .list_personas(c.project.id, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!((of_one.len(), total), (2, 2), "without the global one");
+    let globals = store.list_global_personas().await.unwrap();
+    assert!(globals.iter().all(|p| p.project_id.is_none()));
+    assert!(globals.iter().any(|p| p.id == global.id));
+
+    let skill = e.id(&EntityType::Skill).parse().unwrap();
+    store.add_persona_skill(active.id, skill).await.unwrap();
+    for (path, weight) in [(&c.usage, 0.5), (&c.engine, 0.75)] {
+        store
+            .add_persona_file(active.id, path, weight)
+            .await
+            .unwrap();
+    }
+    let asked = [active.id, global.id, Uuid::new_v4()];
+    let known = store.what_personas_know(&asked).await.unwrap();
+    assert_eq!(known.len(), 2, "one that is not there is not told");
+    let knows = Knows {
+        files: 2,
+        first_files: vec![c.engine.clone(), c.usage.clone()],
+        skills: 1,
+    };
+    assert_eq!(
+        (&known[&active.id], &known[&global.id]),
+        (&knows, &Knows::default())
+    );
+
+    let rows = [
+        ranked(&c.usage, (0.1, 0.0), (41, "core"), 0.0),
+        ranked(&c.engine, (0.1, 0.0), (41, "core"), 0.0),
+    ];
+    store.batch_update_file_analytics(&rows).await.unwrap();
+    let mut together = vec![c.usage.clone(), c.engine.clone()];
+    together.sort();
+    let files = store.get_community_files(c.project.id, 41).await.unwrap();
+    assert_eq!(files, together);
+    for (project, community) in [(c.project.id, 42), (c.other.id, 41)] {
+        let none = store.get_community_files(project, community).await.unwrap();
+        assert!(none.is_empty());
+    }
+
+    delete(store, &all).await;
     e.remove(store).await;
 }
 

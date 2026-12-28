@@ -11,7 +11,8 @@ use super::parts::{Nothing, sends, takes_away};
 use crate::reading::{Answer, Known, Reading, Shape};
 use crate::tr;
 use crate::ui::{
-    Action, Choice, Each, Empty, Form, Rows, RowsToCome, Section, Select, TryAgain, use_notices,
+    Action, Choice, Each, Empty, Form, ListGroup, Rows, RowsToCome, Section, Select, TryAgain,
+    use_notices,
 };
 
 /// Takes a link away. `at` is its address: that of a thing, then that of what is linked to it.
@@ -65,6 +66,36 @@ where
         }
     };
     view! { <Section title=title says=says count=count action=action>{body}</Section> }
+}
+
+/// Some rows of a long list, then the others when one asks for them.
+#[component]
+pub fn Several<T, V>(
+    #[prop(into)] title: String,
+    of: Signal<Vec<T>>,
+    row: impl Fn(T) -> V + Copy + Send + Sync + 'static,
+) -> impl IntoView
+where
+    T: serde::Serialize + Clone + Send + Sync + 'static,
+    V: IntoView + 'static,
+{
+    const AT_ONCE: usize = 20;
+    let most = RwSignal::new(AT_ONCE);
+    let count = Signal::derive(move || of.read().len());
+    let seen = Signal::derive(move || {
+        let of = of.read();
+        of.iter().take(most.get()).cloned().collect::<Vec<_>>()
+    });
+    view! {
+        <Show when=move || count.get() != 0>
+            <ListGroup title=title.clone() count=count><Each of=seen row=row /></ListGroup>
+            <Show when=move || count.get().gt(&most.get())>
+                <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
+                    {tr!("ui.loadMore.more")}
+                </button>
+            </Show>
+        </Show>
+    }
 }
 
 /// One more, chosen among those that there are.

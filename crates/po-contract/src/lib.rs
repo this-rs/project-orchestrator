@@ -23,6 +23,7 @@ pub mod intelligence;
 pub mod notes;
 pub mod objectives;
 pub mod operations;
+pub mod personas;
 pub mod plans;
 pub mod projects;
 pub mod rfcs;

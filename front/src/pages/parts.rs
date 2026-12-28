@@ -64,8 +64,19 @@ pub fn sends(
 
 /// Takes away what is at this address, and says how it went.
 pub fn takes_away(notices: Notices, at: String, done: String, again: Callback<()>) {
+    takes_away_with(notices, at, None, done, again);
+}
+
+/// The same, with what the address cannot say.
+pub fn takes_away_with(
+    notices: Notices,
+    at: String,
+    with: Option<serde_json::Value>,
+    done: String,
+    again: Callback<()>,
+) {
     leptos::task::spawn_local(async move {
-        match api::change(Method::DELETE, &at, None::<&()>).await {
+        match api::change(Method::DELETE, &at, with.as_ref()).await {
             Ok(()) => notices.done(done),
             Err(why) => notices.failed(why.said()),
         }

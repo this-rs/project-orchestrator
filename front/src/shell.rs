@@ -134,7 +134,7 @@ impl Known for po_contract::skills::SkillSeen {
     }
 }
 
-impl Known for po_contract::catalog::PersonaSeen {
+impl Known for po_contract::personas::PersonaSeen {
     fn id(&self) -> Uuid {
         self.heading.id
     }

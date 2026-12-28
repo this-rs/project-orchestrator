@@ -53,7 +53,7 @@ use super::analytics::{achever_les_mises_a_jour, poser_par_marqueur, sans_marque
 use super::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use super::vues::texte;
 use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
-use crate::neo4j::models::{PersonaNode, PersonaStatus, PersonaSubgraph};
+use crate::neo4j::models::{Knows, PersonaNode, PersonaStatus, PersonaSubgraph, PersonasWanted};
 use crate::neo4j::persona::{PersonaAffinityScore, PersonaProposal};
 use crate::neo4j::traits::PersonaStore;
 use crate::neo4j::Missing;
@@ -383,13 +383,6 @@ fn publier_persona(w: &mut Ecriture<'_>, noeud: NodeId) -> Result<()> {
     Ok(())
 }
 
-/// `ORDER BY p.energy DESC, p.id DESC`.
-fn par_energie<'a>(personas: impl Iterator<Item = &'a EntreePersona>) -> Vec<PersonaNode> {
-    let mut personas: Vec<PersonaNode> = personas.map(|e| e.persona.clone()).collect();
-    personas.sort_by(|a, b| b.energy.total_cmp(&a.energy).then_with(|| b.id.cmp(&a.id)));
-    personas
-}
-
 impl ObrainGraphStore {
     /// The persona entry of `id`, cloned (a write publishes a new state).
     pub(super) fn entree_persona(w: &Ecriture<'_>, id: Uuid) -> Result<Option<EntreePersona>> {
@@ -528,6 +521,26 @@ impl PersonaStore for ObrainGraphStore {
         .await
     }
 
+    async fn list_personas_among(
+        &self,
+        wanted: &PersonasWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<PersonaNode>, usize)> {
+        self.lire(|_, etat| {
+            let siennes = wanted.projects.iter().copied().collect::<BTreeSet<Uuid>>();
+            let de = siennes.into_iter().map(Some);
+            let de = de.chain(wanted.global.then_some(None));
+            let personas = de.flat_map(|projet| etat.personas.de(projet));
+            let personas = personas.map(|e| &e.persona).filter(|p| wanted.holds(p));
+            let mut personas: Vec<&PersonaNode> = personas.collect();
+            personas.sort_by(|a, b| wanted.order(a, b));
+            let total = personas.len();
+            let page = personas.into_iter().skip(offset).take(limit);
+            Ok((page.cloned().collect(), total))
+        })
+    }
+
     async fn list_personas(
         &self,
         project_id: Uuid,
@@ -535,18 +548,34 @@ impl PersonaStore for ObrainGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<PersonaNode>, usize)> {
-        self.lire(|_, etat| {
-            let siennes = etat.personas.du_projet(project_id);
-            let personas =
-                par_energie(siennes.filter(|e| status.is_none_or(|s| e.persona.status == s)));
-            let total = personas.len();
-            let page = personas.into_iter().skip(offset).take(limit).collect();
-            Ok((page, total))
-        })
+        let wanted = PersonasWanted {
+            projects: &[project_id],
+            status,
+            ..Default::default()
+        };
+        self.list_personas_among(&wanted, limit, offset).await
     }
 
     async fn list_global_personas(&self) -> Result<Vec<PersonaNode>> {
-        self.lire(|_, etat| Ok(par_energie(etat.personas.de(None))))
+        let wanted = PersonasWanted {
+            global: true,
+            ..Default::default()
+        };
+        let (all, _) = self.list_personas_among(&wanted, usize::MAX, 0).await?;
+        Ok(all)
+    }
+
+    async fn what_personas_know(&self, personas: &[Uuid]) -> Result<HashMap<Uuid, Knows>> {
+        self.ce_que_les_personas_savent(personas).await
+    }
+
+    async fn get_community_files(
+        &self,
+        project_id: Uuid,
+        community_id: i64,
+    ) -> Result<Vec<String>> {
+        self.fichiers_de_la_communaute(project_id, community_id)
+            .await
     }
 
     async fn increment_persona_activation(&self, persona_id: Uuid) -> Result<()> {

@@ -37,7 +37,8 @@ pub use menu::{Action, Confirm, Menu, MenuItem, Opens, RowMenu, WithAnything};
 pub use more::More;
 pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
 pub use page::{
-    Empty, Explained, Fact, Facts, ListGroup, Page, RowsToCome, Section, TryAgain, named,
+    Empty, Explained, Fact, Facts, HowItWorks, ListGroup, Page, RowsToCome, Section, TryAgain,
+    named,
 };
 pub use prose::{Prose, Rewrites, Written};
 pub use row::{Each, Row, Rows};
