@@ -641,8 +641,11 @@ impl Structure {
                 .then(weighs(*b).total_cmp(&weighs(*a)))
                 .then(a.cmp(b))
         });
+        let seconds = if look.is_still { 1e6 } else { look.seconds };
+        // Where each name goes is chosen once all is built: none gives its place to another on the way.
         let mut taken: Vec<[f64; 4]> = Vec::new();
         let mut notes = Vec::new();
+        let mut many = 0;
         let most = if wide < 520.0 { 16 } else { 34 };
         for n in all {
             let room = &self.rooms[n];
@@ -677,18 +680,33 @@ impl Structure {
                 let meets = |it: &[f64; 4]| {
                     own[0] < it[2] && own[2] > it[0] && own[1] < it[3] && own[3] > it[1]
                 };
-                (!taken.iter().any(meets)).then_some(([px / wide, py / high], own))
+                (!taken.iter().any(meets)).then_some((*place, *over, own))
             };
-            let Some((at, own)) = places.iter().find_map(free) else {
+            let Some((place, over, own)) = places.iter().find_map(free) else {
                 continue;
             };
             taken.push(own);
-            notes.push(Note {
-                at,
-                text,
-                is_ground: self.holds(n),
-            });
-            if notes.len() == most {
+            many += 1;
+            // It comes with what it names, and goes up with it.
+            let built = self.built(n, seconds);
+            if built > 0.1 {
+                let from = match self.how {
+                    As::City => [place[0], place[1], room.at[2]],
+                    _ => room.middle(),
+                };
+                let place = between(from, place, built);
+                let [x, y] = eye.place(there(place), look.aspect);
+                let at = [
+                    within(x * wide, half, wide) / wide,
+                    within(y * high + over, LINE / 2.0, high) / high,
+                ];
+                notes.push(Note {
+                    at,
+                    text,
+                    is_ground: self.holds(n),
+                });
+            }
+            if many == most {
                 break;
             }
         }
