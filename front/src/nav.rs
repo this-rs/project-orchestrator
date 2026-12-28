@@ -159,6 +159,7 @@ impl Concept {
                 | Plans
                 | Projects
                 | Objectives
+                | Skills
         )
     }
 
@@ -348,38 +349,35 @@ pub fn entity_at(path: &str) -> Option<(&'static str, String)> {
 
 /// Where a thing is shown, by what it is called on the wire. None: it has no screen (a function, a trait).
 pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
-    let segment = match kind.to_ascii_lowercase().as_str() {
-        "decision" => return Some(Decisions.one_at(workspace, id)),
-        "note" => return Some(Notes.one_at(workspace, id)),
-        "rfc" => return Some(Proposals.one_at(workspace, id)),
-        "task" => return Some(Tasks.one_at(workspace, id)),
-        "plan" => return Some(Plans.one_at(workspace, id)),
-        "workspace_milestone" => return Some(Objectives.one_at(workspace, id)),
+    match kind.to_ascii_lowercase().as_str() {
+        "decision" => Some(Decisions.one_at(workspace, id)),
+        "note" => Some(Notes.one_at(workspace, id)),
+        "rfc" => Some(Proposals.one_at(workspace, id)),
+        "task" => Some(Tasks.one_at(workspace, id)),
+        "plan" => Some(Plans.one_at(workspace, id)),
+        "workspace_milestone" => Some(Objectives.one_at(workspace, id)),
         "milestone" => {
             let one = format!("{OF_A_PROJECT}/{}", crate::api::encoded(id));
-            return Some(in_workspace(Objectives.is_here(), workspace, &one));
+            Some(in_workspace(Objectives.is_here(), workspace, &one))
         }
-        "chat_session" | "conversation" if standalone() => {
-            return Some(Activity.one_at(workspace, id));
-        }
-        "persona" if standalone() => return Some(Personas.one_at(workspace, id)),
+        "chat_session" | "conversation" if standalone() => Some(Activity.one_at(workspace, id)),
+        "persona" if standalone() => Some(Personas.one_at(workspace, id)),
         // A project has its name in its address, and not its number.
-        "project" if uuid::Uuid::parse_str(id).is_err() => {
-            return Some(Projects.one_at(workspace, id));
-        }
+        "project" if uuid::Uuid::parse_str(id).is_err() => Some(Projects.one_at(workspace, id)),
         // The screen of the code opens the history of the file.
         "file" => {
             let file = format!("code?file={}", crate::api::encoded(id));
-            return Some(in_workspace(Code.is_here(), workspace, &file));
+            Some(in_workspace(Code.is_here(), workspace, &file))
         }
-        "skill" => "skills",
-        "protocol" => "protocols",
-        "feature_graph" => "feature-graphs",
-        "chat_session" => "chat",
-        _ => return None,
-    };
-    let one = format!("{segment}/{}", crate::api::encoded(id));
-    Some(in_workspace(standalone(), workspace, &one))
+        "skill" => Some(Skills.one_at(workspace, id)),
+        "protocol" => Some(Protocols.one_at(workspace, id)),
+        "feature_graph" => Some(FeatureGraphs.one_at(workspace, id)),
+        "chat_session" => {
+            let one = format!("chat/{}", crate::api::encoded(id));
+            Some(in_workspace(false, workspace, &one))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -389,7 +387,7 @@ mod tests {
     #[test]
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
-        assert_eq!(Skills.at("atelier"), "/workspace/atelier/skills");
+        assert_eq!(Personas.at("atelier"), "/workspace/atelier/personas");
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"
@@ -438,7 +436,10 @@ mod tests {
             of("Task", "t").as_deref(),
             Some("/next/workspace/w/tasks/t")
         );
-        assert_eq!(of("Skill", "s").as_deref(), Some("/workspace/w/skills/s"));
+        assert_eq!(
+            of("Skill", "s").as_deref(),
+            Some("/next/workspace/w/skills/s")
+        );
         assert_eq!(of("Function", "main"), None);
     }
 

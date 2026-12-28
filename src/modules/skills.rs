@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{add, create, delete, in_a_project, list, read, said, serve, update, within};
+use super::{
+    add, create, delete, in_a_project, list, read, said, serve, update, within, workspace,
+};
 use super::{
     Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written,
 };
@@ -46,7 +48,8 @@ use crate::skills::validation::{compute_health, enrich_with_project_context};
 use crate::skills::{
     export_skill, import_skill, ActivatedSkillContext, ConflictStrategy, ImportRefused,
     ImportResult, SkillCandidate, SkillHealthMetrics, SkillNode, SkillPackage, SkillStatus,
-    SkillTrigger, TriggerType, MAX_TRIGGER_PATTERN_LEN, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT,
+    SkillTrigger, SkillsWanted, TriggerType, MAX_TRIGGER_PATTERN_LEN, REGEX_DFA_SIZE_LIMIT,
+    REGEX_SIZE_LIMIT,
 };
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
@@ -234,8 +237,12 @@ struct SkillsListQuery {
     page: PaginationParams,
     /// Its skills come with those of every project. None: only these.
     project_id: Option<Uuid>,
+    /// Those of all its projects, when no project is told.
+    workspace_slug: Option<String>,
     /// emerging, active, dormant, archived or imported
     status: Option<String>,
+    /// What the name, the description or a tag holds
+    search: Option<String>,
 }
 
 impl List for Skills {
@@ -248,8 +255,23 @@ impl List for Skills {
         let status = asked.status.as_deref().map(str::parse).transpose();
         let status = status.map_err(AppError::BadRequest)?;
         let (limit, offset) = (page.validated_limit(), page.offset);
-        let listed = store(&self.0).list_skills(asked.project_id, status, limit, offset);
-        let (skills, total) = listed.await?;
+        let store = store(&self.0);
+        let projects = match (asked.project_id, &asked.workspace_slug) {
+            (Some(project), _) => vec![project],
+            (None, Some(slug)) => {
+                let workspace = workspace(store, slug).await?;
+                let projects = store.list_workspace_projects(workspace.id).await?;
+                projects.into_iter().map(|project| project.id).collect()
+            }
+            (None, None) => vec![],
+        };
+        let wanted = SkillsWanted {
+            projects: &projects,
+            status,
+            words: asked.search.as_deref().unwrap_or_default().trim(),
+            by_status: page.sort_by.as_deref() == Some("status"),
+        };
+        let (skills, total) = store.list_skills_among(&wanted, limit, offset).await?;
         Ok(PaginatedResponse::new(skills, total, limit, offset))
     }
 }

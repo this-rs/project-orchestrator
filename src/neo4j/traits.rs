@@ -24,7 +24,7 @@ use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, Upd
 use crate::protocol::{
     Protocol, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus, RuntimeState,
 };
-use crate::skills::{ActivatedSkillContext, SkillNode, SkillStatus};
+use crate::skills::{ActivatedSkillContext, SkillNode, SkillStatus, SkillsWanted};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -4577,6 +4577,13 @@ pub trait SkillStore: Send + Sync {
     /// Delete a skill and all its relationships (CONTAINS, COVERS, BELONGS_TO).
     /// Returns true if the skill existed and was deleted.
     async fn delete_skill(&self, id: Uuid) -> Result<bool>;
+    /// A page of the skills that are wanted, and how many there are in all.
+    async fn list_skills_among(
+        &self,
+        wanted: &SkillsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<SkillNode>, usize)>;
     /// List skills for a project with optional status filter and pagination.
     /// Returns (skills, total_count).
     async fn list_skills(
@@ -4585,7 +4592,14 @@ pub trait SkillStore: Send + Sync {
         status: Option<SkillStatus>,
         limit: usize,
         offset: usize,
-    ) -> Result<(Vec<SkillNode>, usize)>;
+    ) -> Result<(Vec<SkillNode>, usize)> {
+        let wanted = SkillsWanted {
+            projects: project_id.as_slice(),
+            status,
+            ..Default::default()
+        };
+        self.list_skills_among(&wanted, limit, offset).await
+    }
     /// Get all member notes and decisions for a skill.
     async fn get_skill_members(&self, skill_id: Uuid) -> Result<(Vec<Note>, Vec<DecisionNode>)>;
     /// Add a note or decision as a member of a skill.

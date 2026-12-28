@@ -19,7 +19,7 @@ use crate::shell::Here;
 use crate::tr;
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, FilterBar, Form, More, Notices, Page,
-    RelativeTime, Row, RowMenu, Rows, RowsToCome, Search, Select, Tone, TryAgain, icon, kept_as,
+    RelativeTime, Row, RowMenu, Rows, RowsToCome, Search, Select, Tone, TryAgain, icon, saved,
     size, use_notices,
 };
 
@@ -167,16 +167,12 @@ fn send_all(
 
 /// The browser saves it, under its name.
 fn save(notices: Notices, document: &Document) {
-    let (at, name) = (
+    saved(
+        notices,
         format!("{}/raw", at(document.id)),
         document.filename.clone(),
+        None,
     );
-    leptos::task::spawn_local(async move {
-        let saved = kept_as(&at, &name).await;
-        if let Err(why) = saved {
-            notices.failed(format!("{name} — {}", why.said()));
-        }
-    });
 }
 
 // ============================================================================

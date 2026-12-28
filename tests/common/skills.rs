@@ -15,6 +15,7 @@ use project_orchestrator::protocol::{Protocol, ProtocolState, ProtocolTransition
 use project_orchestrator::runner::{RunnerState, TriggerSource};
 use project_orchestrator::skills::{
     export_skill, import_skill, ConflictStrategy, SkillNode, SkillStatus, SkillTrigger,
+    SkillsWanted,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -181,6 +182,27 @@ pub async fn check_the_skills_of_a_project(store: &dyn GraphStore) {
     assert_eq!(list(mine, None).await, everything);
     assert_eq!(list(mine, Some(Active)).await, ["a", "b", "everyone's"]);
     assert_eq!(list(None, None).await, ["everyone's"]);
+    // Those of several projects, by status first when asked, and by what they say.
+    let both = [projects[0].id, projects[1].id];
+    let among = |status, words, by_status| {
+        let projects = &both;
+        async move {
+            let wanted = SkillsWanted {
+                projects,
+                status,
+                words,
+                by_status,
+            };
+            let wanted = &wanted;
+            names(whole(|| store.list_skills_among(wanted, 100_000, 0)).await)
+        }
+    };
+    let by_life = ["dead", "theirs", "a", "b", "everyone's", "low"];
+    assert_eq!(among(None, "", false).await, by_life);
+    let by_status = ["theirs", "a", "b", "everyone's", "low", "dead"];
+    assert_eq!(among(None, "", true).await, by_status);
+    assert_eq!(among(None, "THEIR", false).await, ["theirs"]);
+    assert_eq!(among(Some(Emerging), "lo", true).await, ["low"]);
     let own = store.get_skills_for_project(projects[0].id).await.unwrap();
     assert_eq!(names(own), ["dead", "a", "b", "low"]);
     let live = store.get_live_skills_for_project(projects[0].id).await;

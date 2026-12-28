@@ -103,7 +103,7 @@ use crate::notes::Note;
 use crate::skills::registry::PublishedSkill;
 use crate::skills::trust::{TrustComponents, TrustLevel};
 use crate::skills::{
-    ActivatedSkillContext, SkillNode, SkillStatus, SkillTrigger, TriggerType,
+    ActivatedSkillContext, SkillNode, SkillStatus, SkillTrigger, SkillsWanted, TriggerType,
     MAX_TRIGGER_PATTERN_LEN, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT,
 };
 
@@ -556,10 +556,7 @@ fn confiance(skill: &SkillNode, input: &str) -> f64 {
 
 /// `ORDER BY s.energy DESC, s.name ASC, s.id ASC`.
 fn ordre_energie_nom_id(a: &SkillNode, b: &SkillNode) -> Ordering {
-    b.energy
-        .total_cmp(&a.energy)
-        .then_with(|| a.name.cmp(&b.name))
-        .then_with(|| a.id.cmp(&b.id))
+    SkillsWanted::default().order(a, b)
 }
 
 /// The scope rule of the transverse library: `Some(pid)` sees that project's
@@ -1136,24 +1133,27 @@ impl SkillStore for ObrainGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<SkillNode>, usize)> {
+        let wanted = SkillsWanted {
+            projects: project_id.as_slice(),
+            status,
+            ..Default::default()
+        };
+        self.list_skills_among(&wanted, limit, offset).await
+    }
+
+    async fn list_skills_among(
+        &self,
+        wanted: &SkillsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<SkillNode>, usize)> {
         self.lire(|_, etat| {
-            let mut skills: Vec<&SkillNode> = etat
-                .skills
-                .par_id
-                .values()
-                .map(|e| &e.skill)
-                .filter(|s| dans_la_portee(s, project_id))
-                .filter(|s| status.is_none_or(|st| s.status == st))
-                .collect();
-            skills.sort_by(|a, b| ordre_energie_nom_id(a, b));
+            let skills = etat.skills.par_id.values().map(|e| &e.skill);
+            let mut skills: Vec<&SkillNode> = skills.filter(|s| wanted.holds(s)).collect();
+            skills.sort_by(|a, b| wanted.order(a, b));
             let total = skills.len();
-            let page = skills
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .cloned()
-                .collect();
-            Ok((page, total))
+            let page = skills.into_iter().skip(offset).take(limit);
+            Ok((page.cloned().collect(), total))
         })
     }
 

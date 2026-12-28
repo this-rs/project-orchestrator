@@ -27,6 +27,7 @@ pub mod plans;
 pub mod projects;
 pub mod rfcs;
 pub mod settings;
+pub mod skills;
 pub mod tasks;
 pub mod vault;
 pub mod workspaces;

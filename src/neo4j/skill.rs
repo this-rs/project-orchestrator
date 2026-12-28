@@ -11,8 +11,8 @@ use crate::analytics::distribution::adaptive_threshold;
 use crate::neurons::activation::{ActivatedNote, ActivationSource};
 use crate::notes::Note;
 use crate::skills::{
-    ActivatedSkillContext, SkillNode, SkillStatus, SkillTrigger, MAX_TRIGGER_PATTERN_LEN,
-    REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT,
+    ActivatedSkillContext, SkillNode, SkillStatus, SkillTrigger, SkillsWanted,
+    MAX_TRIGGER_PATTERN_LEN, REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT,
 };
 use anyhow::{Context, Result};
 use neo4rs::query;
@@ -368,68 +368,61 @@ impl Neo4jClient {
         }
     }
 
-    /// List skills for a project with optional status filter and pagination.
-    pub async fn list_skills(
+    /// A page of the skills that are wanted, and how many there are in all.
+    pub async fn list_skills_among(
         &self,
-        project_id: Option<Uuid>,
-        status: Option<SkillStatus>,
+        wanted: &SkillsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<SkillNode>, usize)> {
-        // Use parameterized query to avoid Cypher injection
-        let status_str = status.as_ref().map(|s| s.to_string());
-
-        // Count query
-        let count_cypher = r#"
+        const WANTED: &str = r#"
             MATCH (s:Skill)
-            WHERE ($status IS NULL OR s.status = $status)
-              AND ($project_id IS NULL OR s.project_id = $project_id OR s.project_id IS NULL)
-              AND ($project_id IS NOT NULL OR s.project_id IS NULL)
-            RETURN count(s) AS total
+            WHERE (s.project_id IS NULL OR s.project_id IN $projects)
+              AND ($status = '' OR s.status = $status)
+              AND ($words = ''
+                OR toLower(s.name) CONTAINS $words
+                OR toLower(coalesce(s.description, '')) CONTAINS $words
+                OR any(tag IN coalesce(s.tags, []) WHERE toLower(tag) CONTAINS $words))
             "#;
-        let count_q = query(count_cypher)
-            .param("project_id", project_id.map(|id| id.to_string()))
-            .param(
-                "status",
-                status_str
-                    .clone()
-                    .map(neo4rs::BoltType::from)
-                    .unwrap_or(neo4rs::BoltType::Null(neo4rs::BoltNull)),
-            );
-        let mut count_result = self.graph.execute(count_q).await?;
-        let total: usize = if let Some(row) = count_result.next().await? {
-            row.get::<i64>("total").unwrap_or(0) as usize
-        } else {
-            0
+        let projects: Vec<String> = wanted.projects.iter().map(Uuid::to_string).collect();
+        let status = wanted.status.map(|status| status.to_string());
+        let asked = |rest: &str| {
+            query(&format!("{WANTED}{rest}"))
+                .param("projects", projects.clone())
+                .param("status", status.clone().unwrap_or_default())
+                .param("words", wanted.words.to_lowercase())
         };
-
+        let mut counted = self
+            .graph
+            .execute(asked("RETURN count(s) AS total"))
+            .await?;
+        let total: i64 = match counted.next().await? {
+            Some(row) => row.get("total")?,
+            None => 0,
+        };
         if total == 0 {
             return Ok((vec![], 0));
         }
 
-        // Data query
-        let data_cypher = r#"
-            MATCH (s:Skill)
-            WHERE ($status IS NULL OR s.status = $status)
-              AND ($project_id IS NULL OR s.project_id = $project_id OR s.project_id IS NULL)
-              AND ($project_id IS NOT NULL OR s.project_id IS NULL)
+        // Not by status: they all stand at the same place.
+        let stands: Vec<String> = match wanted.by_status {
+            true => SkillStatus::ALL.iter().map(ToString::to_string).collect(),
+            false => vec![],
+        };
+        let page = asked(
+            r#"
+            WITH s, [at IN range(0, size($stands) - 1) WHERE $stands[at] = s.status] AS stands
             RETURN s
-            ORDER BY s.energy DESC, s.name ASC, s.id ASC
+            ORDER BY coalesce(head(stands), size($stands)), s.energy DESC, s.name ASC, s.id ASC
             SKIP $offset
             LIMIT $limit
-            "#;
-        let data_q = query(data_cypher)
-            .param("project_id", project_id.map(|id| id.to_string()))
-            .param(
-                "status",
-                status_str
-                    .map(neo4rs::BoltType::from)
-                    .unwrap_or(neo4rs::BoltType::Null(neo4rs::BoltNull)),
-            )
+            "#,
+        );
+        let page = page
+            .param("stands", stands)
             .param("offset", offset as i64)
             .param("limit", limit as i64);
-
-        let mut result = self.graph.execute(data_q).await?;
+        let mut result = self.graph.execute(page).await?;
         let mut skills = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("s")?;
@@ -437,8 +430,7 @@ impl Neo4jClient {
                 skills.push(Self::node_to_skill(&node)?);
             }
         }
-
-        Ok((skills, total))
+        Ok((skills, total as usize))
     }
 
     // ========================================================================
