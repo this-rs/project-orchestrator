@@ -385,6 +385,13 @@ pub enum Statement {
     Other,
 }
 
+/// Something that a message points at: `#plan:…` for a thing, `@skill:…` for who does something.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Point {
+    pub kind: String,
+    pub id: String,
+}
+
 /// Something of the graph that a text names with `#plan:…`, as the server read it for this conversation.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Reference {
@@ -444,22 +451,41 @@ pub struct Waiting {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Ask<'a> {
     /// `queue`: after the turn under way. It is interrupted otherwise.
-    UserMessage { content: &'a str, queue: bool },
+    UserMessage {
+        content: &'a str,
+        queue: bool,
+        /// Documents that were sent before (`POST /api/documents`).
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        attachments: &'a [Uuid],
+        #[serde(skip_serializing_if = "<[_]>::is_empty")]
+        refs: &'a [Point],
+    },
     /// The answer to a question of the engine.
     InputResponse { id: &'a str, content: &'a str },
     QueueOp {
         #[serde(flatten)]
-        op: QueueChange,
+        op: QueueChange<'a>,
     },
 }
 
 /// What is done to a message that waits.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub enum QueueChange {
-    Remove { id: Uuid },
-    Prioritize { id: Uuid },
-    SendNow { id: Uuid },
+pub enum QueueChange<'a> {
+    /// The files and the things that it names stay with it. Nothing written takes it away.
+    Edit {
+        id: Uuid,
+        content: &'a str,
+    },
+    Remove {
+        id: Uuid,
+    },
+    Prioritize {
+        id: Uuid,
+    },
+    SendNow {
+        id: Uuid,
+    },
 }
 
 /// The answer to a request for a permission: `POST /api/chat/sessions/{id}/permissions/{request}`.
@@ -495,6 +521,10 @@ pub struct StartConversation<'a> {
     pub workspace_slug: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_slug: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub attachments: &'a [Uuid],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub refs: &'a [Point],
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,7 +532,11 @@ pub struct StartedConversation {
     pub session_id: Uuid,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Reply<'a> {
     pub content: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub attachments: &'a [Uuid],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub refs: &'a [Point],
 }

@@ -1,10 +1,12 @@
 //! What the screens in Leptos read of a conversation is what it says, and what they say in it is understood.
 
 use po_contract::conversations::{
-    Ask, Consent, HistoryEvent, Permit, QueueChange, Reference, Rename, Statement, Usage, Waiting,
+    Ask, Consent, HistoryEvent, Permit, Point, QueueChange, Reference, Rename, Reply,
+    StartConversation, Statement, Usage, Waiting,
 };
 
 use super::*;
+use crate::chat::types::ChatRequest;
 use crate::modules::live::conversation::Asks;
 
 /// As a socket tells it.
@@ -279,8 +281,29 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
     let queued = understood(Ask::UserMessage {
         content: "hi",
         queue: true,
+        attachments: &[],
+        refs: &[],
     });
     assert!(matches!(queued, Asks::UserMessage { content, queue: true, .. } if content == "hi"));
+    // The files that were sent before, and what the message names.
+    let refs = [Point {
+        kind: "plan".into(),
+        id: id.to_string(),
+    }];
+    let named = json!([{"kind": "plan", "id": id}]);
+    let with = understood(Ask::UserMessage {
+        content: "hi",
+        queue: false,
+        attachments: &[id],
+        refs: &refs,
+    });
+    let Asks::UserMessage {
+        attachments, refs, ..
+    } = with
+    else {
+        panic!()
+    };
+    assert_eq!((attachments, json!(refs)), (vec![id], named.clone()));
     let answer = understood(Ask::InputResponse {
         id: "t",
         content: "B",
@@ -290,12 +313,48 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
     );
     use crate::chat::pending_queue::QueueOp;
     for (op, expected) in [
+        (
+            QueueChange::Edit { id, content: "b" },
+            QueueOp::Edit {
+                id,
+                content: "b".into(),
+            },
+        ),
         (QueueChange::Remove { id }, QueueOp::Remove { id }),
         (QueueChange::Prioritize { id }, QueueOp::Prioritize { id }),
         (QueueChange::SendNow { id }, QueueOp::SendNow { id }),
     ] {
         assert!(matches!(understood(Ask::QueueOp { op }), Asks::QueueOp { op } if op == expected));
     }
+    let refs = [Point {
+        kind: "plan".into(),
+        id: id.to_string(),
+    }];
+    let next = Reply {
+        content: "hi",
+        attachments: &[id],
+        refs: &refs,
+    };
+    let next = serde_json::to_value(next).unwrap();
+    assert_eq!(
+        next,
+        json!({"content": "hi", "attachments": [id], "refs": named})
+    );
+    serde_json::from_value::<crate::modules::chats::talk::Message>(next).unwrap();
+    let first = StartConversation {
+        message: "hi",
+        cwd: "/w",
+        workspace_slug: Some("w"),
+        project_slug: Some("p"),
+        attachments: &[id],
+        refs: &refs,
+    };
+    let first = serde_json::to_value(first).unwrap();
+    let first: ChatRequest = serde_json::from_value(first).unwrap();
+    assert_eq!((first.message.as_str(), first.cwd.as_str()), ("hi", "/w"));
+    assert_eq!((first.attachments, json!(first.refs)), (vec![id], named));
+    assert_eq!(first.project_slug.as_deref(), Some("p"));
+    assert_eq!(first.workspace_slug.as_deref(), Some("w"));
     assert_eq!(
         serde_json::to_value(Permit {
             allow: true,

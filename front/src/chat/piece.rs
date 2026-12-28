@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use po_contract::conversations::Reply;
+use po_contract::conversations::{Point, Reply};
 
 use super::asks::Asks;
 use super::at;
@@ -15,8 +15,7 @@ use super::heard::Heard;
 use super::permit::Permits;
 use crate::api;
 use crate::shell::Here;
-use crate::talk::line::Talk;
-use crate::talk::message::{File, Message, Pointed};
+use crate::talk::message::{File, Message};
 use crate::talk::transcript::{Call, Piece, Turn, Voice, Word};
 use crate::tr;
 use crate::ui::{Fact, Tone, Written, icon, things};
@@ -57,13 +56,7 @@ enum Kind {
 
 /// A piece of a turn. What one unfolded in it, or is typing, stays when it changes.
 #[component]
-pub fn Shown(
-    turn: RwSignal<Turn>,
-    rank: usize,
-    heard: Heard,
-    talk: Talk,
-    mirror: Memo<bool>,
-) -> impl IntoView {
+pub fn Shown(turn: RwSignal<Turn>, rank: usize, heard: Heard, mirror: Memo<bool>) -> impl IntoView {
     let piece = Memo::new(move |_| turn.with(|turn| turn.pieces.get(rank).cloned().map(Same)));
     let kind = Memo::new(move |_| match piece.read().as_ref().map(|it| &*it.0) {
         Some(Piece::Text { .. }) => Kind::Text,
@@ -114,7 +107,7 @@ pub fn Shown(
                 Some(Piece::Question(it)) => Some(it.clone()),
                 _ => None,
             });
-            view! { <Asks it=it heard=heard talk=talk mirror=mirror /> }.into_any()
+            view! { <Asks it=it heard=heard /> }.into_any()
         }
         Kind::Word => {
             let word = move || match piece.get().map(|it| it.0) {
@@ -147,7 +140,7 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
         } = message.get();
         // One that the text names is seen there, where it is named, once the server said what it is.
         let known = turn.with(|turn| turn.known.clone());
-        let named = |it: &Pointed| {
+        let named = |it: &Point| {
             let known = known
                 .iter()
                 .find(|known| known.kind == it.kind && known.id == it.id);
@@ -159,7 +152,7 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
             return None;
         }
         let file = |it: File| view! { <Fact drawing=lu::LuPaperclip says=it.filename /> };
-        let point = move |it: Pointed| {
+        let point = move |it: Point| {
             let drawing = things::drawing_of(&it.kind);
             let says =
                 named(&it).map_or_else(|| things::short(&it.kind, &it.id), |it| cited::name(&it));
@@ -184,6 +177,7 @@ fn GoesOn(heard: Heard) -> impl IntoView {
             // The word that the server knows: it is not read as something that somebody said.
             let with = Reply {
                 content: "Continue",
+                ..Reply::default()
             };
             let path = format!("{}/messages", at(heard.id));
             if let Err(why) = api::change(Method::POST, &path, Some(&with)).await {

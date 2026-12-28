@@ -229,6 +229,19 @@ fn error(status: StatusCode, message: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
+async fn a_diagram_is_drawn_and_one_that_is_none_says_why() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let draw = |text: &str| api.ask("POST", "/api/figures", Some(json!({ "text": text })));
+    let (status, drawn) = draw("flowchart LR\n A[\"<script>\"] --> B").await;
+    let svg = drawn["svg"].as_str().unwrap_or_default();
+    assert_eq!(status, 200, "{drawn}");
+    assert!(svg.starts_with("<svg") && !svg.contains("<script"), "{svg}");
+    assert!(drawn["width"].as_f64() > Some(1.0) && drawn["height"].as_f64() > Some(1.0));
+    let (status, why) = draw("bonjour").await;
+    assert!(status == 400 && why["error"].is_string(), "{why}");
+}
+
+#[tokio::test]
 async fn the_constraints_of_a_plan() {
     let graph = Arc::new(MockGraphStore::new());
     let plan = test_plan();
@@ -5663,13 +5676,9 @@ async fn a_protocol_is_made_at_once_and_ranked() {
             Some(json!({"protocol_id": made["protocol_id"]})),
         )
         .await;
-    assert_eq!(
-        (
-            &usual["score"],
-            &usual["dimensions"].as_array().unwrap().len()
-        ),
-        (&json!(0.95), &5)
-    );
+    // As it goes on the wire: `0.9500000000000001`, which is read as such.
+    assert!((usual["score"].as_f64().unwrap() - 0.95).abs() < 1e-9);
+    assert_eq!(usual["dimensions"].as_array().unwrap().len(), 5);
     let lost = error(
         StatusCode::NOT_FOUND,
         &format!("Protocol {nobody} not found"),

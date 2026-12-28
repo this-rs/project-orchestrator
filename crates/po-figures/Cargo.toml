@@ -1,0 +1,12 @@
+[package]
+name = "po-figures"
+version = "0.1.0"
+edition = "2021"
+description = "Draws the diagrams that a text describes: Mermaid's language, read and drawn in Rust"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Without the layouts of ELK, whose licence (EPL-2.0) is not that of the rest, and without anything that goes on the network.
+merman = { version = "=0.14.0", default-features = false, features = ["all-diagrams", "svg", "layout-shoal", "native-compact", "parity-svg"] }
+serde_json = "1"

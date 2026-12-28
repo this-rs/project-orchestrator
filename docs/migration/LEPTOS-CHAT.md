@@ -34,17 +34,17 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
-| Un seul bouton : envoyer, arrêter, en cours d'arrêt, en attente d'un fichier ; son infobulle dit pourquoi il refuse | `inputAction` | partiel : sans l'attente d'un fichier |
+| Un seul bouton : envoyer, arrêter, en cours d'arrêt, en attente d'un fichier ; son infobulle dit pourquoi il refuse | `inputAction` | fait |
 | Entrée envoie ; pendant une réponse, cela attend son tour ; ⌘/Ctrl + Entrée part tout de suite | `ChatInput`, `sendNowShortcut` | fait |
 | Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
 | La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
-| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | manque |
-| `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | manque |
-| La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | partiel : sans modifier sur place |
+| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans le refus d'une image quand le modèle n'en lit pas, ni son agrandissement. Au-delà de dix, on le dit ; React les laisse tomber en silence |
+| `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
+| La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
 | Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | manque |
 | Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | manque |
 | L'effort de réflexion, dans le même menu | `EffortSection` | manque |
-| Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | partiel : dans une carte |
+| Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | fait |
 | Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | manque |
 
 ## 4. Lire
@@ -63,7 +63,9 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Les images qu'un outil rend | `toolResultImages` | fait dans sa ligne ; l'agrandir manque |
 | Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | partiel : ce qu'on lui a demandé, ce qu'il a fait, sa réponse ; sans sa couleur ni sa conversation |
 | Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | fait : coloré en Rust, sans bibliothèque |
-| Schémas (mermaid), formules, scènes, arbres de raisonnement, graphes d'impact, agrandissables | `viz/**` | partiel : les formules |
+| Schémas (mermaid) et formules, agrandissables | `viz/mermaid`, `viz/math` | fait : dessinés par le serveur, en Rust ; React attend 1 Mo de plus |
+| Scènes 3D (```` ```iso-scene ````), et celle d'un plan en direct | `viz/iso`, `vendor/three-iso` (9 800 lignes) | manque |
+| Arbre de raisonnement, graphe d'impact, avancement, radar, fiche, protocole envoyés par le serveur | `viz/**`, `viz_block` | rien à porter : le serveur n'envoie jamais ces blocs |
 | Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
 | Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | partiel : les références mènent à leur page, les fichiers n'ont que leur nom |
 | Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | partiel : on dit combien il y en a en tout, le milieu ne se lit pas encore |

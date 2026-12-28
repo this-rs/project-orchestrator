@@ -8,6 +8,7 @@ use po_contract::plans::PlanStatus;
 use po_contract::projects::ReleaseStatus;
 use po_contract::rfcs::RfcStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
+use serde::de::DeserializeOwned;
 
 use super::icon;
 use super::menu::{Menu, MenuItem};
@@ -327,6 +328,28 @@ pub fn shown<S: Status>(status: &S) -> impl IntoView + use<S> {
     view! {
         <span class=format!("po-status {}", tone.class())>{icon(tone.icon())}{status.word()}</span>
     }
+}
+
+/// How something stands, from its kind and the word of the wire: one that is not known here is said with that word.
+pub fn stands(kind: &str, status: &str) -> AnyView {
+    fn of<S: Status + DeserializeOwned>(status: &str) -> Option<AnyView> {
+        let status = serde_json::from_value::<S>(status.into()).ok()?;
+        Some(shown(&status).into_any())
+    }
+    let known = match kind {
+        "task" => of::<TaskStatus>(status),
+        "plan" => of::<PlanStatus>(status),
+        "step" => of::<StepStatus>(status),
+        "note" => of::<NoteStatus>(status),
+        "decision" => of::<DecisionStatus>(status),
+        "milestone" | "workspace_milestone" => of::<MilestoneStatus>(status),
+        "release" => of::<ReleaseStatus>(status),
+        "rfc" => of::<RfcStatus>(status),
+        _ => None,
+    };
+    known.unwrap_or_else(|| {
+        view! { <span class="po-status">{super::words::spelled(status)}</span> }.into_any()
+    })
 }
 
 /// The status of something, that one can change where it is written.

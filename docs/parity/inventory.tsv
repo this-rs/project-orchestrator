@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=510 module_routes=510 operations=659 mcp_tools=34 mcp_actions=453 naive_route_occurrences=510
+# counts routes=511 module_routes=511 operations=660 mcp_tools=34 mcp_actions=453 naive_route_occurrences=511
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:867	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:858	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:859	internal=audit_gaps
@@ -730,6 +730,7 @@ R	/api/feature-graphs/{id}/statistics	GET	src/modules/feature_graphs.rs:67	tier=
 R	/api/feedback	GET	src/modules/reports.rs:47	tier=protected	h=opinions
 R	/api/feedback	POST	src/modules/reports.rs:47	tier=protected	h=judge
 R	/api/feedback/stats	GET	src/modules/reports.rs:48	tier=protected	h=count_opinions
+R	/api/figures	POST	src/modules/figures.rs:26	tier=protected	h=draw
 R	/api/files/co-changers	GET	src/modules/commits.rs:78	tier=protected	h=list::<CoChangers>
 R	/api/files/history	GET	src/modules/commits.rs:75	tier=protected	h=list::<History>
 R	/api/graph/neighborhood	GET	src/modules/graphs.rs:60	tier=protected	h=read::<Around>

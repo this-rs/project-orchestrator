@@ -15,7 +15,7 @@ use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObser
 use super::at;
 use crate::api::{self, Asked, Failure};
 use crate::talk::line::Listens;
-use crate::talk::transcript::{Transcript, Turn, remembers};
+use crate::talk::transcript::{Question, Transcript, Turn, remembers};
 
 /// So many events are read at once, from the end. One of them is a word, a call, or what it gave.
 pub const AT_ONCE: usize = 200;
@@ -86,6 +86,8 @@ pub struct Heard {
     pub turns: RwSignal<Vec<(i64, ArcRwSignal<Turn>)>>,
     pub works: RwSignal<bool>,
     pub waiting: RwSignal<Vec<Waiting>>,
+    /// The question that waits for its answer.
+    pub asked: RwSignal<Option<Question>>,
     pub earlier: RwSignal<bool>,
     /// What changed and is not drawn yet.
     changed: StoredValue<BTreeSet<usize>>,
@@ -109,6 +111,7 @@ impl Heard {
             turns: RwSignal::new(Vec::new()),
             works: RwSignal::new(false),
             waiting: RwSignal::new(Vec::new()),
+            asked: RwSignal::new(None),
             changed: StoredValue::new(BTreeSet::new()),
             soon: StoredValue::new_local(None),
             follows: RwSignal::new(true),
@@ -149,6 +152,10 @@ impl Heard {
             }
             if self.waiting.with_untracked(|it| *it != said.waiting) {
                 self.waiting.set(said.waiting.clone());
+            }
+            let asked = said.asked();
+            if self.asked.with_untracked(|it| it.as_ref() != asked) {
+                self.asked.set(asked.cloned());
             }
         });
     }

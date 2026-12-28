@@ -151,6 +151,7 @@ tracing-appender = { workspace = true }
 # Error handling
 # What the server and the screens (front/) say to each other: one definition, compiled into both.
 po-contract = { path = "crates/po-contract", features = ["make"] }
+po-figures = { path = "crates/po-figures" }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 

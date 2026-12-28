@@ -16,6 +16,7 @@ pub mod decisions;
 pub mod documents;
 pub mod events;
 pub mod feedback;
+pub mod figures;
 pub mod intelligence;
 pub mod notes;
 pub mod objectives;

@@ -9,6 +9,7 @@ use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::ResizeObserver;
 
+use super::asks::Waits;
 use super::called::Block;
 use super::head::{Head, NewHead, Open};
 use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
@@ -19,10 +20,22 @@ use crate::api;
 use crate::live::{self, Line};
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
-use crate::talk::line::{self, Talk};
+use crate::talk::line;
 use crate::talk::transcript::{Turn, Voice};
 use crate::tr;
 use crate::ui::{Empty, RelativeTime, RowsToCome, Tone, TryAgain, copied, icon, use_notices};
+
+/// What the page keeps clear at its bottom: the end of what one reads, and the notices.
+fn covers(high: Option<f64>) {
+    let root = document().document_element();
+    let Some(root) = root.and_then(|it| it.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return;
+    };
+    let _ = match high {
+        Some(high) => root.style().set_property("--po-dock", &format!("{high}px")),
+        None => root.style().remove_property("--po-dock").map(drop),
+    };
+}
 
 /// Where one writes floats over what one reads, which goes under it: the end of what is read stays clear of it.
 #[component]
@@ -40,12 +53,7 @@ fn Dock(
         let changes = Closure::new(move || {
             // Never a pixel less than what it covers.
             let high = measured.get_bounding_client_rect().height().ceil();
-            let around = measured.parent_element();
-            if let Some(around) = around.and_then(|it| it.dyn_into::<web_sys::HtmlElement>().ok()) {
-                let _ = around
-                    .style()
-                    .set_property("--po-dock", &format!("{high}px"));
-            }
+            covers(Some(high));
             if let Some(on_height) = on_height {
                 on_height.try_run(());
             }
@@ -61,6 +69,7 @@ fn Dock(
                 observer.disconnect();
             }
         });
+        covers(None);
     });
     view! { <div node_ref=dock class="po-dock">{children()}</div> }
 }
@@ -244,6 +253,8 @@ fn Said(
         let by = it.as_ref()?.spawned_by.as_ref()?;
         by.parent_session_id.filter(|_| by.kind == "conversation")
     });
+    let waits = Memo::new(move |_| heard.asked.get());
+    let project = Signal::derive(move || it.read().as_ref()?.project_slug.clone());
     let empty = move || heard.turns.read().is_empty() && !heard.works.get();
     let higher = Callback::new(move |()| {
         if heard.follows.get_untracked() {
@@ -259,7 +270,7 @@ fn Said(
                 <Show when=empty><Empty title=tr!("front.chat.empty") /></Show>
                 <ol class="po-turns" aria-live="polite" aria-busy=move || heard.works.get().to_string()>
                     <For each=move || heard.turns.get() key=|it| it.0 let(turn)>
-                        <Speaks key=turn.0 turn=turn.1 heard=heard talk=talk mirror=mirror />
+                        <Speaks key=turn.0 turn=turn.1 heard=heard mirror=mirror />
                     </For>
                 </ol>
                 <Show when=move || heard.works.get()>
@@ -281,7 +292,9 @@ fn Said(
                     </p>
                 })}
                 <composer::Queue heard=heard talk=talk />
-                <composer::Reply id=id heard=heard talk=talk />
+                {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
+                // What one was writing, and its files, wait there.
+                <div hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk project=project /></div>
             </Show>
         </Dock>
     }
@@ -306,13 +319,7 @@ fn few(n: u64) -> String {
 
 /// What one said, and then the other. Who speaks is seen by its place, and written for whoever does not see it.
 #[component]
-fn Speaks(
-    key: i64,
-    turn: ArcRwSignal<Turn>,
-    heard: Heard,
-    talk: Talk,
-    mirror: Memo<bool>,
-) -> impl IntoView {
+fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -> impl IntoView {
     let notices = use_notices();
     let turn = RwSignal::from(turn);
     let voice = turn.with_untracked(|turn| turn.voice);
@@ -362,7 +369,7 @@ fn Speaks(
     })
     };
     let one = move |rank: usize| {
-        view! { <piece::Shown turn=turn rank=rank heard=heard talk=talk mirror=mirror /> }
+        view! { <piece::Shown turn=turn rank=rank heard=heard mirror=mirror /> }
     };
     let block = move |(it, _): (Block, usize)| match it {
         Block::One(rank) => one(rank).into_any(),

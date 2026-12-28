@@ -3440,6 +3440,12 @@ Its bytes, as they were sent.
 
 What the `#` of the composer proposes for `q`, among the `kinds` that the server knows (`project_id`, `workspace_slug`, `limit`).
 
+### POST /api/figures -- Protected
+
+The picture of a diagram that `text` describes, in the language of Mermaid: `{ svg, width, height }`, in the colours of the
+screens. It holds no script, no link and nothing that is elsewhere. `400` says why a text is no diagram; 50 000 characters
+and five seconds at most.
+
 ---
 
 ## Meilisearch Maintenance
