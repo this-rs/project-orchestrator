@@ -11669,7 +11669,22 @@ async fn what_links_two_parts_of_the_code() {
         let api = &api;
         async move { api.get(&uri).await }
     };
-    let (status, found) = bridge("source=src/run.rs&target=src/lock.rs").await;
+    // A server that only reads leaves no trace of it.
+    let ends = "source=src/run.rs&target=src/lock.rs";
+    let gate = project_orchestrator::storage::migrate::ReadOnlyGate::new();
+    let state = mock_app_state_with_graph(graph.clone());
+    let auth = Some(test_helpers::test_auth_config());
+    let state = test_helpers::server_state_with(state, None, auth).await;
+    let app = api::routes::create_router_with_gate(state, gate.clone());
+    let read_only = gate.enter();
+    let uri = format!("/api/code/bridge?project_slug=test-project&{ends}");
+    let asked = test_helpers::asks(&test_bearer_token(), "GET", &uri, None);
+    assert_eq!(app.oneshot(asked).await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(graph.get_synapses(notes[0].id).await.unwrap().is_empty());
+    drop(read_only);
+
+    let (status, found) = bridge(ends).await;
     assert_eq!(
         (status, &found["source"], &found["target"]),
         (200, &json!(run), &json!(lock))
