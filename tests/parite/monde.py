@@ -489,7 +489,9 @@ def les_conversations(m):
     ailleurs = {"workspace_slug": m.espace, "add_dirs": [f"{m.depot}/src/plan"]}
     autre = m.dit(f"La {seul} dit-elle où est le {commun} ?")
     m.ids["autre_conversation"] = m.converser(m.slug, m.depot, autre, **ailleurs)
-    for genre, porteur in (("Plan", m.plans[0]), ("Task", m.taches[0])):
+    # Ce qui est fini, et ce qui est en cours : une conversation dit sur quoi elle travaille.
+    porteurs = [("Plan", m.plans[0]), ("Task", m.taches[0]), ("Plan", m.plans[1]), ("Task", m.taches[61])]
+    for genre, porteur in porteurs:
         m.ecrire("POST", f"/api/chat/sessions/{ouverte}/associate", {"entity_type": genre, "entity_id": porteur})
     parle_de = [{"entity_type": "File", "entity_id": m.fichier}, {"entity_type": "Function", "entity_id": "start_server"}]
     m.ecrire("POST", f"/api/chat/sessions/{ouverte}/discussed", {"entities": parle_de})
