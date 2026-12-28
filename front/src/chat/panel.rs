@@ -16,10 +16,11 @@ use web_sys::{MediaQueryListEvent, PointerEvent};
 use super::engine;
 use super::list::List;
 use super::said::{Conversation, New};
-use super::{Chat, View, WIDTH_KEPT_AT, WIDTHS, asked, storage, with};
+use super::{Chat, View, WIDTH_KEPT_AT, WIDTHS, asked, given, storage, with};
 use crate::live;
 use crate::nav::within;
 use crate::reading::{Answer, reading};
+use crate::shell::Here;
 use crate::ui::icon;
 use crate::{api, tr, trn};
 
@@ -79,7 +80,7 @@ pub fn Toggle() -> impl IntoView {
     view! {
         <button type="button" class="po-icon-button po-chat-toggle" class:po-icon-button--on=is_open
             aria-pressed=move || is_open().to_string() aria-label=label title=label
-            on:click=press>
+            on:click=press on:dragenter=move |_| given::opens_for_it(chat)>
             {icon(lu::LuMessageCircle)}
             <Show when=move || { waits.get() > 0 }><i>{move || waits.get()}</i></Show>
         </button>
@@ -283,6 +284,7 @@ pub fn Panel() -> impl IntoView {
             (has_room.get(), " po-chat--both"),
             (chat.lists.get() && !has_room.get(), " po-chat--lists"),
             (pulled.get(), " po-chat--pulled"),
+            (chat.over.get(), " po-chat--over"),
         ] {
             if is {
                 class += name;
@@ -342,6 +344,19 @@ pub fn Panel() -> impl IntoView {
             let _ = body.toggle_attribute_with_force("data-chat-pulled", pulled.get());
         }
     });
+    // What one drags from the page goes in what one writes, wherever it is dropped in the chat.
+    let here = Here::using();
+    let hovers = move |event: web_sys::DragEvent| chat.hovers(&event);
+    let drops = move |event: web_sys::DragEvent| chat.is_given(here, &event);
+    let leaves = move |event: web_sys::DragEvent| {
+        let to = event.related_target();
+        let to = to.and_then(|it| it.dyn_into::<web_sys::Node>().ok());
+        let panel = panel.get_untracked();
+        let stays = panel.is_some_and(|panel| to.is_some_and(|to| panel.contains(Some(&to))));
+        if !stays && chat.over.get_untracked() {
+            chat.over.set(false);
+        }
+    };
     let begins = move |_| chat.begins();
     let which = move |id: Option<Uuid>| match id {
         Some(id) => view! { <Conversation id=id /> }.into_any(),
@@ -349,7 +364,7 @@ pub fn Panel() -> impl IntoView {
     };
     view! {
         <section node_ref=panel class=class style=style aria-label=tr!("chatA-messages.panel.chatTitle") inert=move || !is_open.get()
-            on:keydown=escapes>
+            on:keydown=escapes on:dragenter=hovers on:dragover=hovers on:dragleave=leaves on:drop=drops>
             <Edge pulled=pulled />
             <Show when=move || was_open.get()>
                 {engine::provide()}

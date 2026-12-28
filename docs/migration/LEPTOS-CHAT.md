@@ -13,7 +13,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Un bouton dans l'en-tête de toutes les pages l'ouvre | `layout`, `ChatPanel` | fait : il porte en plus le nombre de conversations qui attendent une réponse ; dans React, il n'en dit rien |
 | Trois formes : fermé, posé à droite (320 à 800 px, à la souris), plein écran ; sur téléphone, plein écran | `ChatPanel` | fait : la largeur se garde, et se règle aussi au clavier |
 | L'adresse le garde (`?chat=<id>&chatView=open`) : un rechargement rouvre la même conversation | `useChatUrlSync`, `chatUrlState` | fait |
-| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans rattacher ni l'arbre des agents ; renommer et supprimer en plus. Les réglages de permission s'ouvrent depuis le mode, à côté de ce qu'on écrit : c'est lui qu'ils règlent |
+| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans l'arbre des agents ; renommer et supprimer en plus. Les réglages de permission s'ouvrent depuis le mode, à côté de ce qu'on écrit : c'est lui qu'ils règlent |
 | Le composeur flotte sur la conversation, qui défile dessous ; la dernière ligne reste dégagée | `ComposerDock` | fait |
 | Sur iPhone, le bas suit le clavier | `useVisualViewportHeight` | fait, à voir sur un iPhone |
 | Plein écran : les conversations à gauche, la conversation au milieu, l'arbre ou la chronologie à droite | `timelineRoom` | partiel : sans l'arbre ni la chronologie ; passer d'une forme à l'autre ne relit ni ne redessine rien |
@@ -39,7 +39,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
 | La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
 | Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | fait. Au-delà de dix, on le dit ; React les laisse tomber en silence |
-| `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
+| `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | fait : déposée n'importe où dans le chat, ou sur son bouton quand il est fermé. Ce qu'une conversation ne peut pas lire le dit, au lieu d'un numéro |
 | La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
 | Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | fait |
 | Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | fait : le coffre s'ouvre dans le menu quand la clé d'un fournisseur y est ; le consentement s'y donne aussi, après avoir lu où part ce qui est dit (React ne le propose qu'une fois le message refusé). Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
@@ -98,8 +98,8 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 |---|---|---|
 | L'accueil : actions rapides (celles du code, ou celles de la vie courante), l'état du projet, le plan en cours, les dernières conversations | `ChatWelcome` | fait |
 | Où elle travaille : tout l'espace, un projet, aucun | `ProjectSelect`, `NeutralPlaceLabel` | fait |
-| À quoi elle est rattachée, en haut ; rattacher, détacher | `SessionAnchorsBar`, `AttachSessionDialog` | manque |
-| « Ajouter au chat » sur chaque ligne et chaque fiche ; demander d'ici | `addToChat`, `AskHerePalette` | manque |
+| À quoi elle est rattachée, en haut ; rattacher, détacher | `SessionAnchorsBar`, `AttachSessionDialog` | fait : ses ancres sur une ligne, leur rôle se change, une modification venue d'ailleurs n'est pas écrasée ; plans et tâches se cherchent (React en montre cent, sans recherche) et se détachent (React dit que c'est impossible, le serveur le permet) |
+| « Ajouter au chat » sur chaque ligne et chaque fiche ; demander d'ici | `addToChat`, `AskHerePalette` | fait : dans tous les menus sans qu'un écran ait à le dire, à la souris, au doigt qui reste, avec `Alt+Maj+A` ; « Demander à ce sujet » y est aussi, là où React n'a que `⌘K`, et ouvre la conversation dans le projet de la chose |
 
 ## L'ordre
 

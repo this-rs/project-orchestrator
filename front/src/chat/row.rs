@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::doing::{Now, doing};
 use super::rename::Renames;
-use super::{Chat, at, title};
+use super::{Chat, at, bare, title};
 use crate::api;
 use crate::nav::{Concept, in_workspace};
 use crate::reading::{Answer, Paged, Reading, reading};
@@ -143,7 +143,7 @@ pub fn Row(id: Uuid, list: Paged<ConversationSeen>, now: Now) -> impl IntoView {
     });
     let preview = move || {
         let preview = it.read().as_ref()?.preview.clone()?;
-        let preview = preview.trim().to_string();
+        let preview = bare(preview.trim());
         (!preview.is_empty() && preview != named.get().trim()).then_some(preview)
     };
     let second = move || match does.get() {

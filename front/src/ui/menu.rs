@@ -100,6 +100,9 @@ pub fn Menu<F: IntoView + 'static>(
     /// Along the end of the button rather than its start.
     #[prop(optional)]
     from_the_end: bool,
+    /// Just before it opens: what is in it can depend on where the button is.
+    #[prop(optional, into)]
+    before_it_opens: Option<Callback<web_sys::Element>>,
     children: Children,
 ) -> impl IntoView {
     let id = unique("menu");
@@ -109,6 +112,9 @@ pub fn Menu<F: IntoView + 'static>(
 
     let before = move |event: web_sys::Event| {
         if let (true, Some(menu), Some(button)) = (opens(&event), menu.get(), button.get()) {
+            if let Some(before) = before_it_opens {
+                before.run((**button).clone());
+            }
             place(&menu, &button, from_the_end, 256.0);
         }
     };
@@ -254,6 +260,11 @@ impl Action {
     }
 }
 
+/// What can be done with anything, wherever it is shown. It is said once for all the menus: each gives the button that
+/// opens it, whose place says what it is about.
+#[derive(Clone, Copy)]
+pub struct WithAnything(pub Callback<web_sys::Element, Vec<Action>>);
+
 /// What can be done with one thing, behind three dots.
 #[component]
 pub fn RowMenu(
@@ -264,8 +275,22 @@ pub fn RowMenu(
 ) -> impl IntoView {
     let asked = RwSignal::new(None::<Action>);
     let label = Signal::derive(move || tr!("ui.actionsFor", name = of.get()));
+    let (anything, everywhere) = (use_context::<WithAnything>(), RwSignal::new(Vec::new()));
+    let before = Callback::new(move |button: web_sys::Element| {
+        if let Some(WithAnything(actions)) = anything {
+            everywhere.set(actions.run(button));
+        }
+    });
+    let also = move || {
+        let all = everywhere.get().into_iter().map(|it| {
+            let run = it.run;
+            view! { <MenuItem on_choice=move || run.run(())>{icon(it.icon)}<span>{it.label}</span></MenuItem> }
+        });
+        all.collect_view()
+    };
     view! {
-        <Menu label=label class="po-row-menu" from_the_end=true face=|| icon(lu::LuEllipsis)>
+        <Menu label=label class="po-row-menu" from_the_end=true before_it_opens=before face=|| icon(lu::LuEllipsis)>
+            {also}
             {actions.into_iter().map(|action| {
                 let (label, drawing, danger) = (action.label.clone(), action.icon, action.confirm.is_some());
                 let choose = move || match action.confirm {

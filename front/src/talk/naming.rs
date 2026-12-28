@@ -164,6 +164,15 @@ pub fn with_name(text: &str, asked: &Asked, name: &str) -> (String, usize) {
     (format!("{before}{name}{gap}{after}"), at)
 }
 
+/// The text with one more name, at its end, where one goes on writing.
+pub fn with_one_more(text: &str, name: &str) -> String {
+    let gap = match text.chars().next_back() {
+        Some(last) if !last.is_whitespace() => " ",
+        _ => "",
+    };
+    format!("{text}{gap}{name} ")
+}
+
 /// The text without something that it names, and without the space that was there for it.
 pub fn without(text: &str, kind: &str, id: &str, kinds: &[Kind]) -> String {
     let mut out = String::with_capacity(text.len());
@@ -180,6 +189,43 @@ pub fn without(text: &str, kind: &str, id: &str, kinds: &[Kind]) -> String {
     }
     out.push_str(&text[from..]);
     out
+}
+
+/// A title that was made of a message, without the names of things that are only numbers: `Où en est-il ? #plan:0f3c…`. It
+/// can be cut in the middle of one. `kind` says what a title is called that has nothing else.
+pub fn without_numbers(text: &str, kind: impl Fn(&str) -> String) -> String {
+    let number = |said: &str| {
+        let is_in = |it: char| it.is_ascii_hexdigit() || it == '-';
+        let long = said.find(|it| !is_in(it)).unwrap_or(said.len());
+        let is_cut = said[long..].trim_end_matches(['…', '.']).is_empty();
+        (long == 36 || (is_cut && (1..36).contains(&long))).then_some(long)
+    };
+    let (mut out, mut from, mut first) = (String::with_capacity(text.len()), 0, None);
+    for (at, _) in text.match_indices(['#', '@']) {
+        if at < from || !begins(&text[..at]) {
+            continue;
+        }
+        let said = &text[at + 1..];
+        let Some((name, rest)) = said.split_once(':') else {
+            break;
+        };
+        let is_a_kind =
+            !name.is_empty() && name.bytes().all(|it| it.is_ascii_lowercase() || it == b'_');
+        if let Some(long) = number(rest).filter(|_| is_a_kind) {
+            out.push_str(&text[from..at]);
+            from = at + 1 + name.len() + 1 + long;
+            first = first.or(Some(name));
+        }
+    }
+    let Some(first) = first else {
+        return text.to_string();
+    };
+    out.push_str(&text[from..]);
+    let said = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    match said.trim_matches(['…', ' ']).is_empty() {
+        true => kind(first),
+        false => said,
+    }
 }
 
 /// The browser counts in UTF-16.
@@ -285,6 +331,30 @@ mod tests {
         );
         let text = format!("a #plan:{ID} b #plan:{ID}");
         assert_eq!(without(&text, "plan", ID, &kinds()), "a b ");
+    }
+
+    #[test]
+    fn a_title_has_no_number_in_it() {
+        let of = |text: &str| without_numbers(text, |it| format!("<{it}>"));
+        assert_eq!(of(&format!("Où en est-il ? #plan:{ID}")), "Où en est-il ?");
+        assert_eq!(
+            of(&format!("Relis #task:{ID} et @skill:{ID} vite")),
+            "Relis et vite"
+        );
+        assert_eq!(
+            of("Où en est-il ? #plan:74bf3464-c6d9…"),
+            "Où en est-il ? …"
+        );
+        assert_eq!(of(&format!("#plan:{ID} ")), "<plan>");
+        for text in [
+            "Le ticket #12",
+            "#plan: à faire",
+            "a@b.c: oui",
+            "#titre",
+            "C# : #ff0:abc d",
+        ] {
+            assert_eq!(of(text), text);
+        }
     }
 
     #[test]

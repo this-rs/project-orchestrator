@@ -7,6 +7,7 @@ use po_contract::conversations::Reference;
 use crate::nav;
 use crate::shell::Here;
 use crate::talk::transcript::Turn;
+use crate::tr;
 use crate::ui::{Rewrites, things};
 
 /// What the texts of a turn name, put in its texts once they are drawn.
@@ -28,6 +29,11 @@ pub fn name(it: &Reference) -> String {
     let label = it.label.as_deref().map(str::trim);
     let label = label.filter(|it| !it.is_empty()).map(str::to_string);
     label.unwrap_or_else(|| things::short(&it.kind, &it.id))
+}
+
+/// It is not there, or this conversation may not read it: the server does not say which.
+pub fn unread() -> String {
+    tr!("front.chat.given.unread")
 }
 
 fn escaped(text: &str) -> String {
@@ -93,6 +99,15 @@ fn named(
         let Some(it) = known.iter().find(is_it) else {
             continue;
         };
+        if !it.is_read() {
+            out.push_str(&words[from..at]);
+            let (kind, says) = (escaped(&things::kind_of(&it.kind)), escaped(&unread()));
+            out.push_str(&format!(
+                "<span class=\"po-cited po-cited--unread\" title=\"{says}\">{kind} — {says}</span>"
+            ));
+            from = at + sign.len() + it.kind.len() + 1 + it.id.len();
+            continue;
+        }
         let Some(to) = leads(it) else { continue };
         out.push_str(&words[from..at]);
         let drawing = things::drawing_of(&it.kind).data;

@@ -16,8 +16,8 @@ use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
 use super::{
-    Chat, around, at, beside, called, compacts, composer, demands, draft, export, held, piece, row,
-    stops, title, tool,
+    Chat, anchors, around, at, beside, called, compacts, composer, demands, draft, export, held,
+    piece, row, stops, title, tool,
 };
 use crate::api;
 use crate::live::{self, Line};
@@ -178,8 +178,9 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
         }
     };
     view! {
-        <Head id=id it=it gone=gone open=open on_name=name />
+        <Head id=id it=it gone=gone open=open on_name=name on_links=Callback::new(move |()| session.again()) />
         <Origin it=it open=open />
+        <anchors::Anchors id=id />
         <div class="po-chat-talk">{body}</div>
     }
 }

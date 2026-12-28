@@ -23,6 +23,8 @@ pub enum Failure {
     Refused {
         status: u16,
         why: String,
+        /// The word that a program reads, when the server gives one.
+        code: Option<String>,
         fault: Option<Box<Fault>>,
     },
     /// Nobody answered.
@@ -82,11 +84,21 @@ impl Failure {
         }
     }
 
+    /// Why it was refused, in one word: a screen says it better than the server does.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Refused { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
     fn refused(status: u16, body: &str) -> Self {
         let fault = serde_json::from_str::<Fault>(body).ok().and_then(known);
+        let code = serde_json::from_str::<Named>(body).ok();
         Self::Refused {
             status,
             why: why(body),
+            code: code.map(|it| it.code),
             fault: fault.map(Box::new),
         }
     }
@@ -96,6 +108,11 @@ impl Failure {
 #[derive(Deserialize)]
 struct Refusal {
     error: String,
+}
+
+#[derive(Deserialize)]
+struct Named {
+    code: String,
 }
 
 /// The sentence of a refusal. A page of HTML says nothing that anybody can use.
@@ -113,10 +130,11 @@ fn why(body: &str) -> String {
 enum Body {
     Nothing,
     Json(String),
-    /// The same, from somebody who opened the safe: what says so goes with it.
-    Proven {
+    /// The same, and what goes with it: that somebody opened the safe, or what one had read of what one changes.
+    With {
         with: String,
-        proof: String,
+        name: &'static str,
+        says: String,
     },
     /// A file, with what says where it goes.
     Form(FormData),
@@ -168,9 +186,9 @@ async fn send(method: &Method, at: &str, body: &Body) -> Asked<Response> {
             let asked = asked.header("Content-Type", "application/json");
             asked.body(body.clone())
         }
-        Body::Proven { with, proof } => {
+        Body::With { with, name, says } => {
             let asked = asked.header("Content-Type", "application/json");
-            asked.header("x-vault-proof", proof).body(with.clone())
+            asked.header(name, says).body(with.clone())
         }
         // The browser says what separates the parts.
         Body::Form(form) => {
@@ -326,8 +344,28 @@ pub async fn write_proven<T: DeserializeOwned>(
     with: &impl Serialize,
     proof: String,
 ) -> Asked<T> {
-    let with = serde_json::to_string(with).unwrap_or_default();
-    read(ask(method, at, Body::Proven { with, proof }).await?, at).await
+    let body = Body::With {
+        with: serde_json::to_string(with).unwrap_or_default(),
+        name: "x-vault-proof",
+        says: proof,
+    };
+    read(ask(method, at, body).await?, at).await
+}
+
+/// Changes what one read, if it is still as one read it: the server refuses what would go over somebody else's change.
+pub async fn write_if<T: DeserializeOwned>(
+    method: Method,
+    at: &str,
+    version: u64,
+    with: Option<&impl Serialize>,
+) -> Asked<T> {
+    let with = with.map(|it| serde_json::to_string(it).unwrap_or_default());
+    let body = Body::With {
+        with: with.unwrap_or_default(),
+        name: "If-Match",
+        says: format!("\"{version}\""),
+    };
+    read(ask(method, at, body).await?, at).await
 }
 
 /// The same, for the routes that open a session: with no token, and nothing to renew.
@@ -369,6 +407,19 @@ pub fn encoded(value: &str) -> String {
     out
 }
 
+/// What [`encoded`] was given. What is badly written stays as it is.
+pub fn decoded(value: &str) -> String {
+    let mut out = Vec::with_capacity(value.len());
+    let mut rest = value.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        let byte = after.get(..2).filter(|_| *first == b'%');
+        let byte = byte.and_then(|it| u8::from_str_radix(std::str::from_utf8(it).ok()?, 16).ok());
+        out.push(byte.unwrap_or(*first));
+        rest = if byte.is_some() { &after[2..] } else { after };
+    }
+    String::from_utf8(out).unwrap_or_else(|_| value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +434,26 @@ mod tests {
         let at = with_query("/api/decisions/search", &query);
         assert_eq!(at, "/api/decisions/search?q=%C3%A9%20%26%20co&limit=100");
         assert_eq!(with_query("/api/x", &[("a", None)]), "/api/x");
+    }
+
+    #[test]
+    fn an_address_gives_back_what_it_was_given() {
+        for it in ["é & co/x", "100 %", "", "日本"] {
+            assert_eq!(decoded(&encoded(it)), it);
+        }
+        for it in ["100%", "%zz", "%C3", "a+b"] {
+            assert_eq!(decoded(it), it);
+        }
+    }
+
+    #[test]
+    fn a_refusal_has_its_word_when_the_server_gives_one() {
+        let why = Failure::refused(409, r#"{"error":"no","code":"focus_cap_reached"}"#);
+        assert_eq!(
+            (why.code(), why.said().as_str()),
+            (Some("focus_cap_reached"), "no")
+        );
+        assert_eq!(Failure::refused(409, r#"{"error":"no"}"#).code(), None);
     }
 
     #[test]

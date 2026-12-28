@@ -375,6 +375,7 @@ fn unavailable() -> Failure {
     Failure::Refused {
         status: 404,
         why: String::new(),
+        code: None,
         fault: None,
     }
 }
