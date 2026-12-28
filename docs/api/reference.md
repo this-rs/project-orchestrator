@@ -390,7 +390,7 @@ without an answer.
 | Route | Answer |
 |---|---|
 | `GET /api/chat/sessions/{id}/children` | the sessions that it opened |
-| `GET /api/chat/sessions/{id}/tree` | all of them, and those that they opened: `depth`, `provider_id`, `model`, `cost_usd`, `subtree_cost_usd`, `status` (`active` / `closed`) |
+| `GET /api/chat/sessions/{id}/tree` | all of them, and those that they opened: `title`, `message_count`, `updated_at`, `activity` (what it does now, absent when it does nothing), `depth`, `provider_id`, `model`, `cost_usd`, `subtree_cost_usd`, `status` (`active` / `closed`) |
 | `GET /api/chat/sessions/{id}/usage` | its tokens, in all and by turn, with the share read from the cache |
 | `GET /api/chat/runs/{run_id}/sessions`, `/costs` | the sessions of a run, and what it cost by model, provider and task class |
 | `GET /api/plans/{id}/sessions`, `GET /api/tasks/{id}/sessions` | `[{session, links, source}]`: linked by the runner, by an agent or by hand |

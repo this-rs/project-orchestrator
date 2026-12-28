@@ -1038,3 +1038,61 @@ a.po-anchor-name:hover { text-decoration: underline; }
 
 /* What it names, and cannot be read from here. */
 .po-cited--unread, .po-fact--unread { color: var(--po-ink-3); font-style: italic; }
+
+/* What is beside the conversation: next to it where there is room, over it elsewhere. */
+.po-chat-one { position: relative; }
+.po-chat-aside { position: absolute; z-index: 6; inset: 0; display: flex; flex-direction: column; min-width: 0; background: var(--po-over); }
+.po-chat-aside:focus { outline: none; }
+.po-chat-aside > .po-chat-head { padding-inline-start: 16px; }
+.po-chat-aside > .po-chat-head > h2 { flex: 1; min-width: 0; }
+.po-chat-aside-body { flex: 1; min-height: 0; padding: 12px; overflow-y: auto; overscroll-behavior: contain; }
+@media (min-width: 768px) {
+  .po-chat--whole .po-chat-aside { inset-inline-start: auto; width: 340px; border-inline-start: 1px solid var(--po-line); box-shadow: 0 0 32px rgba(0, 0, 0, .4); }
+}
+@media (min-width: 1180px) {
+  .po-chat--whole .po-chat-one:has(> .po-chat-aside) { padding-inline-end: 340px; }
+  .po-chat--whole .po-chat-aside { box-shadow: none; }
+}
+
+/* Those that come from the same one. */
+.po-tree { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.po-tree-one { display: flex; align-items: flex-start; min-width: 0; padding-inline: calc(var(--po-depth) * 14px) 4px; border-radius: 8px; }
+.po-tree-one:hover { background: var(--po-hover); }
+.po-tree-one--here, .po-tree-one--here:hover { background: var(--po-accent-soft); }
+.po-tree-fold, .po-tree-leaf { flex: none; display: grid; place-items: center; width: 26px; height: 32px; padding: 0; border: 0; background: none; color: var(--po-ink-3); }
+.po-tree-fold { cursor: pointer; }
+.po-tree-fold > .po-icon { width: 14px; height: 14px; transition: rotate var(--po-quick); }
+.po-tree-fold[aria-expanded="true"] > .po-icon { rotate: 90deg; }
+[dir="rtl"] .po-tree-fold[aria-expanded="false"] > .po-icon { rotate: 180deg; }
+.po-tree-leaf::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--po-edge); }
+.po-tree-name { display: grid; gap: 2px; flex: 1; min-width: 0; min-height: 44px; padding: 6px 4px; border: 0; background: none; color: var(--po-ink); font: inherit; font-size: 13px; line-height: 20px; text-align: start; cursor: pointer; }
+.po-tree-name > bdi { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+[dir="rtl"] .po-tree-name > bdi { text-align: right; }
+.po-tree-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; color: var(--po-ink-3); font-size: 11px; line-height: 17px; font-variant-numeric: tabular-nums; }
+.po-tree-facts > .po-doing { display: inline-flex; align-items: center; gap: 5px; }
+.po-tree-sums { margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--po-line); border-radius: 10px; background: var(--po-card); font-size: 12px; }
+.po-tree-sums p { display: flex; justify-content: space-between; gap: 12px; margin: 0; color: var(--po-ink-2); }
+.po-tree-sums b { font-variant-numeric: tabular-nums; font-weight: 600; }
+.po-tree-sums table { width: 100%; margin-top: 8px; border-collapse: collapse; }
+.po-tree-sums :is(th, td) { padding: 4px 8px 4px 0; border-top: 1px solid var(--po-line); font-weight: 400; text-align: start; vertical-align: top; }
+.po-tree-sums thead th { border: 0; color: var(--po-ink-3); font-size: 11px; }
+.po-tree-sums :is(td, th):not(:first-child) { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.po-tree-sums th > small { display: block; color: var(--po-ink-3); font-size: 11px; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .po-tree-fold > .po-icon { transition: none; } }
+
+/* What an agent of a run did. */
+.po-around-all > li:has(> .po-ran), .po-around-all > li:has(> .po-low) { flex-wrap: wrap; }
+.po-around-folds > .po-icon { transition: rotate var(--po-quick); }
+.po-around-folds[aria-expanded="true"] > .po-icon { rotate: 180deg; }
+.po-ran, .po-around-all > li > .po-low { flex: 1 0 100%; min-width: 0; margin: 2px 0 8px; }
+.po-ran { display: grid; gap: 8px; padding: 0; list-style: none; }
+.po-ran > li { display: grid; gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--po-line); border-radius: 8px; background: var(--po-card); }
+.po-ran-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin: 0; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-ran-head > .po-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; margin-inline-start: auto; font-size: 12px; }
+.po-ran-head > .po-link > .po-icon { width: 13px; height: 13px; }
+.po-ran h4 { margin: 0 0 4px; color: var(--po-ink-3); font-size: 11px; font-weight: 500; }
+.po-ran section > ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.po-ran section > ul > li { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--po-ink-2); font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-ran section > ul > li > .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); }
+.po-ran section > ul bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-ran section > p { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; }

@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use po_contract::conversations::{PlanWorked, TaskWorked, WorkSeen};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ use crate::chat::subagents::session_costs;
 use crate::chat::tree::{annotate, NodeInfo};
 use crate::chat::types::{
     ChatLinkedPlan, ChatLinkedRfc, ChatLinkedTask, ChatSession, MessageSearchResult,
+    SessionActivity,
 };
 use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
 use crate::graph::links::HandLink;
@@ -299,16 +300,33 @@ pub(super) async fn children(
     Ok(Json(children))
 }
 
+/// One of the tree: where it is, what runs it and what it cost, then what a list says of it.
+#[derive(Serialize)]
+pub(super) struct Branch {
+    #[serde(flatten)]
+    node: SessionTreeNode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updated_at: Option<DateTime<Utc>>,
+    /// What it does now. None: nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<SessionActivity>,
+}
+
 /// Those that it opened, those that they opened, and so on, each with the engine that runs it and what it cost.
-pub(super) async fn tree(
-    State(state): Server,
-    Path(id): Path<Uuid>,
-) -> Answer<Vec<SessionTreeNode>> {
+pub(super) async fn tree(State(state): Server, Path(id): Path<Uuid>) -> Answer<Vec<Branch>> {
     let store = state.orchestrator.neo4j();
     session(store, id).await?;
     let mut tree = store.get_session_tree(&id.to_string()).await?;
     let manager = state.chat_manager.as_ref();
-    let mut known = HashMap::new();
+    let now = match manager {
+        Some(manager) => Some(manager.live_session_snapshot().await),
+        None => None,
+    };
+    let (mut known, mut said) = (HashMap::new(), HashMap::new());
     for node in &tree {
         let Ok(id) = node.session_id.parse() else {
             continue;
@@ -320,6 +338,12 @@ pub(super) async fn tree(
             Some(manager) => manager.is_session_active(&node.session_id).await,
             None => false,
         };
+        let activity = now.as_ref().map(|now| now.activity_for(id));
+        let activity = activity.filter(|activity| !activity.is_quiet());
+        said.insert(
+            node.session_id.clone(),
+            (it.title, it.message_count, it.updated_at, activity),
+        );
         let info = NodeInfo {
             provider_id: it.provider_id,
             model: Some(it.model),
@@ -331,7 +355,21 @@ pub(super) async fn tree(
     }
     let most = manager.map_or(MAX_LIVE_CHILDREN, |manager| manager.max_live_children());
     annotate(&mut tree, &known, most);
-    Ok(Json(tree))
+    let branch = |node: SessionTreeNode| {
+        let its = said.remove(&node.session_id);
+        let (title, many, last, activity) = match its {
+            Some((title, many, last, activity)) => (title, Some(many), Some(last), activity),
+            None => (None, None, None, None),
+        };
+        Branch {
+            node,
+            title,
+            message_count: many,
+            updated_at: last,
+            activity,
+        }
+    };
+    Ok(Json(tree.into_iter().map(branch).collect()))
 }
 
 // ============================================================================

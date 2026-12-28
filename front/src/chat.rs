@@ -32,12 +32,14 @@ mod namer;
 mod panel;
 mod permit;
 mod piece;
+mod ran;
 mod rename;
 mod row;
 mod said;
 mod scope;
 mod stops;
 mod tool;
+mod tree;
 mod trouble;
 mod welcome;
 
@@ -91,6 +93,16 @@ pub enum View {
     Whole,
 }
 
+/// What is beside the conversation that is read, when one asks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aside {
+    /// Those that come from the same one.
+    Tree,
+}
+
+/// From so wide a window on, there is room for it next to the conversation. Under that, it is over it.
+const ROOM_FOR_ASIDE: f64 = 1180.0;
+
 /// The narrowest and the widest it is beside a page, and how it opens the first time.
 const WIDTHS: (f64, f64, f64) = (320.0, 800.0, 400.0);
 const WIDTH_KEPT_AT: &str = "po.chat.width";
@@ -120,6 +132,7 @@ pub struct Chat {
     asks_about: RwSignal<Option<Option<given::Thing>>>,
     /// What one asked there, until the conversation that it opens has it.
     asked: RwSignal<Option<from_here::Question>>,
+    aside: RwSignal<Option<Aside>>,
 }
 
 impl Chat {
@@ -144,6 +157,7 @@ impl Chat {
             over: RwSignal::new(false),
             asks_about: RwSignal::new(None),
             asked: RwSignal::new(None),
+            aside: RwSignal::new(None),
         };
         provide_context(chat);
         chat
@@ -175,6 +189,20 @@ impl Chat {
 
     pub fn begins(&self) {
         self.shows(None);
+    }
+
+    fn shows_aside(&self, which: Aside) {
+        self.aside
+            .update(|it| *it = (*it != Some(which)).then_some(which));
+    }
+
+    /// It is over the conversation: one that goes to another one wants to read that one.
+    fn leaves_narrow_aside(&self) {
+        let wide = window().inner_width().ok().and_then(|it| it.as_f64());
+        let has_room = wide.is_some_and(|it| it >= ROOM_FOR_ASIDE);
+        if self.view.get_untracked() != View::Whole || !has_room {
+            self.aside.set(None);
+        }
     }
 
     fn is_new(&self) -> bool {

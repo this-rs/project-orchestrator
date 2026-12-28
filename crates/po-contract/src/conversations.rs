@@ -189,9 +189,79 @@ pub struct SpawnedBySeen {
     /// The plan that a run of the runner is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_id: Option<String>,
+    /// The run that it is of: what its agents did is said there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// The call that opened it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_use_id: Option<String>,
+}
+
+/// One of the conversations that come from another, however far: `/api/chat/sessions/{id}/tree`, the first one first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Branch {
+    pub session_id: Uuid,
+    #[serde(default)]
+    pub parent_session_id: Option<Uuid>,
+    /// What opened it, as [`SpawnedBySeen::kind`].
+    #[serde(default)]
+    pub spawn_type: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    /// It, its title, its messages and what it does come with a newer server: an older one gives none of them.
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub message_count: Option<i64>,
+    #[serde(default)]
+    pub activity: Option<ActivitySeen>,
+    /// None: the program of the server.
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// None: nobody knows what it cost.
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    /// With all that comes from it, when each of them is known.
+    #[serde(default)]
+    pub subtree_cost_usd: Option<f64>,
+    /// So deep, and so many at work under one, at the most: said of the first one.
+    #[serde(default)]
+    pub max_depth: Option<u32>,
+    #[serde(default)]
+    pub max_children: Option<u32>,
+}
+
+/// What an agent of a run did: `/api/runs/{run_id}/agent-executions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Execution {
+    pub id: Uuid,
+    pub task_id: Uuid,
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    /// `running`, `completed`, `failed`, `timeout`, `interrupted`.
+    pub status: String,
+    #[serde(default)]
+    pub cost_usd: f64,
+    /// A list, written in a text.
+    #[serde(default)]
+    pub tools_used: String,
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default)]
+    pub persona_profile: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
 }
 
 /// The conversations where something was said: `/api/chat/search`.
@@ -798,6 +868,15 @@ pub struct Interrupted {
     /// Something was running, and it was told to stop.
     #[serde(default)]
     pub delivered: bool,
+    /// What became of those that it opened, when they were to stop too.
+    #[serde(default)]
+    pub cascade: Option<Cascade>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Cascade {
+    pub stopped: usize,
+    pub total: usize,
 }
 
 /// `PATCH /api/chat/sessions/{id}`.
