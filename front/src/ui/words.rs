@@ -12,11 +12,72 @@ fn plain(line: &str) -> String {
     {
         line = rest.trim_start();
     }
-    let said: String = line
-        .chars()
-        .filter(|c| !matches!(c, '*' | '_' | '`' | '~'))
-        .collect();
-    without_addresses(&said).trim().to_string()
+    without_addresses(&unmarked(line)).trim().to_string()
+}
+
+/// Signs that follow each other, and could be around words.
+struct Run {
+    at: usize,
+    long: usize,
+    sign: char,
+    opens: bool,
+    closes: bool,
+}
+
+/// Without the signs that are around words, two by two. Those that are in a name, a path or a sum are a part of it:
+/// `created_by`, `src/*.rs`, `~/bin`; so is everything that is quoted as code.
+fn unmarked(line: &str) -> String {
+    let all: Vec<char> = line.chars().collect();
+    let mut gone = vec![false; all.len()];
+    let mut runs: Vec<Run> = Vec::new();
+    let mut n = 0;
+    while n < all.len() {
+        let sign = all[n];
+        let long = all[n..].iter().take_while(|it| **it == sign).count();
+        let after = n + long;
+        if sign == '`' {
+            // Until as many that close it.
+            let ends = (after..all.len())
+                .find(|at| all[*at..].iter().take_while(|it| **it == '`').count() == long);
+            if let Some(ends) = ends {
+                gone[n..after].fill(true);
+                gone[ends..ends + long].fill(true);
+                n = ends + long;
+                continue;
+            }
+        } else if matches!(sign, '*' | '_') || sign == '~' && long == 2 {
+            let before = n.checked_sub(1).map(|it| all[it]);
+            let next = all.get(after).copied();
+            let is_apart = |it: Option<char>| it.is_none_or(|it| !it.is_alphanumeric());
+            let is_there = |it: Option<char>| it.is_some_and(|it| !it.is_whitespace());
+            runs.push(Run {
+                at: n,
+                long,
+                sign,
+                opens: is_there(next) && is_apart(before),
+                closes: is_there(before) && is_apart(next),
+            });
+        }
+        n = after;
+    }
+    let mut open: Vec<&Run> = Vec::new();
+    for run in &runs {
+        let other = open
+            .iter()
+            .rposition(|it| it.sign == run.sign && it.long == run.long);
+        match other.filter(|_| run.closes) {
+            Some(other) => {
+                let first = open[other];
+                gone[first.at..first.at + first.long].fill(true);
+                gone[run.at..run.at + run.long].fill(true);
+                open.truncate(other);
+            }
+            None if run.opens => open.push(run),
+            None => {}
+        }
+    }
+    let kept = all.iter().zip(gone).filter(|(_, gone)| !gone);
+    kept.map(|(it, _)| *it).collect()
 }
 
 /// `[the words](address)` → `the words`.
@@ -163,5 +224,23 @@ mod tests {
         assert_eq!(title("#42 is fixed").as_deref(), Some("#42 is fixed"));
         assert_eq!(title("a[0] and b[1](x").as_deref(), Some("a[0] and b[1](x"));
         assert_eq!(title("-5 degrees").as_deref(), Some("-5 degrees"));
+        for said in [
+            "create_note writes created_by",
+            "src/**/*.rs and *.ts",
+            "2 * 3 * 4",
+            "~/bin, ~5 min",
+            "_private",
+            "a ` alone",
+        ] {
+            assert_eq!(title(said).as_deref(), Some(said));
+        }
+        for (said, is) in [
+            ("**Un** _mot_ ~~faux~~", "Un mot faux"),
+            ("(**x**), ***y***", "(x), y"),
+            ("`**kwargs` et ``a`b``", "**kwargs et a`b"),
+            ("**a_b**", "a_b"),
+        ] {
+            assert_eq!(title(said).as_deref(), Some(is));
+        }
     }
 }

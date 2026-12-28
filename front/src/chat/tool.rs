@@ -4,6 +4,7 @@
 //! as it was called and as it answered.
 
 mod files;
+mod known;
 mod ours;
 mod search;
 mod shell;

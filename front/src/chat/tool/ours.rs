@@ -4,7 +4,7 @@ use icondata_core::Icon;
 use leptos::prelude::*;
 use serde_json::Value;
 
-use super::{Text, answered, first, said};
+use super::{Text, answered, known, said};
 use crate::moment::Moment;
 use crate::shell::Here;
 use crate::talk::compact;
@@ -57,7 +57,7 @@ fn is_this_server(name: &str) -> bool {
 }
 
 /// What a list holds, by the name that the answer gives it.
-fn kind_in(list: &str) -> Option<&'static str> {
+pub(super) fn kind_in(list: &str) -> Option<&'static str> {
     let one = match list {
         "hits" | "items" | "results" | "nodes" => return None,
         "sessions" => "chat_session",
@@ -233,7 +233,7 @@ fn list_of<'a>(said: &'a Value, kind: &'static str) -> Option<List<'a>> {
 }
 
 /// `{ "note": {…}, "score": 0.8 }`: what is looked at is the note.
-fn unwrapped<'a>(it: &'a Value, kind: &'static str) -> (&'a Value, &'static str) {
+pub(super) fn unwrapped<'a>(it: &'a Value, kind: &'static str) -> (&'a Value, &'static str) {
     let Some(fields) = it.as_object().filter(|it| !it.contains_key("id")) else {
         return (it, kind);
     };
@@ -241,13 +241,16 @@ fn unwrapped<'a>(it: &'a Value, kind: &'static str) -> (&'a Value, &'static str)
         let known = TOOLS
             .iter()
             .find(|known| known.1 == name || known.0 == name)?;
-        it.get("id").map(|_| (it, known.1))
+        // What a search of the code gives is a file, and it calls it a document.
+        let is_code = it.get("path").is_some() && it.get("language").is_some();
+        let kind = if is_code { "file" } else { known.1 };
+        it.get("id").map(|_| (it, kind))
     });
     inside.unwrap_or((it, kind))
 }
 
 /// What it is called: a title, or what it begins with.
-fn named(it: &Value) -> Option<String> {
+pub(super) fn named(it: &Value) -> Option<String> {
     let names = [
         "title",
         "name",
@@ -275,10 +278,7 @@ fn named(it: &Value) -> Option<String> {
 
 /// Where it leads: a file by its path, anything else by its id.
 fn leads(here: Here, kind: &'static str, it: &Value) -> Option<String> {
-    let path = ["path", "file_path", "file"]
-        .into_iter()
-        .map(|name| said(it, name));
-    let path = path.into_iter().find(|it| !it.is_empty());
+    let path = path_of(it);
     let id = match (kind, path) {
         ("file" | "function" | "struct" | "trait", Some(path)) => {
             return here.leads_to("file", path).get_untracked();
@@ -292,19 +292,20 @@ fn leads(here: Here, kind: &'static str, it: &Value) -> Option<String> {
     here.leads_to(kind, id).get_untracked()
 }
 
+/// How far something is, when it is said: `3/7`.
+fn far(it: &Value) -> Option<String> {
+    let number = |names: [&str; 3]| names.iter().find_map(|name| it.get(name)?.as_u64());
+    let done = number(["completed", "completed_tasks", "completed_steps"])?;
+    let all = number(["total", "total_tasks", "total_steps"]).filter(|all| *all > 0)?;
+    Some(format!("{done}/{all}"))
+}
+
 fn facts(kind: &'static str, it: &Value) -> AnyView {
     let priority = it
         .get("priority")
         .and_then(Value::as_i64)
         .map(|it| it as i32);
     let number = |name: &str| it.get(name).and_then(Value::as_u64);
-    let done = number("completed")
-        .or(number("completed_tasks"))
-        .or(number("completed_steps"));
-    let all = number("total")
-        .or(number("total_tasks"))
-        .or(number("total_steps"));
-    let far = done.zip(all).map(|(done, all)| format!("{done}/{all}"));
     let kinds = [
         "note_type",
         "constraint_type",
@@ -338,23 +339,64 @@ fn facts(kind: &'static str, it: &Value) -> AnyView {
         {it.get("status").and_then(Value::as_str).map(|it| stands(kind, it))}
         {priority.map(|it| view! { <Priority of=Some(it) /> })}
         {kinds}
-        {far.map(|it| view! { <span>{it}</span> })}
+        {far(it).map(|it| view! { <span>{it}</span> })}
         {line.map(|n| view! { <span>":"{n}</span> })}
         {when.map(|ms| view! { <RelativeTime ms=ms /> })}
     }
     .into_any()
 }
 
-fn row(here: Here, kind: &'static str, it: &Value) -> Option<AnyView> {
+fn path_of(it: &Value) -> Option<&str> {
+    let names = ["path", "file_path", "file"].into_iter();
+    names.map(|name| said(it, name)).find(|it| !it.is_empty())
+}
+
+/// The folder that all of these are in: it is not said for each.
+pub(super) fn folder<'a>(all: impl IntoIterator<Item = &'a Value>, kind: &'static str) -> String {
+    let all = all.into_iter();
+    known::folder_of(all.filter_map(|it| path_of(unwrapped(it, kind).0)))
+}
+
+/// One line. `root`: the folder that need not be said. `more`: what is said of it that it does not say itself.
+pub(super) fn row_with(
+    here: Here,
+    kind: &'static str,
+    it: &Value,
+    root: &str,
+    more: AnyView,
+) -> Option<AnyView> {
+    let around = it;
     let (it, kind) = unwrapped(it, kind);
     let name = named(it)?;
+    // What has only a path for a name is a file, whatever the list is called.
+    let is_a_file = kind.is_empty() && path_of(it).is_some_and(|path| path == name);
+    let kind = if is_a_file { "file" } else { kind };
     let drawing: Icon = things::drawing_of(kind);
+    // A file by its name, and then where it is.
+    let (name, folder) = match path_of(it).filter(|path| *path == name) {
+        Some(path) => match path.rsplit_once('/') {
+            Some((folder, name)) => (name.to_string(), Some(folder.to_string())),
+            None => (name, None),
+        },
+        None => (name, None),
+    };
+    let folder = folder.and_then(|it| {
+        let short = it.strip_prefix(root).unwrap_or(&it).trim_start_matches('/');
+        let short = short.to_string();
+        (!short.is_empty())
+            .then(|| view! { <span class="po-ours-place" dir="ltr" title=it>{short}</span> })
+    });
+    let says = ["context", "docstrings", "docstring", "reasoning"].into_iter();
+    let says = says.filter_map(|name| words::title(said(it, name))).next();
+    let says = says.map(|it| view! { <span class="po-ours-gist">{words::gist(&it)}</span> });
+    let beside = around.get("progress").filter(|_| !std::ptr::eq(around, it));
+    let beside = beside.and_then(far).map(|it| view! { <span>{it}</span> });
     let name = match leads(here, kind, it) {
         Some(to) => view! { <a href=to><bdi>{name}</bdi></a> }.into_any(),
         None => view! { <bdi>{name}</bdi> }.into_any(),
     };
     Some(
-        view! { <li>{icon(drawing)}<span>{name}<small>{facts(kind, it)}</small></span></li> }
+        view! { <li>{icon(drawing)}<span>{name}<small>{more}{facts(kind, it)}{beside}{folder}{says}</small></span></li> }
             .into_any(),
     )
 }
@@ -362,16 +404,16 @@ fn row(here: Here, kind: &'static str, it: &Value) -> Option<AnyView> {
 fn rows(here: Here, List { kind, all, total }: List) -> AnyView {
     const MOST: usize = 20;
     let many = total.unwrap_or(all.len());
-    let (shown, _) = first(&all, MOST);
-    let drawn: Vec<_> = shown.iter().filter_map(|it| row(here, kind, it)).collect();
-    let more = many.saturating_sub(drawn.len());
-    view! {
-        <ul class="po-ours">{drawn}</ul>
-        {(more > 0).then(|| view! {
-            <p class="po-tool-more">{trn!("siteChat.search.moreResults.one", "siteChat.search.moreResults.other", more)}</p>
-        })}
-    }
-    .into_any()
+    let drawn: Vec<Value> = all
+        .into_iter()
+        .filter(|it| named(unwrapped(it, kind).0).is_some())
+        .cloned()
+        .collect();
+    let missing = many.saturating_sub(drawn.len());
+    let root = folder(&drawn, kind);
+    known::several(drawn, missing, MOST, move |it| {
+        row_with(here, kind, &it, &root, ().into_any()).unwrap_or_else(|| ().into_any())
+    })
 }
 
 /// One thing: what it is called, how it stands, what it says, and those that it holds.
@@ -429,6 +471,9 @@ fn progress(it: &Value) -> Option<AnyView> {
 
 fn drawn(said: &Value, kind: &'static str) -> Option<AnyView> {
     let here = Here::using();
+    if let Some(it) = known::drawn(here, said) {
+        return Some(it);
+    }
     if let Some(list) = list_of(said, kind) {
         return Some(rows(here, list));
     }
@@ -438,7 +483,7 @@ fn drawn(said: &Value, kind: &'static str) -> Option<AnyView> {
     if is_one {
         return card(here, kind, said);
     }
-    progress(said)
+    progress(said).or_else(|| known::any(here, said))
 }
 
 #[cfg(test)]
