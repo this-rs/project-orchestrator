@@ -152,6 +152,7 @@ tracing-appender = { workspace = true }
 # What the server and the screens (front/) say to each other: one definition, compiled into both.
 po-contract = { path = "crates/po-contract", features = ["make"] }
 po-figures = { path = "crates/po-figures" }
+po-scene = { path = "crates/po-scene", features = ["still"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 
@@ -383,7 +384,6 @@ proc-macro2 = { version = "1", optional = true }
 # tests only; binaries and `cargo build` never see it.
 project-orchestrator = { path = ".", default-features = false, features = ["mock-store"] }
 # What an agent is told of the 3D scenes is checked by the crate that draws them.
-po-scene = { path = "crates/po-scene" }
 tokio-test = "0.4"
 # Paused clock for the periodic update-check test
 tokio = { workspace = true, features = ["test-util"] }
@@ -557,3 +557,7 @@ required-features = ["obrain-backend", "mock-store"]
 # procedure and verification: vendor/neo4rs/PATCH.md.
 [patch.crates-io]
 neo4rs = { path = "vendor/neo4rs" }
+
+# It draws pictures point by point: without this, one takes ten seconds in the tests and in a development build.
+[profile.dev.package.po-scene]
+opt-level = 3

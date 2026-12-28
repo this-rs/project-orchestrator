@@ -224,31 +224,50 @@ pub struct ToolCallResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ToolResultContent {
-    #[serde(rename = "type")]
-    pub content_type: String,
-    pub text: String,
+#[serde(
+    tag = "type",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ToolResultContent {
+    Text {
+        text: String,
+    },
+    /// A picture that the model sees; `data` is in base64.
+    Image {
+        data: String,
+        mime_type: String,
+    },
 }
+
+/// The field of a tool's answer that is a picture (PNG, in base64): it is given to the model as one, and the rest as text.
+pub const PICTURE: &str = "_picture";
 
 impl ToolCallResult {
     pub fn success(text: String) -> Self {
         Self {
-            content: vec![ToolResultContent {
-                content_type: "text".to_string(),
-                text,
-            }],
+            content: vec![ToolResultContent::Text { text }],
             is_error: None,
         }
     }
 
     pub fn error(text: String) -> Self {
         Self {
-            content: vec![ToolResultContent {
-                content_type: "text".to_string(),
-                text,
-            }],
             is_error: Some(true),
+            ..Self::success(text)
         }
+    }
+
+    /// What a tool answered, written by `text`; its picture apart, when it has one.
+    pub fn of(mut answer: Value, text: impl FnOnce(&Value) -> String) -> Self {
+        let picture = answer.as_object_mut().and_then(|it| it.remove(PICTURE));
+        let mut said = Self::success(text(&answer));
+        if let Some(Value::String(data)) = picture {
+            let mime_type = "image/png".to_string();
+            said.content
+                .push(ToolResultContent::Image { data, mime_type });
+        }
+        said
     }
 }
 
@@ -257,6 +276,25 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    /// As text, a picture would be a hundred thousand letters that say nothing.
+    #[test]
+    fn a_picture_is_given_as_one_and_not_as_text() {
+        let answer = serde_json::json!({"names": ["chat"], PICTURE: "iVBOR"});
+        let said = ToolCallResult::of(answer, |it| it.to_string());
+        assert_eq!(
+            serde_json::to_value(said).unwrap(),
+            serde_json::json!({"content": [
+                {"type": "text", "text": r#"{"names":["chat"]}"#},
+                {"type": "image", "data": "iVBOR", "mimeType": "image/png"}
+            ]})
+        );
+        let plain = ToolCallResult::of(serde_json::json!({"a": 1}), |it| it.to_string());
+        assert_eq!(
+            serde_json::to_value(plain).unwrap(),
+            serde_json::json!({"content": [{"type": "text", "text": r#"{"a":1}"#}]})
+        );
+    }
 
     #[test]
     fn test_parse_json_rpc_request() {

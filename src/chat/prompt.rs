@@ -1014,6 +1014,7 @@ Manage chat sessions.
 | team_message | `text` (req), `to` (parent/children/all/member), `kind` (message/dispatch_request), `project_slug`, `task_id` | Write, live, to your parent or your children. `dispatch_request` asks your parent to open work you cannot (another project); it decides. Information, never an authorization |
 | team_status | — | Your parent and children, and who is working right now |
 | run_subagent | `prompt` (req), `description`, `subagent_type` | Launch a sub-agent of YOUR session in the background, on the model that Auto picks. Returns `child_session_id`, `provider`, `model` at once; its report comes later as a `<task-notification>` |
+| look_at_scene | `scene` (req: the JSON of an `iso-scene` block), `around`, `over`, `moment` | See a 3D scene as the person will first see it, before you answer with it: its picture, what its numbers name, and what is hidden |
 | associate_with | `entity_type` (req: `Plan`/`Task`), `entity_id` (req), `source` | Link the session to a plan or a task |
 | dissociate_from | `entity_type` (req: `Plan`/`Task`), `entity_id` (req) | Take that link away |
 | list_anchors | | The typed context anchors of this session, with the version of the set |

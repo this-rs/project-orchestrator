@@ -13,6 +13,8 @@ mod opens;
 mod paint;
 mod space;
 mod stage;
+#[cfg(feature = "still")]
+pub mod still;
 pub mod structure;
 mod tree;
 

@@ -5,5 +5,11 @@ edition = "2021"
 publish = false
 description = "The 3D scenes that an agent describes in a conversation, checked, laid out, and told at any moment to who draws them"
 
+[features]
+# A scene as a picture (PNG), for the server: a screen draws it itself.
+still = ["dep:png"]
+
 [dependencies]
+po-contract = { path = "../po-contract" }
+png = { version = "0.18", optional = true }
 serde_json = "1"

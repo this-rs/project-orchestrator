@@ -3529,6 +3529,14 @@ The picture of a diagram that `text` describes, in the language of Mermaid: `{ s
 screens. It holds no script, no link and nothing that is elsewhere. `400` says why a text is no diagram; 50 000 characters
 and five seconds at most.
 
+### POST /api/scenes/picture -- Protected
+
+A 3D scene of a conversation as a person first sees it: `scene` is the body of an `iso-scene` block, `around` and `over` go
+round it and over it (degrees), `moment` picks one of its frames. `{ png, width, height, names, unnamed, unseen }`: the
+picture is a PNG in base64, where each name has a number (`names`, from 1); `unnamed` is how many have none, and `unseen` is
+what is behind the others or too small. The code of a project is read as by `GET /api/projects/{slug}/code/map`. `400` says
+all that is to be corrected in a scene that the screens would refuse. The agents see it with `chat(action: "look_at_scene")`.
+
 ---
 
 ## Meilisearch Maintenance
