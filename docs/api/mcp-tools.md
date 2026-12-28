@@ -359,6 +359,7 @@ Manage chat sessions and messages.
 | `send_message` | Send message and wait for response | `message`, `cwd`, `project_slug`, `workspace_slug`, `model` |
 | `list_messages` | List message history | `session_id`, `limit`, `offset` |
 | `add_discussed` | Mark entities as discussed | `session_id`, `entities` |
+| `look_at_scene` | A 3D scene (`iso-scene`) as a picture, before it is given: what its numbers name, and what cannot be seen from there | `scene`, `around`, `over`, `moment` |
 | `get_session_entities` | Get entities discussed in session | `session_id`, `project_id` |
 | `list_anchors` | Context anchors of a session, with the `version` of the set | `session_id` |
 | `add_anchor` | Anchor a session on an entity (idempotent: the same target twice is one anchor) | `session_id`, `target_type`, `target_id`, `roles`, `if_match` |

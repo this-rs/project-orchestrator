@@ -6,7 +6,7 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use leptos_router::components::A;
 use po_contract::code::{CodeMap, CodePart, CodePartKind};
-use po_scene::structure::{As, Code as Asked, Given, Link, Structure, Thing};
+use po_scene::structure::{Code as Asked, Structure, Words, of_map};
 
 use super::made::{Acts, Made};
 use crate::api::{self, encoded, with_query};
@@ -15,86 +15,18 @@ use crate::reading::{Answer, reading};
 use crate::shell::Here;
 use crate::tr;
 
-/// What is left of a path after that of what holds it; `None` when it is not in it.
-fn within<'a>(path: &'a str, holder: &str) -> Option<&'a str> {
-    if holder.is_empty() {
-        return Some(path);
-    }
-    path.strip_prefix(holder)?.strip_prefix('/')
-}
-
-/// The part that is this path, or the nearest one that holds it.
-fn nearest(parts: &[CodePart], path: &str) -> Option<usize> {
-    let holds = |it: &CodePart| {
-        let is_in = it.kind != CodePartKind::File && within(path, &it.path).is_some();
-        it.path == path || is_in
-    };
-    let all = parts.iter().enumerate().filter(|it| holds(it.1));
-    // What is in the small ones of a folder is nearer to them than to the folder.
-    let near = all.max_by_key(|(_, it)| (it.path.len(), it.kind == CodePartKind::Rest));
-    near.map(|it| it.0).filter(|_| !path.is_empty())
-}
-
 fn made(map: &CodeMap, asked: &Asked) -> Result<Structure, Vec<String>> {
-    let thing = |it: &CodePart| {
-        let holder = it.inside.map_or(&*map.folder, |n| &map.parts[n].path);
-        let files = (it.kind != CodePartKind::File)
-            .then(|| tr!("front.scene.code.files", count = it.files));
-        let [to, from] = it.outside;
-        // No link can show them here: they would look as if they were not.
-        let outside =
-            (to + from > 0).then(|| tr!("front.scene.code.outside", to = to, from = from));
-        Thing {
-            label: match it.kind {
-                // The small ones of a folder have no name: they are so many more of it.
-                CodePartKind::Rest => {
-                    let folder = it.path.rsplit('/').next().unwrap_or_default();
-                    format!("{folder} +{}", it.files).trim_start().to_string()
-                }
-                _ => within(&it.path, holder).unwrap_or(&it.path).to_string(),
-            },
-            text: files
-                .into_iter()
-                .chain(outside)
-                .collect::<Vec<_>>()
-                .join(" · "),
-            inside: it.inside,
-            size: Some(it.symbols as f64),
-            height: it.commits,
-            ..Thing::default()
-        }
-    };
-    let link = |it: &[usize; 3]| Link {
-        from: it[0],
-        to: it[1],
-        weight: it[2] as f64,
-        is_flow: false,
-    };
-    let commits = || tr!("front.scene.code.commits");
-    let given = |how| Given {
-        title: match asked.title.is_empty() {
-            true => asked.project.clone(),
-            false => asked.title.clone(),
+    of_map(
+        map,
+        asked,
+        &Words {
+            symbols: tr!("front.scene.code.symbols"),
+            commits: tr!("front.scene.code.commits"),
+            imports: tr!("front.scene.code.imports"),
+            files: &|many| tr!("front.scene.code.files", count = many),
+            outside: &|[to, from]| tr!("front.scene.code.outside", to = to, from = from),
         },
-        caption: asked.caption.clone(),
-        how: Some(how),
-        measures: [
-            tr!("front.scene.code.symbols"),
-            if map.is_counted {
-                commits()
-            } else {
-                String::new()
-            },
-            String::new(),
-            tr!("front.scene.code.imports"),
-        ],
-        things: map.parts.iter().map(thing).collect(),
-        links: map.links.iter().map(link).collect(),
-        chosen: nearest(&map.parts, &asked.chosen),
-    };
-    // Code whose imports go round has no first one: it is seen as a city, whoever asked for something else.
-    let how = asked.how.unwrap_or(As::City);
-    given(how).made().or_else(|_| given(As::City).made())
+    )
 }
 
 /// The folders that one is in, each of which one can go back to.
@@ -205,35 +137,6 @@ pub fn Code(asked: Asked) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn part(path: &str, inside: Option<usize>, kind: CodePartKind) -> CodePart {
-        CodePart {
-            path: path.into(),
-            inside,
-            kind,
-            files: 3,
-            symbols: 5,
-            commits: None,
-            outside: [0, 0],
-        }
-    }
-
-    #[test]
-    fn what_is_chosen_is_the_nearest_that_is_seen() {
-        use CodePartKind::{File, Folder, Rest};
-        let parts = [
-            part("src/chat", None, Folder),
-            part("src/chatter.rs", None, File),
-            part("src/chat/manager.rs", Some(0), File),
-            part("src/chat", Some(0), Rest),
-        ];
-        assert_eq!(nearest(&parts, "src/chat/manager.rs"), Some(2));
-        assert_eq!(nearest(&parts, "src/chat/small.rs"), Some(3));
-        assert_eq!(nearest(&parts, "src/chatter.rs"), Some(1));
-        assert_eq!(nearest(&parts, "src/chats.rs"), None);
-        assert_eq!(nearest(&parts, "docs/a.md"), None);
-        assert_eq!(nearest(&parts, ""), None);
-    }
 
     #[test]
     fn one_goes_back_to_each_folder() {

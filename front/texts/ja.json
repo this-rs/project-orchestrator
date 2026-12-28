@@ -1045,6 +1045,7 @@
  "front.scene.depth": "遠近感",
  "front.scene.front": "正面から",
  "front.scene.hint": "ドラッグで回転、2 本指で移動、ピンチまたはスクロールで拡大縮小。ダブルタップで元に戻ります。",
+ "front.scene.looks": "自分の 3D シーンを確認",
  "front.scene.made.choose": "項目をタップするか、ここで選択",
  "front.scene.made.colour": "色",
  "front.scene.made.from": "つながる元",

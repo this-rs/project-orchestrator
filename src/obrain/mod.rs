@@ -491,6 +491,9 @@ pub struct RapportOuverture {
     /// `slug`/`created_at`, or an id or slug already taken): left untouched,
     /// ignored, named here.
     pub en_quarantaine: Vec<String>,
+    /// Steps that no task holds any more. Nothing lists them, on Neo4j either: they stay in the base,
+    /// and no other step can take their id.
+    pub etapes_sans_tache: Vec<String>,
     /// Plans whose `unlink_plan_from_project` was interrupted after its marker:
     /// finished at open (`constraint.rs`).
     pub deliaisons_achevees: usize,
@@ -503,12 +506,22 @@ pub struct RapportOuverture {
 }
 
 impl RapportOuverture {
+    /// Nothing was repaired nor set aside. Steps without a task are neither.
+    pub fn est_net(&self) -> bool {
+        Self {
+            etapes_sans_tache: Vec::new(),
+            ..self.clone()
+        } == Self::default()
+    }
+
     fn reunir(&mut self, autre: &Self) {
         self.brouillons_supprimes += autre.brouillons_supprimes;
         self.suppressions_achevees += autre.suppressions_achevees;
         self.chemins_repares += autre.chemins_repares;
         self.mises_a_jour_achevees += autre.mises_a_jour_achevees;
         self.en_quarantaine.extend_from_slice(&autre.en_quarantaine);
+        self.etapes_sans_tache
+            .extend_from_slice(&autre.etapes_sans_tache);
         self.deliaisons_achevees += autre.deliaisons_achevees;
         self.fichiers_a_relire += autre.fichiers_a_relire;
         self.recherches_reparees += autre.recherches_reparees;

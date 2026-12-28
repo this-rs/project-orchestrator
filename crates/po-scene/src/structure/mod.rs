@@ -2,11 +2,13 @@
 //! stands for something else: a size, a height and a warmth are measures, and the scene says of what.
 
 mod lay;
+mod map;
 mod read;
 #[cfg(test)]
 mod tests;
 
 use self::lay::{Asked, Room};
+pub use self::map::{of_map, Words};
 pub(crate) use self::read::read;
 use crate::eye::{Eye, Picture};
 use crate::paint::{plain, Look as Matter, Paint, Piece, GHOST, TONES};
@@ -715,8 +717,28 @@ impl Structure {
 
     /// The thing that is there in the picture, the nearest one to us.
     pub fn under(&self, look: &Look, at: Flat) -> Option<usize> {
+        self.first(self.eye(look).ray(at, look.aspect))
+    }
+
+    /// What is behind the others, or too small for one to see it.
+    pub fn unseen(&self, look: &Look) -> Vec<String> {
+        const ACROSS: usize = 192;
+        const DOWN: usize = 108;
         let eye = self.eye(look);
-        let (from, way) = eye.ray(at, look.aspect);
+        let mut is_seen = vec![false; self.things.len()];
+        for n in 0..ACROSS * DOWN {
+            let part = |n: usize, all: usize| (n as f64 + 0.5) / all as f64;
+            let at = [part(n % ACROSS, ACROSS), part(n / ACROSS, DOWN)];
+            if let Some(n) = self.first(eye.ray(at, look.aspect)) {
+                is_seen[n] = true;
+            }
+        }
+        let all = (0..self.things.len()).filter(|n| !is_seen[*n] && !self.holds(*n));
+        all.map(|n| self.things[n].label.clone()).collect()
+    }
+
+    /// The first thing on a way.
+    fn first(&self, (from, way): (V3, V3)) -> Option<usize> {
         let mut best: Option<(f64, usize)> = None;
         for (n, room) in self.rooms.iter().enumerate() {
             let low = there(room.at);

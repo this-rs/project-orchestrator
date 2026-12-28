@@ -25,6 +25,8 @@ CE_QUI_SERT = (":7687", ":7700")
 AGIT = ("HeartbeatEngine started", "TriggerEngine booted", "EventReactor started", "MCP federation: restoring")
 CONFIGURATION = f"""setup_completed: true
 server:
+  # La copie est celle de vraies données, et le mot de passe du banc est dans ce dépôt.
+  bind_addr: "127.0.0.1"
   serve_frontend: false
 # Le compte au nom de qui `serveur_po.py` lit.
 auth:

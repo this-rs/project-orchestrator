@@ -1045,6 +1045,7 @@
  "front.scene.depth": "원근감",
  "front.scene.front": "정면에서",
  "front.scene.hint": "끌면 회전하고, 두 손가락으로 옮기며, 오므리거나 스크롤하면 확대됩니다. 두 번 누르면 제자리로 돌아갑니다.",
+ "front.scene.looks": "자신의 3D 장면 확인",
  "front.scene.made.choose": "항목을 누르거나 여기에서 선택하세요",
  "front.scene.made.colour": "색상",
  "front.scene.made.from": "들어오는 곳",

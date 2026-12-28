@@ -1045,6 +1045,7 @@
  "front.scene.depth": "透视",
  "front.scene.front": "正视",
  "front.scene.hint": "拖动可旋转，双指拖动可平移，捏合或滚动可缩放。双击恢复原位。",
+ "front.scene.looks": "查看自己的 3D 场景",
  "front.scene.made.choose": "点按某一项，或在此选择",
  "front.scene.made.colour": "颜色",
  "front.scene.made.from": "来源",

@@ -427,7 +427,7 @@ impl StorageBackend {
     /// exclusive lock on the directory — PO is the single writer of the base.
     #[cfg(feature = "obrain-backend")]
     async fn obrain_backend(config: &Config, scratch: Option<tempfile::TempDir>) -> Result<Self> {
-        use crate::obrain::{Creation, ObrainGraphStore, RapportOuverture};
+        use crate::obrain::{Creation, ObrainGraphStore};
 
         let Some(path) = config
             .storage_obrain_path
@@ -466,7 +466,7 @@ impl StorageBackend {
 
         // What is searched is read once PO has started, and says itself what it repaired.
         let rapport = store.rapport_sans_la_recherche();
-        if *rapport != RapportOuverture::default() {
+        if !rapport.est_net() {
             tracing::warn!(
                 ?rapport,
                 "obrain base repaired at open (interrupted writes) — quarantined nodes, if any, \

@@ -4,6 +4,7 @@ use icondata_core::Icon;
 use leptos::prelude::*;
 use serde_json::Value;
 
+use super::files::{Pictures, beside_pictures, pictures};
 use super::{Text, answered, known, said};
 use crate::moment::Moment;
 use crate::shell::Here;
@@ -50,6 +51,9 @@ const TOOLS: [(&str, &str); 26] = [
     ("document", "document"),
 ];
 
+/// An agent looks at a scene that it wrote, before it gives it.
+const LOOKS: &str = "look_at_scene";
+
 /// The names under which this server lends its tools.
 fn is_this_server(name: &str) -> bool {
     let name = name.replace('_', "-");
@@ -94,6 +98,9 @@ impl Ours {
 
     /// `Task · list`: what it does is a word of the wire, that has no other.
     pub fn name(&self) -> String {
+        if self.action == LOOKS {
+            return tr!("front.scene.looks");
+        }
         let kind = words::spelled(&things::kind_of(self.kind));
         match self.action.as_str() {
             "" => kind,
@@ -103,6 +110,11 @@ impl Ours {
 
     /// Which one it is about: by its name, else by the start of its id.
     pub fn gist(&self, input: &Value, result: Option<&str>) -> String {
+        if self.action == LOOKS {
+            let scene = input.get("scene").cloned().unwrap_or_default();
+            let read = scene.as_str().and_then(|it| serde_json::from_str(it).ok());
+            return words::gist(said(&read.unwrap_or(scene), "title"));
+        }
         const NAMES: [&str; 16] = [
             "title",
             "name",
@@ -146,6 +158,10 @@ impl Ours {
 
     /// How many it gave.
     pub fn mark(&self, result: &str) -> Option<AnyView> {
+        // A picture and what is said of it are no list.
+        if !pictures(result).is_empty() {
+            return None;
+        }
         let said = compact::read(result)?;
         let List { all, total, .. } = list_of(&said, self.kind)?;
         let n = total.unwrap_or(all.len());
@@ -159,6 +175,12 @@ impl Ours {
 
     pub fn whole(&self, input: &Value, result: Option<&str>, went: Went) -> AnyView {
         let with = serde_json::to_string_pretty(input).unwrap_or_default();
+        let seen = result.map(pictures).unwrap_or_default();
+        if !seen.is_empty() {
+            let name = self.gist(input, None);
+            let raw = beside_pictures(result.unwrap_or_default());
+            return over(view! { <Pictures all=seen name=name /> }, with, raw);
+        }
         let read = result.filter(|_| went == Went::Well);
         let read = read.and_then(compact::read);
         let drawn = read.as_ref().and_then(|it| drawn(it, self.kind));
@@ -169,20 +191,27 @@ impl Ours {
             }
             .into_any();
         };
-        // What is drawn is what one looks for. All of it is there, for whoever wants to be sure.
-        let raw = serde_json::to_string_pretty(&read).unwrap_or_default();
-        let unfolded = RwSignal::new(false);
-        view! {
-            {drawn}
-            <button type="button" class="po-link po-raw" aria-expanded=move || unfolded.get().to_string()
-                on:click=move |_| unfolded.update(|it| *it = !*it)>{tr!("chatA-activity.card.rawPayload")}</button>
-            <Show when=move || unfolded.get()>
-                <p class="po-code-name">{tr!("chatA-tools.default.input")}</p><Text said=with.clone() kind="json" />
-                <p class="po-code-name">{tr!("chatA-tools.default.result")}</p><Text said=raw.clone() kind="json" />
-            </Show>
-        }
-        .into_any()
+        over(
+            drawn,
+            with,
+            serde_json::to_string_pretty(&read).unwrap_or_default(),
+        )
     }
+}
+
+/// What is drawn is what one looks for. All of it is there, for whoever wants to be sure.
+fn over(drawn: impl IntoView, with: String, raw: String) -> AnyView {
+    let unfolded = RwSignal::new(false);
+    view! {
+        {drawn}
+        <button type="button" class="po-link po-raw" aria-expanded=move || unfolded.get().to_string()
+            on:click=move |_| unfolded.update(|it| *it = !*it)>{tr!("chatA-activity.card.rawPayload")}</button>
+        <Show when=move || unfolded.get()>
+            <p class="po-code-name">{tr!("chatA-tools.default.input")}</p><Text said=with.clone() kind="json" />
+            <p class="po-code-name">{tr!("chatA-tools.default.result")}</p><Text said=raw.clone() kind="json" />
+        </Show>
+    }
+    .into_any()
 }
 
 // ============================================================================

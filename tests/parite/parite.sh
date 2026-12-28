@@ -25,6 +25,7 @@ cat > "$DOSSIER/config.yaml" <<YAML
 setup_completed: true
 server:
   port: $PORT
+  bind_addr: "127.0.0.1"
   serve_frontend: false
 # Le compte que parite_rest.py nomme. PO n'ouvre une conversation que pour une personne connue.
 auth:

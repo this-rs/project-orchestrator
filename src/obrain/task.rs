@@ -858,9 +858,14 @@ impl IndexTaches {
                 .filter_map(|p| tache_de_noeud.get(p).copied())
                 .collect();
             let id_brut = get("id").and_then(|v| v.as_str().and_then(|s| s.parse::<Uuid>().ok()));
-            let decode = step::lire_etape(&get).and_then(|s| match parents.len() {
+            let etape = step::lire_etape(&get);
+            if let (Ok(s), true) = (&etape, parents.is_empty()) {
+                index.reserves_etapes.insert(s.id);
+                rapport.etapes_sans_tache.push(s.id.to_string());
+                continue;
+            }
+            let decode = etape.and_then(|s| match parents.len() {
                 1 if taches_parentes.len() == 1 => Ok(s),
-                0 => Err(anyhow!("étape {} sans tâche (aucune arête HAS_STEP)", s.id)),
                 1 => Err(anyhow!(
                     "étape {} rattachée à une tâche que l'index ne tient pas (en quarantaine)",
                     s.id

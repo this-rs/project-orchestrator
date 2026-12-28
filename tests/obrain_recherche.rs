@@ -19,7 +19,7 @@ use project_orchestrator::meilisearch::indexes::{CodeDocument, DecisionDocument,
 use project_orchestrator::meilisearch::mock::MockSearchStore;
 use project_orchestrator::meilisearch::{MeiliClient, SearchStore};
 use project_orchestrator::obrain::{
-    etiquettes, Creation, Interruption, NonPorte, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
+    etiquettes, Creation, Interruption, ObrainGraphStore, MARQUEUR_PO, SCHEMA_PO,
 };
 
 async fn open(path: &Path) -> ObrainGraphStore {
@@ -83,12 +83,6 @@ fn ids<T>(docs: &[T], id: impl Fn(&T) -> &str) -> Vec<String> {
     let mut v: Vec<String> = docs.iter().map(|d| id(d).to_string()).collect();
     v.sort();
     v
-}
-
-fn refusal<T: std::fmt::Debug>(r: anyhow::Result<T>) -> NonPorte {
-    *r.expect_err("must refuse")
-        .downcast_ref::<NonPorte>()
-        .expect("a NonPorte, not another error")
 }
 
 // ===========================================================================
@@ -310,9 +304,7 @@ async fn notes_hold_on_obrain() {
 // What only this backend does
 // ===========================================================================
 
-/// The filter is applied after `text_search`, which takes none: a project whose
-/// documents all rank BELOW the first 32 BM25 hits must still be found. REGRESSION:
-/// without the widening of `k`, this returns nothing for `beta`.
+/// A project whose documents all rank below those of another must still be found.
 #[tokio::test]
 async fn a_selective_filter_finds_documents_ranked_below_the_first_hits() {
     let g = ObrainGraphStore::open_temporary().unwrap();
@@ -342,7 +334,7 @@ async fn a_selective_filter_finds_documents_ranked_below_the_first_hits() {
     assert_eq!(
         ids(&hits, |d| &d.path),
         ["b/0.rs", "b/1.rs", "b/2.rs"],
-        "all three, though none is in the first 32 hits of the ranking"
+        "all three, though eighty others rank before them"
     );
     // And a filter that matches nothing terminates with nothing, not with alpha.
     assert!(s
@@ -353,6 +345,43 @@ async fn a_selective_filter_finds_documents_ranked_below_the_first_hits() {
     // An unfiltered search still returns the best, `alpha`.
     let top = s.search_code("zork", 3, None).await.unwrap();
     assert!(top.iter().all(|d| d.project_slug == "alpha"));
+}
+
+/// What Meilisearch found is found: while it is typed, with a typo, without its accents, and a name by
+/// its parts.
+#[tokio::test]
+async fn a_note_is_found_the_way_people_type() {
+    let g = ObrainGraphStore::open_temporary().unwrap();
+    let s = g.recherche();
+    for (id, content) in [
+        ("fr", "La réparation des conversations après une coupure"),
+        ("name", "`getNodeProperty` reads one property"),
+        ("engine", "the orchestrator opens the base"),
+    ] {
+        let one = note(id, content, "p", "active");
+        s.index_note(&one).await.unwrap();
+    }
+    for (q, found) in [
+        ("reparation", "fr"),
+        ("RÉPARATION conversations", "fr"),
+        ("repar", "fr"),
+        ("conversatoin apres", "fr"),
+        ("node property", "name"),
+        ("get_node", "name"),
+        ("orchest", "engine"),
+        ("orchestartor", "engine"),
+    ] {
+        let hits = s.search_notes(q, 5).await.unwrap();
+        assert_eq!(
+            ids(&hits, |d| &d.id).first().map(String::as_str),
+            Some(found),
+            "{q}"
+        );
+    }
+    assert!(
+        s.search_notes("orchest ", 5).await.unwrap().is_empty(),
+        "a finished word"
+    );
 }
 
 /// The text index follows writes made after it was built: a new document is found,
@@ -513,33 +542,29 @@ async fn a_batch_cut_before_its_commit_leaves_none_of_its_new_documents() {
     assert_eq!(s.search_notes("wombat", 10).await.unwrap().len(), 2);
 }
 
-/// A query the index cannot answer is refused BY NAME, never answered empty; the
-/// placeholder search (no alphanumeric) is answered with the documents.
+/// Every word is found, however common or short: `this` is also the name of a framework. A query with
+/// no word is answered with the documents.
 #[tokio::test]
-async fn a_query_the_index_cannot_answer_is_refused_and_the_placeholder_is_served() {
+async fn a_common_word_is_found_and_the_placeholder_is_served() {
     let g = ObrainGraphStore::open_temporary().unwrap();
     let s = g.recherche();
     s.index_note(&note("n2", "the one", "p", "active"))
         .await
         .unwrap();
-    s.index_note(&note("n1", "the other", "p", "active"))
+    s.index_note(&note("n1", "the other, by this-rs", "p", "active"))
         .await
         .unwrap();
-    for q in ["the", "how are you", "a b"] {
-        assert_eq!(
-            refusal(
-                s.search_notes_with_scores(q, 5, None, None, None, None)
-                    .await
-            ),
-            NonPorte("SearchStore::search_notes_with_scores"),
-            "{q}"
-        );
+    for (q, found) in [
+        ("the", &["n1", "n2"][..]),
+        ("this", &["n1"]),
+        ("how a", &[]),
+    ] {
+        let hits = s.search_notes(q, 5).await.unwrap();
+        let mut hits = ids(&hits, |d| &d.id);
+        hits.sort();
+        assert_eq!(hits, found, "{q}");
     }
-    // The refusal does not depend on the corpus: an empty kind refuses too.
-    assert_eq!(
-        refusal(s.search_code_with_scores("the", 5, None, None, None).await),
-        NonPorte("SearchStore::search_code_with_scores")
-    );
+    assert!(s.search_code("the", 5, None).await.unwrap().is_empty());
     // Placeholder: all documents that pass the filters, by increasing id.
     for q in ["", "*", "  ", "?!"] {
         let hits = s
@@ -558,11 +583,10 @@ async fn a_query_the_index_cannot_answer_is_refused_and_the_placeholder_is_serve
     assert!(s.search_notes("", 0).await.unwrap().is_empty());
 }
 
-/// `score` is driven by the fraction of the query's terms the document carries:
-/// 1.0 for a duplicate (what `chat/feedback.rs` thresholds at 0.85), less for a
-/// partial match.
+/// `score` is driven by the share of the query that the document has: 1.0 for a duplicate (what
+/// `chat/feedback.rs` thresholds at 0.85), less for a partial match, each word for how rare it is.
 #[tokio::test]
-async fn the_score_is_the_fraction_of_query_terms_found() {
+async fn the_score_is_the_share_of_the_query_found() {
     let g = ObrainGraphStore::open_temporary().unwrap();
     let s = g.recherche();
     s.index_note(&note(
@@ -595,8 +619,8 @@ async fn the_score_is_the_fraction_of_query_terms_found() {
         hits[0].score
     );
     let part = hits.iter().find(|h| h.document.id == "part").unwrap();
-    // One term of five: within δ = 10⁻³ of 0.2.
-    assert!((part.score - 0.2).abs() <= 1e-3, "{}", part.score);
+    // One word of five, the only one that both have: it says less than the others.
+    assert!(part.score > 0.0 && part.score < 0.2, "{}", part.score);
 }
 
 /// A document without an id is refused with nothing written; a re-indexed id is

@@ -220,7 +220,7 @@ impl McpServer {
             .await;
 
         let tool_result = match result {
-            Ok(value) => ToolCallResult::success(render_tool_result(&value)),
+            Ok(value) => ToolCallResult::of(value, render_tool_result),
             Err(e) => {
                 error!("Tool error: {}", e);
                 ToolCallResult::error(e.to_string())

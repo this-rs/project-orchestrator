@@ -616,6 +616,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("chat", "usage", "chat_usage"),
     ("chat", "interrupt", "chat_interrupt"),
     ("chat", "run_subagent", "chat_run_subagent"),
+    ("chat", "look_at_scene", "look_at_scene"),
     ("chat", "add_discussed", "add_discussed"),
     ("chat", "get_session_entities", "get_session_entities"),
     ("chat", "get_session_tree", "get_session_tree"),
@@ -1086,7 +1087,17 @@ impl ToolHandler {
     /// volume). The full payload goes to the artifact store `validate` reads from,
     /// so the handle outlives the session and a slice costs no re-execution. A
     /// projection that fails returns the untouched response: never a lost answer.
-    fn budget(&self, tool: &str, value: Value, full: bool) -> Value {
+    fn budget(&self, tool: &str, mut value: Value, full: bool) -> Value {
+        use super::protocol::PICTURE;
+        // A picture is no text to cut: cut, it is none any more. What is said with it is held to the budget.
+        let picture = value.as_object_mut().and_then(|it| it.remove(PICTURE));
+        if let Some(picture) = picture {
+            let mut said = self.budget(tool, value, full);
+            if let Some(all) = said.as_object_mut() {
+                all.insert(PICTURE.to_string(), picture);
+            }
+            return said;
+        }
         // Never project the tool that exists to bound things: `validate read` returns
         // the exact lines a caller asked for, and a slice over the budget would be
         // projected again — the reconstruction could never close (review of #1337,
@@ -4871,6 +4882,38 @@ impl ToolHandler {
                 Ok(Some(result))
             }
 
+            "look_at_scene" => {
+                let scene = match args.get("scene") {
+                    Some(Value::String(scene)) => scene.clone(),
+                    // Some models give the JSON itself.
+                    Some(scene @ Value::Object(_)) => scene.to_string(),
+                    _ => {
+                        return Err(anyhow!(
+                            "scene is required: the JSON of the iso-scene block"
+                        ))
+                    }
+                };
+                let mut body = json!({ "scene": scene });
+                for name in ["around", "over", "moment"] {
+                    if let Some(said) = args.get(name).filter(|it| !it.is_null()) {
+                        body[name] = said.clone();
+                    }
+                }
+                let mut seen = http.post("/api/scenes/picture", &body).await?;
+                if let Some(all) = seen.as_object_mut() {
+                    if let Some(picture) = all.remove("png") {
+                        all.insert(crate::mcp::protocol::PICTURE.to_string(), picture);
+                    }
+                    // Each with the number that it has in the picture.
+                    if let Some(names) = all.get_mut("names").and_then(Value::as_array_mut) {
+                        for (n, name) in names.iter_mut().enumerate() {
+                            *name = json!(format!("{}: {}", n + 1, name.as_str().unwrap_or("")));
+                        }
+                    }
+                }
+                Ok(Some(seen))
+            }
+
             "chat_interrupt" => {
                 let id = extract_id(args, "session_id")?;
                 let mut body = serde_json::Map::new();
@@ -7668,6 +7711,27 @@ mod tests {
 
         let client = McpHttpClient::new(base_url.clone(), Some("test-token".to_string()));
         (ToolHandler::new(client), base_url)
+    }
+
+    #[tokio::test]
+    async fn an_agent_looks_at_its_scene_whether_it_writes_it_as_text_or_not() {
+        let (handler, _) = make_http_handler().await;
+        let scene = json!({"stations": [{"mech": "drawers"}]});
+        for said in [scene.clone(), json!(scene.to_string())] {
+            let asked = json!({"action": "look_at_scene", "scene": said, "around": 40});
+            let seen = handler.handle("chat", Some(asked)).await.unwrap();
+            assert_eq!(seen["path"], "/api/scenes/picture");
+            let body = json!({"scene": scene.to_string(), "around": 40});
+            assert_eq!(seen["body"], body);
+        }
+        let nothing = json!({"action": "look_at_scene"});
+        assert!(handler.handle("chat", Some(nothing)).await.is_err());
+        // Its picture goes to the model whole, however long; what is said with it does not.
+        let picture = json!("A".repeat(300_000));
+        let seen = json!({crate::mcp::protocol::PICTURE: picture, "unseen": ["b".repeat(300_000)]});
+        let said = handler.budget("chat", seen, false);
+        assert_eq!(said[crate::mcp::protocol::PICTURE], picture);
+        assert!(said["unseen"].to_string().len() < 10_000 && said.get("_budget").is_some());
     }
 
     #[tokio::test]
@@ -12898,6 +12962,7 @@ mod tests {
             ("usage", "chat_usage"),
             ("interrupt", "chat_interrupt"),
             ("run_subagent", "chat_run_subagent"),
+            ("look_at_scene", "look_at_scene"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("chat", &args).unwrap();
