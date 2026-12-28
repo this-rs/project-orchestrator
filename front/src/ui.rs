@@ -25,7 +25,7 @@ pub mod things;
 pub mod words;
 
 pub use board::{ListOrBoard, OnBoard, board, on_the_board};
-pub use copy::copied;
+pub use copy::{copied, kept_as};
 pub use dates::{RelativeTime, provide_time};
 pub use figure::{Figures, Wide as WideFigure};
 pub use filters::{Choice, FilterBar, Search, Select};

@@ -256,7 +256,20 @@ fn the_screens_read_each_event_that_they_show() {
         (
             json!({"type": "compact_boundary", "trigger": "auto", "pre_tokens": 9}),
             Statement::CompactBoundary {
+                trigger: some("auto"),
                 pre_tokens: Some(9),
+            },
+        ),
+        (
+            json!({"type": "compaction_started", "trigger": "auto"}),
+            Statement::CompactionStarted,
+        ),
+        (
+            json!({"type": "compaction_recovery", "hint_tokens": 812, "build_latency_ms": 340, "recovery_success": true}),
+            Statement::CompactionRecovery {
+                hint_tokens: 812,
+                build_latency_ms: 340,
+                recovery_success: true,
             },
         ),
         (

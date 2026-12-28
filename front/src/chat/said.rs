@@ -16,7 +16,8 @@ use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
 use super::{
-    Chat, around, at, beside, called, composer, demands, draft, export, held, piece, stops, tool,
+    Chat, around, at, beside, called, compacts, composer, demands, draft, export, held, piece, row,
+    stops, title, tool,
 };
 use crate::api;
 use crate::live::{self, Line};
@@ -183,22 +184,57 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
     }
 }
 
+/// Those that it comes from, the first one first: each knows only the one that opened it.
+fn elders(parent: Memo<Option<Uuid>>) -> Reading<Vec<(Uuid, String)>> {
+    /// An agent of an agent of an agent: there are no more of them than that.
+    const MOST: usize = 8;
+    reading(move || {
+        let mut next = parent.get();
+        async move {
+            let mut all: Vec<(Uuid, String)> = Vec::new();
+            while let Some(id) =
+                next.filter(|id| all.len() < MOST && all.iter().all(|it| it.0 != *id))
+            {
+                // One that is gone ends the line: those that are known are still a way back.
+                let Ok(it) = api::get::<ConversationSeen>(&at(id)).await else {
+                    break;
+                };
+                all.push((id, title(&it)));
+                next = it.spawned_by.and_then(|it| it.parent_session_id);
+            }
+            all.reverse();
+            Ok(all)
+        }
+    })
+}
+
 /// Where it comes from, whether one can write in it, and whether one hears it.
 #[component]
 fn Origin(it: Memo<Option<ConversationSeen>>, open: Open) -> impl IntoView {
     let chat = Chat::using();
     let parent = Memo::new(move |_| it.read().as_ref()?.spawned_by.as_ref()?.parent_session_id);
+    let elders = elders(parent);
     let mirror = Memo::new(move |_| it.read().as_ref().is_some_and(|it| it.mirror_of.is_some()));
     let cut = Memo::new(move |_| {
         open.get()
             .is_some_and(|(_, talk)| talk.state.get() == Line::Cut)
     });
     view! {
-        {move || parent.get().map(|parent| view! {
-            <button type="button" class="po-band po-band--back" on:click=move |_| chat.opens(parent)>
-                {icon(lu::LuArrowLeft)}{tr!("chatA-messages.panel.backToParent")}
-            </button>
-        })}
+        <Show when=move || parent.get().is_some()>
+            <nav class="po-band po-elders" aria-label=tr!("chatA-messages.panel.backToParent")>
+                {move || it.read().as_ref().and_then(row::origin)}
+                <For each=move || elders.ready().unwrap_or_default() key=|it| it.0 let((id, title))>
+                    <button type="button" class="po-link" title=title.clone() on:click=move |_| chat.opens(id)><bdi>{title.clone()}</bdi></button>
+                    {icon(lu::LuChevronRight)}
+                </For>
+                // Until they are read, the one that opened it is known, and not what it is called.
+                <Show when=move || elders.ready().is_none_or(|it| it.is_empty())>
+                    <button type="button" class="po-link" on:click=move |_| { if let Some(id) = parent.get_untracked() { chat.opens(id) } }>
+                        {tr!("chatA-messages.panel.backToParent")}</button>
+                </Show>
+                <b><bdi>{move || it.read().as_ref().map(title)}</bdi></b>
+            </nav>
+        </Show>
         <Show when=move || mirror.get()>
             <p class="po-band po-band--mirror" role="note">{icon(lu::LuEye)}{tr!("chatA-messages.panel.mirrorBanner")}</p>
         </Show>
@@ -230,6 +266,8 @@ fn Said(
     });
     leptos::task::spawn_local(heard.asks_what_runs());
     let stops = stops::Stops::new(id, heard, session);
+    let children = around::opened(id, heard, session);
+    around::Where::provide(children);
     watches(heard);
     heard.to_the_end();
     let notices = use_notices();
@@ -314,6 +352,7 @@ fn Said(
                 <Show when=move || heard.away.get()>
                     <button class="vw-bouton po-more" type="button" disabled=reads on:click=move |_| more(true)>{tr!("front.chat.later")}</button>
                 </Show>
+                <Show when=move || heard.compacts.get() && !heard.away.get()><compacts::Compacts /></Show>
                 <Show when=move || heard.works.get() && !heard.away.get()>
                     <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span>
                         <Show when=move || stops.can.get()>
@@ -345,7 +384,7 @@ fn Said(
                 <demands::Places is_held=is_held />
                 <held::Outages heard=heard />
                 <held::Held heard=heard />
-                <around::Around id=id heard=heard seen=session stops=stops />
+                <around::Around id=id heard=heard seen=session children=children stops=stops />
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
                 // What one was writing, and its files, wait there.

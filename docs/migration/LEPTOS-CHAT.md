@@ -10,7 +10,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
-| Un bouton dans l'en-tête de toutes les pages l'ouvre ; il porte ce qui attend une réponse | `layout`, `ChatPanel` | partiel : sans ce qui attend une réponse |
+| Un bouton dans l'en-tête de toutes les pages l'ouvre | `layout`, `ChatPanel` | fait : il porte en plus le nombre de conversations qui attendent une réponse ; dans React, il n'en dit rien |
 | Trois formes : fermé, posé à droite (320 à 800 px, à la souris), plein écran ; sur téléphone, plein écran | `ChatPanel` | fait : la largeur se garde, et se règle aussi au clavier |
 | L'adresse le garde (`?chat=<id>&chatView=open`) : un rechargement rouvre la même conversation | `useChatUrlSync`, `chatUrlState` | fait |
 | L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans rattacher ni l'arbre des agents ; renommer et supprimer en plus. Les réglages de permission s'ouvrent depuis le mode, à côté de ce qu'on écrit : c'est lui qu'ils règlent |
@@ -24,7 +24,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 |---|---|---|
 | Aujourd'hui, Hier, 7 jours, 30 jours, Plus ancien ; page par page | `SessionList`, `sessionListUtils` | fait |
 | Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | fait : le message est mis en évidence, avec ce qui l'entoure ; on lit la suite, ou l'on retourne à la fin. React ne le trouve que parmi les derniers messages lus |
-| Filtres : projet, fournisseur, celles des agents | `SessionList` | partiel : sans le fournisseur ; « celles des agents » agit, alors que dans React rien ne les demandait au serveur |
+| Filtres : projet, celles des agents | `SessionList` | fait : « celles des agents » agit, alors que dans React rien ne les demandait au serveur |
 | Une ligne : titre, heure, ce qu'elle fait (travaille, surveille, attend une réponse, au repos), portée, nombre de messages, fournisseur, modèle, coût, dossier, plans, RFC et tâches liés | `SessionRow`, `sessionActivity` | fait |
 | Ses sous-conversations se déplient ; d'où elle vient (agent, plan, déclencheur) | `ChildrenIndicator`, `spawnLabel` | fait : leur nombre vient avec la liste, elles sont lues quand on les déplie (React les demandait pour chaque ligne) |
 | Renommer sur place, supprimer | `RenameInput` | fait |
@@ -38,7 +38,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Entrée envoie ; pendant une réponse, cela attend son tour ; ⌘/Ctrl + Entrée part tout de suite | `ChatInput`, `sendNowShortcut` | fait |
 | Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
 | La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
-| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans l'agrandissement d'une image. Au-delà de dix, on le dit ; React les laisse tomber en silence |
+| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | fait. Au-delà de dix, on le dit ; React les laisse tomber en silence |
 | `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
 | La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
 | Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | fait |
@@ -60,19 +60,19 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Web : le site, la question, les résultats, marqués comme venant de dehors | `WebToolRenderer` | fait |
 | Listes de tâches cochées, avec leur avancement | `TodoWriteRenderer` | fait |
 | Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | partiel : sans le graphe d'appels, ni les arbres de raisonnement |
-| Les images qu'un outil rend | `toolResultImages` | fait dans sa ligne ; l'agrandir manque |
-| Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | partiel : ce qu'on lui a demandé, ce qu'il a fait, sa réponse ; sans sa couleur ni sa conversation |
+| Les images qu'un outil rend | `toolResultImages` | fait : pour tout outil, agrandies d'un geste ; leur texte est dit à côté |
+| Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | fait : combien de ses outils tournent encore se lit sans le déplier ; sa conversation s'ouvre depuis sa ligne |
 | Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | fait : coloré en Rust, sans bibliothèque |
 | Schémas (mermaid) et formules, agrandissables | `viz/mermaid`, `viz/math` | fait : dessinés par le serveur, en Rust ; React attend 1 Mo de plus |
 | Scènes 3D (```` ```iso-scene ````), et celle d'un plan en direct | `viz/iso`, `vendor/three-iso` (9 800 lignes) | manque |
 | Arbre de raisonnement, graphe d'impact, avancement, radar, fiche, protocole envoyés par le serveur | `viz/**`, `viz_block` | rien à porter : le serveur n'envoie jamais ces blocs |
 | Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
-| Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | partiel : les références mènent à leur page, les fichiers n'ont que leur nom |
+| Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | fait : images, PDF, texte, son et vidéo se voient sur place, le reste se télécharge ; un fichier n'est lu que quand on le demande, les images que quand elles entrent à l'écran |
 | Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | fait : le milieu se lit d'un geste, par morceaux de 256 Kio, et tout outil dessine alors sa réponse entière |
 | Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
 | Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
 | Changement de modèle, d'effort, de fournisseur ; fin de session ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | fait |
-| Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
+| Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | fait : immobile pour qui demande moins de mouvement |
 
 ## 5. Ce qui se passe autour
 
@@ -82,7 +82,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | fait : une requête (`/work`), au lieu de deux par tâche liée |
 | Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | fait : dans l'appel qui les a lancées ; les appels d'un agent de fond s'ouvrent comme ceux du tour. Une fin dite entre deux tours est lue ; React la compte comme un avis du fournisseur. Une ligne JSON d'un moniteur reste une ligne ; dans React elle disparaît |
 | Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | fait : une seule demande par clic, jamais rejouée ; ce qui en est advenu reste dit jusqu'à la fin de la chose, sans avoir à le confirmer |
-| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | partiel : celles qui tournent et les finies, leur coût, leur conversation ; sans le détail d'une exécution, le fil d'Ariane ni l'arbre |
+| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | partiel : celles qui tournent et les finies, leur coût, leur conversation ; le fil d'Ariane, du premier échange à celui-ci ; sans le détail d'une exécution ni l'arbre |
 | La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
 | Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | fait ; un fournisseur qui ne garde rien pour la session le dit en refusant, et non avant |
 | Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | fait : un mode que personne n'a touché repart tel quel |

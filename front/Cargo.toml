@@ -37,7 +37,7 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = [
-    "AbortSignal", "Blob", "Clipboard", "ClipboardEvent", "DataTransfer", "DomRectList", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlDialogElement",
+    "AbortSignal", "Blob", "CanvasGradient", "CanvasRenderingContext2d", "Clipboard", "ClipboardEvent", "DataTransfer", "DomRectList", "DragEvent", "Element", "Event", "File", "FileList", "FormData", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlDialogElement",
     "History", "HtmlElement", "HtmlInputElement", "IntersectionObserver", "IntersectionObserverEntry", "IntersectionObserverInit", "KeyboardEvent",
     "Location", "MessageEvent", "MediaQueryList", "MediaQueryListEvent", "MouseEvent", "Navigator", "Node", "NodeList", "PointerEvent", "ProgressEvent", "ResizeObserver", "Response", "ScrollIntoViewOptions", "ScrollLogicalPosition", "Storage", "SubmitEvent", "Url", "UrlSearchParams", "VisualViewport", "WebSocket",
     "Window", "XmlHttpRequest", "XmlHttpRequestEventTarget", "XmlHttpRequestUpload",

@@ -145,6 +145,8 @@ pub struct Heard {
     pub asked: RwSignal<Option<Question>>,
     /// What the turn under way waits for.
     pub held: RwSignal<Option<Hold>>,
+    /// What was said is being made shorter.
+    pub compacts: RwSignal<bool>,
     /// The engines that answer nobody now.
     pub outages: RwSignal<Vec<Outage>>,
     /// A secret is asked for, or is not any more: the safe has the list.
@@ -185,6 +187,7 @@ impl Heard {
             waiting: RwSignal::new(Vec::new()),
             asked: RwSignal::new(None),
             held: RwSignal::new(None),
+            compacts: RwSignal::new(false),
             outages: RwSignal::new(Vec::new()),
             secrets: Trigger::new(),
             standing: RwSignal::new(Standing::default()),
@@ -261,6 +264,9 @@ impl Heard {
             }
             if self.held.with_untracked(|it| it.as_ref() != said.held()) {
                 self.held.set(said.held().cloned());
+            }
+            if self.compacts.get_untracked() != said.compacts {
+                self.compacts.set(said.compacts);
             }
             if self.outages.with_untracked(|it| *it != said.outages) {
                 self.outages.set(said.outages.clone());

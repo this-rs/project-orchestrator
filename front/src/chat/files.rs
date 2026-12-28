@@ -8,6 +8,7 @@ use uuid::Uuid;
 use wasm_bindgen::prelude::*;
 use web_sys::{Blob, DataTransfer, File, FormData, Url};
 
+use super::look::Large;
 use crate::api::{self, Failure, Stop};
 use crate::tr;
 use crate::ui::{Notices, icon, size, use_notices};
@@ -352,7 +353,21 @@ pub fn Attachments(files: Files) -> impl IntoView {
             }
         };
         let drawing = match it.picture.clone() {
-            Some(at) => view! { <img src=at alt="" /> }.into_any(),
+            Some(at) => {
+                let looks = RwSignal::new(false);
+                let label = tr!("chatA-messages.bubble.openAttachment", name = name);
+                let whole = StoredValue::new((at.clone(), name.clone()));
+                view! {
+                    <button type="button" class="po-attached-opens" aria-label=label on:click=move |_| looks.set(true)><img src=at alt="" /></button>
+                    <Show when=move || looks.get()>
+                        {move || {
+                            let (src, name) = whole.get_value();
+                            view! { <Large src=src name=name on_close=Callback::new(move |()| looks.set(false)) /> }
+                        }}
+                    </Show>
+                }
+                .into_any()
+            }
             None => icon(lu::LuFileText).into_any(),
         };
         view! {

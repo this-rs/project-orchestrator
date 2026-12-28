@@ -244,11 +244,25 @@ impl Tool {
 /// What one is not told how to draw: what it was called with, and what it gave.
 fn as_it_is(input: &Value, result: Option<&str>, went: Went) -> AnyView {
     let with = named::whole(input);
+    let pictures = result.map(files::pictures).unwrap_or_default();
+    let gave = match pictures.is_empty() {
+        true => answered(result, went),
+        false => {
+            let said = files::beside_pictures(result.unwrap_or_default());
+            let said = Some(said).filter(|it| !it.trim().is_empty());
+            let name = named::gist(input);
+            view! {
+                {said.map(|it| view! { <Text said=it kind="" /> })}
+                <files::Pictures all=pictures name=name />
+            }
+            .into_any()
+        }
+    };
     view! {
         {(!with.is_empty()).then(|| view! {
             <p class="po-code-name">{tr!("chatA-tools.default.input")}</p><Text said=with kind="json" />
         })}
-        {answered(result, went)}
+        {gave}
     }
     .into_any()
 }
