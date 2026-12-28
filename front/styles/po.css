@@ -395,6 +395,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-made-place > button { padding: 0; border: 0; background: none; color: var(--po-accent-ink); font: inherit; cursor: pointer; }
 .po-made-place > button:hover { text-decoration: underline; }
 .po-made-place > span { color: var(--po-ink-2); }
+.po-made-comes { margin: 0 !important; padding: 0 12px; }
+.po-made-comes:empty { display: none; }
 .po-made-of { color: var(--po-ink-3); font-size: 12px; }
 .po-made-links .po-chip > small { color: var(--po-ink-3); font-variant-numeric: tabular-nums; }
 .po-made-says { margin: 0 !important; padding: 10px 12px 0; color: var(--po-ink-2); font-size: 13px; line-height: 20px; }

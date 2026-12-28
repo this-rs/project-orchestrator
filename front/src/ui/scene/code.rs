@@ -123,6 +123,8 @@ pub fn Code(asked: Asked) -> impl IntoView {
     });
     let parts = StoredValue::new(Vec::<CodePart>::new());
     let shown = RwSignal::new(None::<Arc<Structure>>);
+    // The folder that is seen: that which one asked for, once it came.
+    let is_in = RwSignal::new(asked.folder.clone());
     let asked = StoredValue::new(asked);
     Effect::new(move |_| {
         let Some(map) = map.ready() else {
@@ -133,6 +135,7 @@ pub fn Code(asked: Asked) -> impl IntoView {
         }
         if let Ok(it) = asked.with_value(|asked| made(&map, asked)) {
             parts.set_value(map.parts);
+            is_in.set(map.folder);
             shown.set(Some(Arc::new(it)));
         }
     });
@@ -147,22 +150,32 @@ pub fn Code(asked: Asked) -> impl IntoView {
                 .map(|to| view! { <p><A href=to attr:class="po-link">{tr!("front.scene.code.see")}</A></p> })
                 .into_any();
         }
-        let is_here = it.path == *folder.read();
+        let is_here = it.path == *is_in.read();
         let to = it.path;
         (!is_here)
             .then(|| view! { <p><button type="button" class="vw-bouton" on:click=move |_| folder.set(to.clone())>{tr!("front.scene.code.open")}</button></p> })
             .into_any()
     });
     let steps = move || {
-        let all = place(&project.get_value(), &folder.read());
+        let all = place(&project.get_value(), &is_in.read());
         let last = all.len() - 1;
         all.into_iter().enumerate().map(|(n, (name, path))| match n == last {
             true => view! { <span aria-current="true">{name}</span> }.into_any(),
             false => view! { <button type="button" on:click=move |_| folder.set(path.clone())>{name}</button>" / " }.into_any(),
         }).collect_view()
     };
+    let is_coming = Memo::new(move |_| *folder.read() != *is_in.read());
+    let comes = move || {
+        is_coming.get().then(|| match map.get() {
+            Answer::Failed(why) => why.said(),
+            _ => tr!("front.scene.code.loading"),
+        })
+    };
     let place = ViewFn::from(move || {
-        view! { <nav class="po-made-place" aria-label=tr!("front.scene.code.place") dir="ltr">{steps}</nav> }
+        view! {
+            <nav class="po-made-place" aria-label=tr!("front.scene.code.place") dir="ltr">{steps}</nav>
+            <p class="po-made-of po-made-comes" role="status">{comes}</p>
+        }
     });
     let is_there = Memo::new(move |_| shown.read().is_some());
     let place = StoredValue::new(place);
