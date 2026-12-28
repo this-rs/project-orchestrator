@@ -26,6 +26,7 @@ pub mod operations;
 pub mod personas;
 pub mod plans;
 pub mod projects;
+pub mod protocols;
 pub mod rfcs;
 pub mod scenes;
 pub mod server;

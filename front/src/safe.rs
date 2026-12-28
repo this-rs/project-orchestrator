@@ -91,7 +91,7 @@ impl Safe {
 
     /// There is one, that can be opened here, and nobody did.
     pub fn is_locked(self) -> bool {
-        let now = js_sys::Date::now() as i64;
+        let now = crate::moment::now_ms();
         self.seen.ready().is_some_and(|it| {
             let is_open = it
                 .unlocked_until

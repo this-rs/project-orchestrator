@@ -3174,6 +3174,31 @@ a `detail`: the type of a note, what a decision chose, the status of a skill.
 
 ---
 
+## Protocols -- Protected
+
+A protocol is a procedure: states, and what makes one go from one to the next. Each time that one goes through it is a run.
+
+### GET /api/protocols -- Protected
+
+Those of a project (`project_id`) or of all the projects of a workspace (`workspace_slug`), the last changed first. Those that
+are of no project come with either. `400` when neither is told.
+
+| Parameter | |
+|---|---|
+| `category` | `system` or `business` |
+| `starts` | `itself`: only those that start without being asked to (`event`, `scheduled`, `auto`) |
+| `search` | Words of the name or of the description |
+| `with` | `holds`: each comes with `holds`, what it is made of (`states`, `transitions`, `sub_protocols`) and its `last_run` |
+| `limit`, `offset` | A page |
+
+`GET /api/protocols/{protocol_id}` answers one with all its `states` and all its `transitions`.
+
+### GET /api/protocols/runs -- Protected
+
+The runs of every protocol, the last started first, by `status`, `project_id` or `workspace_slug`; each with its `protocol_name`.
+A run is of the project that it was started in; one that says none is of the project of its protocol.
+`GET /api/protocols/runs/{run_id}/tree` answers one with those that it waits for, each named too.
+
 ## Sync & Watch
 
 ### POST /api/sync -- Protected

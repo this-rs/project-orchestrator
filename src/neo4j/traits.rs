@@ -22,7 +22,8 @@ use crate::notes::{
 use crate::parser::FunctionCall;
 use crate::plan::models::{TaskDetails, UpdatePlanRequest, UpdateStepRequest, UpdateTaskRequest};
 use crate::protocol::{
-    Protocol, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus, RuntimeState,
+    Holds, Protocol, ProtocolRun, ProtocolState, ProtocolTransition, ProtocolsWanted, RunStatus,
+    RuntimeState,
 };
 use crate::skills::{ActivatedSkillContext, SkillNode, SkillStatus, SkillsWanted};
 use anyhow::Result;
@@ -4822,7 +4823,28 @@ pub trait ProtocolStore: Send + Sync {
         category: Option<crate::protocol::ProtocolCategory>,
         limit: usize,
         offset: usize,
+    ) -> Result<(Vec<Protocol>, usize)> {
+        let wanted = ProtocolsWanted {
+            projects: project_id.as_slice(),
+            category,
+            ..Default::default()
+        };
+        self.list_protocols_among(&wanted, limit, offset).await
+    }
+
+    /// A page of the protocols that are wanted, and how many there are in all.
+    async fn list_protocols_among(
+        &self,
+        wanted: &ProtocolsWanted<'_>,
+        limit: usize,
+        offset: usize,
     ) -> Result<(Vec<Protocol>, usize)>;
+
+    /// What each of these is made of, and how it went last. One that is not there is not in the answer.
+    async fn what_protocols_hold(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, Holds>>;
+
+    /// What each of these is called.
+    async fn protocol_names(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, String>>;
 
     /// Delete a protocol and all its states, transitions, and relationships.
     /// Returns true if the protocol existed and was deleted.
@@ -4932,7 +4954,8 @@ pub trait ProtocolRunStore: Send + Sync {
     /// List protocol runs across ALL protocols (cross-cutting), newest first.
     ///
     /// `project_id` wins over `workspace_slug`; with neither, every project is
-    /// included. Returns (page, total).
+    /// included. A run is of the project that it was started in, else of that of
+    /// its protocol. Returns (page, total).
     async fn list_all_protocol_runs(
         &self,
         status: Option<RunStatus>,

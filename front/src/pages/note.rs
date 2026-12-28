@@ -115,12 +115,11 @@ fn Whole(id: Uuid, it: Memo<Option<NoteSeen>>, note: Reading<NoteSeen>) -> impl 
         });
     };
     let delete = move || {
-        let list = Concept::Notes.at(&here.slug.get_untracked());
         leptos::task::spawn_local(async move {
             match api::change(Method::DELETE, &at(id), None::<&()>).await {
                 Ok(()) => {
                     notices.done(tr!("siteKnowledge.note.deleted"));
-                    goes(list);
+                    here.goes_back(&id.to_string(), Concept::Notes);
                 }
                 Err(why) => notices.failed(why.said()),
             }

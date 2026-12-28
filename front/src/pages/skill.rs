@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::notes::{NoteSeen, NoteStatus};
@@ -21,7 +20,7 @@ use super::skills::{Rewrite, Template, at, cohesion, ends, energy, rate, stands}
 use crate::api;
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept};
+use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::{
@@ -77,11 +76,7 @@ fn Whole(id: Uuid, it: Memo<Option<SkillSeen>>, skill: Reading<SkillSeen>) -> im
         skill.amend(move |it| it.status = status);
     });
     let doing = RwSignal::new(None::<Doing>);
-    let go = StoredValue::new_local(use_navigate());
-    let to_the_list = move || {
-        let list = Concept::Skills.at(&here.slug.get_untracked());
-        go.try_with_value(|go| go(nav::within(&list), Default::default()));
-    };
+    let to_the_list = move || here.goes_back(&id.to_string(), Concept::Skills);
     let export = move || {
         let name = name.read_untracked().to_lowercase();
         let name = name.split_whitespace().collect::<Vec<_>>().join("-");

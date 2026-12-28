@@ -25,15 +25,25 @@ use crate::talk::transcript::{Call, Piece, Turn, Voice, Word};
 use crate::tr;
 use crate::ui::{Tone, Written, icon, things, use_notices};
 
-/// How long something took: `850 ms`, `12 s`, `3 min 4 s`.
+/// How long something took: `850 ms`, `12 s`, `3 min 4 s`, `2 h 5 min`, `3 d 4 h`.
 pub fn lasts(ms: i64) -> String {
     match ms {
         ..1_000 => format!("{} ms", ms.max(0)),
         1_000..60_000 => tr!("ui.time.seconds", n = ms / 1_000),
-        _ => tr!(
+        60_000..3_600_000 => tr!(
             "ui.time.minutesSeconds",
             m = ms / 60_000,
             s = ms / 1_000 % 60
+        ),
+        3_600_000..86_400_000 => tr!(
+            "ui.time.hoursMinutes",
+            h = ms / 3_600_000,
+            m = ms / 60_000 % 60
+        ),
+        _ => tr!(
+            "ui.time.daysHours",
+            d = ms / 86_400_000,
+            h = ms / 3_600_000 % 24
         ),
     }
 }

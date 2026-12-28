@@ -19337,31 +19337,51 @@ impl ProtocolStore for MockGraphStore {
         Ok(self.protocols.read().await.get(&id).cloned())
     }
 
-    async fn list_protocols(
+    async fn list_protocols_among(
         &self,
-        project_id: Option<Uuid>,
-        category: Option<crate::protocol::ProtocolCategory>,
+        wanted: &crate::protocol::ProtocolsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<crate::protocol::Protocol>, usize)> {
         let store = self.protocols.read().await;
-        let mut filtered: Vec<_> = store
-            .values()
-            .filter(|p| {
-                // Same scope rule as skills: no project lists the transverse
-                // library alone, a project sees its own protocols and those.
-                let in_scope = match project_id {
-                    Some(pid) => p.project_id == Some(pid) || p.project_id.is_none(),
-                    None => p.project_id.is_none(),
-                };
-                in_scope && category.as_ref().is_none_or(|c| p.protocol_category == *c)
-            })
-            .cloned()
-            .collect();
-        filtered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let total = filtered.len();
-        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        let mut kept: Vec<_> = store.values().filter(|p| wanted.holds(p)).collect();
+        kept.sort_by(|a, b| wanted.order(a, b));
+        let total = kept.len();
+        let page = kept.into_iter().skip(offset).take(limit).cloned().collect();
         Ok((page, total))
+    }
+
+    async fn what_protocols_hold(
+        &self,
+        protocols: &[Uuid],
+    ) -> anyhow::Result<HashMap<Uuid, crate::protocol::Holds>> {
+        let store = self.protocols.read().await;
+        let there = protocols.iter().filter(|id| store.contains_key(id));
+        let (states, transitions, runs) = (
+            self.protocol_states.read().await,
+            self.protocol_transitions.read().await,
+            self.protocol_runs.read().await,
+        );
+        let holds = |id: &Uuid| {
+            let its: Vec<_> = states.values().filter(|s| s.protocol_id == *id).collect();
+            let ways = transitions.values().filter(|t| t.protocol_id == *id);
+            let runs = runs.values().filter(|run| run.protocol_id == *id);
+            let last = runs.max_by_key(|run| (run.started_at, run.id));
+            let holds = crate::protocol::Holds {
+                states: its.len(),
+                transitions: ways.count(),
+                sub_protocols: its.iter().filter(|s| s.sub_protocol_id.is_some()).count(),
+                last_run: last.map(|run| run.in_short()),
+            };
+            (*id, holds)
+        };
+        Ok(there.map(holds).collect())
+    }
+
+    async fn protocol_names(&self, protocols: &[Uuid]) -> anyhow::Result<HashMap<Uuid, String>> {
+        let store = self.protocols.read().await;
+        let name = |id: &Uuid| Some((*id, store.get(id)?.name.clone()));
+        Ok(protocols.iter().filter_map(name).collect())
     }
 
     async fn delete_protocol(&self, id: Uuid) -> anyhow::Result<bool> {
@@ -19664,9 +19684,10 @@ impl ProtocolRunStore for MockGraphStore {
             .values()
             .filter(|r| status.as_ref().is_none_or(|s| r.status == *s))
             .filter(|r| match scope {
-                Some(ref s) => protocols
-                    .get(&r.protocol_id)
-                    .is_some_and(|p| p.project_id.is_some_and(|pid| s.contains(&pid))),
+                Some(ref s) => {
+                    let of = protocols.get(&r.protocol_id).and_then(|p| p.project_id);
+                    r.project_id.or(of).is_some_and(|pid| s.contains(&pid))
+                }
                 None => true,
             })
             .cloned()

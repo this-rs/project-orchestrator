@@ -88,7 +88,9 @@ use super::vues::aretes_de_type;
 use super::{etiquettes, liens, protocolrun, task, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::traits::ProtocolStore;
 use crate::neo4j::Missing;
-use crate::protocol::{Protocol, ProtocolCategory, ProtocolState, ProtocolTransition};
+use crate::protocol::{
+    Holds, Protocol, ProtocolCategory, ProtocolState, ProtocolTransition, ProtocolsWanted,
+};
 
 const PROTOCOLE: &str = "Protocol";
 const ETAT: &str = "ProtocolState";
@@ -866,35 +868,66 @@ impl ProtocolStore for ObrainGraphStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<Protocol>, usize)> {
+        let wanted = ProtocolsWanted {
+            projects: project_id.as_slice(),
+            category,
+            ..Default::default()
+        };
+        self.list_protocols_among(&wanted, limit, offset).await
+    }
+
+    async fn list_protocols_among(
+        &self,
+        wanted: &ProtocolsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Protocol>, usize)> {
         self.lire(|_, etat| {
-            // A project sees its own protocols AND the transverse ones (no project);
-            // no project sees only the transverse ones.
-            let mut liste: Vec<&Protocol> = etat
-                .protocoles
-                .protocoles
-                .values()
-                .map(|f| &f.valeur)
-                .filter(|p| {
-                    p.project_id.is_none() || (project_id.is_some() && p.project_id == project_id)
-                })
-                .filter(|p| category.is_none_or(|c| p.protocol_category == c))
-                .collect();
-            // ORDER BY updated_at DESC, id DESC: total.
-            liste.sort_by(|a, b| {
-                b.updated_at
-                    .cmp(&a.updated_at)
-                    .then_with(|| b.id.cmp(&a.id))
-            });
+            let tous = etat.protocoles.protocoles.values().map(|f| &f.valeur);
+            let mut liste: Vec<&Protocol> = tous.filter(|p| wanted.holds(p)).collect();
+            liste.sort_by(|a, b| wanted.order(a, b));
             let total = liste.len();
-            Ok((
-                liste
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .cloned()
-                    .collect(),
-                total,
-            ))
+            let page = liste.into_iter().skip(offset).take(limit);
+            Ok((page.cloned().collect(), total))
+        })
+    }
+
+    async fn what_protocols_hold(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, Holds>> {
+        self.lire(|_, etat| {
+            let index = &etat.protocoles;
+            let la = |id: &&Uuid| index.protocoles.contains_key(id);
+            let mut tenus: HashMap<Uuid, Holds> = protocols
+                .iter()
+                .filter(la)
+                .map(|id| (*id, Holds::default()))
+                .collect();
+            for f in index.etats.values() {
+                if let Some(tenu) = tenus.get_mut(&f.valeur.protocol_id) {
+                    tenu.states += 1;
+                    tenu.sub_protocols += usize::from(f.valeur.sub_protocol_id.is_some());
+                }
+            }
+            for f in index.transitions.values() {
+                if let Some(tenu) = tenus.get_mut(&f.valeur.protocol_id) {
+                    tenu.transitions += 1;
+                }
+            }
+            for (protocole, run) in etat.runs.derniers(protocols) {
+                if let Some(tenu) = tenus.get_mut(&protocole) {
+                    tenu.last_run = Some(run.in_short());
+                }
+            }
+            Ok(tenus)
+        })
+    }
+
+    async fn protocol_names(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+        self.lire(|_, etat| {
+            let nom = |id: &Uuid| {
+                let f = etat.protocoles.protocoles.get(id)?;
+                Some((*id, f.valeur.name.clone()))
+            };
+            Ok(protocols.iter().filter_map(nom).collect())
         })
     }
 

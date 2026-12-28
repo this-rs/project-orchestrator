@@ -13533,6 +13533,7 @@ macro_rules! run_checks {
                 check_the_alerts_that_wait,
                 check_the_runs_of_a_plan,
                 check_what_makes_a_protocol,
+                check_a_list_of_protocols_is_the_one_asked,
                 check_the_runs_of_every_protocol,
                 check_the_states_made_for_a_run,
                 check_when_a_project_was_maintained,
@@ -13548,6 +13549,7 @@ conformance_suite!(
     MockFactory,
     [
         check_the_alerts_that_wait,
+        check_a_list_of_protocols_is_the_one_asked,
         check_the_runs_of_every_protocol,
         check_what_a_project_plans,
         check_a_project_is_counted,

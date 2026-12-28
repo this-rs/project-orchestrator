@@ -1,99 +1,46 @@
 use gloo_net::http::Method;
 use leptos::prelude::*;
-use po_contract::catalog::{Heading, IncludeEntity, NewInProject, NewProtocol, Rename};
+use po_contract::catalog::{IncludeEntity, NewInProject, Rename};
 use uuid::Uuid;
 
 use super::super::parts::{filled, sends};
-use super::Catalog;
+use super::AT;
+use crate::nav::Concept;
 use crate::tr;
 use crate::ui::{Choice, Field, Form, Select, TextArea, use_notices};
 
 #[component]
-pub(super) fn Edit(
-    kind: Catalog,
+pub(super) fn Write(
     project: Uuid,
     project_name: String,
-    #[prop(optional)] before: Option<Heading>,
     open: RwSignal<bool>,
     done: Callback<()>,
 ) -> impl IntoView {
-    let name = RwSignal::new(
-        before
-            .as_ref()
-            .map(|it| it.name.clone())
-            .unwrap_or_default(),
-    );
-    let description = RwSignal::new(
-        before
-            .as_ref()
-            .and_then(|it| it.description.clone())
-            .unwrap_or_default(),
-    );
-    let trigger = RwSignal::new("complete".to_owned());
+    let (name, description) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
     let (wrong, busy) = (RwSignal::new(None), RwSignal::new(false));
     let notices = use_notices();
-    let editing = before.map(|it| it.id);
-    let initial = kind == Catalog::Protocols && editing.is_none();
     let save = move || {
         let Some(name) = filled(name) else {
             return wrong.set(Some(tr!("forms.error.name")));
         };
         let fields = Rename {
             name,
-            description: description.get_untracked().trim().to_owned(),
+            description: filled(description).unwrap_or_default(),
         };
-        let saved = move || {
+        let new = NewInProject {
+            project_id: project,
+            fields,
+        };
+        sends(new, Method::POST, AT.into(), open, busy, wrong, move || {
             done.try_run(());
             notices.done(tr!("front.catalog.saved"));
-        };
-        let at = kind.path();
-        if let Some(id) = editing {
-            sends(
-                fields,
-                Method::PUT,
-                format!("{at}/{id}"),
-                open,
-                busy,
-                wrong,
-                saved,
-            );
-        } else {
-            let item = NewInProject {
-                project_id: project,
-                fields,
-            };
-            if initial {
-                let Some(trigger) = filled(trigger) else {
-                    return wrong.set(Some(tr!("forms.error.required")));
-                };
-                sends(
-                    NewProtocol::with_trigger(item, trigger),
-                    Method::POST,
-                    at.into(),
-                    open,
-                    busy,
-                    wrong,
-                    saved,
-                );
-            } else {
-                sends(item, Method::POST, at.into(), open, busy, wrong, saved);
-            }
-        }
-    };
-    let label = if editing.is_some() {
-        tr!("siteKnowledge.decision.save")
-    } else {
-        tr!("ui.create")
+        });
     };
     view! {
-        <Form title=kind.concept().name() save=label open=open busy=busy on_save=save>
+        <Form title=Concept::FeatureGraphs.name() save=tr!("ui.create") open=open busy=busy on_save=save>
             <p class="po-hint">{tr!("forms.field.project")} " · " {project_name}</p>
             <Field label=tr!("forms.field.name") value=name error=wrong autofocus=true />
             <TextArea label=tr!("forms.field.description") value=description />
-            {initial.then(|| view! {
-                <p class="po-hint"><code>"start → done"</code></p>
-                <Field label=tr!("front.catalog.trigger") value=trigger />
-            })}
         </Form>
     }
 }

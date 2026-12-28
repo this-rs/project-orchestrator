@@ -13,9 +13,9 @@ assert.equal(env.PO_ISOLATED_OBRAIN, '1')
 assert.equal(new URL(baseURL).hostname, '127.0.0.1')
 assert.equal(dirname(env.PO_TEST_RESTART), env.TMPDIR)
 const root = '/next/workspace/catalog-proof'
-// These two share one screen; the skills and the personas have their own.
-const shared = ['protocols', 'feature-graphs']
-const own = ['skills', 'personas']
+// The feature graphs are read project by project; the others, for the whole workspace.
+const graphs = 'feature-graphs'
+const own = ['skills', 'personas', 'protocols']
 const visible = { timeout: 30000 }
 const evidence = []
 const errors = []
@@ -62,12 +62,8 @@ async function setup(request) {
   const global = await post('personas', { name: 'Shared persona', model_preference: 'fixture' })
   const foreign = await post('skills', { name: 'Other workspace', project_id: env.PO_TEST_PROJECT })
   const scoped = await post('skills', { name: 'Only in work', project_id: work.id })
-  const workflow = await post('protocols', {
-    name: 'Other workflow', project_id: env.PO_TEST_PROJECT,
-    states: [{ name: 'start', state_type: 'start' }, { name: 'done', state_type: 'terminal' }],
-    transitions: [{ from_state: 'start', to_state: 'done', trigger: 'complete' }],
-  })
-  return { software, work, global, foreign, scoped, workflow }
+  const elsewhere = await post(graphs, { name: 'Other graph', project_id: env.PO_TEST_PROJECT })
+  return { software, work, global, foreign, scoped, elsewhere }
 }
 
 async function writeThroughForm(page, method, path) {
@@ -85,7 +81,7 @@ const title = (page, name) => page.getByRole('heading', { name, exact: true, lev
 const projectSelect = page => page.locator('.po-page .po-filters-line select')
 const openForm = page => page.locator('.po-page-head button').click()
 
-// A skill or a persona: written for the project that one looks at, then changed from the menu of its page.
+// A skill, a persona or a protocol: written for the project that one looks at, then changed from the menu of its page.
 async function knowledge(client, kind, fixture) {
   const { page, request } = client
   const { software, work } = fixture
@@ -100,7 +96,8 @@ async function knowledge(client, kind, fixture) {
   assert.equal(await chosen.inputValue(), software.id)
   const name = 'Catalog ' + kind
   await form.locator('input').first().fill(name)
-  await form.locator('textarea').fill('Cold start proof')
+  await form.locator('textarea').first().fill('Cold start proof')
+  if (kind === 'protocols') await form.locator('textarea').nth(1).fill('prepare\ncheck\n\nship')
   const result = await writeThroughForm(page, 'POST', list)
   assert.equal(result.sent.project_id, software.id)
   assert.equal(result.answer.project_id, software.id)
@@ -131,78 +128,85 @@ async function knowledge(client, kind, fixture) {
   return { kind, id, name: finalName, path, saved }
 }
 
-async function exercise(client, kind, fixture) {
+// One runs a protocol from its page, and follows the run there while something else makes it go on.
+async function followed({ page, request }, protocol) {
+  const { states, transitions, entry_state, terminal_states } = protocol.saved
+  assert.deepEqual(states.map(it => it.name).sort(), ['check', 'prepare', 'ship'])
+  assert.equal(transitions.length, 2)
+  assert(transitions.some(it => it.from_state === entry_state && it.trigger === 'next'))
+  assert(transitions.some(it => it.to_state === terminal_states[0]))
+  await page.goto(root + '/protocols/' + protocol.id)
+  await page.locator('.po-machine .po-figure img').waitFor(visible)
+  await page.locator('.po-thing-does .vw-bouton--primaire').click()
+  await page.waitForURL(url => url.searchParams.has('run'))
+  const run = new URL(page.url()).searchParams.get('run')
+  const followed = page.locator('.po-run')
+  const steps = followed.locator('.po-row-title .po-row-words')
+  await steps.first().waitFor(visible)
+  assert.deepEqual(await steps.allInnerTexts(), ['prepare'])
+  await request('POST', '/api/protocols/runs/' + run + '/transition', { trigger: 'next' })
+  await steps.nth(1).waitFor(visible)
+  assert.deepEqual(await steps.allInnerTexts(), ['prepare', 'check'])
+  await followed.locator('button[aria-haspopup=menu]').click()
+  await page.getByRole('menuitem', { name: 'Cancel run', exact: true }).click()
+  await page.getByRole('alertdialog').or(page.locator('dialog[open]')).getByRole('button', { name: 'Cancel run', exact: true }).click()
+  await followed.getByText('Cancelled', { exact: true }).waitFor(visible)
+  assert.equal((await request('GET', '/api/protocols/runs/' + run)).status, 'cancelled')
+  await page.goto(root + '/protocols?view=runs')
+  const link = page.locator('.po-row-link[href="' + root + '/protocols/' + protocol.id + '?run=' + run + '"]')
+  await link.waitFor(visible)
+  assert.equal(await link.innerText(), protocol.name)
+  await link.click()
+  await followed.getByText('Cancelled', { exact: true }).waitFor(visible)
+  evidence.push({ test: 'a protocol run, followed live and stopped from its page', run })
+}
+
+async function graph(client, fixture) {
   const { page, request } = client
   const { software, work } = fixture
-  const list = '/api/' + kind
-  await page.goto(root + '/' + kind + '?project=' + software.slug)
+  const list = '/api/' + graphs
+  await page.goto(root + '/' + graphs + '?project=' + software.slug)
   const projects = projectSelect(page)
   await projects.locator('option[value="' + software.slug + '"]').waitFor({ state: 'attached' })
   assert.equal(await projects.inputValue(), software.slug)
-  assert.equal(await projects.locator('option[value="' + work.slug + '"]').count(), kind === 'feature-graphs' ? 0 : 1)
+  assert.equal(await projects.locator('option[value="' + work.slug + '"]').count(), 0)
   await openForm(page)
   const form = page.locator('dialog[open]')
   await form.getByText(software.name, { exact: false }).waitFor(visible)
-  const name = 'Catalog ' + kind
+  const name = 'Catalog ' + graphs
   await form.locator('input').first().fill(name)
   await form.locator('textarea').fill('Cold start proof')
-  if (kind === 'protocols') await form.locator('input').nth(1).fill('ship')
   const result = await writeThroughForm(page, 'POST', list)
   assert.equal(result.sent.project_id, software.id)
   assert.equal(result.answer.project_id, software.id)
   const id = result.answer.id
   assert(id)
-  const link = row(page, kind, id)
+  const link = row(page, graphs, id)
   await link.waitFor(visible)
   assert.equal(await link.innerText(), name)
   await link.click()
   await title(page, name)
   await page.locator('.po-facts').getByText(software.name, { exact: true }).waitFor(visible)
   const path = list + '/' + id
-  const finalName = kind === 'feature-graphs' ? name : name + ' revised'
-  if (kind === 'feature-graphs') {
-    await openForm(page)
-    await form.locator('select').selectOption('function')
-    await form.locator('input').fill('catalog_fixture')
-    const add = await writeThroughForm(page, 'POST', path + '/entities')
-    assert.deepEqual(add.sent, { entity_type: 'function', entity_id: 'catalog_fixture' })
-    await page.locator('.po-row-title').getByText('catalog_fixture', { exact: true }).waitFor(visible)
-  } else {
-    if (kind === 'protocols') {
-      await page.getByText('start → done', { exact: true }).waitFor(visible)
-      await page.locator('.po-row-facts').getByText('ship', { exact: true }).waitFor(visible)
-    }
-    await openForm(page)
-    assert.equal(await form.locator('input').inputValue(), name)
-    await form.locator('input').fill(finalName)
-    await form.locator('textarea').fill('Saved from Leptos')
-    const edit = await writeThroughForm(page, 'PUT', path)
-    assert(!Object.hasOwn(edit.sent, 'project_id'), 'edits may not promote items to global')
-    await title(page, finalName)
-  }
+  await openForm(page)
+  await form.locator('select').selectOption('function')
+  await form.locator('input').fill('catalog_fixture')
+  const add = await writeThroughForm(page, 'POST', path + '/entities')
+  assert.deepEqual(add.sent, { entity_type: 'function', entity_id: 'catalog_fixture' })
+  await page.locator('.po-row-title').getByText('catalog_fixture', { exact: true }).waitFor(visible)
   const saved = await request('GET', path)
   assert.equal(saved.project_id, software.id)
-  assert.equal(saved.name, finalName)
-  assert.equal(saved.description, kind === 'feature-graphs' ? 'Cold start proof' : 'Saved from Leptos')
-  if (kind === 'feature-graphs') {
-    assert.equal(saved.entities.length, 1)
-    assert.equal(saved.entities[0].entity_type.toLowerCase(), 'function')
-  }
-  if (kind === 'protocols') {
-    assert.equal(saved.states.length, 2)
-    assert.equal(saved.transitions.length, 1)
-    const [transition] = saved.transitions
-    assert.equal(transition.trigger, 'ship')
-    assert.equal(transition.from_state, saved.entry_state)
-    assert.deepEqual(saved.terminal_states, [transition.to_state])
-  }
-  evidence.push({ kind, id, name: finalName, project_id: software.id })
-  return { kind, id, name: finalName, path, saved }
+  assert.equal(saved.name, name)
+  assert.equal(saved.description, 'Cold start proof')
+  assert.equal(saved.entities.length, 1)
+  assert.equal(saved.entities[0].entity_type.toLowerCase(), 'function')
+  evidence.push({ kind: graphs, id, name, project_id: software.id })
+  return { kind: graphs, id, name, path, saved }
 }
 
 async function scopesAndPages(client, fixture, skill) {
   const { page, request } = client
-  const { software, work, foreign, scoped, global, workflow } = fixture
+  const { software, work, foreign, scoped, global, elsewhere } = fixture
   // One of no project is of the workspace, and not of a project that one looks at.
   await page.goto(root + '/personas?project=' + work.id)
   await page.locator('.po-empty').waitFor(visible)
@@ -211,10 +215,10 @@ async function scopesAndPages(client, fixture, skill) {
   await row(page, 'personas', global.id).click()
   await title(page, global.name)
   await page.locator('.po-facts').getByText('fixture', { exact: true }).waitFor(visible)
-  await page.goto(root + '/protocols/' + workflow.id)
-  await page.locator('.po-empty a[href="' + root + '/protocols"]').waitFor(visible)
-  assert.equal(await page.getByText(workflow.name, { exact: true }).count(), 0)
-  await page.goto(root + '/protocols?project=ws-proof')
+  await page.goto(root + '/' + graphs + '/' + elsewhere.id)
+  await page.locator('.po-empty a[href="' + root + '/' + graphs + '"]').waitFor(visible)
+  assert.equal(await page.getByText(elsewhere.name, { exact: true }).count(), 0)
+  await page.goto(root + '/' + graphs + '?project=ws-proof')
   await page.locator('.po-empty').waitFor(visible)
   assert.equal(await page.locator('.po-page-head button').count(), 0, 'invalid scope must never default to a writable project')
   // Leave the list while seeding, so no subscription can amplify the REST traffic.
@@ -256,9 +260,9 @@ async function scopesAndPages(client, fixture, skill) {
 
 // Stall just the workspace binding. The destination must not offer to write
 // into the preceding workspace while its own projects are still unknown.
-async function switchWorkspace({ page }, fixture, protocol) {
-  await page.goto(root + '/protocols?project=' + fixture.software.slug)
-  await row(page, 'protocols', protocol.id).waitFor(visible)
+async function switchWorkspace({ page }, fixture, graph) {
+  await page.goto(root + '/' + graphs + '?project=' + fixture.software.slug)
+  await row(page, graphs, graph.id).waitFor(visible)
   const origin = await page.evaluate(() => performance.timeOrigin)
   const target = '/next/workspace/convergence'
   const projects = '**/api/workspaces/convergence/projects'
@@ -273,13 +277,13 @@ async function switchWorkspace({ page }, fixture, protocol) {
     await page.locator('.po-workspace-choice').click()
     await page.getByRole('menuitem', { name: 'Convergence', exact: true }).click()
     await pending
-    const link = page.locator('a[href="' + target + '/protocols"]')
+    const link = page.locator('a[href="' + target + '/' + graphs + '"]')
     await link.waitFor({ state: 'attached' })
     if (!await link.isVisible()) {
       await page.locator('section').filter({ has: link }).locator('button.po-nav-title').click()
     }
     await link.click()
-    await page.waitForURL(url => url.pathname === target + '/protocols')
+    await page.waitForURL(url => url.pathname === target + '/' + graphs)
     await projectSelect(page).waitFor(visible)
     assert.equal(await page.evaluate(() => performance.timeOrigin), origin, 'expected SPA navigation')
     assert.equal(await projectSelect(page).locator('option[value="' + fixture.software.slug + '"]').count(), 0)
@@ -288,7 +292,7 @@ async function switchWorkspace({ page }, fixture, protocol) {
   } finally {
     resume()
   }
-  await page.locator('.po-row-link[href="' + target + '/protocols/' + fixture.workflow.id + '"]').waitFor(visible)
+  await page.locator('.po-row-link[href="' + target + '/' + graphs + '/' + fixture.elsewhere.id + '"]').waitFor(visible)
   await page.unroute(projects)
   assert.equal(await projectSelect(page).inputValue(), 'ws-proof')
   await openForm(page)
@@ -302,9 +306,10 @@ async function qualify(browser) {
   const fixture = await setup(client.request)
   const written = []
   for (const kind of own) written.push(await knowledge(client, kind, fixture))
-  for (const kind of shared) written.push(await exercise(client, kind, fixture))
+  await followed(client, written.find(it => it.kind === 'protocols'))
+  written.push(await graph(client, fixture))
   await scopesAndPages(client, fixture, written[0])
-  await switchWorkspace(client, fixture, written.find(it => it.kind === 'protocols'))
+  await switchWorkspace(client, fixture, written.find(it => it.kind === graphs))
   await client.context.close()
   await exec(env.PO_TEST_RESTART, [], { timeout: 190000 })
   const after = await signIn(browser)
@@ -317,9 +322,9 @@ async function qualify(browser) {
     await title(after.page, name)
     if (kind === 'protocols') {
       assert.deepEqual(restored.transitions, saved.transitions)
-      await after.page.getByText('start → done', { exact: true }).waitFor(visible)
+      await after.page.getByText('prepare → check', { exact: true }).waitFor(visible)
     }
-    if (kind === 'feature-graphs') {
+    if (kind === graphs) {
       assert.equal(restored.entities[0].entity_id, saved.entities[0].entity_id)
       await after.page.locator('.po-row-title').getByText('catalog_fixture', { exact: true }).waitFor(visible)
     }

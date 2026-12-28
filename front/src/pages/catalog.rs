@@ -1,17 +1,15 @@
-//! Project catalogs share the same scope, navigation, live reads and editor.
-//! Their wire types and detail sections differ.
+//! The feature graphs of a project: the code entities that make a feature.
 
 mod editor;
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
-use po_contract::catalog::{FeatureGraphSeen, FeatureGraphsSeen, Heading, ProtocolSeen};
+use po_contract::catalog::{FeatureGraphSeen, FeatureGraphsSeen};
 use po_contract::events::EntityType;
 use po_contract::workspaces::ProjectProfile;
-use serde::Serialize;
 use uuid::Uuid;
 
-use self::editor::{Edit, Include};
+use self::editor::{Include, Write};
 use super::one::{One, Without, named_here};
 use super::parts::AddButton;
 use super::projects::page_of;
@@ -20,146 +18,43 @@ use crate::api::{self, Asked, Failure, with_query};
 use crate::live;
 use crate::nav::Concept;
 use crate::reading::{Answer, Known, Shape, reading};
-use crate::shell::{Here, all_of};
+use crate::shell::Here;
 use crate::tr;
 use crate::ui::{
     Choice, Each, Empty, Fact, Facts, Page, RelativeTime, Row, Rows, RowsToCome, Search, Section,
     Select, TryAgain,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Catalog {
-    Protocols,
-    FeatureGraphs,
-}
+const AT: &str = "/api/feature-graphs";
 
-#[derive(Clone, PartialEq, Serialize)]
-enum Item {
-    Protocol(ProtocolSeen),
-    Graph(FeatureGraphSeen),
-}
-
-impl Known for Item {
+impl Known for FeatureGraphSeen {
     fn id(&self) -> Uuid {
-        self.heading().id
+        self.heading.id
     }
 }
 
-impl Item {
-    fn heading(&self) -> &Heading {
-        match self {
-            Self::Protocol(it) => &it.heading,
-            Self::Graph(it) => &it.heading,
-        }
-    }
-
-    fn title(&self) -> String {
-        self.heading().name.clone()
-    }
-
-    fn matches(&self, words: &str) -> bool {
-        let it = self.heading();
-        words.is_empty()
-            || it.name.to_lowercase().contains(words)
-            || it
-                .description
-                .as_ref()
-                .is_some_and(|text| text.to_lowercase().contains(words))
-    }
-
-    fn summary(&self) -> String {
-        match self {
-            Self::Protocol(it) => format!("{} · {}", it.protocol_category, it.trigger_mode),
-            Self::Graph(it) => it
-                .entity_count
-                .map(|n| format!("{n} {}", tr!("intelDashboard.stats.codeEntities")))
-                .unwrap_or_default(),
-        }
-    }
+fn matches(it: &FeatureGraphSeen, words: &str) -> bool {
+    let says = |text: &str| text.to_lowercase().contains(words);
+    let description = it.heading.description.as_deref();
+    words.is_empty() || says(&it.heading.name) || description.is_some_and(says)
 }
 
-impl Catalog {
-    fn concept(self) -> Concept {
-        match self {
-            Self::Protocols => Concept::Protocols,
-            Self::FeatureGraphs => Concept::FeatureGraphs,
-        }
-    }
-
-    fn event(self) -> EntityType {
-        match self {
-            Self::Protocols => EntityType::Protocol,
-            Self::FeatureGraphs => EntityType::FeatureGraph,
-        }
-    }
-
-    fn path(self) -> &'static str {
-        match self {
-            Self::Protocols => "/api/protocols",
-            Self::FeatureGraphs => "/api/feature-graphs",
-        }
-    }
-
-    fn accepts(self, profile: ProjectProfile) -> bool {
-        self != Self::FeatureGraphs || profile == ProjectProfile::Software
-    }
-
-    fn in_scope(self, owner: Option<Uuid>, mut projects: impl Iterator<Item = Uuid>) -> bool {
-        match owner {
-            Some(id) => projects.any(|project| id == project),
-            None => self != Self::FeatureGraphs,
-        }
-    }
-
-    async fn list(self, project: Uuid) -> Asked<Vec<Item>> {
-        let id = project.to_string();
-        let query = [("project_id", Some(id.as_str()))];
-        let at = self.path();
-        let mut items: Vec<Item> = match self {
-            Self::Protocols => all_of(at, &query)
-                .await?
-                .into_iter()
-                .map(Item::Protocol)
-                .collect(),
-            Self::FeatureGraphs => {
-                let graphs: FeatureGraphsSeen = api::get(&with_query(at, &query)).await?;
-                graphs.feature_graphs.into_iter().map(Item::Graph).collect()
-            }
-        };
-        let mut ids = std::collections::HashSet::new();
-        items.retain(|it| {
-            self.in_scope(it.heading().project_id, std::iter::once(project)) && ids.insert(it.id())
-        });
-        Ok(items)
-    }
-
-    async fn one(self, id: Uuid) -> Asked<Item> {
-        let at = format!("{}/{id}", self.path());
-        match self {
-            Self::Protocols => api::get(&at).await.map(Item::Protocol),
-            Self::FeatureGraphs => api::get(&at).await.map(Item::Graph),
-        }
-    }
+/// Only software has them.
+fn accepts(profile: ProjectProfile) -> bool {
+    profile == ProjectProfile::Software
 }
 
-#[component]
-pub fn Protocols() -> impl IntoView {
-    catalog(Catalog::Protocols)
+async fn list(project: Uuid) -> Asked<Vec<FeatureGraphSeen>> {
+    let id = project.to_string();
+    let at = with_query(AT, &[("project_id", Some(id.as_str()))]);
+    let mut graphs = api::get::<FeatureGraphsSeen>(&at).await?.feature_graphs;
+    let mut ids = std::collections::HashSet::new();
+    graphs.retain(|it| it.heading.project_id == Some(project) && ids.insert(it.id()));
+    Ok(graphs)
 }
-#[component]
-pub fn Protocol() -> impl IntoView {
-    detail(Catalog::Protocols)
-}
+
 #[component]
 pub fn FeatureGraphs() -> impl IntoView {
-    catalog(Catalog::FeatureGraphs)
-}
-#[component]
-pub fn FeatureGraph() -> impl IntoView {
-    detail(Catalog::FeatureGraphs)
-}
-
-fn catalog(kind: Catalog) -> impl IntoView {
     let here = Here::using();
     let asked = use_query_map().get_untracked();
     let selected = RwSignal::new(asked.get("project").unwrap_or_default());
@@ -170,7 +65,7 @@ fn catalog(kind: Catalog) -> impl IntoView {
     let projects = Memo::new(move |_| match here.projects.get() {
         Answer::Ready(all) => Answer::Ready(
             all.into_iter()
-                .filter(|p| kind.accepts(p.profile))
+                .filter(|p| accepts(p.profile))
                 .map(|p| (p.id, p.slug, p.name))
                 .collect::<Vec<_>>(),
         ),
@@ -220,20 +115,16 @@ fn catalog(kind: Catalog) -> impl IntoView {
             Answer::Failed(why) => view! {
                 <TryAgain title=tr!("projects.common.failedTitle") why=why again=Callback::new(move |()| here.projects.again()) />
             }.into_any(),
-            Answer::Ready(all) => match current.get() {
-                None => {
-                    let title = if kind == Catalog::FeatureGraphs { tr!("front.catalog.software") }
-                        else if all.is_empty() { tr!("projects.list.emptyTitle") } else { tr!("forms.noProject") };
-                    view! { <Empty title=title /> }.into_any()
-                }
+            Answer::Ready(_) => match current.get() {
+                None => view! { <Empty title=tr!("front.catalog.software") /> }.into_any(),
                 Some((project, _, name)) => view! {
-                    <Entries kind=kind project=project name=name words=words open=action count=count />
+                    <Entries project=project name=name words=words open=action count=count />
                 }.into_any(),
             }
         }
     };
     view! {
-        <Page title=kind.concept().name() count=count
+        <Page title=Concept::FeatureGraphs.name() count=count
             action=ViewFnOnce::from(move || view! {
                 <Show when=move || current.read().is_some()>
                     <AddButton says=tr!("ui.create") on_press=move || action.set(true) />
@@ -252,7 +143,6 @@ fn catalog(kind: Catalog) -> impl IntoView {
 
 #[component]
 fn Entries(
-    kind: Catalog,
     project: Uuid,
     name: String,
     words: RwSignal<String>,
@@ -261,8 +151,8 @@ fn Entries(
 ) -> impl IntoView {
     let (here, live) = (Here::using(), live::using());
     let found = reading(move || {
-        live.follow(kind.event());
-        kind.list(project)
+        live.follow(EntityType::FeatureGraph);
+        list(project)
     });
     let shown = Memo::new(move |_| {
         let words = words.read().trim().to_lowercase();
@@ -270,7 +160,7 @@ fn Entries(
             .ready()
             .unwrap_or_default()
             .into_iter()
-            .filter(|it| it.matches(&words))
+            .filter(|it| matches(it, &words))
             .collect::<Vec<_>>()
     });
     let shape = Memo::new(move |_| {
@@ -284,16 +174,13 @@ fn Entries(
             _ => None,
         });
     });
-    let row = move |it: Item| {
-        let head = it.heading();
-        let global = head.project_id.is_none();
-        let summary = it.summary();
+    let row = move |it: FeatureGraphSeen| {
+        let code = tr!("intelDashboard.stats.codeEntities");
+        let holds = it.entity_count.map(|n| format!("{n} {code}"));
         view! {
-            <Row title=it.title() says=head.description.clone().unwrap_or_default() href=here.one(kind.concept(), it.id())
-                facts=ViewFnOnce::from(move || view! {
-                    {global.then(|| view! { <Fact says=tr!("forms.globalProject") /> })}
-                    {(!summary.is_empty()).then(|| view! { <Fact says=summary /> })}
-                }) />
+            <Row title=it.heading.name.clone() says=it.heading.description.clone().unwrap_or_default()
+                href=here.one(Concept::FeatureGraphs, it.id())
+                facts=ViewFnOnce::from(move || holds.map(|says| view! { <Fact says=says /> })) />
         }
     };
     let list = move || {
@@ -303,14 +190,14 @@ fn Entries(
             <TryAgain title=tr!("projects.common.failedTitle") why=why again=Callback::new(move |()| found.again()) />
         }.into_any(),
         Shape::Nothing => view! { <Empty title=tr!("front.catalog.empty") /> }.into_any(),
-        Shape::Something => view! { <Rows label=kind.concept().name()><Each of=shown row=row /></Rows> }.into_any(),
+        Shape::Something => view! { <Rows label=Concept::FeatureGraphs.name()><Each of=shown row=row /></Rows> }.into_any(),
     }
     };
     let done = Callback::new(move |()| found.again());
     view! {
         {list}
         {move || open.get().then(|| view! {
-            <Edit kind=kind project=project project_name=name.clone() open=open done=done />
+            <Write project=project project_name=name.clone() open=open done=done />
         })}
     }
 }
@@ -324,13 +211,14 @@ fn unavailable() -> Failure {
     }
 }
 
-fn detail(kind: Catalog) -> impl IntoView {
+#[component]
+pub fn FeatureGraph() -> impl IntoView {
     let (here, address) = (Here::using(), named_here());
     let scope = Memo::new(move |_| match here.projects.get() {
         Answer::Ready(projects) => Answer::Ready(
             projects
                 .into_iter()
-                .filter(|p| kind.accepts(p.profile))
+                .filter(|p| accepts(p.profile))
                 .map(|p| p.id)
                 .collect::<Vec<_>>(),
         ),
@@ -348,12 +236,13 @@ fn detail(kind: Catalog) -> impl IntoView {
             let id = Uuid::parse_str(&address.read()).ok();
             let live = live::using();
             let found = reading(move || {
-                live.follow(kind.event());
+                live.follow(EntityType::FeatureGraph);
                 let projects = projects.clone();
                 async move {
                     let id = id.ok_or_else(unavailable)?;
-                    let item = kind.one(id).await?;
-                    if item.id() != id || !kind.in_scope(item.heading().project_id, projects.into_iter()) {
+                    let item: FeatureGraphSeen = api::get(&format!("{AT}/{id}")).await?;
+                    let of = item.heading.project_id;
+                    if item.id() != id || !of.is_some_and(|of| projects.contains(&of)) {
                         return Err(unavailable());
                     }
                     Ok(item)
@@ -361,97 +250,52 @@ fn detail(kind: Catalog) -> impl IntoView {
             });
             let without = Without {
                 not_there: tr!("front.catalog.unavailable"),
-                back: kind.concept().name(),
+                back: Concept::FeatureGraphs.name(),
                 failed: tr!("projects.common.failedTitle"),
             };
-            let page = move |_, it: Memo<Option<Item>>| {
+            let page = move |_, it: Memo<Option<FeatureGraphSeen>>| {
                 let open = RwSignal::new(false);
                 let done = Callback::new(move |()| found.again());
                 let body = move || it.get().map(|item| {
-                    let heading = item.heading();
-                    let action = heading.project_id.map(move |_| {
-                        if kind == Catalog::FeatureGraphs {
-                            view! { <AddButton says=tr!("taskDetail.dialog.add") on_press=move || open.set(true) /> }.into_any()
-                        } else {
-                            view! {
-                                <button type="button" class="vw-bouton vw-bouton--fantome" on:click=move |_| open.set(true)>
-                                    {tr!("projects.common.edit")}
-                                </button>
-                            }.into_any()
-                        }
-                    });
                     let facts = facts(here, &item);
                     view! {
-                        <Page title=item.title() says=heading.description.clone().unwrap_or_default()
-                            action=ViewFnOnce::from(move || action)>
+                        <Page title=item.heading.name.clone() says=item.heading.description.clone().unwrap_or_default()
+                            action=ViewFnOnce::from(move || view! {
+                                <AddButton says=tr!("taskDetail.dialog.add") on_press=move || open.set(true) />
+                            })>
                             <Section title=tr!("planDetail.details.title")><Facts items=facts /></Section>
-                            {match item {
-                                Item::Protocol(protocol) => workflow(protocol).into_any(),
-                                Item::Graph(graph) => entities(graph).into_any(),
-                            }}
+                            {entities(item)}
                         </Page>
                     }
                 });
                 let editor = move || {
                     if !open.get() { return None; }
                     let item = it.get_untracked()?;
-                    let project = item.heading().project_id?;
+                    let project = item.heading.project_id?;
                     let project_name = here.project_named(&project.to_string())?;
-                    Some(if kind == Catalog::FeatureGraphs {
-                        view! { <Include id=item.id() project_name=project_name open=open done=done /> }.into_any()
-                    } else {
-                        view! { <Edit kind=kind project=project project_name=project_name before=item.heading().clone() open=open done=done /> }.into_any()
-                    })
+                    Some(view! { <Include id=item.id() project_name=project_name open=open done=done /> })
                 };
                 view! { {body}{editor} }
             };
-            view! { <One of=found among=kind.concept() title=Item::title without=without page=page /> }.into_any()
+            view! { <One of=found among=Concept::FeatureGraphs title=|it: &FeatureGraphSeen| it.heading.name.clone() without=without page=page /> }.into_any()
         }
     }
     }
 }
 
-fn facts(here: Here, item: &Item) -> Vec<(String, AnyView)> {
-    let heading = item.heading();
-    let project = match heading.project_id {
-        None => tr!("forms.globalProject").into_any(),
-        Some(id) => {
-            let project = here
-                .projects
-                .ready()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|p| p.id == id);
-            project
-                .map(|project| {
-                    let into = page_of(&here.slug.read(), &project.slug);
-                    view! { <a href=into>{project.name}</a> }
-                })
-                .into_any()
-        }
-    };
-    let mut facts = vec![(tr!("forms.field.project"), project)];
-    match item {
-        Item::Protocol(it) => {
-            facts.push((
-                tr!("forms.field.type"),
-                it.protocol_category.clone().into_any(),
-            ));
-            facts.push((
-                tr!("front.catalog.trigger"),
-                it.trigger_mode.clone().into_any(),
-            ));
-            if let Some(skill) = it.skill_id {
-                let link =
-                    view! { <a href=here.one(Concept::Skills, skill)>{skill.to_string()}</a> };
-                facts.push((tr!("forms.entityType.skill"), link.into_any()));
-            }
-        }
-        Item::Graph(it) => {
-            if let Some(entry) = &it.entry_function {
-                facts.push((tr!("forms.entityType.function"), entry.clone().into_any()));
-            }
-        }
+fn facts(here: Here, item: &FeatureGraphSeen) -> Vec<(String, AnyView)> {
+    let heading = &item.heading;
+    let project = heading.project_id.map(|id| {
+        let known = here.projects.ready().unwrap_or_default();
+        let project = known.into_iter().find(|p| p.id == id);
+        project.map(|project| {
+            let into = page_of(&here.slug.read(), &project.slug);
+            view! { <a href=into>{project.name}</a> }
+        })
+    });
+    let mut facts = vec![(tr!("forms.field.project"), project.into_any())];
+    if let Some(entry) = &item.entry_function {
+        facts.push((tr!("forms.entityType.function"), entry.clone().into_any()));
     }
     let time = |ms| view! { <RelativeTime ms=ms /> }.into_any();
     facts.push((
@@ -465,37 +309,6 @@ fn facts(here: Here, item: &Item) -> Vec<(String, AnyView)> {
         ));
     }
     facts
-}
-
-fn workflow(protocol: ProtocolSeen) -> impl IntoView {
-    let states = protocol.states;
-    let names = |id: Uuid| {
-        states
-            .iter()
-            .find(|state| state.id == id)
-            .map(|state| state.name.clone())
-            .unwrap_or_else(|| id.to_string())
-    };
-    let transitions = protocol
-        .transitions
-        .into_iter()
-        .map(|link| {
-            let title = format!("{} → {}", names(link.from_state), names(link.to_state));
-            view! { <Row title=title says=link.guard.unwrap_or_default()
-            facts=ViewFnOnce::from(move || view! { <Fact says=link.trigger /> }) /> }
-        })
-        .collect_view();
-    let states = states.into_iter().map(|state| view! {
-        <Row title=state.name says=state.description facts=ViewFnOnce::from(move || view! { <Fact says=state.state_type /> }) />
-    }).collect_view();
-    view! {
-        <Section title=tr!("front.catalog.states") count=Signal::stored(Some(states.len()))>
-            <Rows label=tr!("front.catalog.states")>{states}</Rows>
-        </Section>
-        <Section title=tr!("front.catalog.transitions") count=Signal::stored(Some(transitions.len()))>
-            <Rows label=tr!("front.catalog.transitions")>{transitions}</Rows>
-        </Section>
-    }
 }
 
 fn entities(graph: FeatureGraphSeen) -> impl IntoView {
@@ -530,44 +343,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn catalogs_enforce_workspace_membership_and_graph_profile() {
-        let here = Uuid::from_u128(1);
-        let elsewhere = Uuid::from_u128(2);
-        for kind in [Catalog::Protocols, Catalog::FeatureGraphs] {
-            assert!(kind.accepts(ProjectProfile::Software));
-            assert!(kind.in_scope(Some(here), [here].into_iter()));
-            assert!(!kind.in_scope(Some(elsewhere), [here].into_iter()));
-            assert_eq!(
-                kind.in_scope(None, [here].into_iter()),
-                kind != Catalog::FeatureGraphs
-            );
-            assert_eq!(
-                kind.accepts(ProjectProfile::Work),
-                kind != Catalog::FeatureGraphs
-            );
-        }
-    }
-
-    #[test]
-    fn protocol_search_and_detail_use_the_same_flat_contract() {
-        let mut data = json!({
-            "id": Uuid::from_u128(1), "project_id": null,
+    fn a_graph_is_found_by_what_it_says() {
+        let graph: FeatureGraphSeen = serde_json::from_value(json!({
+            "id": Uuid::from_u128(1), "project_id": Uuid::from_u128(2),
             "name": "Deploy", "description": "Publish a Release",
-            "created_at": "2026-03-01T00:00:00Z", "protocol_category": "business", "trigger_mode":"manual"
-        });
-        let item = Item::Protocol(serde_json::from_value(data.clone()).unwrap());
-        assert!(item.matches("deploy"));
-        assert!(item.matches("release"));
-        assert!(!item.matches("review"));
-        let start = Uuid::from_u128(2);
-        let done = Uuid::from_u128(3);
-        data["states"] = json!([
-            {"id":start,"name":"start","description":"","state_type":"start"},
-            {"id":done,"name":"done","description":"","state_type":"terminal"}
-        ]);
-        data["transitions"] = json!([{"from_state":start,"to_state":done,"trigger":"ship"}]);
-        let detail: ProtocolSeen = serde_json::from_value(data).unwrap();
-        assert_eq!(item.heading(), &detail.heading);
-        assert_eq!(detail.transitions[0].to_state, detail.states[1].id);
+            "created_at": "2026-03-01T00:00:00Z", "entity_count": 3,
+        }))
+        .unwrap();
+        assert!(matches(&graph, "deploy") && matches(&graph, "release") && matches(&graph, ""));
+        assert!(!matches(&graph, "review"));
+        assert!(accepts(ProjectProfile::Software) && !accepts(ProjectProfile::Work));
     }
 }

@@ -569,3 +569,32 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-answered { display: grid; gap: 10px; margin-top: 4px; }
 .po-answered > p { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 .po-answered .po-said { max-height: 40vh; overflow-y: auto; }
+.po-row--chosen { background: color-mix(in srgb, var(--po-accent) 10%, transparent); }
+.po-row-does { flex: none; align-self: center; }
+/* Its menu does it too, where there is no room for a button. */
+@media (max-width: 640px) { .po-row-does { display: none; } }
+.po-machine { scroll-margin-top: 16px; }
+.po-machine .po-figure > img { max-height: 620px; }
+.po-diagram-comes { display: grid; place-items: center; min-height: 220px; border: 1px solid var(--po-line); border-radius: 10px; color: var(--po-ink-3); font-size: 12px; }
+.po-run { margin-top: 12px; }
+.po-run > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 32px; }
+.po-run > header > div { flex: none; display: flex; align-items: center; gap: 8px; }
+.po-run > header h3 { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.po-run > .po-group { margin-top: 18px; }
+.po-run-error { margin-top: 8px; color: var(--po-danger); font-size: 12px; line-height: 18px; white-space: pre-line; overflow-wrap: anywhere; }
+.po-branches { display: grid; gap: 10px; margin: 0; padding-inline-start: 14px; border-inline-start: 1px solid var(--po-line-strong); list-style: none; }
+.po-branches .po-branches { margin-top: 10px; }
+.po-branch-name { color: var(--po-ink); font-size: 13px; }
+.po-time { padding: 14px 16px 10px; border: 1px solid var(--po-line); border-radius: var(--po-radius); }
+.po-time-line { position: relative; margin-inline-end: 4px; border-bottom: 1px solid var(--po-line); }
+.po-time-bar { position: absolute; height: 12px; min-width: 4px; border-radius: 3px; background: currentColor; opacity: .85; }
+.po-time-bar:hover { opacity: 1; outline: 2px solid var(--po-ink); }
+.po-time > p { display: flex; justify-content: space-between; margin-top: 6px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-views + .po-filters { margin-top: 14px; }
+.po-section + .po-group { margin-top: 28px; }
+.po-last-run { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.po-rank { min-width: 2ch; color: var(--po-ink-3); font-variant-numeric: tabular-nums; text-align: end; }
+@media (min-width: 1100px) {
+  .po-machine:has(> .po-run) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+  .po-machine > .po-run { margin-top: 26px; }
+}

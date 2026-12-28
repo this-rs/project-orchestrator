@@ -4988,6 +4988,17 @@ async fn the_protocols() {
         (&json!("sync"), 3)
     );
 
+    // One asks for those of a project or of a workspace, and it says which.
+    let neither = error(
+        StatusCode::BAD_REQUEST,
+        "project_id or workspace_slug is required",
+    );
+    assert_eq!(api.get(all).await, neither);
+    assert_eq!(
+        api.get(&format!("{all}?workspace_slug=nowhere")).await.0,
+        404
+    );
+
     // What cannot be.
     let long = |n: usize| "x".repeat(n);
     for (said, why) in [
@@ -5808,7 +5819,15 @@ async fn a_protocol_runs() {
     assert_eq!(api.get(&of(&run, "children")).await, (200, json!([])));
     let mut tree = run.clone();
     tree["children"] = json!([]);
-    assert_eq!(api.get(&of(&run, "tree")).await, (200, tree));
+    let (_, its_protocol) = api
+        .get(&format!("{all}/{}", protocol.as_str().unwrap()))
+        .await;
+    tree["protocol_name"] = its_protocol["name"].clone();
+    assert!(tree["protocol_name"].is_string());
+    assert_eq!(api.get(&of(&run, "tree")).await, (200, tree.clone()));
+    // Among those of every protocol, each says which one it is of too.
+    let (_, every) = api.get(&format!("{all}/runs")).await;
+    assert_eq!(every["items"][0]["protocol_name"], tree["protocol_name"]);
 
     // From a state to the next: what does not apply is told, and it stays where it is.
     let fire = |trigger: &str| Some(json!({"trigger": trigger}));

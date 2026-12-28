@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::events::EntityType;
 use po_contract::notes::NoteType;
 use po_contract::personas::{PersonaOrigin, PersonaSeen, PersonaStatus, Tie, Ties};
@@ -20,7 +19,7 @@ use crate::api;
 use crate::chat::lasts;
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept};
+use crate::nav::Concept;
 use crate::reading::{Reading, Shape, reading};
 use crate::shell::Here;
 use crate::ui::{
@@ -80,11 +79,7 @@ fn Whole(id: Uuid, it: Memo<Option<PersonaSeen>>, persona: Reading<PersonaSeen>)
         persona.amend(move |it| it.status = status);
     });
     let (rewrites, wakes) = (RwSignal::new(false), RwSignal::new(false));
-    let go = StoredValue::new_local(use_navigate());
-    let to_the_list = move || {
-        let list = Concept::Personas.at(&here.slug.get_untracked());
-        go.try_with_value(|go| go(nav::within(&list), Default::default()));
-    };
+    let to_the_list = move || here.goes_back(&id.to_string(), Concept::Personas);
     let wake = move |_| {
         wakes.set(true);
         leptos::task::spawn_local(async move {

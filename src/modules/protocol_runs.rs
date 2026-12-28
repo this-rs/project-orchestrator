@@ -8,6 +8,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -280,17 +281,26 @@ struct AllRunsListQuery {
     #[serde(flatten)]
     page: PaginationParams,
     status: Option<String>,
-    /// Those of its protocols. It goes before the workspace.
+    /// Those that are run in it. It goes before the workspace.
     project_id: Option<Uuid>,
     /// The slug of a workspace: the runs of its projects
     workspace_slug: Option<String>,
 }
 
+/// A run, and the name of its protocol.
+#[derive(Serialize)]
+struct Named {
+    #[serde(flatten)]
+    run: ProtocolRun,
+    /// None when the protocol is no longer there.
+    protocol_name: Option<String>,
+}
+
 impl List for Every {
     type Filter = AllRunsListQuery;
-    type Answer = PaginatedResponse<ProtocolRun>;
+    type Answer = PaginatedResponse<Named>;
 
-    async fn list(&self, _: (), asked: AllRunsListQuery) -> Result<PaginatedResponse<ProtocolRun>> {
+    async fn list(&self, _: (), asked: AllRunsListQuery) -> Result<PaginatedResponse<Named>> {
         let status = status(asked.status.as_deref())?;
         let (limit, offset) = (asked.page.limit.clamp(1, 100), asked.page.offset);
         let workspace = normalize_slug(asked.workspace_slug.as_deref());
@@ -298,7 +308,19 @@ impl List for Every {
             .0
             .list_all_protocol_runs(status, asked.project_id, workspace, limit, offset)
             .await?;
-        Ok(PaginatedResponse::new(runs, total, limit, offset))
+        let of: HashSet<Uuid> = runs.iter().map(|run| run.protocol_id).collect();
+        let of: Vec<Uuid> = of.into_iter().collect();
+        let names = self.0.protocol_names(&of).await?;
+        let named = runs.into_iter().map(|run| Named {
+            protocol_name: names.get(&run.protocol_id).cloned(),
+            run,
+        });
+        Ok(PaginatedResponse::new(
+            named.collect(),
+            total,
+            limit,
+            offset,
+        ))
     }
 }
 
@@ -455,7 +477,7 @@ impl List for Children {
 #[derive(Serialize)]
 struct RunTree {
     #[serde(flatten)]
-    run: ProtocolRun,
+    run: Named,
     children: Vec<RunTree>,
 }
 
@@ -470,6 +492,9 @@ impl RunTree {
                 children.push(Box::pin(Self::of(store, child, depth + 1)).await?);
             }
         }
+        let names = store.protocol_names(&[run.protocol_id]).await?;
+        let protocol_name = names.into_values().next();
+        let run = Named { run, protocol_name };
         Ok(Self { run, children })
     }
 }

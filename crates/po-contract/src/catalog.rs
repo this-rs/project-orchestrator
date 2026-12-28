@@ -16,35 +16,6 @@ pub struct Heading {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct ProtocolSeen {
-    #[serde(flatten)]
-    pub heading: Heading,
-    pub protocol_category: String,
-    pub trigger_mode: String,
-    pub skill_id: Option<Uuid>,
-    #[serde(default)]
-    pub states: Vec<StateSeen>,
-    #[serde(default)]
-    pub transitions: Vec<TransitionSeen>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct StateSeen {
-    pub id: Uuid,
-    pub name: String,
-    pub state_type: String,
-    pub description: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub struct TransitionSeen {
-    pub from_state: Uuid,
-    pub to_state: Uuid,
-    pub trigger: String,
-    pub guard: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct FeatureGraphsSeen {
     pub feature_graphs: Vec<FeatureGraphSeen>,
 }
@@ -83,51 +54,6 @@ pub struct NewInProject {
     pub fields: Rename,
 }
 
-/// The initial transition refers to the states by name. GET returns UUIDs instead.
-#[derive(Debug, Serialize)]
-pub struct NewProtocol {
-    #[serde(flatten)]
-    pub protocol: NewInProject,
-    states: [NewState; 2],
-    transitions: [NewTransition; 1],
-}
-
-#[derive(Debug, Serialize)]
-struct NewState {
-    name: &'static str,
-    state_type: &'static str,
-}
-
-#[derive(Debug, Serialize)]
-struct NewTransition {
-    from_state: &'static str,
-    to_state: &'static str,
-    trigger: String,
-}
-
-impl NewProtocol {
-    pub fn with_trigger(protocol: NewInProject, trigger: String) -> Self {
-        Self {
-            protocol,
-            states: [
-                NewState {
-                    name: "start",
-                    state_type: "start",
-                },
-                NewState {
-                    name: "done",
-                    state_type: "terminal",
-                },
-            ],
-            transitions: [NewTransition {
-                from_state: "start",
-                to_state: "done",
-                trigger,
-            }],
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 pub struct IncludeEntity {
     pub entity_type: String,
@@ -137,35 +63,7 @@ pub struct IncludeEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{from_value, json, to_value};
-
-    #[test]
-    fn only_creation_sets_project_and_initial_transition_targets_named_states() {
-        let fields = Rename {
-            name: "release".into(),
-            description: "Ship".into(),
-        };
-        assert_eq!(
-            to_value(&fields).unwrap(),
-            json!({"name":"release","description":"Ship"})
-        );
-        let project_id = Uuid::from_u128(11);
-        let create = NewInProject { project_id, fields };
-        let request = to_value(NewProtocol::with_trigger(create, "ship".into())).unwrap();
-        assert_eq!(request["project_id"], json!(project_id));
-        assert_eq!(request["name"], "release");
-        assert_eq!(request["states"][0]["state_type"], "start");
-        assert_eq!(request["states"][1]["state_type"], "terminal");
-        assert_eq!(
-            request["transitions"][0]["from_state"],
-            request["states"][0]["name"]
-        );
-        assert_eq!(
-            request["transitions"][0]["to_state"],
-            request["states"][1]["name"]
-        );
-        assert_eq!(request["transitions"][0]["trigger"], "ship");
-    }
+    use serde_json::{from_value, json};
 
     #[test]
     fn graph_list_envelope_and_flat_detail_decode_with_optional_fields_missing() {

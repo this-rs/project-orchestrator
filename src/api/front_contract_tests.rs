@@ -56,6 +56,7 @@ use crate::test_helpers::{
 };
 
 mod personas;
+mod protocols;
 mod skills;
 
 /// What a screen sends.

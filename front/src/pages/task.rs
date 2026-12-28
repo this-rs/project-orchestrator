@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
@@ -24,7 +23,7 @@ use super::tasks::{Assigned, Edit, at, change, title_of, to_status};
 use crate::api::{self, encoded};
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept};
+use crate::nav::Concept;
 use crate::reading::{Known, Reading, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
@@ -119,14 +118,12 @@ fn Whole(id: Uuid, it: Memo<Option<TaskWhole>>, task: Reading<TaskWhole>) -> imp
         RwSignal::new(None::<TaskSeen>),
         RwSignal::new(None::<Doing>),
     );
-    let go = StoredValue::new_local(use_navigate());
     let delete = move || {
-        let to = Concept::Tasks.at(&here.slug.get_untracked());
         leptos::task::spawn_local(async move {
             match api::change(Method::DELETE, &at(id), None::<&()>).await {
                 Ok(()) => {
                     notices.done(tr!("tasks.list.deleted"));
-                    go.try_with_value(|go| go(nav::within(&to), Default::default()));
+                    here.goes_back(&id.to_string(), Concept::Tasks);
                 }
                 Err(why) => notices.failed(why.said()),
             }
