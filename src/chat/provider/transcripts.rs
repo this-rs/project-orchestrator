@@ -72,7 +72,11 @@ pub fn default_root() -> PathBuf {
     {
         // %LOCALAPPDATA%, not %APPDATA%: the latter roams with the profile and
         // would carry the conversations to a synced share.
-        if let Some(local) = dirs::data_local_dir() {
+        let local = match crate::app_dir::is_beside() {
+            true => None,
+            false => dirs::data_local_dir(),
+        };
+        if let Some(local) = local {
             let current = local.join("ProjectOrchestrator").join(DIR_NAME);
             if let Some(roaming) = dirs::config_dir() {
                 let legacy = roaming.join("ProjectOrchestrator").join(DIR_NAME);
@@ -90,16 +94,7 @@ pub fn default_root() -> PathBuf {
             return current;
         }
     }
-    let app = match dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        Some(c) => c.join("ProjectOrchestrator"),
-        #[cfg(not(target_os = "windows"))]
-        Some(c) => c.join("project-orchestrator"),
-        None => dirs::home_dir()
-            .map(|h| h.join(".project-orchestrator"))
-            .unwrap_or_else(|| PathBuf::from(".project-orchestrator")),
-    };
-    app.join(DIR_NAME)
+    crate::app_dir::get().join(DIR_NAME)
 }
 
 /// Whether `path` (absolute, or taken from the current directory) lies in a git

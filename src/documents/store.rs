@@ -114,18 +114,7 @@ impl StoreError {
 /// `config.yaml` search paths in `lib.rs`). Keeping every piece of local state
 /// under one directory is what makes "back up PO" a single `tar`.
 pub fn default_storage_dir() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        let app_dir = config_dir.join("ProjectOrchestrator");
-        #[cfg(not(target_os = "windows"))]
-        let app_dir = config_dir.join("project-orchestrator");
-        app_dir.join("documents")
-    } else {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".project-orchestrator")
-            .join("documents")
-    }
+    crate::app_dir::get().join("documents")
 }
 
 /// Content-addressed blob store rooted at a single directory.

@@ -14,6 +14,7 @@ use crate::neo4j::traits::*;
 
 pub mod analytics;
 pub mod api;
+pub mod app_dir;
 pub mod architecture;
 pub mod auth;
 pub mod boot;
@@ -1618,7 +1619,7 @@ impl Config {
     ///
     /// Search order when `yaml_path` is `None`:
     /// 1. `./config.yaml` (current working directory)
-    /// 2. Platform-specific app config dir:
+    /// 2. The directory of this PO ([`app_dir`]):
     ///    - macOS: `~/Library/Application Support/project-orchestrator/config.yaml`
     ///    - Linux: `~/.config/project-orchestrator/config.yaml`
     ///    - Windows: `%APPDATA%/ProjectOrchestrator/config.yaml`
@@ -1643,12 +1644,8 @@ impl Config {
         // to the platform dir, so it must take priority over CWD.
         let mut candidates: Vec<std::path::PathBuf> = vec![];
 
-        // 1. Platform-specific app config directory (same as desktop app)
-        if let Some(config_dir) = dirs::config_dir() {
-            #[cfg(target_os = "windows")]
-            let app_dir = config_dir.join("ProjectOrchestrator");
-            #[cfg(not(target_os = "windows"))]
-            let app_dir = config_dir.join("project-orchestrator");
+        // 1. The directory of this PO: the platform's (the one of the desktop app), or `PO_APP_DIR`
+        if let Some(app_dir) = app_dir::find() {
             candidates.push(app_dir.join("config.yaml"));
         }
 
@@ -2805,16 +2802,21 @@ pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Res
     // and updates it if the config is stale (e.g., was SSE mode from an older version).
     // Only when Claude Code is on this machine: without it, ~/.claude is left alone (M1).
     boot.start("claude_mcp");
+    // The CLI the server is set to use, else the one on the machine: for the chat too, whether or not this PO is written
+    // in Claude Code's configuration.
+    chat::cli_version::set_configured_cli_path(config.chat_claude_cli_path.clone());
     if read_only {
         boot.skip("claude_mcp", READ_ONLY);
+    } else if app_dir::is_beside() {
+        // Claude Code has one `project-orchestrator` entry, that of the first PO. The sessions of this one get theirs
+        // from their private channel.
+        boot.skip("claude_mcp", "a second PO beside the first (PO_APP_DIR)");
     } else {
         let setup_config = setup_claude::SetupConfig {
             mcp_server_path: chat::ChatConfig::detect_mcp_server_path_public(),
             server_port: config.server_port,
             jwt_secret: config.auth_config.as_ref().map(|a| a.jwt_secret.clone()),
         };
-        // The CLI the server is set to use, else the one on the machine.
-        chat::cli_version::set_configured_cli_path(config.chat_claude_cli_path.clone());
         let cli = chat::cli_version::locate_claude_cli(config.chat_claude_cli_path.as_deref());
         let setup = match dirs::home_dir() {
             Some(home) => setup_claude::setup_claude_code_at_boot(&setup_config, &home, cli),

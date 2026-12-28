@@ -36,3 +36,13 @@ pub fn copied(notices: Notices, text: String, done: String) {
         }
     });
 }
+
+/// What is at this address of the server, saved by the browser under this name.
+pub fn saved(notices: Notices, at: String, name: String, done: Option<String>) {
+    leptos::task::spawn_local(async move {
+        match kept_as(&at, &name).await {
+            Err(why) => notices.failed(format!("{name} — {}", why.said())),
+            Ok(()) => done.into_iter().for_each(|done| notices.done(done)),
+        }
+    });
+}

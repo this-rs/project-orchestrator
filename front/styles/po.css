@@ -182,7 +182,9 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-page { max-width: 1024px; margin: 0 auto; padding-top: 24px; }
 .po-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .po-page-head > div { min-width: 0; }
-.po-page-head > .vw-bouton { flex: none; white-space: nowrap; }
+.po-page-head > .vw-bouton, .po-page-does { flex: none; white-space: nowrap; }
+.po-page-does { display: flex; flex-wrap: wrap; gap: 8px; }
+.po-empty .po-page-does { justify-content: center; margin-top: 12px; }
 .po-page-head h1 { font-size: 24px; line-height: 32px; letter-spacing: -.018em; }
 .po-page-count { margin-inline-start: 10px; color: var(--po-ink-3); font-size: 14px; font-weight: 400;
   font-variant-numeric: tabular-nums; vertical-align: middle; }
@@ -540,3 +542,21 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-day { width: auto; max-width: 100%; margin-top: 10px; }
 .po-day-moves { display: inline-flex; gap: 2px; }
 .po-day-moves > .vw-bouton { padding-inline: 8px; }
+
+/* A skill: what wakes it, what a question brings, and a file that one drops. */
+.po-views { display: inline-flex; gap: 2px; margin-top: 16px; padding: 3px; border: 1px solid var(--po-line); border-radius: 10px; }
+.po-views > button { padding: 6px 12px; border: 0; background: none; font-family: inherit; cursor: pointer; border-radius: 7px; color: var(--po-ink-3); font-size: 13px; }
+.po-views > button:hover { color: var(--po-ink); }
+.po-views > button[aria-pressed="true"] { background: var(--po-raised); color: var(--po-ink); }
+.po-thing-says { max-width: 90ch; margin-top: 4px; color: var(--po-ink-2); white-space: pre-line; overflow-wrap: anywhere; }
+.po-level-word { color: var(--tone, inherit); }
+.po-to-be-found { width: min(100%, 280px); margin: 14px auto 0; font-size: 12px; }
+.po-to-be-found > p:first-child { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+.po-drop { display: grid; place-items: center; gap: 6px; width: 100%; min-height: 96px; padding: 18px 16px; border: 1px dashed var(--po-line-strong);
+  border-radius: var(--po-radius); text-align: center; overflow-wrap: anywhere; }
+.po-drop:hover { background: rgba(255, 255, 255, .03); }
+.po-brings { display: grid; gap: 4px; margin-top: 8px; font-size: 12px; line-height: 17px; }
+.po-brings bdi { overflow-wrap: anywhere; }
+.po-answered { display: grid; gap: 10px; margin-top: 4px; }
+.po-answered > p { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.po-answered .po-said { max-height: 40vh; overflow-y: auto; }

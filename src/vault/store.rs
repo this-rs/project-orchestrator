@@ -125,14 +125,7 @@ impl Vault {
 
     /// Default location, beside the instance identity key.
     pub fn default_path() -> PathBuf {
-        let base = dirs::config_dir()
-            .map(|d| d.join("project-orchestrator"))
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".project-orchestrator")
-            });
-        base.join("vault.json")
+        crate::app_dir::get().join("vault.json")
     }
 
     pub fn status(&mut self, now: DateTime<Utc>) -> VaultStatus {

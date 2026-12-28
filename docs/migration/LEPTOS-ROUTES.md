@@ -48,7 +48,7 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `notes`, `notes/:noteId` | Notes, Note | #1614 checked the ordered list, three details and absence of deleted IDs. Separate loss tests cover pagination, search, filters, stale responses and restart. |
 | `decisions`, `decisions/:decisionId` | Decisions, Decision | #1614 checked a migrated link. Separate loss tests exercised creation and deletion. |
 | `code` | Code | Workspace search over paths and signatures. Full editor behavior remains unverified. |
-| `skills`, `skills/:id` | Skills, Skill | Scoped catalog, creation and editing name and description. |
+| `skills`, `skills/:id` | Skills, Skill | At the level of React, and in its place in the menu. The skills of every project of the workspace, page by page, by status, project and words; writing, importing from a file, looking for them among the notes; what the projects show to each other. One skill: what is measured of it, its health, its members, its triggers, its template, asking it as an agent would, exporting. A choice of status offers only where one can go, and archiving, which has no way back, asks first. Missing on both sides: adding a member from there. |
 | `personas`, `personas/:id` | Personas, Persona | Global and project filtering. |
 | `feature-graphs`, `feature-graphs/:id` | FeatureGraphs, FeatureGraph | Graph details and entity inclusion. Visual editing remains unverified. |
 | `protocols`, `protocols/:protocolId` | Protocols, Protocol | Basic edits and initial transition. Full state machine editing remains unverified. |

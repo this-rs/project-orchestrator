@@ -1,0 +1,141 @@
+name: Le prochain PO pour un Mac
+
+# L'archive que l'on pose sur un Mac à côté du PO qui sert (scripts/launchd/po-next.sh) : Obrain, les écrans en Leptos,
+# les outils d'une session native. Ici plutôt que sur le Mac, qui n'a rien à compiler. Elle est posée, essayée, mise à
+# jour et enlevée avant d'être rendue. À la demande, par l'étiquette `po-next-mac` sur une PR.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main, "consolidation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Celui de `ci.yml`.
+  NEO4J_VERSION: 5.26.31
+  NEO4J_URI: bolt://127.0.0.1:17687
+
+jobs:
+  ecrans:
+    name: Les écrans
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-next-mac'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/trunk
+      - name: Compiler les écrans en Leptos
+        working-directory: front
+        run: trunk build --release --locked --dist "$RUNNER_TEMP/ecrans/next"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-ecrans
+          path: ${{ runner.temp }}/ecrans
+          retention-days: 7
+          if-no-files-found: error
+
+  serveur:
+    name: Le serveur
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-next-mac'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/pinned-toolchain-only
+      - name: Compiler le serveur
+        run: cargo build --release --locked --features obrain-backend --bin orchestrator --bin mcp_server
+      # Une archive : un artefact perd le droit d'exécuter.
+      - run: tar czf serveur.tar.gz -C target/release orchestrator mcp_server
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-serveur
+          path: serveur.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  outils:
+    name: Les outils des sessions natives
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-next-mac'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/pinned-toolchain-only
+      - run: scripts/build-nexus-tools.sh "$RUNNER_TEMP/nexus-tools" --target aarch64-apple-darwin --target-dir target/nexus-tools
+      - run: tar czf outils.tar.gz -C "$RUNNER_TEMP/nexus-tools/bin" nexus-tools
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-outils
+          path: outils.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  archive:
+    name: L'archive, posée puis enlevée
+    needs: [ecrans, serveur, outils]
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      # Avec l'histoire : le dépôt sert de projet à l'essai, et ses commits sont lus.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 200
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: po-next-*
+          path: ${{ runner.temp }}/pieces
+
+      - name: Assembler
+        env:
+          VERSION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p tout/bin
+          tar xzf pieces/po-next-serveur/serveur.tar.gz -C tout/bin
+          tar xzf pieces/po-next-outils/outils.tar.gz -C tout/bin
+          cp -R pieces/po-next-ecrans tout/ecrans
+          "$GITHUB_WORKSPACE/scripts/launchd/fabriquer-po-next.sh" --assembler tout .
+          cat po-next/version
+          tar czf po-next-mac.tar.gz po-next
+          ls -lh po-next-mac.tar.gz po-next/bin
+
+      # Il joue la base de l'autre PO. 17687 n'est le port de rien qui serve.
+      - name: Un Neo4j
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://dist.neo4j.org/neo4j-community-$NEO4J_VERSION-unix.tar.gz" | tar xz
+          mv "neo4j-community-$NEO4J_VERSION" neo4j
+          cat >> neo4j/conf/neo4j.conf <<'CONF'
+          dbms.security.auth_enabled=false
+          server.bolt.listen_address=127.0.0.1:17687
+          server.http.enabled=false
+          server.memory.heap.max_size=1g
+          server.memory.pagecache.size=256m
+          CONF
+          export JAVA_HOME="$JAVA_HOME_21_arm64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          neo4j/bin/neo4j start
+          for _ in $(seq 60); do
+            neo4j/bin/cypher-shell -a "$NEO4J_URI" 'RETURN 1' > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          tail -50 neo4j/logs/*.log; exit 1
+
+      - name: Poser, lire un projet, montrer une copie, mettre à jour, enlever
+        run: scripts/launchd/essai-po-next.sh "$RUNNER_TEMP/po-next-mac.tar.gz" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/neo4j"
+
+      - name: Ce qu'il a dit
+        if: failure()
+        run: tail -200 ~/.po-next/console.log ~/.Trash/po-next*/console.log 2> /dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-mac
+          path: ${{ runner.temp }}/po-next-mac.tar.gz
+          retention-days: 30
+          if-no-files-found: error

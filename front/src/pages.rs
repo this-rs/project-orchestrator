@@ -25,6 +25,8 @@ mod proposals;
 mod relations;
 mod settings;
 mod sign_in;
+mod skill;
+mod skills;
 mod task;
 mod tasks;
 mod vault;
@@ -32,9 +34,7 @@ mod workspaces;
 
 pub use activity::{Activity, Conversation};
 pub use agenda::Today;
-pub use catalog::{
-    FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols, Skill, Skills,
-};
+pub use catalog::{FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols};
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -56,6 +56,8 @@ pub use proposal::Proposal;
 pub use proposals::Proposals;
 pub use settings::{Providers, Settings};
 pub use sign_in::SignIn;
+pub use skill::Skill;
+pub use skills::Skills;
 pub use task::Task;
 pub use tasks::Tasks;
 pub use vault::Vault;

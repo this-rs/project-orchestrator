@@ -55,6 +55,8 @@ use crate::test_helpers::{
     test_project_named, test_task, test_workspace,
 };
 
+mod skills;
+
 /// What a screen sends.
 fn sent(with: &impl serde::Serialize) -> Option<Value> {
     Some(serde_json::to_value(with).unwrap())
