@@ -14,6 +14,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
+  # Celui de `ci.yml`.
+  NEO4J_VERSION: 5.26.31
+  NEO4J_URI: bolt://127.0.0.1:17687
 
 jobs:
   ecrans:
@@ -102,8 +105,30 @@ jobs:
           tar czf po-next-mac.tar.gz po-next
           ls -lh po-next-mac.tar.gz po-next/bin
 
-      - name: Poser, lire un projet, arrêter, reprendre, mettre à jour, enlever
-        run: scripts/launchd/essai-po-next.sh "$RUNNER_TEMP/po-next-mac.tar.gz" "$GITHUB_WORKSPACE"
+      # Il joue la base de l'autre PO. 17687 n'est le port de rien qui serve.
+      - name: Un Neo4j
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://dist.neo4j.org/neo4j-community-$NEO4J_VERSION-unix.tar.gz" | tar xz
+          mv "neo4j-community-$NEO4J_VERSION" neo4j
+          cat >> neo4j/conf/neo4j.conf <<'CONF'
+          dbms.security.auth_enabled=false
+          server.bolt.listen_address=127.0.0.1:17687
+          server.http.enabled=false
+          server.memory.heap.max_size=1g
+          server.memory.pagecache.size=256m
+          CONF
+          export JAVA_HOME="$JAVA_HOME_21_arm64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          neo4j/bin/neo4j start
+          for _ in $(seq 60); do
+            neo4j/bin/cypher-shell -a "$NEO4J_URI" 'RETURN 1' > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          tail -50 neo4j/logs/*.log; exit 1
+
+      - name: Poser, lire un projet, montrer une copie, mettre à jour, enlever
+        run: scripts/launchd/essai-po-next.sh "$RUNNER_TEMP/po-next-mac.tar.gz" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/neo4j"
 
       - name: Ce qu'il a dit
         if: failure()

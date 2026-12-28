@@ -3,10 +3,19 @@
 #
 #   installer [--port <port>] [--projet <dossier>]... [--sans-ouvrir]     pose, démarre et ouvre ; relancé : met à jour
 #   po-next [ouvrir | etat | demarrer | arreter | journal | projet <dossier> | desinstaller [--oui]]
+#   po-next mes-donnees [--oui]     montre une copie des données de l'autre PO, en lecture seule
+#   po-next ma-base                 revient à sa base à lui, où l'on peut écrire et discuter
 #
 # Tout ce qu'il a est dans un dossier, ~/.po-next : les programmes, les écrans, la base, le coffre, les journaux.
 # `PO_APP_DIR` le lui dit (src/app_dir.rs). Il ne lit ni n'écrit rien de l'autre PO : ni sa base, ni son dossier, ni la
 # configuration de Claude Code, qui reste à l'autre. Un projet qu'on lui donne est lu, comme le fait l'autre PO.
+#
+# `mes-donnees` est la seule exception, et il la demande : il lit le Neo4j de l'autre PO, sans y écrire et sans l'arrêter,
+# et en fait une copie dans ~/.po-next, refaite à chaque démarrage et jetée à l'arrêt. PO y est en lecture seule : ni
+# agent, ni plan, ni déclencheur n'en part une deuxième fois. Si l'autre PO écrit pendant la copie, elle est refusée.
+#
+#   NEO4J                                  le conteneur, s'il a un autre nom que celui de docker-compose.yml
+#   NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD  s'il n'est pas dans Docker, ou si le mot de passe a changé depuis sa création
 #
 # Son service launchd (dev.this-rs.po-next) n'est pas dans ~/Library/LaunchAgents : il ne revient pas tout seul après
 # un redémarrage du Mac. `po-next demarrer` le relance.
@@ -17,6 +26,8 @@ set -euo pipefail
 NOM=dev.this-rs.po-next
 DOSSIER="${HOME:?}/.po-next"
 CONFIG="$DOSSIER/config.yaml" PLIST="$DOSSIER/$NOM.plist" CONSOLE="$DOSSIER/console.log"
+# Là quand c'est une copie que l'on montre : où est l'original.
+ORIGINAL="$DOSSIER/original"
 umask 077
 
 dire() { printf '%s\n' "$*"; }
@@ -37,6 +48,7 @@ occupe() { (: < "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
 # ── Le service ──
 domaine() { if launchctl print "gui/$(id -u)" > /dev/null 2>&1; then echo "gui/$(id -u)"; else echo "user/$(id -u)"; fi; }
 tourne() { launchctl print "$(domaine)/$NOM" > /dev/null 2>&1; }
+vit() { launchctl print "$(domaine)/$NOM" 2> /dev/null | grep -q 'state = running'; }
 repond() { curl -sf -m 5 -o /dev/null "$(adresse)/health"; }
 
 arreter() {
@@ -56,24 +68,83 @@ demarrer() {
   ! occupe "$(port)" || refuser "le port $(port) est pris par un autre programme : le changer dans $CONFIG"
   : > "$CONSOLE"
   launchctl bootstrap "$(domaine)" "$PLIST"
-  local essais=0
+  # Une copie prend le temps de lire toute la base.
+  local depuis=$SECONDS morts=0 patience=180
+  [ ! -f "$ORIGINAL" ] || patience=5400
   until repond; do
-    essais=$((essais + 1))
-    if [ $essais -ge 180 ]; then
-      tail -30 "$CONSOLE" >&2
-      refuser "il ne répond pas après trois minutes : voir $CONSOLE"
+    if vit; then morts=0; else morts=$((morts + 1)); fi
+    if [ $morts -ge 5 ] || [ $((SECONDS - depuis)) -ge $patience ]; then
+      echo "Il ne démarre pas. Ses dernières lignes ($CONSOLE) :" >&2
+      grep -v INFO "$CONSOLE" | tail -6 >&2 || true
+      arreter
+      return 1
     fi
     sleep 1
+    [ $(((SECONDS - depuis) % 30)) -ne 29 ] || dire "  … $((SECONDS - depuis)) s"
   done
 }
 
 # Ce que launchd lance. Rien de l'environnement d'un terminal ni de celui de l'autre PO n'y entre.
 servir() {
+  local copie=() lecture=()
   ulimit -n 10240 2> /dev/null || true
   cd "$DOSSIER"
-  exec env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-fr_FR.UTF-8}" \
+  # Ce qu'un arrêt brutal aurait laissé d'une copie.
+  rm -rf "${DOSSIER:?}/tmp"
+  mkdir "$DOSSIER/tmp"
+  if [ -f "$ORIGINAL" ]; then
+    while IFS= read -r ligne; do copie+=("$ligne"); done < "$ORIGINAL"
+    copie+=(STORAGE_MIGRATION_FROM=default STORAGE_MIGRATION_DISPOSABLE=true)
+    lecture=(--read-only)
+  fi
+  exec env -i HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" TMPDIR="$DOSSIER/tmp" LANG="${LANG:-fr_FR.UTF-8}" \
     PATH="$(cat "$DOSSIER/chemin")" SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" PO_APP_DIR="$DOSSIER" RUST_LOG=info \
-    "$DOSSIER/bin/orchestrator" --config "$CONFIG" serve --leptos-only
+    ${copie[@]+"${copie[@]}"} \
+    "$DOSSIER/bin/orchestrator" --config "$CONFIG" serve --leptos-only ${lecture[@]+"${lecture[@]}"}
+}
+
+# ── Une copie des données de l'autre PO ──
+mes_donnees() {
+  local conteneur="${NEO4J:-orchestrator-neo4j}" uri="${NEO4J_URI:-}" compte="${NEO4J_USER:-}" secret="${NEO4J_PASSWORD:-}"
+  local auth documents reponse
+  if [ -z "$uri" ] || [ -z "$secret" ]; then
+    command -v docker > /dev/null || refuser "Docker n'est pas là : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
+    auth="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$conteneur" 2> /dev/null |
+      sed -n 's/^NEO4J_AUTH=//p' | head -1)" || true
+    [ -n "$uri" ] || uri="bolt://127.0.0.1:$(docker port "$conteneur" 7687/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+    [ -n "$compte" ] || compte="${auth%%/*}"
+    [ -n "$secret" ] || secret="${auth#*/}"
+    [ "$uri" != "bolt://127.0.0.1:" ] && [ -n "$secret" ] ||
+      refuser "le conteneur $conteneur n'est pas là, ou ne dit pas son compte : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
+  fi
+  dire "Ce PO va montrer une copie de ce qu'il y a dans $uri."
+  dire "L'autre PO n'est ni arrêté ni modifié ; il peut être plus lent le temps de la lecture. Mieux vaut qu'aucun agent n'y"
+  dire "travaille pendant ce temps. Ici, tout se lit et rien ne s'écrit : \`po-next ma-base\` pour y revenir."
+  if [ "${1:-}" != --oui ]; then
+    printf 'Lire cette base ? [o/N] '
+    read -r reponse
+    case "$reponse" in o | O | oui) ;; *) dire "Rien n'est lu."; return 0 ;; esac
+  fi
+  arreter
+  documents="$HOME/Library/Application Support/project-orchestrator/documents"
+  {
+    echo "NEO4J_URI=$uri"
+    echo "NEO4J_USER=${compte:-neo4j}"
+    echo "NEO4J_PASSWORD=$secret"
+    # Ses fichiers joints, que cette copie lit où ils sont.
+    [ ! -d "$documents" ] || echo "DOCUMENTS_STORAGE_DIR=$documents"
+  } > "$ORIGINAL"
+  dire "== Je lis la base"
+  if ! demarrer; then
+    ma_base
+    refuser "la copie n'a pas pu se faire, et rien n'a changé. Si l'autre PO écrivait, réessayer quand il est au calme"
+  fi
+  etat
+}
+ma_base() {
+  arreter
+  rm -f "${DOSSIER:?}/original"
+  demarrer
 }
 
 # ── Un projet : son dossier est lu, son code et ses commits vont dans la base d'ici ──
@@ -90,6 +161,7 @@ entrer() {
 }
 projet() {
   local dossier nom reponse slug
+  [ ! -f "$ORIGINAL" ] || refuser "c'est une copie en lecture seule : \`po-next ma-base\` d'abord"
   dossier="$(cd "$1" 2> /dev/null && pwd)" || refuser "$1 n'est pas un dossier"
   nom="$(basename "$dossier")"
   # `projects/x/backend` : « backend » ne dirait pas de quoi.
@@ -190,20 +262,27 @@ installer() {
   cp "$0" "$DOSSIER/po-next"
   chmod 700 "$DOSSIER/po-next"
   dire "== Je le démarre (port $(port))"
-  demarrer
+  demarrer || exit 1
   if [ ${#projets[@]} -gt 0 ]; then
     dire "== Les projets"
     for un in "${projets[@]}"; do projet "$un"; done
   fi
   etat
   dire ""
+  dire "Y voir mes données (une copie, en lecture seule) : ~/.po-next/po-next mes-donnees"
   dire "L'arrêter : ~/.po-next/po-next arreter     L'enlever : ~/.po-next/po-next desinstaller"
-  [ -z "$ouvrir" ] || open "$(adresse)/"
+  [ -z "$ouvrir" ] || ouvrir_page
 }
+ouvrir_page() { [ -n "${SANS_OUVRIR:-}" ] || ! repond || open "$(adresse)/"; }
 
 etat() {
   dire ""
   if tourne && repond; then dire "Le prochain PO répond : $(adresse)"; else dire "Le prochain PO est arrêté (po-next demarrer)"; fi
+  if [ -f "$ORIGINAL" ]; then
+    dire "  montre        une copie de $(sed -n 's/^NEO4J_URI=//p' "$ORIGINAL"), en lecture seule"
+  else
+    dire "  montre        sa base à lui"
+  fi
   dire "  compte        $(compte)"
   dire "  mot de passe  $(passe)"
   dire "  version       $(cat "$DOSSIER/version")"
@@ -228,13 +307,15 @@ desinstaller() {
 case "$(basename "$0")" in installer) installer "$@"; exit ;; esac
 pose
 case "${1:-ouvrir}" in
-  ouvrir) demarrer; open "$(adresse)/" ;;
+  ouvrir) demarrer; ouvrir_page ;;
   etat) etat ;;
   demarrer) demarrer; etat ;;
   arreter) arreter; dire "Arrêté." ;;
   journal) tail -n 100 -F "$CONSOLE" ;;
   projet) demarrer; projet "${2:?po-next projet <dossier>}" ;;
   servir) servir ;;
+  mes-donnees) mes_donnees "${2:-}"; ouvrir_page ;;
+  ma-base) ma_base; etat; ouvrir_page ;;
   desinstaller) desinstaller "${2:-}" ;;
   *) refuser "commande inconnue : $1" ;;
 esac

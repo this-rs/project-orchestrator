@@ -2,9 +2,12 @@
 # L'archive du prochain PO, essayée comme on s'en sert : posée, un projet lu, arrêtée, reprise, mise à jour, enlevée.
 # Pour un Mac qui n'a pas de PO : celui de la CI (.github/workflows/po-next-mac.yml).
 #
-#   scripts/launchd/essai-po-next.sh <po-next-mac.tar.gz> <dossier d'un projet>
+#   scripts/launchd/essai-po-next.sh <po-next-mac.tar.gz> <dossier d'un projet> [<neo4j>]
+#
+# <neo4j> est le dossier d'un Neo4j vide qui écoute (NEO4J_URI) : il joue la base de l'autre PO, que l'on montre en copie.
 set -euo pipefail
-archive="$1" depot="$(cd "$2" && pwd)"
+archive="$1" depot="$(cd "$2" && pwd)" neo4j="${3:-}"
+export SANS_OUVRIR=1
 ici="$(mktemp -d)" PO="$HOME/.po-next/po-next" CONFIG="$HOME/.po-next/config.yaml"
 dire() { printf '\n== %s\n' "$*"; }
 rater() { echo "RATÉ : $*" >&2; exit 1; }
@@ -56,6 +59,36 @@ dire "Arrêter, reprendre : le projet est encore là"
 "$PO" demarrer > /dev/null
 JETON="$(jeton)"
 lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "le projet n'a pas survécu à un arrêt"
+
+dire "Montrer les données de l'autre PO quand elles ne sont pas là : refusé, et l'on revient à sa base"
+! NEO4J_URI=bolt://127.0.0.1:9 NEO4J_USER=neo4j NEO4J_PASSWORD=x "$PO" mes-donnees --oui || rater "une base absente a été montrée"
+JETON="$(jeton)"
+lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue après un refus"
+
+if [ -n "$neo4j" ]; then
+  cypher() { "$neo4j/bin/cypher-shell" -a "$NEO4J_URI" --format plain "$1"; }
+  dire "Montrer les données de l'autre PO, en copie et en lecture seule"
+  cypher "CREATE (p:Project {id: '7b0f0c1e-5a55-4a51-9a57-0d1b5a0c0001', name: 'De l autre PO', slug: 'de-l-autre-po',
+    root_path: '', paths_declared: true, watch_enabled: false, profile: 'work', created_at: datetime()})
+    -[:HAS_PLAN]->(:Plan {id: '7b0f0c1e-5a55-4a51-9a57-0d1b5a0c0002', title: 'Un plan de l autre PO', description: '',
+    status: 'in_progress', priority: 5, created_by: 'moi', created_at: datetime()})"
+  tout="MATCH (n) OPTIONAL MATCH (n)-[r]->() RETURN count(DISTINCT n), count(r), max(size(keys(n)))"
+  original="$(cypher "$tout")"
+  NEO4J_USER=neo4j NEO4J_PASSWORD=x "$PO" mes-donnees --oui
+  JETON="$(jeton)"
+  lire '/api/projects?limit=5' | grep -q '"slug":"de-l-autre-po"' || rater "le projet de l'autre PO n'est pas montré"
+  ! lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "les deux bases sont mêlées"
+  lire '/api/plans?limit=5' | grep -q 'Un plan de l autre PO' || rater "le plan de l'autre PO n'est pas montré"
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JETON" -H 'Content-Type: application/json' \
+    -d '{"name":"x"}' $base/api/projects)" = 503 ] || rater "une copie en lecture seule s'écrit"
+  ! "$PO" projet "$depot" || rater "un projet se donne à une copie en lecture seule"
+  "$PO" ma-base
+  JETON="$(jeton)"
+  lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue"
+  ! lire '/api/projects?limit=5' | grep -q '"slug":"de-l-autre-po"' || rater "la copie est restée"
+  [ "$original" = "$(cypher "$tout")" ] || rater "la base de l'autre PO a changé"
+  [ -z "$(ls "$HOME/.po-next/tmp" | grep po-disposable || true)" ] || rater "la copie n'a pas été jetée"
+fi
 
 dire "Mettre à jour : les réglages et le projet restent"
 "$ici/po-next/installer" --projet "$depot" --sans-ouvrir | tee "$ici/dit"
