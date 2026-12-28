@@ -10,7 +10,10 @@ members = [".", "crates/*", "desktop/src-tauri"]
 # its formatting and lints stay out of `cargo fmt --all` and `cargo clippy
 # --workspace`; it enters the dependency graph through [patch], and the Docker
 # build copies vendor/ for that reason.
-exclude = ["xtask", "vendor/neo4rs"]
+exclude = [
+    "xtask", "vendor/neo4rs",
+    "vendor/tauri-plugin-opener", "vendor/tauri-plugin-single-instance",
+]
 resolver = "2"
 
 # =============================================================================
@@ -477,3 +480,6 @@ required-features = ["local-embeddings"]
 # procedure and verification: vendor/neo4rs/PATCH.md.
 [patch.crates-io]
 neo4rs = { path = "vendor/neo4rs" }
+# Keep both desktop D-Bus clients on the fixed zbus line, see vendor/TAURI-ZBUS.md.
+tauri-plugin-opener = { path = "vendor/tauri-plugin-opener" }
+tauri-plugin-single-instance = { path = "vendor/tauri-plugin-single-instance" }
