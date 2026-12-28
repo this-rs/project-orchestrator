@@ -91,16 +91,15 @@ jobs:
           path: ${{ runner.temp }}/pieces
 
       - name: Assembler
+        env:
+          VERSION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cd "$RUNNER_TEMP"
-          mkdir -p po-next/bin
-          tar xzf pieces/po-next-serveur/serveur.tar.gz -C po-next/bin
-          tar xzf pieces/po-next-outils/outils.tar.gz -C po-next/bin
-          cp -R pieces/po-next-ecrans po-next/ecrans
-          cp "$GITHUB_WORKSPACE/scripts/launchd/po-next.sh" po-next/installer
-          cp "$GITHUB_WORKSPACE"/LICENSE* po-next/
-          chmod 755 po-next/installer po-next/bin/*
-          echo "${{ github.event.pull_request.head.sha || github.sha }} ($(date -u +%Y-%m-%d))" | cut -c1-9,41- > po-next/version
+          mkdir -p tout/bin
+          tar xzf pieces/po-next-serveur/serveur.tar.gz -C tout/bin
+          tar xzf pieces/po-next-outils/outils.tar.gz -C tout/bin
+          cp -R pieces/po-next-ecrans tout/ecrans
+          "$GITHUB_WORKSPACE/scripts/launchd/fabriquer-po-next.sh" --assembler tout .
           cat po-next/version
           tar czf po-next-mac.tar.gz po-next
           ls -lh po-next-mac.tar.gz po-next/bin
