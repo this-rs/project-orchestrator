@@ -383,6 +383,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "team_status",
             "list_anchors",
             "list_anchored_sessions",
+            "look_at_scene",
         ],
         &[
             "delete_session",
@@ -588,6 +589,7 @@ const ALLOWED_ROUTE_PREFIXES: &[&str] = &[
     "/api/resources",
     "/api/runner",
     "/api/runs",
+    "/api/scenes",
     "/api/skills",
     "/api/steps",
     "/api/tasks",
@@ -719,6 +721,8 @@ const READ_ONLY_POST_ROUTES: &[(&str, &str, &str)] = &[
     ("/api/plans/*/runs/predict", "plan", "predict_run"),
     ("/api/plans/*/tasks/*/build_prompt", "task", "build_prompt"),
     ("/api/code/similar", "code", "find_similar"),
+    // it draws a scene, and keeps nothing of it
+    ("/api/scenes/picture", "chat", "look_at_scene"),
     (
         "/api/code/plan-implementation",
         "code",

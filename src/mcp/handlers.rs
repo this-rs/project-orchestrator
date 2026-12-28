@@ -616,6 +616,7 @@ pub(crate) const MEGA_TOOL_ACTIONS: &[(&str, &str, &str)] = &[
     ("chat", "usage", "chat_usage"),
     ("chat", "interrupt", "chat_interrupt"),
     ("chat", "run_subagent", "chat_run_subagent"),
+    ("chat", "look_at_scene", "look_at_scene"),
     ("chat", "add_discussed", "add_discussed"),
     ("chat", "get_session_entities", "get_session_entities"),
     ("chat", "get_session_tree", "get_session_tree"),
@@ -1091,7 +1092,8 @@ impl ToolHandler {
         // the exact lines a caller asked for, and a slice over the budget would be
         // projected again — the reconstruction could never close (review of #1337,
         // case 2).
-        if full || tool == "validate" {
+        // Nor a picture, which is no text to cut.
+        if full || tool == "validate" || tool == "look_at_scene" {
             return value;
         }
         let store = crate::tool_digest::ArtifactStore::new(self.validator.store_dir());
@@ -4871,6 +4873,30 @@ impl ToolHandler {
                 Ok(Some(result))
             }
 
+            "look_at_scene" => {
+                let scene = match args.get("scene") {
+                    Some(Value::String(scene)) => scene.clone(),
+                    // Some models give the JSON itself.
+                    Some(scene @ Value::Object(_)) => scene.to_string(),
+                    _ => {
+                        return Err(anyhow!(
+                            "scene is required: the JSON of the iso-scene block"
+                        ))
+                    }
+                };
+                let mut body = json!({ "scene": scene });
+                for name in ["around", "over", "moment"] {
+                    if let Some(said) = args.get(name).filter(|it| !it.is_null()) {
+                        body[name] = said.clone();
+                    }
+                }
+                let mut seen = http.post("/api/scenes/picture", &body).await?;
+                if let Some(picture) = seen.as_object_mut().and_then(|it| it.remove("png")) {
+                    seen[crate::mcp::protocol::PICTURE] = picture;
+                }
+                Ok(Some(seen))
+            }
+
             "chat_interrupt" => {
                 let id = extract_id(args, "session_id")?;
                 let mut body = serde_json::Map::new();
@@ -7668,6 +7694,21 @@ mod tests {
 
         let client = McpHttpClient::new(base_url.clone(), Some("test-token".to_string()));
         (ToolHandler::new(client), base_url)
+    }
+
+    #[tokio::test]
+    async fn an_agent_looks_at_its_scene_whether_it_writes_it_as_text_or_not() {
+        let (handler, _) = make_http_handler().await;
+        let scene = json!({"stations": [{"mech": "drawers"}]});
+        for said in [scene.clone(), json!(scene.to_string())] {
+            let asked = json!({"action": "look_at_scene", "scene": said, "around": 40});
+            let seen = handler.handle("chat", Some(asked)).await.unwrap();
+            assert_eq!(seen["path"], "/api/scenes/picture");
+            let body = json!({"scene": scene.to_string(), "around": 40});
+            assert_eq!(seen["body"], body);
+        }
+        let nothing = json!({"action": "look_at_scene"});
+        assert!(handler.handle("chat", Some(nothing)).await.is_err());
     }
 
     #[tokio::test]
@@ -12898,6 +12939,7 @@ mod tests {
             ("usage", "chat_usage"),
             ("interrupt", "chat_interrupt"),
             ("run_subagent", "chat_run_subagent"),
+            ("look_at_scene", "look_at_scene"),
         ] {
             let args = json!({"action": action});
             let (name, _) = handler.resolve_mega_tool("chat", &args).unwrap();
