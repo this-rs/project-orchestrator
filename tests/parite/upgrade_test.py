@@ -51,6 +51,46 @@ class RawIndex(unittest.TestCase):
 
 
 class InitialLinks(unittest.TestCase):
+    def test_seed_and_change_keep_exactly_the_submitted_links(self):
+        # The old sweep can create the project edge before POST merges it.
+        # Keep a separate copy of the server side so a second project in
+        # the expected ledger cannot pass by aliasing the list sent to POST.
+        from uuid import uuid4
+        from upgrade import NOTES, seed, change
+
+        stored = {}
+
+        def request(path, method="GET", body=None):
+            if method == "POST":
+                uid = str(uuid4())
+                if path == NOTES:
+                    stored[uid] = [dict(a) for a in body["anchors"]]
+                return {"id": uid}
+            if path.startswith("/api/tasks/") and method == "GET":
+                return {"steps": [{"id": str(uuid4())}]}
+            self.assertTrue(path.startswith(NOTES + "/"))
+            uid = path.rsplit("/", 1)[1]
+            if method == "DELETE":
+                del stored[uid]
+            elif method == "GET":
+                return {"id": uid, "anchors": stored[uid]}
+            else:
+                self.assertEqual(method, "PATCH")
+                self.assertIn(uid, stored)
+
+        state = seed(request, Path("fixture"), "v0.0.21")
+        for stage in ("historical", "obrain"):
+            if stage == "obrain":
+                change(request, state)
+            with self.subTest(stage=stage):
+                self.assertEqual(len(stored), 27)
+                self.assertEqual(stored.keys(), state["anchors"].keys())
+                for uid, links in stored.items():
+                    check_anchors(dict(id=uid, anchors=links), state["anchors"][uid])
+                for uid in state["search"].values():
+                    expected = [dict(entity_type=k, entity_id=state[k]) for k in ("project", "task", "plan")]
+                    check_anchors(dict(id=uid, anchors=state["anchors"][uid]), expected)
+
     def test_project_link_is_deterministic_with_or_without_the_legacy_sweep(self):
         for number, kinds in [(0, ["project", "plan"]), (1, ["project", "task"]),
                               (27, ["project", "task", "plan"]), (29, ["project", "task", "plan"])]:

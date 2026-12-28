@@ -24,7 +24,7 @@ concurrency:
 jobs:
   mac:
     name: Apple Silicon · published desktop to Leptos and Obrain
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 180
     env:
       CARGO_BUILD_JOBS: "2"

@@ -255,8 +255,20 @@ def linked_notes(state):
     return dict(targets, decision=state["decision"], notes=ids)
 
 
+def anchor_labels():
+    # The row's Fact shows kind_of() from ui/things.rs, not the wire token.
+    # Read the expected labels independently of the installed app and its DOM.
+    labels = {}
+    for path in (Path(__file__).resolve().parents[2] / "front/texts").glob("*.json"):
+        words = json.loads(path.read_text(encoding="utf-8"))
+        labels[path.stem] = {"project": words["nomenclature.projects.singular"],
+                             "plan": words["forms.entityType.plan"], "task": words["forms.entityType.task"]}
+    return labels
+
+
 def exercise(root, app, config, notes, links, old_port, phase):
-    fixture = {"phase": phase, "credentials": po.COMPTE, "notes": notes, "links": links, "preferences": {
+    fixture = {"phase": phase, "credentials": po.COMPTE, "notes": notes, "links": links,
+               "anchorLabels": anchor_labels(), "preferences": {
         "port": old_port, "http_enabled": False, "auto_update_app": False, "auto_update_cli": False,
         "custom_cli": False, "custom_path": True}}
     env = dict(environment(root) | ISOLATED, PO_LEPTOS_DESKTOP_CONFIG=str(config),

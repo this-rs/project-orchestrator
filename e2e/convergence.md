@@ -2,6 +2,8 @@
 
 The test launches Chromium on the two applications served by one Project Orchestrator process. The React notes list and detail run at `/workspace/<slug>/notes` and the Leptos equivalents at `/next/workspace/<slug>/notes`. They share the browser session. Mutations come from independent authenticated HTTP requests.
 
+The notes test uses a software project without a checkout. At creation and every reopen, the launcher checks its identity and the absence of watched paths and projects. This avoids starting source-based skill discovery alongside maintenance. The background heartbeat still runs. Every returned note must match a confirmed write, including the complete unfiltered list. The separate watcher scenario continues to use a real source directory.
+
 ## Revisions to run together
 
 - [Project Orchestrator #1610](https://github.com/this-rs/project-orchestrator/pull/1610) carries the server, Leptos application and this suite.
@@ -25,7 +27,7 @@ tools="$(mktemp -d)"
 npm install --prefix "$tools" --no-save playwright@1.62.1
 "$tools/node_modules/.bin/playwright" install chromium
 export NODE_PATH="$tools/node_modules"
-PO_TEST_SEMANTIC=1 python3 e2e/launch.py node e2e/convergence.cjs > convergence.json
+PO_TEST_SEMANTIC=1 python3 e2e/launch.py --without-checkout node e2e/convergence.cjs > convergence.json
 ```
 
 Use `PO_CHROMIUM=/absolute/path/to/chromium` for an existing browser. The launcher's `--binary`, `--react` and `--next` options precede `node` and override the built executable and asset directories. The launcher creates a temporary database, test account, workspace and project, and checks the native backend and both HTML entry points before running the browser. The restart opens the same database with creation disabled. The test refuses non-loopback origins and a nonempty notes fixture. It only deletes IDs it created. Use the launcher with a disposable database.

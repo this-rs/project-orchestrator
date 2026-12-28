@@ -103,6 +103,15 @@ async function checkLedger(filter={}) {
   const oracle=await stable(filter)
   const expected=[...writes.values()].filter(n=>Object.entries(filter).every(([k,v])=>n[k]===v))
   const byId=new Map(oracle.rows.map(n=>[n.id,n]))
+  const confirmed=new Set(expected.map(n=>n.id))
+  const extra=oracle.rows.filter(n=>!confirmed.has(n.id))
+  if(extra.length) console.error('Unexpected notes', {
+    total:extra.length,
+    fromFixture:extra.filter(n=>n.tags.includes(run)).length,
+    skillEvolution:extra.filter(n=>n.tags.includes('skill-evolution')).length,
+    maintenance:extra.filter(n=>n.tags.includes('maintenance-report')).length,
+    observations:extra.filter(n=>n.note_type==='observation').length
+  })
   assert.deepEqual([...byId.keys()].sort(),expected.map(n=>n.id).sort(),'fixture contains foreign/missing notes')
   for(const n of expected) assert.deepEqual(byId.get(n.id),n,'Obrain data differs from confirmed operations')
   return oracle

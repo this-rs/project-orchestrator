@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -172,6 +173,50 @@ class Desktop(unittest.TestCase):
         for bad in [("a",), ("b", "b"), ("a", "b", "a"), ("a", "new")]:
             with self.assertRaises(AssertionError):
                 mac.reference(page(*bad), state)
+
+    def test_probe_matches_visible_anchor_labels_in_the_document_language(self):
+        labels = mac.anchor_labels()
+        self.assertEqual(labels["en"], {"project": "Project", "plan": "Plan", "task": "Task"})
+        self.assertEqual(labels["fr"]["project"], "Projet")
+        probe = Path(__file__).with_name("macos_probe.js")
+        # Run the actual predicate with only the DOM surface of one anchor.
+        # Evaluating the script must still return the function called by Tauri.
+        subprocess.run(["node", "-e", """
+            const assert = require('node:assert/strict')
+            const fs = require('node:fs')
+            const labels = JSON.parse(fs.readFileSync(0, 'utf8'))
+            const html = {lang: 'en'}
+            const context = {document: {documentElement: html}}
+            const probe = require('node:vm').runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), context)
+            assert.equal(typeof probe, 'function')
+            const fact = {getClientRects: () => [1]}
+            let facts = [fact]
+            const row = {querySelectorAll(selector) {
+              assert.equal(selector, '.po-row-facts > .po-fact')
+              return facts
+            }}
+            const words = {closest(selector) { assert.equal(selector, 'li.po-row'); return row }}
+            const accepts = (lang, kind, value) => {
+              html.lang = lang
+              fact.innerText = value
+              return context.showsAnchorKind(words, labels, kind)
+            }
+            for (const [code, kinds] of Object.entries(labels)) {
+              const lang = ({pt: 'pt-BR', zh: 'zh-Hans'})[code] || code
+              for (const [kind, label] of Object.entries(kinds)) assert(accepts(lang, kind, label))
+            }
+            assert(!accepts('en', 'project', 'project'))
+            assert(!accepts('fr', 'project', 'Project'))
+            assert(!accepts('en', 'task', 'Plan'))
+            assert(!accepts('xx', 'project', 'Project'))
+            facts = []
+            assert(!accepts('en', 'project', 'Project'))
+            facts = [fact, fact]
+            assert(!accepts('en', 'project', 'Project'))
+            facts = [fact]
+            fact.getClientRects = () => []
+            assert(!accepts('en', 'project', 'Project'))
+        """, probe], input=json.dumps(labels), text=True, check=True, timeout=15)
 
     def test_native_samples_need_the_same_complete_links_on_both_stores(self):
         targets = {"project": "p", "plan": "a", "task": "b"}

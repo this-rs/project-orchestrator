@@ -1050,12 +1050,15 @@ mod tests {
         let refusal = |status| api::Failure::Refused {
             status,
             why: String::new(),
+            code: None,
+            fault: None,
         };
         assert_eq!(
             Submission::after_error(Some(project), &refusal(409)),
             Submission::Ready
         );
         for why in [
+            api::Failure::Inconsistent,
             api::Failure::Late,
             api::Failure::Unreachable,
             api::Failure::Unreadable {

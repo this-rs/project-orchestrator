@@ -155,7 +155,7 @@ jobs:
           PO_TEST_DIAGNOSTICS: 1
           PO_TEST_SEMANTIC: 1
         run: |
-          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+          python3 e2e/launch.py --without-checkout --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/leptos-loss.json"
           python3 - "$RUNNER_TEMP/leptos-loss.json" <<'PY'
           import json, sys
@@ -442,7 +442,7 @@ jobs:
         run: |
           test "$(git -C react-continuity rev-parse HEAD)" = b971bbb124e5dbf96ac4453e94afaa2111bcd581
           (cd react-continuity && npm ci && npm run build)
-          python3 e2e/launch.py --react react-continuity/dist --binary "$RUNNER_TEMP/candidate/orchestrator" \
+          python3 e2e/launch.py --without-checkout --react react-continuity/dist --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/mixed-loss.json"
           python3 - "$RUNNER_TEMP/mixed-loss.json" <<'PY'
           import json, sys

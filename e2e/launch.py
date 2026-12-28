@@ -32,6 +32,8 @@ def parse_args():
     parser.add_argument("--binary", type=Path, help="defaults to <po>/target/debug/orchestrator")
     parser.add_argument("--private-log", action="store_true", help="keep server diagnostics inside the temporary profile")
     parser.add_argument("--leptos-only", action="store_true", help="serve only the Trunk distribution")
+    parser.add_argument("--without-checkout", action="store_true",
+                        help="leave the primary project without a source directory for the notes ledger")
     parser.add_argument("--control-project", action="store_true",
                         help="include an unrelated project in the sharing fixture on every boot")
     parser.add_argument("--retire-react", action="store_true",
@@ -64,6 +66,23 @@ def stop(process):
             process.kill()
             process.wait()
             raise
+
+
+def primary_project(directory, without_checkout):
+    # A checkout starts skill detection alongside maintenance on the next boot.
+    # Skill evolution may itself write observations. Only the convergence test
+    # needs a closed set of notes. Watch and source tests retain their real path.
+    body = {"name": "Ws Proof", "slug": "ws-proof"}
+    if not without_checkout:
+        body["root_path"] = str(directory)
+    return body
+
+
+def check_no_checkout(record, watch, expected):
+    if (record["id"] != expected or record["slug"] != "ws-proof" or
+            record["profile"] != "software" or record["root_path"] is not None or
+            watch["watched_paths"] != [] or watch["watched_projects"] != []):
+        raise RuntimeError("unexpected project or active source in notes fixture")
 
 
 def check_membership(items, primary, control):
@@ -268,6 +287,8 @@ auth:
     def check_project():
         items = request("GET", f"/api/workspaces/{SLUG}/projects")
         check_membership(items, project_id, control_id)
+        if args.without_checkout:
+            check_no_checkout(request("GET", "/api/projects/ws-proof"), request("GET", "/api/watch"), project_id)
 
     # Keep the executable and its one-at-a-time handshake in the private
     # temporary directory, even when launch.py itself has no executable bit.
@@ -277,8 +298,7 @@ auth:
     marker = work / "restart.pending"
     server = start(True)
     try:
-        project_id = request("POST", "/api/projects", {
-            "name": "Ws Proof", "slug": "ws-proof", "root_path": str(project)})["id"]
+        project_id = request("POST", "/api/projects", primary_project(project, args.without_checkout))["id"]
         request("POST", "/api/workspaces", {"name": "Convergence", "slug": SLUG})
         request("POST", f"/api/workspaces/{SLUG}/projects", {"project_id": project_id})
         control_id = None

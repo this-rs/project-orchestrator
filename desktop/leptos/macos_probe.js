@@ -1,5 +1,14 @@
 // Evaluated in the installed app's main WKWebView. Credentials belong to this
 // ephemeral fixture. No HTTP interception, state injection or replacement IPC.
+function showsAnchorKind(words, labels, kind) {
+  // texts::open writes the full HTML tag (e.g. pt-BR or zh-Hans).
+  const code = document.documentElement.lang.split('-')[0]
+  const expected = labels[code]?.[kind]
+  const facts = words.closest('li.po-row').querySelectorAll('.po-row-facts > .po-fact')
+  return Boolean(expected && facts.length === 1 && facts[0].getClientRects().length &&
+    facts[0].innerText.trim() === expected)
+}
+
 (async fixture => {
   let stage = 'origin'
   const check = condition => { if (!condition) throw new Error(stage) }
@@ -115,11 +124,10 @@
       const ids = [...group.querySelectorAll('.po-row-words')].map(el => {
         check(el.getClientRects().length)
         const id = el.innerText.trim()
-        // A project is a plain ID with a kind, unlike the two navigable links.
-        if (id === project) {
-          const kind = el.closest('li.po-row').querySelector('.po-row-facts .po-fact')
-          check(kind && kind.getClientRects().length && kind.innerText.trim() === 'project')
-        }
+        const kind = id === project ? 'project' : id === plan ? 'plan' : id === task ? 'task' : null
+        check(kind && showsAnchorKind(el, fixture.anchorLabels, kind))
+        // A project UUID has no slug to navigate to, unlike a plan or task.
+        if (id === project) check(!el.querySelector('a'))
         return id
       })
       const expected = [project, plan, task].sort()
