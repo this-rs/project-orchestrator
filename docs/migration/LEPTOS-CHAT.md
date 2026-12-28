@@ -1,6 +1,8 @@
 # Le chat : ce que fait celui de React, et ce qui est porté
 
-Relevé sur `project-orchestrator-frontend` à `910da57`, fichier par fichier (`src/components/chat/**`, 31 000 lignes, et ce qui l'entoure : `refs`, `anchors`, `discussions`, `timeline`). Le chat est la fonction principale de PO : le menu de la nouvelle interface ne mène au sien que lorsque chaque ligne de cette page est « fait ».
+Relevé sur `project-orchestrator-frontend` à `910da57`, fichier par fichier (`src/components/chat/**`, 31 000 lignes, et ce qui l'entoure : `refs`, `anchors`, `discussions`, `timeline`). Le chat est la fonction principale de PO : c'est lui qui passe avant les autres écrans.
+
+**Depuis le 28 décembre 2026, chaque ligne est « fait ».** Le bouton du chat, sur toutes les pages de la nouvelle interface, ouvre celui-ci ; les écrans qui sont encore ceux de React gardent le leur, avec les mêmes conversations. Reste à le voir sur un vrai iPhone (le clavier, le geste sur une scène 3D), et la création d'un coffre se fait encore dans React.
 
 **fait** : au niveau de React, vérifié dans le navigateur. **partiel** : la chose est là, des détails manquent, dits dans la ligne. **manque**.
 
