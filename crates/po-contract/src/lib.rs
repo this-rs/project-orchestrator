@@ -27,6 +27,7 @@ pub mod plans;
 pub mod projects;
 pub mod rfcs;
 pub mod scenes;
+pub mod server;
 pub mod settings;
 pub mod skills;
 pub mod tasks;

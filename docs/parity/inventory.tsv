@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=515 module_routes=515 operations=664 mcp_tools=34 mcp_actions=454 naive_route_occurrences=515
+# counts routes=516 module_routes=516 operations=665 mcp_tools=34 mcp_actions=454 naive_route_occurrences=516
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:868	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:859	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:860	internal=audit_gaps
@@ -684,7 +684,7 @@ R	/api/decisions/{decision_id}/affects	POST	src/modules/decisions.rs:81	tier=pro
 R	/api/decisions/{decision_id}/affects/{entity_type}/{entity_id}	DELETE	src/modules/decisions.rs:89	tier=protected	h=erase::<AffectsNamed>
 R	/api/decisions/{new_id}/supersedes/{old_id}	POST	src/modules/decisions.rs:95	tier=protected	h=act::<Supersedes>
 R	/api/deployments/{id}	PATCH	src/modules/environments.rs:68	tier=protected	h=update::<Deployments>
-R	/api/diagnostics/resources	GET	src/modules/server.rs:54	tier=protected	h=resources
+R	/api/diagnostics/resources	GET	src/modules/server.rs:57	tier=protected	h=resources
 R	/api/documents	GET	src/modules/documents.rs:50	tier=protected	h=listed
 R	/api/documents	POST	src/modules/documents.rs:50	tier=protected	h=sent
 R	/api/documents/{document_id}	DELETE	src/modules/documents.rs:52	tier=protected	h=delete
@@ -991,7 +991,8 @@ R	/api/runs/{run_id}/agent-executions	GET	src/modules/plan_runs.rs:99	tier=prote
 R	/api/runs/{run_id}/gates	GET	src/modules/plan_runs.rs:102	tier=protected	h=read::<Gates>
 R	/api/runs/{run_id}/progress	GET	src/modules/plan_runs.rs:105	tier=protected	h=read::<Score>
 R	/api/scenes/picture	POST	src/modules/scenes.rs:31	tier=protected	h=look
-R	/api/setup-status	GET	src/modules/server.rs:48	tier=public	h=set_up
+R	/api/server/addresses	GET	src/modules/server.rs:59	tier=protected	h=addresses
+R	/api/setup-status	GET	src/modules/server.rs:51	tier=public	h=set_up
 R	/api/skills	GET	src/modules/skills.rs:64	tier=protected	h=list::<Skills>
 R	/api/skills	POST	src/modules/skills.rs:64	tier=protected	h=create::<Skills>
 R	/api/skills/import	POST	src/modules/skills.rs:102	tier=protected	h=create::<Package>
@@ -1038,9 +1039,9 @@ R	/api/triggers/{trigger_id}	DELETE	src/modules/triggers.rs:57	tier=protected	h=
 R	/api/triggers/{trigger_id}/disable	POST	src/modules/triggers.rs:58	tier=protected	h=disable
 R	/api/triggers/{trigger_id}/enable	POST	src/modules/triggers.rs:59	tier=protected	h=enable
 R	/api/triggers/{trigger_id}/firings	GET	src/modules/triggers.rs:60	tier=protected	h=list::<Triggers>
-R	/api/update/check	POST	src/modules/server.rs:56	tier=protected	h=check
-R	/api/update/install	POST	src/modules/server.rs:57	tier=protected	h=install
-R	/api/update/restart	POST	src/modules/server.rs:58	tier=protected	h=restart
+R	/api/update/check	POST	src/modules/server.rs:62	tier=protected	h=check
+R	/api/update/install	POST	src/modules/server.rs:63	tier=protected	h=install
+R	/api/update/restart	POST	src/modules/server.rs:64	tier=protected	h=restart
 R	/api/vault	GET	src/modules/vault.rs:56	tier=protected	h=get_vault
 R	/api/vault/agent/available	GET	src/modules/vault.rs:71	tier=protected	h=agent_available
 R	/api/vault/agent/read	POST	src/modules/vault.rs:69	tier=protected	h=agent_read
@@ -1053,7 +1054,7 @@ R	/api/vault/requests/{id}/answer	POST	src/modules/vault.rs:66	tier=protected	h=
 R	/api/vault/secrets/{name}	DELETE	src/modules/vault.rs:60	tier=protected	h=delete_secret
 R	/api/vault/secrets/{name}	PUT	src/modules/vault.rs:60	tier=protected	h=put_secret
 R	/api/vault/unlock	POST	src/modules/vault.rs:58	tier=protected	h=unlock_vault
-R	/api/version	GET	src/modules/server.rs:47	tier=public	h=version
+R	/api/version	GET	src/modules/server.rs:50	tier=public	h=version
 R	/api/wake	POST	src/modules/reports.rs:40	tier=protected	h=over
 R	/api/watch	DELETE	src/modules/indexing.rs:47	tier=protected	h=leave
 R	/api/watch	GET	src/modules/indexing.rs:47	tier=protected	h=watched
@@ -1107,7 +1108,7 @@ R	/auth/providers	GET	src/modules/sign_in.rs:52	tier=bounded_public	h=ways
 R	/auth/refresh	POST	src/modules/sign_in.rs:63	tier=bounded_public	h=renew
 R	/auth/register	POST	src/modules/sign_in.rs:54	tier=bounded_public	h=register
 R	/auth/ws-ticket	POST	src/modules/sign_in.rs:65	tier=bounded_public	h=ticket
-R	/health	GET	src/modules/server.rs:46	tier=public	h=health
+R	/health	GET	src/modules/server.rs:49	tier=public	h=health
 R	/hooks/events/{source}/{trigger_id}	POST	src/modules/ingress.rs:64	tier=bounded_public	h=receive_external_event
 R	/hooks/wake	POST	src/modules/reports.rs:42	tier=protected	h=over
 R	/internal/events	POST	src/modules/reports.rs:44	tier=protected	h=happened

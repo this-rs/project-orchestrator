@@ -241,6 +241,18 @@ async fn a_diagram_is_drawn_and_one_that_is_none_says_why() {
     assert!(status == 400 && why["error"].is_string(), "{why}");
 }
 
+/// The one of these tests listens to its network.
+#[tokio::test]
+async fn a_phone_is_told_where_the_server_is() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let (status, said) = api.ask("GET", "/api/server/addresses", None).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(said["is_open"] == true && said.get("public_url").is_none());
+    let nearby = said["nearby"].as_array().unwrap();
+    let is_one = |it: &Value| it.as_str().is_some_and(|it| it.starts_with("http://"));
+    assert!(nearby.iter().all(is_one), "{said}");
+}
+
 /// An agent looks at what it wrote before a person does.
 #[tokio::test]
 async fn a_scene_is_seen_and_one_that_is_wrong_says_all_that_is() {

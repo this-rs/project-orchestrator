@@ -671,6 +671,8 @@ const CLOSED_ROUTE_PREFIXES: &[&str] = &[
     "/api/refs",
     "/api/registry",
     "/api/rfcs",
+    // where a phone finds this server: a person's settings read it, no tool asks for it
+    "/api/server",
     "/api/setup-status",
     "/api/version",
     "/api/wake",
@@ -1505,6 +1507,7 @@ mod tests {
             "/api/retrieval-ledger",
             "/api/registry",
             "/api/rfcs",
+            "/api/server/addresses",
             "/api/setup-status",
             "/api/version",
             "/api/wake",

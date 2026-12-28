@@ -3,9 +3,11 @@
 //!
 //! - `GET   /health`, `/api/version`, `/api/setup-status`: to whoever asks
 //! - `GET   /api/diagnostics/resources`
+//! - `GET   /api/server/addresses`: where a phone finds it
 //! - `POST  /api/update/check`, `/install`, `/restart`: for a person
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use po_contract::server::Addresses;
 use serde_json::{json, Value};
 
 use super::code::{Answer, Server};
@@ -52,6 +55,9 @@ fn public_routes(state: &OrchestratorState) -> Vec<Entity> {
 
 fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
     let held = Router::new().route("/api/diagnostics/resources", get(resources));
+    let found = Router::new()
+        .route("/api/server/addresses", get(addresses))
+        .with_state(state.clone());
     let next = Router::new()
         .route("/api/update/check", post(check))
         .route("/api/update/install", post(install))
@@ -59,8 +65,81 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .with_state(state.clone());
     vec![
         Entity::new("resource_usage", "resource_usages", held),
+        Entity::new("server_address", "server_addresses", found),
         Entity::new("update", "updates", next),
     ]
+}
+
+// ============================================================================
+// Where it is
+// ============================================================================
+
+async fn addresses(State(state): Server) -> Answer<Addresses> {
+    let config = state.orchestrator.config();
+    let (bound, port) = (config.server_bind_addr, config.server_port);
+    let public_url = config.public_url.clone();
+    // It asks the system, which can take its time.
+    let found = tokio::task::spawn_blocking(move || Addresses {
+        public_url,
+        ..nearby(bound, port, own_name, own_address)
+    });
+    Ok(Json(found.await.map_err(anyhow::Error::from)?))
+}
+
+/// A server that only listens to its computer has no address for others.
+fn nearby(
+    bound: IpAddr,
+    port: u16,
+    name: impl Fn() -> Option<String>,
+    address: impl Fn() -> Option<IpAddr>,
+) -> Addresses {
+    if bound.is_loopback() {
+        return Addresses::default();
+    }
+    // One that listens to one address is found there, and by no other name.
+    let (name, address) = match bound.is_unspecified() {
+        true => (name(), address()),
+        false => (None, Some(bound)),
+    };
+    let address = address.map(|it| match it {
+        IpAddr::V4(it) => it.to_string(),
+        IpAddr::V6(it) => format!("[{it}]"),
+    });
+    // The name first: an address is lent for a time, and what is installed on a phone would no longer find it.
+    let all = name.into_iter().chain(address);
+    Addresses {
+        public_url: None,
+        is_open: true,
+        nearby: all.map(|it| format!("http://{it}:{port}")).collect(),
+    }
+}
+
+/// The name that a Mac says on its network.
+fn own_name() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let mut asked = std::process::Command::new("/usr/sbin/scutil");
+    let said = asked
+        .args(["--get", "LocalHostName"])
+        .output()
+        .ok()
+        .filter(|it| it.status.success())?;
+    let name = String::from_utf8(said.stdout).ok()?.trim().to_lowercase();
+    let is_one = !name.is_empty()
+        && name
+            .bytes()
+            .all(|it| it.is_ascii_alphanumeric() || it == b'-');
+    is_one.then(|| format!("{name}.local"))
+}
+
+/// The address that this computer has on its network. Nothing is sent: a datagram that was only said where it goes knows
+/// from where it would leave.
+fn own_address() -> Option<IpAddr> {
+    let from = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    from.connect("192.0.2.1:9").ok()?;
+    let own = from.local_addr().ok()?.ip();
+    (!own.is_loopback() && !own.is_unspecified()).then_some(own)
 }
 
 // ============================================================================
@@ -260,6 +339,30 @@ async fn restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is installed on a phone keeps the address that it was opened at.
+    #[test]
+    fn a_phone_is_sent_to_a_name_first_and_to_nothing_when_it_would_find_nobody() {
+        let said = |bound: &str, name: Option<&str>| {
+            let address = || Some("192.168.1.20".parse().unwrap());
+            let name = || name.map(str::to_string);
+            nearby(bound.parse().unwrap(), 6680, name, address)
+        };
+        let open = said("0.0.0.0", Some("mac.local"));
+        assert!(open.is_open);
+        assert_eq!(
+            open.nearby,
+            ["http://mac.local:6680", "http://192.168.1.20:6680"]
+        );
+        assert_eq!(said("::", None).nearby, ["http://192.168.1.20:6680"]);
+        // It is not at the other addresses of its computer.
+        assert_eq!(
+            said("100.64.0.7", Some("mac.local")).nearby,
+            ["http://100.64.0.7:6680"]
+        );
+        assert_eq!(said("fd00::7", None).nearby, ["http://[fd00::7]:6680"]);
+        assert_eq!(said("127.0.0.1", Some("mac.local")), Addresses::default());
+    }
 
     #[test]
     fn health_is_degraded_when_the_descriptor_meter_is_blind() {

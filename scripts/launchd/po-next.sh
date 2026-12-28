@@ -9,6 +9,8 @@
 #   po-next [ouvrir | etat | demarrer | arreter | journal | projet <dossier> | desinstaller [--oui]]
 #   po-next mes-donnees [--oui]     montre une copie des données de l'autre PO, en lecture seule
 #   po-next ma-base                 revient à sa base à lui, où l'on peut écrire et discuter
+#   po-next telephone [--oui | fermer]
+#                                   répond aussi aux téléphones du même réseau, ou n'y répond plus
 #
 # Tout ce qu'il a est dans un dossier, ~/.po-next : les programmes, les écrans, la base, le coffre, les journaux.
 # `PO_APP_DIR` le lui dit (src/app_dir.rs). Il ne lit ni n'écrit rien de l'autre PO : ni sa base, ni son dossier, ni la
@@ -20,6 +22,9 @@
 #
 #   NEO4J                                  le conteneur, s'il a un autre nom que celui de docker-compose.yml
 #   NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD  s'il n'est pas dans Docker, ou si le mot de passe a changé depuis sa création
+#
+# Posé, il ne répond qu'à ce Mac. `telephone` l'ouvre au réseau où le Mac est, après l'avoir demandé : il faut toujours s'y
+# connecter, mais rien n'y est chiffré. L'adresse et un code à scanner sont dans ses réglages.
 #
 # Son service launchd (dev.this-rs.po-next) n'est pas dans ~/Library/LaunchAgents : il ne revient pas tout seul après
 # un redémarrage du Mac. `po-next demarrer` le relance.
@@ -107,6 +112,48 @@ servir() {
     PATH="$(cat "$DOSSIER/chemin")" SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}" PO_APP_DIR="$DOSSIER" RUST_LOG=info \
     ${copie[@]+"${copie[@]}"} \
     "$DOSSIER/bin/orchestrator" --config "$CONFIG" serve --leptos-only ${lecture[@]+"${lecture[@]}"}
+}
+
+# ── Le téléphone ──
+ouvert() { grep -q '^  bind_addr: "0.0.0.0"$' "$CONFIG"; }
+
+# Où un téléphone le trouve : par le nom du Mac, qui reste quand son adresse change.
+adresse_du_reseau() {
+  local nom
+  nom="$(scutil --get LocalHostName 2> /dev/null | tr '[:upper:]' '[:lower:]')" || true
+  if [ -n "$nom" ]; then echo "http://$nom.local:$(port)/next/"; else echo "voir ses réglages, « Sur votre téléphone »"; fi
+}
+
+ecouter() {
+  sed "s/^  bind_addr: .*/  bind_addr: \"$1\"/" "$CONFIG" > "$CONFIG.neuf"
+  mv "$CONFIG.neuf" "$CONFIG"
+  arreter
+  demarrer
+}
+
+telephone() {
+  local reponse
+  if [ "${1:-}" = fermer ]; then
+    if ouvert; then ecouter 127.0.0.1; fi
+    dire "Il ne répond plus qu'à ce Mac."
+    return 0
+  fi
+  if ! ouvert; then
+    if [ "${1:-}" != --oui ]; then
+      dire "Le prochain PO répondra à tout ce qui est sur le même réseau que ce Mac. Il faudra toujours s'y connecter, mais"
+      dire "sans https : à ne faire que sur un réseau de confiance."
+      printf 'Continuer ? [o/N] '
+      read -r reponse
+      case "$reponse" in o | O | oui) ;; *) dire "Rien n'est ouvert."; return 0 ;; esac
+    fi
+    ecouter 0.0.0.0
+  fi
+  demarrer
+  dire "Sur le téléphone : $(adresse_du_reseau)"
+  dire "  compte        $(compte)"
+  dire "  mot de passe  $(passe)"
+  dire "Si macOS demande d'accepter les connexions entrantes d'« orchestrator », c'est lui : Autoriser."
+  dire "Pour le refermer : ~/.po-next/po-next telephone fermer"
 }
 
 # ── Une copie des données de l'autre PO ──
@@ -290,6 +337,7 @@ installer() {
   etat
   dire ""
   dire "Y voir mes données (une copie, en lecture seule) : ~/.po-next/po-next mes-donnees"
+  dire "L'avoir sur mon téléphone : ~/.po-next/po-next telephone"
   dire "L'arrêter : ~/.po-next/po-next arreter     L'enlever : ~/.po-next/po-next desinstaller"
   [ -z "$ouvrir" ] || ouvrir_page
 }
@@ -303,6 +351,7 @@ etat() {
   else
     dire "  montre        sa base à lui"
   fi
+  if ouvert; then dire "  téléphone     $(adresse_du_reseau)"; fi
   dire "  compte        $(compte)"
   dire "  mot de passe  $(passe)"
   dire "  version       $(cat "$DOSSIER/version")"
@@ -336,6 +385,7 @@ case "${1:-ouvrir}" in
   servir) servir ;;
   mes-donnees) mes_donnees "${2:-}"; ouvrir_page ;;
   ma-base) ma_base; etat; ouvrir_page ;;
+  telephone) telephone "${2:-}" ;;
   desinstaller) desinstaller "${2:-}" ;;
   *) refuser "commande inconnue : $1" ;;
 esac
