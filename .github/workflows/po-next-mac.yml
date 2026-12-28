@@ -25,7 +25,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
+      # La branche telle qu'elle est : ce qui a été compilé d'elle sert encore quand le tronc a bougé.
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: ./.github/actions/trunk
       - name: Compiler les écrans en Leptos
         working-directory: front
@@ -48,6 +51,7 @@ jobs:
       # Avec l'histoire : le dépôt sert de projet à l'essai, et ses commits sont lus.
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 200
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: ./.github/actions/pinned-toolchain-only
@@ -116,6 +120,8 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL "https://dist.neo4j.org/neo4j-community-$NEO4J_VERSION-unix.tar.gz" | tar xz
           mv "neo4j-community-$NEO4J_VERSION" neo4j
+          # Un réglage dit deux fois est refusé, et celui-ci l'est déjà.
+          sed -i '' '/^server\.http\.enabled=/d' neo4j/conf/neo4j.conf
           cat >> neo4j/conf/neo4j.conf <<'CONF'
           dbms.security.auth_enabled=false
           server.bolt.listen_address=127.0.0.1:17687
