@@ -5,6 +5,7 @@
 #   scripts/launchd/essai-po-next.sh <po-next-mac.tar.gz> <dossier d'un projet> [<neo4j>]
 #
 # <neo4j> est le dossier d'un Neo4j vide qui écoute (NEO4J_URI) : il joue la base de l'autre PO, que l'on montre en copie.
+# Un Meilisearch vide (MEILISEARCH_URL, MEILISEARCH_KEY) joue le sien.
 set -euo pipefail
 archive="$1" depot="$(cd "$2" && pwd)" neo4j="${3:-}"
 export SANS_OUVRIR=1
@@ -75,6 +76,10 @@ if [ -n "$neo4j" ]; then
     root_path: '', paths_declared: true, watch_enabled: false, profile: 'work', created_at: datetime()})
     -[:HAS_PLAN]->(:Plan {id: '7b0f0c1e-5a55-4a51-9a57-0d1b5a0c0002', title: 'Un plan de l autre PO', description: '',
     status: 'in_progress', priority: 5, created_by: 'moi', created_at: datetime()})"
+  # Une conversation : elle est dans le Neo4j, et ce qui s'y est dit dans le Meilisearch.
+  cypher "MATCH (p:Project {slug: 'de-l-autre-po'}) CREATE (p)-[:HAS_CHAT_SESSION]->(:ChatSession {
+    id: '7b0f0c1e-5a55-4a51-9a57-0d1b5a0c0003', title: 'Une conversation de l autre PO', project_slug: 'de-l-autre-po',
+    cwd: '/tmp', model: 'un modèle', message_count: 1, created_at: datetime(), updated_at: datetime()})"
   tout="MATCH (n) OPTIONAL MATCH (n)-[r]->() RETURN count(DISTINCT n), count(r), max(size(keys(n)))"
   original="$(cypher "$tout")"
   NEO4J_USER=neo4j NEO4J_PASSWORD=x "$PO" mes-donnees --oui
@@ -82,6 +87,7 @@ if [ -n "$neo4j" ]; then
   montre '/api/projects?limit=5' '"slug":"de-l-autre-po"' || rater "le projet de l'autre PO n'est pas montré"
   ! montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "les deux bases sont mêlées"
   montre '/api/plans?limit=5' 'Un plan de l autre PO' || rater "le plan de l'autre PO n'est pas montré"
+  montre '/api/chat/sessions?limit=5' 'Une conversation de l autre PO' || rater "sa conversation n'est pas montrée"
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JETON" -H 'Content-Type: application/json' \
     -d '{"name":"x"}' $base/api/projects)" = 503 ] || rater "une copie en lecture seule s'écrit"
   ! "$PO" projet "$depot" || rater "un projet se donne à une copie en lecture seule"
