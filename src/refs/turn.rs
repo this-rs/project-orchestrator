@@ -962,14 +962,15 @@ The user attached these items to their message with #. Each line is a pointer (n
     #[tokio::test]
     async fn a_session_of_a_workspace_reads_all_its_projects_whatever_folder_it_runs_in() {
         let w = world().await;
-        // `beta` is the project of its folder: the workspace is what was asked for.
+        // `beta` is the project of its folder. It is in no workspace: it does not open those of this one.
         let s = session_in(&w, Some("beta"), Some("po")).await;
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
+        // It is in this one: the workspace is what was asked for, and not that project alone.
+        let added = w.graph.add_project_to_workspace(w.ws.id, w.b).await;
+        added.unwrap();
         assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::Ok);
-        // The folder of another workspace opens nothing of this one.
-        let mut other = crate::test_helpers::test_workspace();
-        other.slug = "elsewhere".into();
-        w.graph.create_workspace(&other).await.unwrap();
-        let s = session_in(&w, Some("beta"), Some("elsewhere")).await;
+        // Opened on that project, it is held to it.
+        let s = session_in(&w, Some("beta"), None).await;
         assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
     }
 
