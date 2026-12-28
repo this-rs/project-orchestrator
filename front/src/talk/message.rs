@@ -11,6 +11,10 @@ pub struct File {
     pub id: String,
     #[serde(default)]
     pub filename: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -58,6 +62,10 @@ mod tests {
         let it = Message::of(said);
         assert_eq!(it.text, "Look at #plan:1");
         assert_eq!(it.files[0].filename, "a.pdf");
+        assert_eq!(
+            (it.files[0].mime_type.as_str(), it.files[0].size_bytes),
+            ("x", Some(3))
+        );
         assert_eq!(
             (it.points[0].kind.as_str(), it.points[0].id.as_str()),
             ("plan", "1")

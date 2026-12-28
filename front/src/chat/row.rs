@@ -45,6 +45,13 @@ fn opened_by(it: &SpawnedBySeen, mirror: bool) -> (&'static str, String) {
     }
 }
 
+/// Who opened it, when nobody did it by hand.
+pub fn origin(it: &ConversationSeen) -> Option<AnyView> {
+    let by = it.spawned_by.as_ref()?;
+    let (tone, says) = opened_by(by, it.mirror_of.is_some());
+    Some(view! { <span class=format!("po-origin po-origin--{tone}")>{icon(lu::LuGitBranch)}{says}</span> }.into_any())
+}
+
 /// What it cost, when it is worth a word.
 pub fn cost(it: &ConversationSeen) -> Option<String> {
     let usd = it.total_cost_usd.filter(|it| *it >= 0.005);
@@ -196,8 +203,7 @@ fn Facts(it: ConversationSeen) -> impl IntoView {
     });
     let model = (!it.model.is_empty()).then(|| short_model(&it.model).to_string());
     let costs = cost(&it);
-    let origin = it.spawned_by.as_ref();
-    let origin = origin.map(|origin| opened_by(origin, it.mirror_of.is_some()));
+    let origin = origin(&it);
     // One without a project works in a folder that the server made: its name says nothing to anybody.
     let is_nowhere = it.execution_place.as_deref() == Some("neutral");
     let folder = (!it.cwd.is_empty() && !is_nowhere).then(|| (it.cwd.clone(), short_path(&it.cwd)));
@@ -213,7 +219,7 @@ fn Facts(it: ConversationSeen) -> impl IntoView {
             {move || provider.get().map(|it| view! { <span class="po-provider">{it}</span> })}
             {(mode.is_some() || model.is_some()).then(|| view! { <span title=it.model>{mode}<bdi>{model}</bdi></span> })}
             {costs.map(|it| view! { <span>{it}</span> })}
-            {origin.map(|(tone, says)| view! { <span class=format!("po-origin po-origin--{tone}")>{icon(lu::LuGitBranch)}{says}</span> })}
+            {origin}
         </p>
         <Subjects folder=folder all=subjects />
     }

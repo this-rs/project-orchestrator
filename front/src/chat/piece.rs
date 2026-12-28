@@ -13,16 +13,17 @@ use super::called::Called;
 use super::cited;
 use super::engine::{self, efforts};
 use super::heard::Heard;
+use super::look::Attached;
 use super::permit::Permits;
 use super::trouble::{Trouble, Ways};
 use super::{Chat, at};
 use crate::api;
 use crate::shell::Here;
 use crate::talk::fault;
-use crate::talk::message::{File, Message};
+use crate::talk::message::Message;
 use crate::talk::transcript::{Call, Piece, Turn, Voice, Word};
 use crate::tr;
-use crate::ui::{Fact, Tone, Written, icon, things, use_notices};
+use crate::ui::{Tone, Written, icon, things, use_notices};
 
 /// How long something took: `850 ms`, `12 s`, `3 min 4 s`.
 pub fn lasts(ms: i64) -> String {
@@ -148,9 +149,7 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
     let message = Memo::new(move |_| Message::of(&said.read()));
     let with = move || {
         let Message {
-            files,
-            mut points,
-            text,
+            mut points, text, ..
         } = message.get();
         // One that the text names is seen there, where it is named, once the server said what it is.
         let known = turn.with(|turn| turn.known.clone());
@@ -162,10 +161,9 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
         };
         points
             .retain(|it| named(it).is_none() || !text.contains(&format!("{}:{}", it.kind, it.id)));
-        if files.is_empty() && points.is_empty() {
+        if points.is_empty() {
             return None;
         }
-        let file = |it: File| view! { <Fact drawing=lu::LuPaperclip says=it.filename /> };
         let point = move |it: Point| {
             let drawing = things::drawing_of(&it.kind);
             let says =
@@ -173,11 +171,18 @@ fn Typed(#[prop(into)] said: Signal<String>, turn: RwSignal<Turn>) -> impl IntoV
             let (kind, to) = (things::kind_of(&it.kind), here.leads_to(&it.kind, &it.id));
             view! { <a class="po-fact po-fact--leads" href=move || to.get() title=kind>{icon(drawing)}<bdi>{says}</bdi></a> }
         };
-        let files = files.into_iter().map(file).collect_view();
         let points = points.into_iter().map(point).collect_view();
-        Some(view! { <p class="po-typed-with">{files}{points}</p> })
+        Some(view! { <p class="po-typed-with">{points}</p> })
     };
-    view! { <Written text=Signal::derive(move || message.read().text.clone()) then=Some(names) />{with} }
+    // They stay when what is known of the message changes: a picture is read once.
+    let files = Memo::new(move |_| message.read().files.clone());
+    view! {
+        <Written text=Signal::derive(move || message.read().text.clone()) then=Some(names) />
+        <Show when=move || !files.read().is_empty()>
+            <p class="po-typed-with"><For each=move || files.get() key=|it| it.id.clone() let(it)><Attached file=it /></For></p>
+        </Show>
+        {with}
+    }
 }
 
 /// The turn stopped because it was too long: one tells it to go on.
@@ -390,14 +395,32 @@ fn said(word: &Word) -> AnyView {
             tools,
             servers,
         } => begins(model, *tools, servers),
-        Word::Compacted(before) => {
-            let before = before.map(|n| tr!("chatA-messages.compact.tokens", count = n / 1_000));
-            line(
-                Tone::Neutral,
-                tr!("chatA-messages.compact.label"),
-                before.unwrap_or_default(),
-            )
+        Word::Compacted { before, by } => {
+            let by = by.as_deref().map(|by| match by {
+                "auto" => tr!("chatA-messages.compact.trigger.auto"),
+                "manual" => tr!("chatA-messages.compact.trigger.manual"),
+                other => other.to_string(),
+            });
+            let before =
+                before.map(|n| tr!("chatA-messages.compact.tokens", count = (n + 500) / 1_000));
+            view! {
+                <p class="po-compacted"><i></i>{tr!("chatA-messages.compact.label")}
+                    {by.map(|it| view! { <b>{it}</b> })}{before.map(|it| view! { <span>{it}</span> })}</p>
+            }
+            .into_any()
         }
+        Word::Recovered { tokens, ms, well } => match well {
+            true => line(
+                Tone::Neutral,
+                tr!("app.chat.compactionRecovered", tokens = tokens, ms = ms),
+                String::new(),
+            ),
+            false => line(
+                Tone::Warning,
+                tr!("app.chat.compactionRecoveryFailed", ms = ms),
+                String::new(),
+            ),
+        },
         Word::Again { attempt, of, why } => line(
             Tone::Warning,
             tr!("front.chat.again", n = attempt, of = of),

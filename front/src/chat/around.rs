@@ -1,6 +1,8 @@
 //! What goes on around what one reads, in a line each over what one writes: what runs, and what the conversation works on.
 //! Unfolded, one line for each: where it is, how long it takes, and how to stop it.
 
+use std::collections::HashMap;
+
 use chrono::DateTime;
 use gloo_timers::callback::Interval;
 use icondata_core::Icon;
@@ -202,7 +204,7 @@ fn all(tasks: &[BesideTask], runs: &[ConversationSeen], under: &[Under], now: i6
 }
 
 /// Those that it opened. How many there are is said with the conversation: none is asked for when there is none.
-fn opened(
+pub fn opened(
     id: Uuid,
     heard: Heard,
     seen: Reading<ConversationSeen>,
@@ -235,14 +237,37 @@ fn opened(
     all
 }
 
+/// The conversation of each agent that a call of this one started, by the name of the call.
+#[derive(Clone, Copy)]
+pub struct Where(Memo<HashMap<String, Uuid>>);
+
+impl Where {
+    pub fn provide(children: Reading<Vec<ConversationSeen>>) {
+        provide_context(Self(Memo::new(move |_| {
+            let all = children.ready().unwrap_or_default().into_iter();
+            let one = |it: ConversationSeen| {
+                let call = it.spawned_by.as_ref()?.tool_use_id.clone()?;
+                Some((call, it.session.id))
+            };
+            all.filter_map(one).collect()
+        })));
+    }
+
+    /// None: it is not there yet, or this server keeps none of them.
+    pub fn of(call: &str) -> Option<Uuid> {
+        let known = use_context::<Self>()?;
+        known.0.read().get(call).copied()
+    }
+}
+
 #[component]
 pub fn Around(
     id: Uuid,
     heard: Heard,
     seen: Reading<ConversationSeen>,
+    children: Reading<Vec<ConversationSeen>>,
     stops: Stops,
 ) -> impl IntoView {
-    let children = opened(id, heard, seen);
     // Those that say nothing any more leave by themselves.
     let now = RwSignal::new(now_ms());
     let some = Signal::derive(move || !heard.under.read().is_empty());

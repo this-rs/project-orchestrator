@@ -90,7 +90,11 @@ fn piece(it: &Piece) -> Option<String> {
                 quoted(&format!("{} → {level}", tr!("routing.effort.title")))
             }
             Word::Model(model) => quoted(model),
-            Word::MaxTurns | Word::Compacted(_) | Word::Again { .. } | Word::Begins { .. } => None,
+            Word::MaxTurns
+            | Word::Compacted { .. }
+            | Word::Recovered { .. }
+            | Word::Again { .. }
+            | Word::Begins { .. } => None,
         },
     }
 }

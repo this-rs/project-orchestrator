@@ -6,6 +6,8 @@ use icondata_lu as lu;
 use leptos::prelude::*;
 use serde_json::Value;
 
+use super::Chat;
+use super::around::Where;
 use super::beside::{Goes, Its, Pieces, Whole as All, comes, how as goes_how, now_ms, ticks};
 use super::piece::{Same, lasts};
 use super::tool::whole::{Rest, Whole};
@@ -48,6 +50,12 @@ fn is_left(call: &Call) -> bool {
     let left = call.input.get("run_in_background").and_then(Value::as_bool);
     let always = ["monitor", "workflow"];
     left == Some(true) || always.iter().any(|it| call.tool.eq_ignore_ascii_case(it))
+}
+
+/// The colour of an agent, among six: the same one each time.
+fn hue(id: &str) -> u32 {
+    let add = |sum: u32, it: u8| sum.wrapping_mul(31).wrapping_add(u32::from(it));
+    id.bytes().fold(0, add) % 6 + 1
 }
 
 /// Whether one of them is this call.
@@ -94,6 +102,13 @@ pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
         })
     };
     let many = Memo::new(move |_| call.read().as_ref().map_or(0, |it| it.inside.len()));
+    // How many of them run now, when it is not known by its line.
+    let run = Memo::new(move |_| {
+        let is_one = |it: &Arc<Piece>| matches!(&**it, Piece::Call(it) if it.went == Went::Runs);
+        let call = call.read();
+        let all = call.as_ref().map(|it| it.inside.iter());
+        all.map_or(0, |all| all.filter(|it| is_one(it)).count())
+    });
     let inside = move || {
         let says = || {
             trn!(
@@ -102,7 +117,10 @@ pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
                 many.get()
             )
         };
-        (many.get() > 0).then(|| view! { <span class="po-call-took">{says()}</span> })
+        let run = (run.get() > 0).then(|| {
+            view! { <b class="po-call-run">{tr!("chatA-activity.agent.running", count = run.get())}</b> }
+        });
+        (many.get() > 0).then(|| view! { <span class="po-call-took">{says()}{run}</span> })
     };
     let time = move || match goes.state.get() {
         Some(_) => goes.took(),
@@ -118,6 +136,29 @@ pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
     };
     let goes_on = Memo::new(move |_| beside.read().is_some());
     let id = call.with_untracked(|it| it.as_ref().map(|it| it.id.clone()));
+    // Several agents work at once: each has a colour, by which one follows it.
+    let is_agent = Memo::new(move |_| {
+        one.read()
+            .as_ref()
+            .is_some_and(|it| tool_of(it) == Tool::Agent)
+    });
+    let hue = id.as_deref().map_or(0, hue);
+    let named = StoredValue::new(id.clone());
+    let there = Memo::new(move |_| named.with_value(|it| Where::of(it.as_deref()?)));
+    let goes_there = move || {
+        let there = there.get().filter(|_| is_agent.get())?;
+        let chat = Chat::using();
+        let opens = move |event: web_sys::MouseEvent| {
+            // It is in the line that unfolds the call.
+            event.prevent_default();
+            event.stop_propagation();
+            chat.opens(there);
+        };
+        Some(view! {
+            <button type="button" class="po-icon-button po-agent-opens" aria-label=tr!("chatA-tools.agent.open")
+                title=tr!("chatA-tools.agent.openTitle") on:click=opens>{icon(lu::LuArrowUpRight)}</button>
+        })
+    };
     let (fold, named) = (NodeRef::new(), id.clone());
     comes(
         fold,
@@ -125,8 +166,8 @@ pub fn Called(call: Memo<Option<Call>>) -> impl IntoView {
         move |id| call.with_untracked(|it| it.as_ref().is_some_and(|it| holds(&it.inside, id))),
     );
     view! {
-        <details node_ref=fold class="po-call" data-call=id on:toggle=move |event| unfolded.set(event_target::<web_sys::Element>(&event).has_attribute("open"))>
-            <summary>{head}{inside}{far}{stands}<span class="po-call-took">{time}</span></summary>
+        <details node_ref=fold class="po-call" class=("po-agent", move || is_agent.get()) style=("--po-agent", format!("var(--po-agent-{hue})")) data-call=id on:toggle=move |event| unfolded.set(event_target::<web_sys::Element>(&event).has_attribute("open"))>
+            <summary>{head}{inside}{far}{stands}<span class="po-call-took">{time}</span>{goes_there}</summary>
             // What is not looked at is not drawn: a turn can hold hundreds of them.
             <Show when=move || unfolded.get()>
                 <div class="po-call-whole">

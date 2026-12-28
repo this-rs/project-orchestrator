@@ -452,7 +452,21 @@ pub enum Statement {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// What was said is too long, and is being made shorter.
+    CompactionStarted,
+    /// What it was about was told again after that, or could not be.
+    CompactionRecovery {
+        #[serde(default)]
+        hint_tokens: u32,
+        #[serde(default)]
+        build_latency_ms: u64,
+        #[serde(default)]
+        recovery_success: bool,
+    },
     CompactBoundary {
+        /// `auto`, `manual`.
+        #[serde(default)]
+        trigger: Option<String>,
         #[serde(default)]
         pre_tokens: Option<u64>,
     },

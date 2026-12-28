@@ -105,7 +105,17 @@ pub enum Word {
         tools: usize,
         servers: Vec<(String, bool)>,
     },
-    Compacted(Option<u64>),
+    /// What was said was made shorter: how long it was, and who asked for it.
+    Compacted {
+        before: Option<u64>,
+        by: Option<String>,
+    },
+    /// What it was about was told again after that, or could not be.
+    Recovered {
+        tokens: u32,
+        ms: u64,
+        well: bool,
+    },
     Again {
         attempt: u32,
         of: u32,
@@ -255,6 +265,8 @@ pub struct Transcript {
     pub works: bool,
     pub waiting: Vec<Waiting>,
     hold: Option<Hold>,
+    /// What was said is being made shorter.
+    pub compacts: bool,
     /// The engines that are gone, the first one first.
     pub outages: Vec<Outage>,
     /// The commands and the monitors that run, as the server follows them. None: it did not say.
@@ -548,6 +560,10 @@ impl Transcript {
     fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
         if goes_on(&said.event) {
             self.hold = None;
+            self.compacts = false;
+        }
+        if matches!(said.event, Statement::CompactBoundary { .. }) {
+            self.compacts = false;
         }
         if let Some(mark) = mark(&said.event) {
             if said.seq > 0 {
@@ -944,8 +960,32 @@ impl Transcript {
                 self.standing.model = Some(model.clone());
                 Some(self.adds(said, None, Piece::Word(Word::Model(model.clone()))))
             }
-            Statement::CompactBoundary { pre_tokens } => {
-                Some(self.adds(said, None, Piece::Word(Word::Compacted(*pre_tokens))))
+            Statement::CompactionStarted => {
+                // One that is read again long after is over, whether its end was read or not.
+                self.compacts = !said.replaying && said.seq == 0;
+                None
+            }
+            Statement::CompactBoundary {
+                pre_tokens,
+                trigger,
+            } => {
+                let word = Word::Compacted {
+                    before: *pre_tokens,
+                    by: trigger.clone(),
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::CompactionRecovery {
+                hint_tokens,
+                build_latency_ms,
+                recovery_success,
+            } => {
+                let word = Word::Recovered {
+                    tokens: *hint_tokens,
+                    ms: *build_latency_ms,
+                    well: *recovery_success,
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
             }
             Statement::Retrying {
                 attempt,

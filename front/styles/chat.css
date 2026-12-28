@@ -123,6 +123,7 @@ body[data-chat-pulled] { cursor: col-resize; user-select: none; }
 .po-mode--trust { background: var(--po-success); }
 .po-mode--edits { background: var(--po-info); }
 .po-mode--ask { background: var(--po-warning); }
+.po-origin { display: inline-flex; flex: none; align-items: center; gap: 4px; }
 .po-origin > .po-icon { width: 12px; height: 12px; }
 .po-origin--violet { color: var(--po-violet); }
 .po-origin--blue { color: var(--po-info); }
@@ -905,3 +906,67 @@ p.po-pass-done.po-pass-done { display: flex; align-items: center; gap: 6px; marg
 .po-lacks > ul { margin: 0; padding-inline-start: 16px; list-style: disc; font-size: 12.5px; line-height: 18px; }
 .po-lacks li + li { margin-top: 5px; }
 .po-lacks li::marker { color: var(--po-ink-3); }
+
+/* What was said is made shorter: a point where all of it falls, then a line that says where that was. */
+.po-compacts { position: relative; height: 96px; overflow: hidden; border-radius: 10px; user-select: none; }
+.po-compacts > canvas { position: absolute; inset: 0; width: 100%; height: 96px; }
+.po-compacts > span { position: absolute; inset-inline: 0; bottom: 4px; color: var(--po-accent-ink); font-size: 11px; text-align: center; opacity: .75; }
+.po-compacted { display: flex; align-items: center; justify-content: center; gap: 8px; margin: 6px 0; color: var(--po-ink-3); font-size: 12px; }
+.po-compacted::before, .po-compacted::after { content: ""; flex: 1; border-top: 1px dashed var(--po-edge); }
+.po-compacted > i { position: relative; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--po-accent-ink); box-shadow: 0 0 6px 1px rgba(165, 180, 252, .8); }
+.po-compacted > i::after { content: ""; position: absolute; inset: 0; border: 1px solid var(--po-accent-ink); border-radius: 50%; animation: po-wave .9s ease-out both; }
+.po-compacted > b { padding: 0 6px; border-radius: 5px; background: var(--po-card); font-size: 11px; font-weight: 500; }
+.po-compacted > span { font-size: 11px; }
+/* The ring stops short of the words beside it. */
+@keyframes po-wave { to { scale: 2.8; opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .po-compacted > i::after { animation: none; opacity: 0; } }
+
+/* Several agents at once: each has its colour. */
+:root { --po-agent-1: #818cf8; --po-agent-2: #22d3ee; --po-agent-3: #fbbf24; --po-agent-4: #34d399; --po-agent-5: #f472b6; --po-agent-6: #a78bfa; }
+.po-agent { border-color: color-mix(in srgb, var(--po-agent) 38%, var(--po-line)); }
+.po-agent > summary > .po-call-icon { color: var(--po-agent); }
+/* Where the line is short, what it was asked goes under its name: it is what tells one agent from another. */
+.po-agent { container: agent / inline-size; }
+@container agent (max-width: 480px) {
+  .po-agent > summary { flex-wrap: wrap; row-gap: 0; padding-block: 6px; }
+  .po-agent > summary > b { flex: 1; }
+  .po-agent > summary > .po-call-gist { order: 1; flex: 1 0 100%; padding-left: 55px; }
+  /* What was asked can be in a script that goes the other way: it still begins under the name. */
+  [dir="rtl"] .po-agent > summary > .po-call-gist { padding: 0 55px 0 0; text-align: right; }
+}
+.po-agent-opens { flex: none; width: 28px; height: 28px; margin-block: -6px; }
+.po-agent-opens > .po-icon { width: 13px; height: 13px; }
+.po-call-run { margin-inline-start: 6px; color: var(--po-warning); font-weight: 400; }
+
+/* A file or a picture, small and then as large as the page. */
+.po-typed-with > .po-fact { padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.po-typed-with small { color: var(--po-ink-3); font-size: 11px; }
+.po-typed-with > .po-thumb { display: block; width: 96px; height: 96px; overflow: hidden; border: 1px solid rgba(255, 255, 255, .14); border-radius: 10px; background: rgba(0, 0, 0, .24); }
+.po-thumb > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.po-attached-opens { flex: none; display: block; padding: 0; border: 0; border-radius: 6px; background: none; cursor: zoom-in; }
+.po-attached-opens > img { display: block; }
+.po-picture-opens { display: block; max-width: 100%; padding: 0; border: 0; border-radius: 8px; background: none; cursor: zoom-in; }
+.po-look .vw-feuille { width: min(1100px, calc(100vw - 24px)); max-width: none; }
+.po-look .vw-feuille-titre { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-look-says { margin: 0; padding: 28px 8px; color: var(--po-ink-3); font-size: 13px; text-align: center; }
+.po-look-weighs { flex: 1; display: flex; align-items: center; gap: 6px; color: var(--po-ink-3); font-size: 12px; }
+.po-look-weighs > .po-icon { width: 14px; height: 14px; }
+.po-look-picture { display: block; width: 100%; max-height: calc(100dvh - 210px); padding: 0; border: 0; border-radius: 10px; background: rgba(0, 0, 0, .24); overflow: auto; cursor: zoom-in; }
+.po-look-picture > img { display: block; max-width: 100%; max-height: calc(100dvh - 212px); margin: auto; object-fit: contain; }
+.po-look-picture--real { cursor: zoom-out; }
+.po-look-picture--real > img { max-width: none; max-height: none; }
+.po-look-pages { display: block; width: 100%; height: calc(100dvh - 220px); border: 1px solid var(--po-line); border-radius: 10px; background: #fff; }
+.po-look-sound { display: block; width: 100%; margin: 24px 0; }
+.po-look-film { display: block; width: 100%; max-height: calc(100dvh - 220px); border-radius: 10px; background: #000; }
+.po-look-words { max-height: calc(100dvh - 230px); margin: 0; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: 10px; background: rgba(0, 0, 0, .24); font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.po-chat-toggle { position: relative; }
+.po-chat-toggle > i { position: absolute; top: 2px; inset-inline-end: 1px; display: grid; place-items: center; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--po-warning); color: #1a1d27;
+  font-size: 10px; font-style: normal; font-weight: 600; line-height: 15px; }
+
+/* All the way back to the conversation where it began. */
+.po-elders { gap: 4px 6px; border-bottom: 1px solid var(--po-line); overflow-x: auto; white-space: nowrap; font-size: 12px; scrollbar-width: none; }
+.po-elders > .po-link { flex: none; min-height: 24px; max-width: 180px; padding: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; }
+.po-elders > b { flex: none; max-width: 200px; overflow: hidden; color: var(--po-ink-2); font-weight: 500; text-overflow: ellipsis; }
+.po-elders > .po-icon { color: var(--po-ink-3); }
+[dir="rtl"] .po-elders > .po-icon { scale: -1 1; }

@@ -7,7 +7,6 @@ use leptos_router::hooks::use_query_map;
 use po_contract::documents::{Document, DocumentFormat};
 use po_contract::events::EntityType;
 use uuid::Uuid;
-use wasm_bindgen::JsCast;
 
 use super::notes::page;
 use super::proposals::OfProject;
@@ -20,8 +19,8 @@ use crate::shell::Here;
 use crate::tr;
 use crate::ui::{
     Action, Choice, Each, Empty, Explained, Fact, FilterBar, Form, More, Notices, Page,
-    RelativeTime, Row, RowMenu, Rows, RowsToCome, Search, Select, Tone, TryAgain, icon, size,
-    use_notices,
+    RelativeTime, Row, RowMenu, Rows, RowsToCome, Search, Select, Tone, TryAgain, icon, kept_as,
+    size, use_notices,
 };
 
 /// How many are read at once.
@@ -173,25 +172,7 @@ fn save(notices: Notices, document: &Document) {
         document.filename.clone(),
     );
     leptos::task::spawn_local(async move {
-        let saved = async {
-            let bytes = api::file(&at).await?;
-            let held = web_sys::Url::create_object_url_with_blob(&bytes);
-            let held = held.map_err(|_| Failure::Unreachable)?;
-            let link = leptos::prelude::document().create_element("a");
-            let link = link.map(|it| it.unchecked_into::<web_sys::HtmlAnchorElement>());
-            if let Ok(link) = link {
-                link.set_href(&held);
-                link.set_download(&name);
-                link.click();
-            }
-            // The browser has to have begun to read it.
-            let let_go = move || {
-                let _ = web_sys::Url::revoke_object_url(&held);
-            };
-            gloo_timers::callback::Timeout::new(60_000, let_go).forget();
-            Ok(())
-        };
-        let saved: Asked<()> = saved.await;
+        let saved = kept_as(&at, &name).await;
         if let Err(why) = saved {
             notices.failed(format!("{name} — {}", why.said()));
         }
