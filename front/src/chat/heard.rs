@@ -16,6 +16,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{IntersectionObserver, IntersectionObserverEntry, IntersectionObserverInit};
 
 use super::at;
+use super::beside::now_ms;
 use crate::api::{self, Asked, Failure};
 use crate::talk::beside::Under;
 use crate::talk::line::Listens;
@@ -38,8 +39,14 @@ pub struct Kept {
     events: Vec<HistoryEvent>,
 }
 
+impl Kept {
+    pub fn events(self) -> Vec<HistoryEvent> {
+        self.events
+    }
+}
+
 /// The events of `from..to`, in order: their ranks only grow.
-async fn between<F: Future<Output = Asked<HistoryPage>>>(
+pub async fn between<F: Future<Output = Asked<HistoryPage>>>(
     from: usize,
     to: usize,
     read: impl Fn(usize, usize) -> F,
@@ -162,6 +169,8 @@ pub struct Heard {
     pub earlier: RwSignal<bool>,
     /// What changed and is not drawn yet.
     changed: StoredValue<BTreeSet<usize>>,
+    /// More of it was said, or read.
+    pub tells: Trigger,
     soon: StoredValue<Option<Timeout>, LocalStorage>,
     /// The end of the conversation is on the screen: what comes is followed.
     pub follows: RwSignal<bool>,
@@ -195,6 +204,7 @@ impl Heard {
             under: RwSignal::new(Vec::new()),
             shows: RwSignal::new(None),
             changed: StoredValue::new(BTreeSet::new()),
+            tells: Trigger::new(),
             soon: StoredValue::new_local(None),
             follows: RwSignal::new(true),
             draft,
@@ -235,6 +245,7 @@ impl Heard {
             None => self.kept.with_value(|kept| kept.first),
         };
         self.changed.update_value(BTreeSet::clear);
+        self.tells.notify();
         self.turns.set(now);
         self.earlier.set(first > 0);
         if self.away.get_untracked() != passage.is_some() {
@@ -289,6 +300,22 @@ impl Heard {
         }
     }
 
+    /// How many events come before what is read of it.
+    pub fn first(self) -> usize {
+        self.kept.with_value(|kept| kept.first)
+    }
+
+    /// What is read of it, then what was told since and is kept nowhere yet. None: nobody reads it any more.
+    pub fn with_events<T>(
+        self,
+        reads: impl FnOnce(&[HistoryEvent], &[HistoryEvent]) -> T,
+    ) -> Option<T> {
+        let read = self
+            .kept
+            .try_with_value(|kept| self.told.try_with_value(|told| reads(&kept.events, told)));
+        read.flatten()
+    }
+
     /// Whether the call is in what is read of the conversation.
     pub fn has(self, call: &str) -> bool {
         let turn = self.said.try_with_value(|said| said.turn_of(call));
@@ -314,6 +341,7 @@ impl Heard {
             .changed
             .try_update_value(std::mem::take)
             .unwrap_or_default();
+        self.tells.notify();
         // One reads something else: all of it is drawn when one comes back.
         if self.away.get_untracked() {
             return self.tells_state();
@@ -596,10 +624,13 @@ impl Listens for Heard {
         self.puts_together();
     }
 
-    fn hears(&self, said: HistoryEvent) {
+    fn hears(&self, mut said: HistoryEvent) {
         if self.told.is_disposed() {
             return;
         }
+        // What is told now does not say when: the server dates what it keeps.
+        said.created_at
+            .get_or_insert_with(|| now_ms() as f64 / 1_000.0);
         if matches!(
             said.event,
             Statement::SecretRequest { .. } | Statement::SecretRequestResolved { .. }

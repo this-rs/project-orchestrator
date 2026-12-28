@@ -16,8 +16,8 @@ use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
 use super::{
-    Aside, Chat, anchors, around, at, beside, called, compacts, composer, demands, draft, export,
-    held, piece, row, stops, title, tool, tree,
+    Aside, Chat, View, anchors, around, at, beside, called, compacts, composer, demands, draft,
+    export, held, piece, row, stops, times, title, tool, tree,
 };
 use crate::api;
 use crate::live::{self, Line};
@@ -156,6 +156,7 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
     );
     let parent = Memo::new(move |_| it.read().as_ref()?.spawned_by.as_ref()?.parent_session_id);
     let elders = elders(parent);
+    let place = times::Place::new();
     let body = move || {
         if gone.get() {
             let begins = move |_| chat.begins();
@@ -187,13 +188,40 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
         <Show when=move || chat.aside.get() == Some(Aside::Tree)>
             <Beside title=tr!("chatA-messages.panel.assistantTree")><tree::Tree id=id elders=elders /></Beside>
         </Show>
+        <Show when=move || chat.aside.get() == Some(Aside::Times)>
+            <Beside title=tr!("session.timeline.title") grows=true>
+                {move || open.get().map(|(heard, _, children)| view! { <times::Times heard=heard children=children place=place /> })}
+            </Beside>
+        </Show>
     }
 }
 
 /// What is beside the conversation, or over it where there is no room for both.
 #[component]
-fn Beside(title: String, children: Children) -> impl IntoView {
+fn Beside(
+    title: String,
+    /// It can take the place of the conversation.
+    #[prop(optional)]
+    grows: bool,
+    children: Children,
+) -> impl IntoView {
     let chat = Chat::using();
+    let fills = RwSignal::new(false);
+    let grown = move || {
+        let (is_whole, fills) = (chat.view.get() == View::Whole, fills.get());
+        is_whole && fills
+    };
+    let grow_says = move || match grown() {
+        true => tr!("session.timeline.back"),
+        false => tr!("session.timeline.openPage"),
+    };
+    let grow = move |_| {
+        let is_grown = grown();
+        fills.set(!is_grown);
+        if !is_grown {
+            chat.view.set(View::Whole);
+        }
+    };
     let closes = move || chat.aside.set(None);
     let keys = move |event: web_sys::KeyboardEvent| {
         if event.key() == "Escape" && !event.default_prevented() {
@@ -213,8 +241,12 @@ fn Beside(title: String, children: Children) -> impl IntoView {
         }
     });
     view! {
-        <aside node_ref=aside tabindex="-1" class="po-chat-aside" aria-label=title.clone() on:keydown=keys>
+        <aside node_ref=aside tabindex="-1" class="po-chat-aside" class=("po-chat-aside--fills", grown) aria-label=title.clone() on:keydown=keys>
             <header class="po-chat-head"><h2>{title.clone()}</h2>
+                {grows.then(|| view! {
+                    <button type="button" class="po-icon-button po-chat-wide" aria-label=grow_says title=grow_says on:click=grow>
+                        {move || icon(if grown() { lu::LuMinimize2 } else { lu::LuMaximize2 })}</button>
+                })}
                 <button type="button" class="po-icon-button" aria-label=tr!("ui.close") title=tr!("ui.close") on:click=move |_| closes()>{icon(lu::LuX)}</button></header>
             <div class="po-chat-aside-body">{children()}</div>
         </aside>
@@ -257,7 +289,7 @@ fn Origin(
     let mirror = Memo::new(move |_| it.read().as_ref().is_some_and(|it| it.mirror_of.is_some()));
     let cut = Memo::new(move |_| {
         open.get()
-            .is_some_and(|(_, talk)| talk.state.get() == Line::Cut)
+            .is_some_and(|(_, talk, _)| talk.state.get() == Line::Cut)
     });
     view! {
         <Show when=move || parent.get().is_some()>
@@ -295,10 +327,6 @@ fn Said(
     let chat = Chat::using();
     let heard = Heard::new(id, kept, written(draft::Of::Session(id)));
     let talk = line::open(id, heard);
-    open.set(Some((heard, talk)));
-    on_cleanup(move || {
-        open.try_set(None);
-    });
     provide_context(tool::whole::Of(id));
     provide_context(beside::Followed {
         runs: heard.runs,
@@ -308,6 +336,10 @@ fn Said(
     let stops = stops::Stops::new(id, heard, session);
     let children = around::opened(id, heard, session);
     around::Where::provide(children);
+    open.set(Some((heard, talk, children)));
+    on_cleanup(move || {
+        open.try_set(None);
+    });
     watches(heard);
     heard.to_the_end();
     let notices = use_notices();

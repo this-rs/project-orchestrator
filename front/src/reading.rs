@@ -104,6 +104,14 @@ impl<T: Clone + Send + Sync + 'static> Reading<T> {
         })
     }
 
+    /// The same, for whoever does not wait for it to change.
+    pub fn known(&self) -> Option<T> {
+        self.state.try_with_untracked(|state| match state {
+            Answer::Ready(known) => Some(known.clone()),
+            _ => None,
+        })?
+    }
+
     /// Changes what is shown before the server says it again.
     pub fn amend(&self, how: impl FnOnce(&mut T)) {
         self.state.update(|state| {
