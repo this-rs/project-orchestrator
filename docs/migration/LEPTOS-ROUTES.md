@@ -15,7 +15,7 @@ With both frontends installed, mixed mode keeps React on the original paths and 
 | `/auth/callback` | Original address | Serves the Leptos shell in place, keeping the provider code in the browser URL. A live OAuth flow remains unverified. |
 | `/setup` | `/next/` | A configured server redirects to the picker. On an unconfigured server Leptos shows the operator instructions and can recheck setup status. [First boot](../../e2e/firstboot.cjs) tests that the browser cannot write configuration. The native wizard is separate. |
 | `/today` | `/next/?open=today` | Select a workspace to open its day plan. The former global view spans workspaces. |
-| `/settings` | `/next/settings` | #1616 personal model settings and server delegation limit. Native desktop preferences remain outside scope. |
+| `/settings` | `/next/settings` | #1616 personal model settings and server delegation limit; the address of the server for a phone, with the code to scan. Native desktop preferences remain outside scope. |
 | `/providers` | `/next/providers` | #1616 provider instances and server roles. Verify consent and project policy separately. |
 | `/vault` | `/next/vault` | #1616 status, metadata and lock action. Unlocking and access to secret values stay with the native vault. |
 | `/workspaces` | `/next/` | Opens the picker. React could open projects in the last workspace. |
@@ -49,7 +49,7 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `decisions`, `decisions/:decisionId` | Decisions, Decision | #1614 checked a migrated link. Separate loss tests exercised creation and deletion. |
 | `code` | Code | Workspace search over paths and signatures. Full editor behavior remains unverified. |
 | `skills`, `skills/:id` | Skills, Skill | At the level of React, and in its place in the menu. The skills of every project of the workspace, page by page, by status, project and words; writing, importing from a file, looking for them among the notes; what the projects show to each other. One skill: what is measured of it, its health, its members, its triggers, its template, asking it as an agent would, exporting. A choice of status offers only where one can go, and archiving, which has no way back, asks first. Missing on both sides: adding a member from there. |
-| `personas`, `personas/:id` | Personas, Persona | Global and project filtering. |
+| `personas`, `personas/:id` | Personas, Persona | At the level of React. Those of every project of the workspace and those of none in one request, by status, with what each knows best; several deleted together. One persona: how it does, how it works, what it is told, all that it is linked to by its name. Made of nothing, of a function, of files, or of a group that the analysis of the code found. Not there: the coverage and the freshness that React shows, which nothing measures. |
 | `feature-graphs`, `feature-graphs/:id` | FeatureGraphs, FeatureGraph | Graph details and entity inclusion. Visual editing remains unverified. |
 | `protocols`, `protocols/:protocolId` | Protocols, Protocol | Basic edits and initial transition. Full state machine editing remains unverified. |
 | `rfcs`, `rfcs/:rfcId` | Proposals, Proposal | Content and status transitions. |
