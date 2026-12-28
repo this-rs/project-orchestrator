@@ -43,12 +43,14 @@ pose() { [ -f "$CONFIG" ] || refuser "rien n'est posé dans $DOSSIER"; }
 # entre_guillemets <texte> : pour du YAML et pour du JSON.
 entre_guillemets() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
 pour_xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+# Et non `… | grep -q`, qui s'arrête au premier trouvé : ce qui écrit encore échoue, et avec `pipefail` c'est « absent ».
+contient() { case "$1" in *"$2"*) return 0 ;; esac; return 1; }
 occupe() { (: < "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
 
 # ── Le service ──
 domaine() { if launchctl print "gui/$(id -u)" > /dev/null 2>&1; then echo "gui/$(id -u)"; else echo "user/$(id -u)"; fi; }
 tourne() { launchctl print "$(domaine)/$NOM" > /dev/null 2>&1; }
-vit() { launchctl print "$(domaine)/$NOM" 2> /dev/null | grep -q 'state = running'; }
+vit() { contient "$(launchctl print "$(domaine)/$NOM" 2> /dev/null)" 'state = running'; }
 repond() { curl -sf -m 5 -o /dev/null "$(adresse)/health"; }
 
 arreter() {
@@ -167,7 +169,7 @@ projet() {
   # `projects/x/backend` : « backend » ne dirait pas de quoi.
   case "$nom" in backend | frontend | server | web | app) nom="$(basename "$(dirname "$dossier")") $nom" ;; esac
   entrer
-  if demander GET '/api/projects?limit=100' | grep -qF "\"root_path\":$(entre_guillemets "$dossier")"; then
+  if contient "$(demander GET '/api/projects?limit=100')" "\"root_path\":$(entre_guillemets "$dossier")"; then
     dire "  $nom : déjà là"
     return 0
   fi

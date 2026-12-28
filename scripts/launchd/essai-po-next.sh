@@ -33,19 +33,20 @@ jeton() {
   curl -sf -H 'Content-Type: application/json' -d "{\"email\":\"$(id -un)@po.next\",\"password\":\"$passe\"}" \
     $base/auth/login | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
 }
+montre() { case "$(lire "$1")" in *"$2"*) return 0 ;; esac; return 1; }
 lire() { curl -sf -H "Authorization: Bearer $JETON" "$base$1"; }
 JETON="$(jeton)"
 [ -n "$JETON" ] || rater "la connexion"
 
 dire "Les écrans sont ceux en Leptos"
-curl -sfL $base/ | grep -qi 'wasm' || rater "la page n'est pas celle des écrans en Leptos"
+case "$(curl -sfL $base/)" in *wasm*) ;; *) rater "la page n'est pas celle des écrans en Leptos" ;; esac
 [ "$(curl -s -o /dev/null -w '%{http_code}' $base/api/projects)" = 401 ] || rater "les projets se lisent sans compte"
 
 dire "Le projet se lit"
 slug="$(lire '/api/projects?limit=5' | sed -n 's/.*"slug":"\([^"]*\)".*/\1/p')"
 [ -n "$slug" ] || rater "le projet n'est pas là"
 essais=0
-until lire "/api/projects/$slug/code/map" | grep -q '"kind":"folder"'; do
+until montre "/api/projects/$slug/code/map" '"kind":"folder"'; do
   essais=$((essais + 1))
   [ $essais -lt 60 ] || rater "aucun dossier du code après dix minutes"
   sleep 10
@@ -58,12 +59,12 @@ dire "Arrêter, reprendre : le projet est encore là"
 ! curl -s -m 2 -o /dev/null $base/health || rater "il répond encore"
 "$PO" demarrer > /dev/null
 JETON="$(jeton)"
-lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "le projet n'a pas survécu à un arrêt"
+montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "le projet n'a pas survécu à un arrêt"
 
 dire "Montrer les données de l'autre PO quand elles ne sont pas là : refusé, et l'on revient à sa base"
 ! NEO4J_URI=bolt://127.0.0.1:9 NEO4J_USER=neo4j NEO4J_PASSWORD=x "$PO" mes-donnees --oui || rater "une base absente a été montrée"
 JETON="$(jeton)"
-lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue après un refus"
+montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue après un refus"
 
 if [ -n "$neo4j" ]; then
   cypher() { "$neo4j/bin/cypher-shell" -a "$NEO4J_URI" --format plain "$1"; }
@@ -76,16 +77,16 @@ if [ -n "$neo4j" ]; then
   original="$(cypher "$tout")"
   NEO4J_USER=neo4j NEO4J_PASSWORD=x "$PO" mes-donnees --oui
   JETON="$(jeton)"
-  lire '/api/projects?limit=5' | grep -q '"slug":"de-l-autre-po"' || rater "le projet de l'autre PO n'est pas montré"
-  ! lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "les deux bases sont mêlées"
-  lire '/api/plans?limit=5' | grep -q 'Un plan de l autre PO' || rater "le plan de l'autre PO n'est pas montré"
+  montre '/api/projects?limit=5' '"slug":"de-l-autre-po"' || rater "le projet de l'autre PO n'est pas montré"
+  ! montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "les deux bases sont mêlées"
+  montre '/api/plans?limit=5' 'Un plan de l autre PO' || rater "le plan de l'autre PO n'est pas montré"
   [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $JETON" -H 'Content-Type: application/json' \
     -d '{"name":"x"}' $base/api/projects)" = 503 ] || rater "une copie en lecture seule s'écrit"
   ! "$PO" projet "$depot" || rater "un projet se donne à une copie en lecture seule"
   "$PO" ma-base
   JETON="$(jeton)"
-  lire '/api/projects?limit=5' | grep -q "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue"
-  ! lire '/api/projects?limit=5' | grep -q '"slug":"de-l-autre-po"' || rater "la copie est restée"
+  montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "sa base n'est pas revenue"
+  ! montre '/api/projects?limit=5' '"slug":"de-l-autre-po"' || rater "la copie est restée"
   [ "$original" = "$(cypher "$tout")" ] || rater "la base de l'autre PO a changé"
   [ -z "$(ls "$HOME/.po-next/tmp" | grep po-disposable || true)" ] || rater "la copie n'a pas été jetée"
 fi
