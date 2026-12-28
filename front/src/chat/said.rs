@@ -16,8 +16,8 @@ use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
 use super::{
-    Chat, anchors, around, at, beside, called, compacts, composer, demands, draft, export, held,
-    piece, row, stops, title, tool,
+    Aside, Chat, anchors, around, at, beside, called, compacts, composer, demands, draft, export,
+    held, piece, row, stops, title, tool, tree,
 };
 use crate::api;
 use crate::live::{self, Line};
@@ -154,6 +154,8 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
     let gone = Memo::new(
         move |_| matches!(&*session.state.read(), Answer::Failed(why) if why.is_not_there()),
     );
+    let parent = Memo::new(move |_| it.read().as_ref()?.spawned_by.as_ref()?.parent_session_id);
+    let elders = elders(parent);
     let body = move || {
         if gone.get() {
             let begins = move |_| chat.begins();
@@ -179,9 +181,43 @@ pub fn Conversation(id: Uuid) -> impl IntoView {
     };
     view! {
         <Head id=id it=it gone=gone open=open on_name=name on_links=Callback::new(move |()| session.again()) />
-        <Origin it=it open=open />
+        <Origin it=it open=open elders=elders />
         <anchors::Anchors id=id />
         <div class="po-chat-talk">{body}</div>
+        <Show when=move || chat.aside.get() == Some(Aside::Tree)>
+            <Beside title=tr!("chatA-messages.panel.assistantTree")><tree::Tree id=id elders=elders /></Beside>
+        </Show>
+    }
+}
+
+/// What is beside the conversation, or over it where there is no room for both.
+#[component]
+fn Beside(title: String, children: Children) -> impl IntoView {
+    let chat = Chat::using();
+    let closes = move || chat.aside.set(None);
+    let keys = move |event: web_sys::KeyboardEvent| {
+        if event.key() == "Escape" && !event.default_prevented() {
+            event.prevent_default();
+            event.stop_propagation();
+            closes();
+        }
+    };
+    // The keyboard goes there, unless one is among the conversations, or writes.
+    let aside = NodeRef::<leptos::html::Aside>::new();
+    Effect::new(move |_| {
+        let Some(aside) = aside.get() else { return };
+        let held = document().active_element();
+        let stays = held.and_then(|it| it.closest(".po-chat-list, textarea").ok().flatten());
+        if stays.is_none() {
+            let _ = aside.focus();
+        }
+    });
+    view! {
+        <aside node_ref=aside tabindex="-1" class="po-chat-aside" aria-label=title.clone() on:keydown=keys>
+            <header class="po-chat-head"><h2>{title.clone()}</h2>
+                <button type="button" class="po-icon-button" aria-label=tr!("ui.close") title=tr!("ui.close") on:click=move |_| closes()>{icon(lu::LuX)}</button></header>
+            <div class="po-chat-aside-body">{children()}</div>
+        </aside>
     }
 }
 
@@ -211,10 +247,13 @@ fn elders(parent: Memo<Option<Uuid>>) -> Reading<Vec<(Uuid, String)>> {
 
 /// Where it comes from, whether one can write in it, and whether one hears it.
 #[component]
-fn Origin(it: Memo<Option<ConversationSeen>>, open: Open) -> impl IntoView {
+fn Origin(
+    it: Memo<Option<ConversationSeen>>,
+    open: Open,
+    elders: Reading<Vec<(Uuid, String)>>,
+) -> impl IntoView {
     let chat = Chat::using();
     let parent = Memo::new(move |_| it.read().as_ref()?.spawned_by.as_ref()?.parent_session_id);
-    let elders = elders(parent);
     let mirror = Memo::new(move |_| it.read().as_ref().is_some_and(|it| it.mirror_of.is_some()));
     let cut = Memo::new(move |_| {
         open.get()

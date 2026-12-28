@@ -9,7 +9,7 @@ use super::attach::Attach;
 use super::export::markdown;
 use super::heard::Heard;
 use super::rename::Renames;
-use super::{Chat, View, at, title};
+use super::{Aside, Chat, View, at, title, tree};
 use crate::api;
 use crate::live::Line;
 use crate::nav::Concept;
@@ -160,6 +160,12 @@ pub fn Head(
             return None;
         }
         let whole = chat.view.get() == View::Whole;
+        let has_tree = it.read().as_ref().is_some_and(tree::has_one);
+        let is_shown = move || chat.aside.get() == Some(Aside::Tree);
+        let tree_says = move || match is_shown() {
+            true => tr!("chatA-messages.panel.hideTree"),
+            false => tr!("chatA-messages.panel.showTree"),
+        };
         let mut all = vec![Action::new(
             tr!("front.chat.rename"),
             lu::LuPencil,
@@ -170,6 +176,11 @@ pub fn Head(
             lu::LuLink2,
             move || attaches.set(true),
         ));
+        if !whole && has_tree {
+            all.push(Action::new(tree_says(), lu::LuListTree, move || {
+                chat.shows_aside(Aside::Tree)
+            }));
+        }
         if !whole {
             all.push(Action::new(
                 tr!("chatA-messages.panel.copyChat"),
@@ -185,6 +196,10 @@ pub fn Head(
         let delete = Action::new(tr!("siteKnowledge.shared.delete"), lu::LuTrash2, delete);
         all.push(delete.once_sure(tr!("front.chat.deleteTitle"), tr!("front.chat.deleteSays")));
         view! {
+            {(whole && has_tree).then(|| view! {
+                <button type="button" class="po-icon-button po-chat-wide" class:po-icon-button--on=is_shown aria-pressed=move || is_shown().to_string()
+                    aria-label=tree_says title=tree_says on:click=move |_| chat.shows_aside(Aside::Tree)>{icon(lu::LuListTree)}</button>
+            })}
             {whole.then(|| view! {
                 <button type="button" class="po-icon-button po-chat-wide" aria-label=tr!("chatA-messages.panel.copyChat")
                     title=tr!("chatA-messages.panel.copyChat") on:click=move |_| copy()>{icon(lu::LuClipboardCopy)}</button>

@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::beside::{now_ms, ticks};
 use super::heard::Heard;
 use super::piece::lasts;
+use super::ran::Ran;
 use super::row::{cost, short_model};
 use super::stops::{Choice, Stop, Stops};
 use super::{Chat, at, title};
@@ -448,11 +449,21 @@ fn Over(over: Memo<Vec<ConversationSeen>>, ones: Memo<Vec<One>>) -> impl IntoVie
         let id = it.session.id;
         let at = it.created_at.map(|it| it.timestamp_millis());
         let name = title(&it);
+        let run = it.spawned_by.as_ref().and_then(|by| by.run_id.clone());
+        let unfolded = RwSignal::new(false);
+        let folds = run.is_some().then(|| {
+            let label = tr!("front.chat.ran.show", name = name);
+            view! {
+                <button type="button" class="po-icon-button po-around-folds" aria-expanded=move || unfolded.get().to_string() aria-label=label.clone() title=label
+                    on:click=move |_| unfolded.update(|it| *it = !*it)>{icon(lu::LuChevronDown)}</button>
+            }
+        });
+        let ran = run.map(|run| view! { <Show when=move || unfolded.get()><Ran run=run.clone() session=id /></Show> });
         view! {
             <li><span class="po-around-who">{icon(lu::LuLayers)}</span>
                 <button type="button" class="po-around-opens" title=name.clone() on:click=move |_| chat.opens(id)><bdi>{name.clone()}</bdi></button>
                 <span class="po-around-time">{cost(&it)}</span><span class="po-tag-s">{short_model(&it.model).to_string()}</span>
-                {at.map(|at| view! { <span class="po-around-time"><RelativeTime ms=at /></span> })}</li>
+                {at.map(|at| view! { <span class="po-around-time"><RelativeTime ms=at /></span> })}{folds}{ran}</li>
         }
     };
     let says = move || {
