@@ -1,14 +1,17 @@
 //! The 3D scenes that an agent describes in a text (```` ```iso-scene ````): they are checked, built before one's eyes, and
 //! one goes round them by hand. One that is wrong says what is to be corrected, and breaks nothing.
 
+mod code;
 mod flat;
 mod gl;
+mod made;
 mod plan;
 mod stage;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gloo_timers::callback::Interval;
 use icondata_lu as lu;
@@ -16,8 +19,10 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use po_scene::{Look, Picture, Scene, Show, Told};
 
+use self::code::Code;
+use self::made::Made;
 use self::plan::Plan;
-use self::stage::{Clock, Drawn, Hand, Stage};
+use self::stage::{Clock, Drawn, Hand, Mark, Stage, numbers};
 use super::{Sheet, icon};
 use crate::tr;
 
@@ -29,8 +34,8 @@ impl Drawn for Scene {
         Scene::at(self, look)
     }
 
-    fn feet(&self, look: &Look) -> Vec<[f64; 2]> {
-        Scene::feet(self, look)
+    fn marks(&self, look: &Look, _wide: f64) -> Vec<Mark> {
+        numbers(self.feet(look))
     }
 }
 
@@ -49,6 +54,8 @@ struct Named {
 pub fn Shown(source: String) -> impl IntoView {
     match po_scene::read(&source) {
         Ok(Told::Plan(id)) => view! { <Plan id=id /> }.into_any(),
+        Ok(Told::Structure(it)) => view! { <Made it=Signal::stored(Arc::from(it)) /> }.into_any(),
+        Ok(Told::Code(asked)) => view! { <Code asked=*asked /> }.into_any(),
         Ok(Told::Show(show)) => view! { <Described show=show /> }.into_any(),
         Err(wrong) => view! { <Refused wrong=wrong source=source /> }.into_any(),
     }
@@ -173,6 +180,9 @@ fn Board(
     /// It goes with something else: it is not built again.
     #[prop(optional)]
     is_live: bool,
+    /// What else is said of it, under it.
+    #[prop(optional, into)]
+    says: Option<ViewFn>,
 ) -> impl IntoView {
     let is_wide = RwSignal::new(false);
     let scene = StoredValue::new_local(scene);
@@ -207,8 +217,12 @@ fn Board(
         })
     };
     let close = Callback::new(move |()| is_wide.set(false));
+    // What is laid out from what it is made of has its own depth.
+    let has_depth = says.is_none();
+    let says = StoredValue::new(says);
+    let said = move || says.get_value().map(|it| it.run());
     view! {
-        <figure class="po-figure po-scene">
+        <figure class="po-figure po-scene" class=("po-scene--made", !has_depth)>
             <figcaption>
                 <span dir="auto">{title}</span>
                 {again}
@@ -217,13 +231,15 @@ fn Board(
             </figcaption>
             {stage(false)}
             {move || opens(hand, parts)}
+            {said()}
             {words}
         </figure>
         {move || is_wide.get().then(|| view! {
             <div class="po-figure-wide">
-                <Sheet title=title.get_untracked() on_close=close actions=move || views(hand, again)>
+                <Sheet title=title.get_untracked() on_close=close actions=move || views(hand, has_depth, again)>
                     {stage(true)}
                     {opens(hand, parts)}
+                    {said()}
                     <p class="po-scene-hint">{tr!("front.scene.hint")}</p>
                     {words}
                 </Sheet>
@@ -268,6 +284,7 @@ fn opens(hand: Hand, parts: StoredValue<Vec<String>>) -> Option<impl IntoView> {
 /// From where one looks at it.
 fn views<A: IntoView + 'static>(
     hand: Hand,
+    has_depth: bool,
     again: impl Fn() -> A + Send + 'static,
 ) -> impl IntoView {
     use std::f64::consts::FRAC_PI_2;
@@ -284,7 +301,7 @@ fn views<A: IntoView + 'static>(
             {all.map(|(says, around, over)| view! {
                 <button type="button" class="po-chip" on:click=move |_| hand.looks(around, over)>{says}</button>
             }).collect_view()}
-            {pressed(is_deep, tr!("front.scene.depth"), move || hand.is_deep.set(Some(!is_deep.get_untracked())))}
+            {has_depth.then(|| pressed(is_deep, tr!("front.scene.depth"), move || hand.is_deep.set(Some(!is_deep.get_untracked()))))}
             {again}
         </div>
     }

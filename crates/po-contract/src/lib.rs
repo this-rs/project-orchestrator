@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod catalog;
+pub mod code;
 pub mod consent;
 pub mod conversations;
 pub mod dates;

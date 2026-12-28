@@ -9,17 +9,23 @@ in vec4 color;
 in vec2 kind;
 uniform vec3 lamp;
 uniform vec3 from;
+uniform mat4 lit;
 uniform sampler2DShadow shadow;
 out vec4 seen;
 
 float sun(vec3 look) {
-    if (any(lessThan(shade, vec3(0.0))) || any(greaterThan(shade, vec3(1.0)))) return 1.0;
-    // The more a face leans, the more it would darken itself.
-    float lean = 0.0016 + 0.004 * (1.0 - max(dot(look, lamp), 0.0));
-    vec2 part = 1.3 / vec2(textureSize(shadow, 0));
+    vec2 points = vec2(textureSize(shadow, 0));
+    // One point of what the lamp sees is a small square: a face that leans would be darkened by itself. One looks a little
+    // over it, as far as the points that are looked at go.
+    float wide = 2.0 / (points.x * length(vec3(lit[0].x, lit[1].x, lit[2].x)));
+    float day = max(dot(look, lamp), 0.0);
+    float over = wide * (0.6 + 2.8 * sqrt(1.0 - day * day));
+    vec3 at = shade + 0.5 * mat3(lit) * look * over;
+    if (any(lessThan(at, vec3(0.0))) || any(greaterThan(at, vec3(1.0)))) return 1.0;
+    vec2 part = 1.3 / points;
     float all = 0.0;
     for (int n = -1; n <= 1; n++)
-        for (int k = -1; k <= 1; k++) all += texture(shadow, vec3(shade.xy + vec2(n, k) * part, shade.z - lean));
+        for (int k = -1; k <= 1; k++) all += texture(shadow, vec3(at.xy + vec2(n, k) * part, at.z - 0.0008));
     return all / 9.0;
 }
 
@@ -31,7 +37,8 @@ vec3 written(vec3 light) {
 void main() {
     vec3 look = normalize(way);
     float edge = pow(1.0 - max(dot(look, from), 0.0), 3.0);
-    if (color.a < 1.0) {
+    // Between the corners of a face seen in perspective, what is 1 at each of them is not quite 1.
+    if (color.a < 0.99) {
         seen = vec4(written(color.rgb), color.a + 0.5 * edge);
         return;
     }

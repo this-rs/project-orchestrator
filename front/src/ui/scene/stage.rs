@@ -19,8 +19,60 @@ use super::gl::Drawer;
 /// What is on a stage.
 pub trait Drawn {
     fn at(&self, look: &Look) -> Picture;
-    /// Where the number of each station goes: from the left and from the top, 1 being all of it.
-    fn feet(&self, look: &Look) -> Vec<[f64; 2]>;
+    /// What is written over it, in a picture that is so wide.
+    fn marks(&self, look: &Look, wide: f64) -> Vec<Mark>;
+
+    /// Whether something moves in it.
+    fn moves(&self, _look: &Look) -> bool {
+        true
+    }
+
+    /// Whether one can choose what is in it by touching it.
+    fn is_chosen(&self) -> bool {
+        false
+    }
+
+    /// What is there in the picture.
+    fn under(&self, _look: &Look, _at: [f64; 2]) -> Option<usize> {
+        None
+    }
+}
+
+/// Something written over a scene: from its left and from its top, 1 being all of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    pub at: [f64; 2],
+    pub text: String,
+    pub is: Is,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Is {
+    /// The number of a station, which is said under the scene.
+    Number,
+    Name,
+    /// The name of what holds others.
+    Ground,
+}
+
+impl Is {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Number => "po-stage-foot",
+            Self::Name => "po-stage-name",
+            Self::Ground => "po-stage-name po-stage-name--ground",
+        }
+    }
+}
+
+/// The numbers of stations, in their order.
+pub fn numbers(feet: Vec<[f64; 2]>) -> Vec<Mark> {
+    let one = |(n, at): (usize, [f64; 2])| Mark {
+        at,
+        text: (n + 1).to_string(),
+        is: Is::Number,
+    };
+    feet.into_iter().enumerate().map(one).collect()
 }
 
 /// How one looks at a scene. It is the same where it is small and where it is large.
@@ -145,6 +197,8 @@ struct Film {
     apart: f64,
     /// It is to be drawn, even if nothing moves.
     is_asked: bool,
+    /// Something moves in what was drawn: the next picture is not the same.
+    is_moving: bool,
     /// How long the pictures take to come, when they come one after the other.
     slow: f64,
     fine: f64,
@@ -194,13 +248,15 @@ pub fn Stage(
             kept.dispose();
         });
     });
-    let feet = RwSignal::new(Vec::<[f64; 2]>::new());
+    let marks = RwSignal::new(Vec::<Mark>::new());
     let picture = move || {
         let scene = scene.get_value();
-        is_near.get().then(|| view! { <Projected scene=scene changed=changed hand=hand clock=clock is_paused=is_paused feet=feet /> })
+        is_near.get().then(|| view! { <Projected scene=scene changed=changed hand=hand clock=clock is_paused=is_paused marks=marks /> })
     };
 
     let fingers = StoredValue::new_local(HashMap::<i32, [f64; 2]>::new());
+    // How far what holds it went: what does not go anywhere touches.
+    let gone = StoredValue::new(0.0_f64);
     let size = move || {
         room.get_untracked().map_or([1.0, 1.0], |it| {
             [
@@ -212,6 +268,9 @@ pub fn Stage(
     let down = move |event: PointerEvent| {
         if event.pointer_type() == "mouse" && !matches!(event.button(), 0 | 2) {
             return;
+        }
+        if fingers.with_value(HashMap::is_empty) {
+            gone.set_value(0.0);
         }
         fingers.update_value(|all| {
             all.insert(
@@ -227,7 +286,7 @@ pub fn Stage(
     let moves = move |event: PointerEvent| {
         let now = [f64::from(event.client_x()), f64::from(event.client_y())];
         let [wide, high] = size();
-        let gone = fingers.try_update_value(|all| {
+        let went = fingers.try_update_value(|all| {
             let before = *all.get(&event.pointer_id())?;
             let other = all
                 .iter()
@@ -236,10 +295,11 @@ pub fn Stage(
             all.insert(event.pointer_id(), now);
             Some((before, other))
         });
-        let Some((before, other)) = gone.flatten() else {
+        let Some((before, other)) = went.flatten() else {
             return;
         };
         let (x, y) = (now[0] - before[0], now[1] - before[1]);
+        gone.update_value(|it| *it += x.hypot(y) + if other.is_some() { 99.0 } else { 0.0 });
         if let Some(other) = other {
             // Two fingers: how far they are says how near it is, and their middle where it is.
             let far = |a: [f64; 2]| (a[0] - other[0]).hypot(a[1] - other[1]).max(1.0);
@@ -258,7 +318,36 @@ pub fn Stage(
         // What one holds goes where the hand goes.
         hand.turns(-x / wide * 3.2, over);
     };
+    // What is touched is chosen; once more, or beside all of it, nothing is.
+    let touches = move |event: &PointerEvent| {
+        let (Some(room), [wide, high]) = (room.get_untracked(), size()) else {
+            return;
+        };
+        let edge = room.get_bounding_client_rect();
+        let at = [
+            (f64::from(event.client_x()) - edge.left()) / wide,
+            (f64::from(event.client_y()) - edge.top()) / high,
+        ];
+        let look = Look {
+            aspect: wide / high,
+            ..hand.look()
+        };
+        let under = scene.with_value(|it| {
+            let scene = it.borrow();
+            scene.is_chosen().then(|| scene.under(&look, at))
+        });
+        if let Some(under) = under {
+            hand.only
+                .update(|it| *it = under.filter(|n| *it != Some(*n)));
+        }
+    };
     let up = move |event: PointerEvent| {
+        const STILL: f64 = 6.0;
+        let is_last =
+            fingers.with_value(|all| all.len() == 1 && all.contains_key(&event.pointer_id()));
+        if is_last && event.type_() == "pointerup" && gone.get_value() < STILL {
+            touches(&event);
+        }
         fingers.update_value(|all| {
             all.remove(&event.pointer_id());
         });
@@ -294,8 +383,8 @@ pub fn Stage(
             on:wheel=wheel on:keydown=keys on:dblclick=move |_| hand.looks(0.0, 0.0)
             on:contextmenu=|event: MouseEvent| event.prevent_default()>
             {picture}
-            {move || feet.get().into_iter().enumerate().map(|(n, [x, y])| view! {
-                <span class="po-stage-foot" aria-hidden="true" style:left=format!("{:.2}%", x * 100.0) style:top=format!("{:.2}%", y * 100.0)>{n + 1}</span>
+            {move || marks.get().into_iter().map(|it| view! {
+                <span class=it.is.class() aria-hidden="true" dir="auto" style:left=format!("{:.2}%", it.at[0] * 100.0) style:top=format!("{:.2}%", it.at[1] * 100.0)>{it.text}</span>
             }).collect_view()}
         </div>
     }
@@ -309,7 +398,7 @@ fn Projected(
     hand: Hand,
     clock: Clock,
     is_paused: Signal<bool>,
-    feet: RwSignal<Vec<[f64; 2]>>,
+    marks: RwSignal<Vec<Mark>>,
 ) -> impl IntoView {
     let canvas = NodeRef::<html::Canvas>::new();
     let film = Rc::new(RefCell::new(None::<Film>));
@@ -333,8 +422,8 @@ fn Projected(
             frame.set(None);
             if let Some(film) = &mut *film.borrow_mut() {
                 let goes = !clock.is_still.get_untracked() && !is_paused.get_untracked();
-                film.turn(now, &scene, hand, clock, feet, goes);
-                if goes {
+                film.turn(now, &scene, hand, clock, marks, goes);
+                if goes && film.is_moving {
                     asks();
                 }
             }
@@ -358,6 +447,7 @@ fn Projected(
                 last: 0.0,
                 apart: 0.0,
                 is_asked: true,
+                is_moving: true,
                 slow: 0.0,
                 fine: FINEST,
             });
@@ -407,7 +497,7 @@ fn Projected(
     on_cleanup(move || {
         watched.with_value(|it| it.0.as_ref().inspect(|it| it.disconnect()).is_some());
         ends.with_value(|ends| ends());
-        feet.try_set(Vec::new());
+        marks.try_set(Vec::new());
     });
     // Where a browser took it back, what was sent to the graphics card is sent again.
     let lost = move |event: web_sys::Event| event.prevent_default();
@@ -431,7 +521,7 @@ impl Film {
         scene: &Rc<RefCell<dyn Drawn>>,
         hand: Hand,
         clock: Clock,
-        feet: RwSignal<Vec<[f64; 2]>>,
+        marks: RwSignal<Vec<Mark>>,
         goes: bool,
     ) {
         let since = now - self.drawn;
@@ -490,14 +580,17 @@ impl Film {
                 flat::draw(&self.canvas, &picture);
             }
         }
-        let now_at = scene.feet(&look);
-        let near =
-            |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).abs() < 5e-4 && (a[1] - b[1]).abs() < 5e-4;
-        let same = feet.with_untracked(|old| {
+        self.is_moving = scene.moves(&look);
+        let now_at = scene.marks(&look, wide);
+        let near = |a: &Mark, b: &Mark| {
+            let is_near = |n: usize| (a.at[n] - b.at[n]).abs() < 5e-4;
+            a.text == b.text && a.is == b.is && is_near(0) && is_near(1)
+        };
+        let same = marks.with_untracked(|old| {
             old.len() == now_at.len() && old.iter().zip(&now_at).all(|(a, b)| near(a, b))
         });
         if !same {
-            feet.set(now_at);
+            marks.set(now_at);
         }
         self.drawn = now;
         self.is_asked = false;

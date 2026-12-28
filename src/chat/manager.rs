@@ -1294,6 +1294,8 @@ pub struct ChatManager {
     /// The `refs_v1` switch (on unless `REFS_V1=0`): whether the API layer folds
     /// `refs` into messages and the server announces the capability.
     pub(crate) refs_v1: bool,
+    /// The screens that show the conversations are those in Leptos, and no others.
+    pub(crate) is_leptos: bool,
     /// Where the documents attached to a message live: the agent engine reads the
     /// attached images from it to send them inline (`documents.storage_dir`).
     pub(crate) document_store: crate::documents::store::DocumentStore,
@@ -4424,6 +4426,7 @@ impl ChatManager {
             turn_routing: Arc::new(super::agent_hooks::TurnRouting::default()),
             resume_locks: Arc::new(SessionLocks::default()),
             refs_v1: crate::refs::flag::from_env(),
+            is_leptos: false,
             document_store: crate::documents::store::DocumentStore::new(
                 crate::documents::store::default_storage_dir(),
             ),
@@ -4561,6 +4564,7 @@ impl ChatManager {
             turn_routing: Arc::new(super::agent_hooks::TurnRouting::default()),
             resume_locks: Arc::new(SessionLocks::default()),
             refs_v1: crate::refs::flag::from_env(),
+            is_leptos: false,
             document_store: crate::documents::store::DocumentStore::new(
                 crate::documents::store::default_storage_dir(),
             ),
@@ -4663,6 +4667,21 @@ impl ChatManager {
     pub fn with_refs_v1(mut self, on: bool) -> Self {
         self.refs_v1 = on;
         self
+    }
+
+    /// Which screens show the conversations: an agent is only told of what they draw.
+    pub fn with_leptos_screens(mut self, on: bool) -> Self {
+        self.is_leptos = on;
+        self
+    }
+
+    fn scenes_for(&self, audience: &super::composer::PromptAudience) -> super::composer::Scenes {
+        use super::composer::Scenes;
+        match (audience.displays_scenes(), self.is_leptos) {
+            (false, _) => Scenes::None,
+            (true, false) => Scenes::Stations,
+            (true, true) => Scenes::Structures,
+        }
     }
 
     /// Whether `refs_v1` is on: the API layer folds `refs` into messages and
@@ -6902,7 +6921,7 @@ impl ChatManager {
         let Some(slug) = project_slug else {
             let input = ComposerInput {
                 cite_refs: self.refs_v1,
-                iso_scene: audience.displays_scenes(),
+                scenes: self.scenes_for(audience),
                 context_window,
                 audience: audience.clone(),
                 ..Default::default()
@@ -6920,7 +6939,7 @@ impl ChatManager {
                 );
                 let input = ComposerInput {
                     cite_refs: self.refs_v1,
-                    iso_scene: audience.displays_scenes(),
+                    scenes: self.scenes_for(audience),
                     context_window,
                     audience: audience.clone(),
                     ..Default::default()
@@ -7136,7 +7155,7 @@ impl ChatManager {
             message_embedding: message_embedding.as_ref(),
             external_tools_available,
             cite_refs: self.refs_v1,
-            iso_scene: audience.displays_scenes(),
+            scenes: self.scenes_for(audience),
             audience: audience.clone(),
         };
 

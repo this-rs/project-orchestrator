@@ -184,9 +184,14 @@ def instants(reponse, ou=""):
             yield from instants(valeur, f"{ou}[]")
 
 
+# Au-delà, relire plusieurs fois de suite n'apprend rien de plus, et coûte des minutes.
+LONGUE_MS = 5000
+
+
 def relever(url, monde, sortie):
     """Chaque route cinq fois, en deux passages : un âge en secondes ne change pas entre deux lectures de suite, et un
-    calcul prend parfois cinq fois le même temps. Celles qui écrivent sont lues après les autres."""
+    calcul prend parfois cinq fois le même temps. Celles qui écrivent sont lues après les autres. Une route qui prend plus de
+    `LONGUE_MS` n'est lue qu'une fois par passage : sur Neo4j, quatre d'entre elles prenaient 85 % du temps."""
     monde = json.loads(Path(monde).read_text())
     avec_ses_notes(url, monde["ids"])
     remplir = parametres(monde)
@@ -195,7 +200,9 @@ def relever(url, monde, sortie):
         r |= {"en_mots": en_mots(r["chemin"])} | voisins_de(url, route, r["chemin"])
     groupes = [[r for r in releve if r not in ECRIVENT], [r for r in releve if r in ECRIVENT]]
     for groupe in groupes:
-        for r in [releve[route] for lectures in (3, 2) for route in groupe for _ in range(lectures)]:
+        for r, encore in [(releve[route], n) for lectures in (3, 2) for route in groupe for n in range(lectures)]:
+            if encore and r["durees"][-1] > LONGUE_MS:
+                continue
             code, reponse, duree = demander("GET", url + r["chemin"], delai=300)
             reponse = lisible(reponse)
             r["codes"].append(code)

@@ -7187,6 +7187,7 @@ dependencies = [
  "petgraph",
  "po-contract",
  "po-figures",
+ "po-scene",
  "proc-macro2",
  "project-orchestrator",
  "proptest",

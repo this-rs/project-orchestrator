@@ -110,6 +110,46 @@ impl Eye {
         Self::new(&(0..8).map(corner).collect::<Vec<_>>(), focal, look)
     }
 
+    /// As near as all of these allow, in a picture of this shape: what is near is bigger, so that the middle of what one
+    /// sees is not the middle of them. One comes closer without moving, so as not to end inside of them.
+    pub fn around(corners: &[V3], look: &Look) -> Self {
+        const FIT: [f64; 2] = [0.96, 0.92];
+        let still = Look {
+            closer: 1.0,
+            aside: [0.0; 2],
+            ..*look
+        };
+        let mut eye = Self::new(corners, 0.18, &still);
+        let aspect = look.aspect.max(0.1);
+        eye.tall = eye.halves(aspect)[1];
+        for _ in 0..6 {
+            eye.wide = eye.tall * aspect;
+            let rows = eye.rows(aspect);
+            let all = corners.iter().map(|it| Self::projected(&rows, *it));
+            let ends = all.fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |it, [x, y]| {
+                [it[0].min(x), it[1].min(y), it[2].max(x), it[3].max(y)]
+            });
+            let aside = times(eye.right, (ends[0] + ends[2] - 1.0) * eye.wide);
+            let above = times(eye.up, (1.0 - ends[1] - ends[3]) * eye.tall);
+            eye.middle = add(eye.middle, add(aside, above));
+            eye.tall *= ((ends[2] - ends[0]) / FIT[0]).max((ends[3] - ends[1]) / FIT[1]);
+        }
+        let closer = look.closer.clamp(0.4, 6.0);
+        eye.tall /= closer;
+        eye.wide = eye.tall * aspect;
+        let narrow = |open: f64| {
+            let half = (open / 2.0).to_radians().tan() / closer;
+            2.0 * half.atan().to_degrees()
+        };
+        eye.open = eye.open.map(narrow);
+        let aside = times(eye.right, look.aside[0] * eye.wide);
+        eye.middle = add(
+            eye.middle,
+            add(aside, times(eye.up, look.aside[1] * eye.tall)),
+        );
+        eye
+    }
+
     /// On its way from one place to another.
     pub fn towards(self, to: Self, t: f64) -> Self {
         let go = |a: f64, b: f64| a + (b - a) * t;
@@ -165,12 +205,40 @@ impl Eye {
         ]
     }
 
+    /// What is behind a place of the picture: from where one looks, and which way.
+    pub fn ray(&self, [x, y]: Flat, aspect: f64) -> (V3, V3) {
+        let [wide, tall] = self.halves(aspect);
+        let far = self.far(aspect);
+        // At what is looked at, one sees as much as without what is near being bigger.
+        let by = if self.open.is_some() {
+            far / (far - 3.0)
+        } else {
+            1.0
+        };
+        let there = add(
+            times(self.right, (2.0 * x - 1.0) * wide * by),
+            times(self.up, (1.0 - 2.0 * y) * tall * by),
+        );
+        match self.open {
+            Some(_) => {
+                let from = times(self.from, far);
+                (add(self.middle, from), add(there, times(from, -1.0)))
+            }
+            None => (
+                add(add(self.middle, there), times(self.from, far)),
+                times(self.from, -1.0),
+            ),
+        }
+    }
+
     /// Where a place is in the picture: from its left and from its top, 1 being all of it.
-    fn place(&self, v: V3, aspect: f64) -> Flat {
-        let [x, y, _, w] = self
-            .rows(aspect)
-            .map(|it| it[0] * v[0] + it[1] * v[1] + it[2] * v[2] + it[3]);
-        [0.5 + x / w / 2.0, 0.5 - y / w / 2.0]
+    pub fn place(&self, v: V3, aspect: f64) -> Flat {
+        Self::projected(&self.rows(aspect), v)
+    }
+
+    fn projected(rows: &[[f64; 4]; 4], v: V3) -> Flat {
+        let [x, y, _, w] = rows.map(|it| it[0] * v[0] + it[1] * v[1] + it[2] * v[2] + it[3]);
+        [(x / w + 1.0) / 2.0, (1.0 - y / w) / 2.0]
     }
 
     /// Where the foot of a station is in the picture: just before it, on the side of who looks.

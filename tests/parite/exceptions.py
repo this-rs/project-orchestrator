@@ -164,6 +164,8 @@ CHAMPS = {
     "/api/alerts": {
         ".items[].created_at": A_SON_HEURE, ".items[].first_seen": A_SON_HEURE, ".items[].id": A_SON_HEURE,
         ".items[].last_seen": A_SON_HEURE, ".items[].occurrence_count": A_SON_HEURE,
+        # Elle suit `occurrence_count` et `last_seen` : `tests/store_conformance.rs` compare la règle.
+        ".items[].priority": A_SON_HEURE,
     },
     "/api/attention": {".thinking[].id": A_SON_HEURE, ".thinking[].since": A_SON_HEURE},
     "/api/episodes": {".episodes[].id": RECOMPOSE, ".episodes[].collected_at": RECOMPOSE},
