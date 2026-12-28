@@ -392,11 +392,17 @@ async fn the_processes_of_another_base() {
         db.set_node_property(twin, "label", Value::from("Process: twin"));
         let cut = db.create_node(&["Process"]);
         db.set_node_property(cut, "project_id", Value::from(project));
+        // A step that leads to a file: old bases have some.
+        let whole = db.store().nodes_by_label("Process")[0];
+        let file = db.store().nodes_by_label("File")[0];
+        db.create_edge(whole, file, "STEP_IN_PROCESS");
     })
     .await;
     assert_eq!(s.rapport_d_ouverture().brouillons_supprimes, 1);
     assert_eq!(processes(&s, &c).await.len(), 2);
     let detail = s.get_process_detail(&process.id).await.unwrap().unwrap();
+    let steps = detail["steps"].as_array().unwrap();
+    assert!(steps.iter().all(|step| step["name"].is_string()));
     assert_eq!(
         detail["label"],
         process.label.as_str(),

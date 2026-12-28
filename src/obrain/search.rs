@@ -1366,6 +1366,18 @@ mod tests {
         assert_eq!(s.noeuds_du_label("RechercheNote"), 3);
     }
 
+    /// A stop, a few seconds after a start, does not wait for the whole reading.
+    #[tokio::test]
+    async fn a_base_that_closes_stops_what_it_was_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = rouverte(dir.path(), &[note("n1", "wombat")]).await;
+        let s = g.recherche();
+        drop(s.interne.recherche.arreter());
+        let refus = s.search_notes("wombat", 5).await.unwrap_err();
+        assert!(format!("{refus:#}").contains("se ferme"), "{refus:#}");
+        g.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_closed_base_reads_nothing_more() {
         let dir = tempfile::tempdir().unwrap();

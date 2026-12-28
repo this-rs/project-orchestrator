@@ -491,7 +491,7 @@ impl ObrainGraphStore {
         self.lire_le_graphe_indexe(move |db, etat| {
             let sien = etat.code.est_d_un_de(&[projet], &chemin);
             let noeud = etat.code.noeud_de(&chemin).filter(|_| sien);
-            let rang = noeud.and_then(|n| Lu::de(db, n).mesure("cc_pagerank"));
+            let rang = noeud.and_then(|n| nombre(db, n, "cc_pagerank"));
             Ok(rang.unwrap_or(0.0))
         })
         .await

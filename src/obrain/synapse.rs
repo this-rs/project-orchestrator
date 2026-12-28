@@ -219,23 +219,7 @@ impl Arete {
 
     /// The weight: a number, or an error (never a default).
     pub(super) fn poids(&self) -> Result<f64> {
-        match self.get("weight") {
-            None => bail!(
-                "arête {SYNAPSE} {:?} → {:?} sans propriété `weight`",
-                self.de,
-                self.vers
-            ),
-            Some(v) => v
-                .as_float64()
-                .or_else(|| v.as_int64().map(|i| i as f64))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "arête {SYNAPSE} {:?} → {:?} : `weight` n'est pas un nombre ({v:?})",
-                        self.de,
-                        self.vers
-                    )
-                }),
-        }
+        poids_lu(self.get("weight"), self.de, self.vers)
     }
 
     /// An optional number property: absent is `None`, a non-number is an error.
@@ -272,23 +256,98 @@ pub(super) fn lire_arete(db: &ObrainDB, id: EdgeId) -> Result<Arete> {
     })
 }
 
-/// The edges of `type_` leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`).
+/// The weight of a synapse: a number, or an error (never a default).
+fn poids_lu(poids: Option<&Value>, de: NodeId, vers: NodeId) -> Result<f64> {
+    let Some(poids) = poids else {
+        bail!("arête {SYNAPSE} {de:?} → {vers:?} sans propriété `weight`");
+    };
+    super::vues::en_nombre(poids).ok_or_else(|| {
+        anyhow!("arête {SYNAPSE} {de:?} → {vers:?} : `weight` n'est pas un nombre ({poids:?})")
+    })
+}
+
+/// A synapse, of which only the ends are read: its weight is when it is asked for, and the rest is
+/// left where it is. A project has a hundred thousand of them, and most readings want no more.
+pub(super) struct Synapse<'a> {
+    db: &'a ObrainDB,
+    id: EdgeId,
+    pub(super) de: NodeId,
+    pub(super) vers: NodeId,
+}
+
+impl Synapse<'_> {
+    /// The weight: a number, or an error (never a default).
+    pub(super) fn poids(&self) -> Result<f64> {
+        let cle = PropertyKey::new("weight");
+        let poids = self.db.store().get_edge_property(self.id, &cle);
+        let poids = poids.filter(|v| !matches!(v, Value::Null));
+        poids_lu(poids.as_ref(), self.de, self.vers)
+    }
+
+    /// The end that is not `noeud`.
+    pub(super) fn autre_que(&self, noeud: NodeId) -> NodeId {
+        match self.de == noeud {
+            true => self.vers,
+            false => self.de,
+        }
+    }
+}
+
+/// The edges of `type_` at `noeud`, each with its other end. The engine tells the type of an edge
+/// without reading the edge.
+fn du_type(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+    type_: &str,
+) -> Result<Vec<(NodeId, EdgeId)>> {
+    let store = db.store();
+    let mut v = Vec::new();
+    for (autre, id) in store.edges_from(noeud, sens) {
+        match store.edge_type(id) {
+            None => bail!("arête {id:?} listée par le moteur mais illisible"),
+            Some(t) if &*t == type_ => v.push((autre, id)),
+            Some(_) => {}
+        }
+    }
+    Ok(v)
+}
+
+/// The synapses leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`).
+pub(super) fn synapses_de(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+) -> Result<Vec<Synapse<'_>>> {
+    let synapse = |(autre, id)| {
+        let (de, vers) = match sens {
+            Direction::Incoming => (autre, noeud),
+            _ => (noeud, autre),
+        };
+        Synapse { db, id, de, vers }
+    };
+    let synapses = du_type(db, noeud, sens, SYNAPSE)?.into_iter();
+    Ok(synapses.map(synapse).collect())
+}
+
+/// Every synapse touching `noeud`, in both directions, each once.
+pub(super) fn synapses_autour(db: &ObrainDB, noeud: NodeId) -> Result<Vec<Synapse<'_>>> {
+    let mut synapses = synapses_de(db, noeud, Direction::Outgoing)?;
+    let entrantes = synapses_de(db, noeud, Direction::Incoming)?;
+    // One that goes from a note to itself is already among those that leave it.
+    synapses.extend(entrantes.into_iter().filter(|s| s.de != noeud));
+    Ok(synapses)
+}
+
+/// The edges of `type_` leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`), whole.
 pub(super) fn aretes_de(
     db: &ObrainDB,
     noeud: NodeId,
     sens: Direction,
     type_: &str,
 ) -> Result<Vec<Arete>> {
-    let mut v = Vec::new();
-    for (_, id) in db.store().edges_from(noeud, sens) {
-        let Some(e) = db.get_edge(id) else {
-            bail!("arête {id:?} listée par le moteur mais illisible");
-        };
-        if &*e.edge_type == type_ {
-            v.push(lire_arete(db, id)?);
-        }
-    }
-    Ok(v)
+    let aretes = du_type(db, noeud, sens, type_)?.into_iter();
+    aretes.map(|(_, id)| lire_arete(db, id)).collect()
 }
 
 /// Every `SYNAPSE` edge touching `noeud`, in both directions, each once.
@@ -365,11 +424,7 @@ pub(super) fn genre_de(db: &ObrainDB, noeud: NodeId) -> Result<Option<Genre>> {
 
 /// The `id` property of a node, as a UUID: an error when it is absent or unreadable.
 pub(super) fn id_du_noeud(db: &ObrainDB, noeud: NodeId) -> Result<Uuid> {
-    db.get_node(noeud)
-        .and_then(|n| {
-            n.get_property("id")
-                .and_then(|v| v.as_str().map(str::to_string))
-        })
+    super::vues::texte(db, noeud, "id")
         .ok_or_else(|| anyhow!("nœud {noeud:?} sans propriété `id` lisible"))?
         .parse()
         .map_err(|e| anyhow!("nœud {noeud:?} : `id` n'est pas un UUID : {e}"))
@@ -377,12 +432,11 @@ pub(super) fn id_du_noeud(db: &ObrainDB, noeud: NodeId) -> Result<Uuid> {
 
 /// A property of a node, as the engine holds it (never from an index).
 pub(super) fn propriete(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<Value>> {
-    let n = db
-        .get_node(noeud)
-        .ok_or_else(|| anyhow!("nœud {noeud:?} indexé mais absent de la base"))?;
-    Ok(n.get_property(cle)
-        .filter(|v| !matches!(v, Value::Null))
-        .cloned())
+    let valeur = super::vues::valeur(db, noeud, cle);
+    if valeur.is_none() && db.store().get_node_labels(noeud).is_none() {
+        bail!("nœud {noeud:?} indexé mais absent de la base");
+    }
+    Ok(valeur.filter(|v| !matches!(v, Value::Null)))
 }
 
 pub(super) fn nombre_du_noeud(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<f64>> {
@@ -757,8 +811,8 @@ impl ObrainGraphStore {
             // two different weights answers twice.
             let mut lignes: BTreeSet<(Uuid, u64)> = BTreeSet::new();
             let mut poids: BTreeMap<u64, f64> = BTreeMap::new();
-            for a in incidentes(db, n)? {
-                let autre = if a.de == n { a.vers } else { a.de };
+            for a in synapses_autour(db, n)? {
+                let autre = a.autre_que(n);
                 if genre_de(db, autre)? != Some(Genre::Note) {
                     continue;
                 }
@@ -810,7 +864,7 @@ impl ObrainGraphStore {
                     }
                     // (p:Project)-[:HAS_NOTE]->(n1:Note)-[s:SYNAPSE]->(n2:Note)
                     for (_, noeud) in etat.notes.du_projet(pid) {
-                        for a in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                        for a in synapses_de(db, noeud, Direction::Outgoing)? {
                             if genre_de(db, a.vers)? == Some(Genre::Note) {
                                 v.push(a.poids()?);
                             }
@@ -822,7 +876,7 @@ impl ObrainGraphStore {
                     // decision carries one.
                     for etiquette in ["Note", "Decision"] {
                         for noeud in etiquettes::noeuds(db, etiquette) {
-                            for a in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                            for a in synapses_de(db, noeud, Direction::Outgoing)? {
                                 v.push(a.poids()?);
                             }
                         }
@@ -845,7 +899,7 @@ impl ObrainGraphStore {
             let dans: HashMap<NodeId, Uuid> = notes.iter().map(|(id, n)| (*n, *id)).collect();
             let mut v: Vec<(String, String, f64)> = Vec::new();
             for (a_id, noeud) in &notes {
-                for s in aretes_de(db, *noeud, Direction::Outgoing, SYNAPSE)? {
+                for s in synapses_de(db, *noeud, Direction::Outgoing)? {
                     let Some(b_id) = dans.get(&s.vers) else {
                         continue;
                     };
@@ -894,7 +948,7 @@ impl ObrainGraphStore {
             }
             let mut v: Vec<(String, String, f64)> = Vec::new();
             for (a_id, noeud) in admis.iter().map(|(n, i)| (*i, *n)) {
-                for s in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                for s in synapses_de(db, noeud, Direction::Outgoing)? {
                     let Some(b_id) = admis.get(&s.vers) else {
                         continue;
                     };
@@ -1176,8 +1230,8 @@ impl ObrainGraphStore {
                 return Ok(Vec::new());
             };
             let mut lignes: BTreeSet<(Uuid, u64, &'static str)> = BTreeSet::new();
-            for a in incidentes(db, b.noeud)? {
-                let autre = if a.de == b.noeud { a.vers } else { a.de };
+            for a in synapses_autour(db, b.noeud)? {
+                let autre = a.autre_que(b.noeud);
                 let Some(genre) = genre_de(db, autre)? else {
                     continue;
                 };
@@ -1212,7 +1266,7 @@ impl ObrainGraphStore {
                 if !etat.notes.avec_vecteur_actif(n.id) {
                     continue;
                 }
-                if !aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
+                if !synapses_de(db, noeud, Direction::Outgoing)?.is_empty() {
                     continue;
                 }
                 v.push(n);
@@ -1248,7 +1302,7 @@ impl ObrainGraphStore {
             }
             let mut v: Vec<&DecisionNode> = Vec::new();
             for (d, noeud) in etat.decisions.avec_vecteur() {
-                if aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
+                if synapses_de(db, noeud, Direction::Outgoing)?.is_empty() {
                     v.push(d);
                 }
             }

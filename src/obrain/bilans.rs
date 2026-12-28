@@ -29,7 +29,7 @@ use super::code::{est_orphelin, fonctions_de, forme, Lu, APPELLE, TOUCHE};
 use super::decision::effets::AFFECTE;
 use super::discussions::{fichiers_dits, DISCUTE};
 use super::note::ancres::LIEN;
-use super::synapse::{aretes_de, SYNAPSE};
+use super::synapse::synapses_de;
 use super::vues::{degre, nombre, texte, voisins};
 use super::{lire_l_etat, Etat, ObrainGraphStore};
 use crate::analytics::distribution::adaptive_threshold;
@@ -78,15 +78,15 @@ fn taches_du(etat: &Etat, projet: Uuid) -> Vec<&TaskNode> {
 }
 
 /// The weights of the synapses that leave these notes, each with the note that it leads to.
-fn synapses_de(
+fn poids_des_synapses(
     db: &ObrainDB,
     etat: &Etat,
     notes: impl IntoIterator<Item = NodeId>,
 ) -> Result<Vec<(NodeId, f64)>> {
     let mut synapses = Vec::new();
     for note in notes {
-        for synapse in aretes_de(db, note, Direction::Outgoing, SYNAPSE)? {
-            if etat.notes.du_noeud(db, synapse.vers).is_some() {
+        for synapse in synapses_de(db, note, Direction::Outgoing)? {
+            if etat.notes.du_noeud(synapse.vers).is_some() {
                 synapses.push((synapse.vers, synapse.poids()?));
             }
         }
@@ -103,7 +103,7 @@ fn equilibre(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<Balance> {
     let changeants = changeants.filter(|n| nombre(db, *n, "churn_score") > Some(0.5));
     let changeants: Vec<NodeId> = changeants.collect();
     let couvert = |n: &&NodeId| etat.notes.lisibles(**n).any(est_active);
-    let synapses = synapses_de(db, etat, notes.iter().map(|(_, n)| *n))?;
+    let synapses = poids_des_synapses(db, etat, notes.iter().map(|(_, n)| *n))?;
     let cicatrices = notes.iter().map(|(n, _)| n.scar_intensity);
     let cicatrices = cicatrices.chain(decisions.iter().map(|d| d.scar_intensity));
     Ok(Balance {
@@ -121,7 +121,7 @@ fn equilibre(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<Balance> {
 fn reseau(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<NeuralMetrics> {
     let notes = notes_du(etat, projet);
     let siennes: HashSet<NodeId> = notes.iter().map(|(_, n)| *n).collect();
-    let synapses = synapses_de(db, etat, notes.iter().map(|(_, n)| *n))?;
+    let synapses = poids_des_synapses(db, etat, notes.iter().map(|(_, n)| *n))?;
     let mut poids: Vec<f64> = synapses.iter().map(|(_, poids)| *poids).collect();
     poids.sort_by(f64::total_cmp);
     let faible = adaptive_threshold(&poids, 0.25, 0.3);
@@ -331,7 +331,7 @@ impl ObrainGraphStore {
                 }
                 sus.extend(fichiers.into_keys().filter(|n| siens.contains(n)));
             }
-            let synapses = synapses_de(db, etat, notes.iter().copied())?;
+            let synapses = poids_des_synapses(db, etat, notes.iter().copied())?;
             let synapses = synapses
                 .iter()
                 .filter(|(vers, _)| notes.contains(vers))
@@ -429,7 +429,7 @@ impl ObrainGraphStore {
                 .filter(|(n, _)| est_active(n))
                 .map(|(n, _)| n.energy)
                 .collect();
-            let synapses = synapses_de(db, etat, notes.iter().map(|(_, n)| *n))?;
+            let synapses = poids_des_synapses(db, etat, notes.iter().map(|(_, n)| *n))?;
             Ok(MaintenanceSnapshot {
                 health_score: health::code_health(longues, orphelins),
                 active_synapses: synapses.iter().filter(|(_, poids)| *poids > 0.0).count() as i64,

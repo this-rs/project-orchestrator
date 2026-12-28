@@ -94,8 +94,7 @@ impl Lu {
     }
 
     pub(super) fn requis(&self, cle: &str) -> Result<String> {
-        self.texte(cle)
-            .ok_or_else(|| anyhow!("symbole {:?} du graphe de code : sans `{cle}`", self.noeud))
+        self.texte(cle).ok_or_else(|| sans(self.noeud, cle))
     }
 
     pub(in crate::obrain) fn entier(&self, cle: &str) -> Option<i64> {
@@ -129,6 +128,20 @@ impl Lu {
     pub(in crate::obrain) fn nombres(&self, cle: &str) -> Option<Vec<f64>> {
         self.valeur(cle)?.as_list()?.iter().map(en_nombre).collect()
     }
+}
+
+/// The functions of the files that were read, with their first and last lines: a file may hold the blocks of a type by
+/// the dozen, and thousands of functions.
+type Fonctions = HashMap<NodeId, Vec<(u32, u32, NodeId)>>;
+
+/// A text that every symbol has, and nothing else of this one.
+pub(super) fn requis(db: &ObrainDB, symbole: NodeId, cle: &str) -> Result<String> {
+    texte(db, symbole, cle).ok_or_else(|| sans(symbole, cle))
+}
+
+/// What a symbol without something that every symbol has is refused with.
+fn sans(symbole: NodeId, cle: &str) -> anyhow::Error {
+    anyhow!("symbole {symbole:?} du graphe de code : sans `{cle}`")
 }
 
 fn fonction(db: &ObrainDB, noeud: NodeId) -> Result<FunctionNode> {
@@ -485,7 +498,7 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn imports_du_fichier(&self, chemin: &str) -> Result<Vec<String>> {
-        self.symboles_du_fichier(chemin, Genre::Import, |db, n| Lu::de(db, n).requis("path"))
+        self.symboles_du_fichier(chemin, Genre::Import, |db, n| requis(db, n, "path"))
             .await
     }
 
@@ -752,7 +765,7 @@ impl ObrainGraphStore {
                     let relation = h.genre.relation();
                     for (fichier, _) in voisins(db, h.noeud, Direction::Incoming, relation) {
                         for (importeur, _) in voisins(db, fichier, Direction::Incoming, IMPORTE) {
-                            let chemin = Lu::de(db, importeur).requis("path")?;
+                            let chemin = requis(db, importeur, "path")?;
                             if dans(&portee, &chemin) {
                                 par_fichier.push(SymbolReferenceNode {
                                     file_path: chemin,
@@ -790,7 +803,7 @@ impl ObrainGraphStore {
     async fn blocs_du_type<T: Send + 'static>(
         &self,
         nom: &str,
-        decrire: fn(&ObrainDB, &Lu, &[NodeId]) -> Result<Vec<T>>,
+        decrire: fn(&ObrainDB, &Lu, &[NodeId], &mut Fonctions) -> Result<Vec<T>>,
     ) -> Result<Vec<T>> {
         let nom = nom.to_string();
         self.lire_le_graphe(
@@ -809,11 +822,11 @@ impl ObrainGraphStore {
                         b.noeud,
                     )
                 });
-                let mut dits = Vec::new();
+                let (mut dits, mut fonctions) = (Vec::new(), Fonctions::new());
                 for bloc in blocs {
                     let traits = voisins(db, bloc.noeud, Direction::Outgoing, REALISE);
                     let traits: Vec<NodeId> = traits.into_iter().map(|(n, _)| n).collect();
-                    dits.extend(decrire(db, &bloc, &traits)?);
+                    dits.extend(decrire(db, &bloc, &traits, &mut fonctions)?);
                 }
                 Ok(dits)
             },
@@ -823,11 +836,8 @@ impl ObrainGraphStore {
 
     /// The names of the traits that a type implements, in alphabetical order.
     pub(super) async fn traits_du_type(&self, nom: &str) -> Result<Vec<String>> {
-        let traits = self.blocs_du_type(nom, |db, _, traits| {
-            traits
-                .iter()
-                .map(|t| Lu::de(db, *t).requis("name"))
-                .collect()
+        let traits = self.blocs_du_type(nom, |db, _, traits, _| {
+            traits.iter().map(|t| requis(db, *t, "name")).collect()
         });
         Ok(BTreeSet::from_iter(traits.await?).into_iter().collect())
     }
@@ -836,7 +846,7 @@ impl ObrainGraphStore {
         &self,
         nom: &str,
     ) -> Result<Vec<TypeTraitInfoNode>> {
-        let traits = self.blocs_du_type(nom, |db, _, traits| {
+        let traits = self.blocs_du_type(nom, |db, _, traits, _| {
             let decrire = |t: &NodeId| {
                 let lu = Lu::de(db, *t);
                 Ok(TypeTraitInfoNode {
@@ -861,7 +871,7 @@ impl ObrainGraphStore {
     }
 
     pub(super) async fn blocs_impl(&self, nom: &str) -> Result<Vec<serde_json::Value>> {
-        self.blocs_du_type(nom, |db, bloc, traits| {
+        self.blocs_du_type(nom, |db, bloc, traits, _| {
             let ligne = |du_trait: Option<NodeId>| {
                 let du_trait = du_trait.map(|t| Lu::de(db, t));
                 Ok(json!({
@@ -882,15 +892,25 @@ impl ObrainGraphStore {
 
     /// With the functions of its file that lie within its lines, in the order of the lines.
     pub(super) async fn blocs_impl_en_detail(&self, nom: &str) -> Result<Vec<ImplBlockDetailNode>> {
-        self.blocs_du_type(nom, |db, bloc, _| {
+        self.blocs_du_type(nom, |db, bloc, _, lues| {
             let (debut, fin) = (bloc.nombre("line_start"), bloc.nombre("line_end"));
             let mut methodes = Vec::new();
             for (fichier, _) in voisins(db, bloc.noeud, Direction::Incoming, super::CONTIENT) {
-                for noeud in du_fichier(db, fichier, Genre::Fonction) {
-                    let lu = Lu::de(db, noeud);
-                    if lu.nombre("line_start") >= debut && lu.nombre("line_end") <= fin {
-                        methodes.push(lu.requis("name")?);
-                    }
+                let fonctions = lues.entry(fichier).or_insert_with(|| {
+                    let fonctions = du_fichier(db, fichier, Genre::Fonction).into_iter();
+                    let ligne = |n, cle: &str| {
+                        let ligne = db.store().get_node_property(n, &PropertyKey::new(cle));
+                        unsigned(ligne.and_then(|v| v.as_int64()).unwrap_or(0), u32::MAX)
+                    };
+                    let places =
+                        fonctions.map(|n| (ligne(n, "line_start"), ligne(n, "line_end"), n));
+                    places.collect()
+                });
+                for (_, _, n) in fonctions
+                    .iter()
+                    .filter(|(d, f, _)| *d >= debut && *f <= fin)
+                {
+                    methodes.push(requis(db, *n, "name")?);
                 }
             }
             Ok(vec![ImplBlockDetailNode {
@@ -916,7 +936,7 @@ impl ObrainGraphStore {
                         let lu = Lu::de(db, bloc);
                         for (type_, _) in voisins(db, bloc, Direction::Outgoing, POUR) {
                             lignes.push(TraitImplementorNode {
-                                type_name: Lu::de(db, type_).requis("name")?,
+                                type_name: requis(db, type_, "name")?,
                                 file_path: lu.requis("file_path")?,
                                 line: lu.nombre("line_start"),
                             });
@@ -1042,7 +1062,7 @@ impl ObrainGraphStore {
                 };
                 let mut touches = BTreeSet::new();
                 for n in atteints(db, &[fichier], Direction::Incoming, IMPORTE, pas) {
-                    touches.insert(Lu::de(db, n).requis("path")?);
+                    touches.insert(requis(db, n, "path")?);
                 }
                 if par_les_appels {
                     for (fonction, genre) in enfants(db, fichier) {
@@ -1054,7 +1074,7 @@ impl ObrainGraphStore {
                                 voisins(db, appelante, Direction::Incoming, super::CONTIENT);
                             for (origine, _) in origines.into_iter().filter(|(n, _)| *n != fichier)
                             {
-                                touches.insert(Lu::de(db, origine).requis("path")?);
+                                touches.insert(requis(db, origine, "path")?);
                             }
                         }
                     }

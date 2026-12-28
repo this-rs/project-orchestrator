@@ -127,9 +127,9 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::synapse::{
-    aretes_de, fini, genre_de, id_du_noeud, incidentes, instant, nombre_du_noeud, projet_du_noeud,
+    aretes_de, fini, genre_de, id_du_noeud, instant, nombre_du_noeud, projet_du_noeud,
     projets_endormis, propriete, refus_si_notes_en_quarantaine, statut_brut_actif, supprimer_arete,
-    Arete, Genre, OUBLIE, SYNAPSE,
+    synapses_autour, Arete, Genre, OUBLIE, SYNAPSE,
 };
 use super::task::ecritures;
 use super::{decision, note, Ecriture, Etat, ObrainGraphStore};
@@ -831,7 +831,7 @@ impl ObrainGraphStore {
                             continue;
                         }
                         let energie = nombre_du_noeud(w.db, noeud, "energy")?.unwrap_or(1.0);
-                        let synapses = incidentes(w.db, noeud)?.len() as i64;
+                        let synapses = synapses_autour(w.db, noeud)?.len() as i64;
                         notes.push((energie, n.clone(), noeud, synapses));
                     }
                 }

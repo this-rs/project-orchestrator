@@ -143,11 +143,17 @@ def comparer(programme, dossier, journal):
     return etat
 
 
+def dupliquer(base, copie):
+    """Une autre base, sans écrire les trous de ses fichiers : à la recopier octet par octet, 26 Go en prenaient 62."""
+    sans_les_trous = ["-c"] if sys.platform == "darwin" else ["--sparse=always", "--reflink=auto"]
+    subprocess.run(["cp", "-Rp", *sans_les_trous, str(base), str(copie)], check=True)
+
+
 def revenir(programme, dossier, journal):
     base, temoin, etat = dossier / "base", dossier / "temoin", 0
     if journal:
         # Une base rendue n'est plus servie : une autre tient sa place pour la comparaison.
-        shutil.copytree(base, temoin)
+        dupliquer(base, temoin)
     rendre = {"STORAGE_BACKEND": "default", "STORAGE_OBRAIN_PATH": str(base), "STORAGE_MIGRATION_FROM": "obrain"}
     with serveur(programme, dossier, "rendue", SOURCE, "storage way back: Neo4j holds all", **rendre) as rendue:
         if journal:

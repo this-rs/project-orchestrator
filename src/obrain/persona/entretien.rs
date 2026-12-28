@@ -43,7 +43,7 @@ use crate::neo4j::Missing;
 use crate::notes::{EntityType, NoteStatus};
 use crate::obrain::code::TOUCHE;
 use crate::obrain::featuregraph::INCLUT;
-use crate::obrain::synapse::{aretes_de, SYNAPSE};
+use crate::obrain::synapse::synapses_de;
 use crate::obrain::vues::{aretes_de_type, texte, voisins};
 use crate::obrain::{trace, Ecriture, Etat, ObrainGraphStore};
 
@@ -239,7 +239,7 @@ fn cohesion(db: &ObrainDB, persona: NodeId) -> Result<f64> {
     }
     let mut synapses = 0;
     for note in &notes {
-        let siennes = aretes_de(db, *note, Direction::Outgoing, SYNAPSE)?;
+        let siennes = synapses_de(db, *note, Direction::Outgoing)?;
         synapses += siennes.iter().filter(|s| notes.contains(&s.vers)).count();
     }
     Ok((synapses as f64 / paires as f64).min(1.0))

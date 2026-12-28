@@ -33,6 +33,7 @@ use super::lectures::Lu;
 use super::symboles::{Genre, Regard};
 use crate::neo4j::models::ProcessNode;
 use crate::neo4j::Missing;
+use crate::obrain::entites::etiquette;
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::{aretes_de_type, degre, texte, voisins};
 use crate::obrain::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
@@ -283,6 +284,9 @@ impl ObrainGraphStore {
                     return Ok(None);
                 };
                 let etapes = voisins(db, noeud, Direction::Outgoing, ETAPE).into_iter();
+                // An old base has steps that lead to a file: a process goes through functions.
+                let est_fonction = |n| etiquette(db, n).as_deref() == Some("Function");
+                let etapes = etapes.filter(|(n, _)| est_fonction(*n));
                 let etapes = etapes.map(|(fonction, etape)| {
                     let (lu, place) = (Lu::de(db, fonction), place(db, etape));
                     let id = lu.texte(ID);

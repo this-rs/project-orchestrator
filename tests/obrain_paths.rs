@@ -19,7 +19,7 @@ use project_orchestrator::meilisearch::SearchStore;
 use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::traits::*;
 use project_orchestrator::notes::EntityType;
-use project_orchestrator::obrain::ObrainGraphStore;
+use project_orchestrator::obrain::{etiquettes, ObrainGraphStore};
 use project_orchestrator::protocol::{Protocol, ProtocolState};
 use serde_json::json;
 use uuid::Uuid;
@@ -396,6 +396,9 @@ async fn the_shape_of_a_large_graph() {
         db.create_edge(files[1], files[2], "RARE");
         let function = db.store().nodes_by_label("Function")[0];
         db.create_edge(files[1], function, "RARE");
+        // A label that shares its own: the engine cannot tell it from the others that do.
+        let feature = etiquettes::creer_avec(db, "FeatureGraph", vec![("name", "f".into())]);
+        db.create_edge(files[1], feature, "RARE");
         let project = db.store().nodes_by_label("Project")[0];
         db.create_edge(project, files[1], "FIRST");
         for file in &files[..1000] {
@@ -409,12 +412,16 @@ async fn the_shape_of_a_large_graph() {
         assert_eq!(shape.shapes_of(of_the_project).len(), 1, "{of_the_project}");
     }
     assert!(shape.has_edge("RARE"));
-    assert_eq!(shape.volume("RARE"), Some(2));
+    assert_eq!(shape.volume("RARE"), Some(3));
     let rare = shape.shapes_of("RARE").into_iter();
     let rare: Vec<(&str, &str)> = rare.map(|s| (&*s.from, &*s.to)).collect();
     assert_eq!(
         rare,
-        [("File", "File"), ("File", "Function")],
+        [
+            ("File", "FeatureGraph"),
+            ("File", "File"),
+            ("File", "Function")
+        ],
         "one file in three"
     );
     assert!(!shape.has_edge("SYNAPSE"));

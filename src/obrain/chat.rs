@@ -1084,10 +1084,8 @@ impl IndexChat {
                         .filter(|s| !s.is_empty())
                 };
                 let task_id = texte("task_id").and_then(|s| s.parse().ok());
-                let parent_id = db.get_node(cible).and_then(|n| {
-                    let id = n.get_property("id")?.as_str()?.parse::<Uuid>().ok()?;
-                    index.sessions.contains_key(&id).then_some(id)
-                });
+                let parent_id = super::vues::texte(db, cible, "id").and_then(|id| id.parse().ok());
+                let parent_id = parent_id.filter(|id: &Uuid| index.sessions.contains_key(id));
                 let (Some(id), Some(parent_id)) = (session, parent_id) else {
                     index.taches_illisibles.extend(task_id);
                     if let Some(parent_id) = parent_id {

@@ -21,7 +21,7 @@ use crate::notes::EntityType;
 use crate::obrain::code::{Lu, RELATIONS_DU_CODE};
 use crate::obrain::entites::{etiquette, noeuds_de};
 use crate::obrain::task::ecritures;
-use crate::obrain::vues::{aretes_de_type, texte, voisins};
+use crate::obrain::vues::{aretes_de_type, nombre, texte, voisins};
 use crate::obrain::{etiquettes, trace, Ecriture, Etat, ObrainGraphStore, RapportOuverture};
 
 pub(super) const ROLE: &str = "role";
@@ -228,9 +228,7 @@ fn detailler(db: &ObrainDB, e: &EntreeGraphe) -> (FeatureGraphDetail, Border) {
             }
         }
     }
-    let rangs = inclus
-        .iter()
-        .map(|i| Lu::de(db, i.noeud).mesure("pagerank"));
+    let rangs = inclus.iter().map(|i| nombre(db, i.noeud, "pagerank"));
     let premier = rangs.flatten().fold(0.0, f64::max);
     let detail = FeatureGraphDetail {
         graph: e.graphe.clone(),

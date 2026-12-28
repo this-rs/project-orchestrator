@@ -263,9 +263,7 @@ pub(crate) fn date_optionnelle(
 /// must then leave the stored raw value alone, never remove or overwrite it
 /// because it "read as absent".
 pub(crate) fn date_brute_illisible(db: &ObrainDB, noeud: NodeId, cle: &str) -> bool {
-    db.get_node(noeud)
-        .and_then(|n| n.get_property(cle).cloned())
-        .is_some_and(|v| date_valeur(&v, cle).is_err())
+    vues::valeur(db, noeud, cle).is_some_and(|v| date_valeur(&v, cle).is_err())
 }
 
 /// An instant, as Neo4j's `toString` writes it, which some answers show: the nanoseconds, without the

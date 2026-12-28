@@ -473,9 +473,9 @@ impl StorageBackend {
                  are left untouched and ignored"
             );
         }
-        tracing::warn!(
+        tracing::info!(
             path = %store.chemin().display(),
-            "storage backend: obrain (not a production mode)"
+            "storage backend: obrain"
         );
         match store.semer_les_profils().await {
             Ok(0) => {}

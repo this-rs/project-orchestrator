@@ -227,9 +227,8 @@ impl IndexNotes {
     }
 
     /// The note that a node is, when opening could read it.
-    pub(in crate::obrain) fn du_noeud(&self, db: &ObrainDB, noeud: NodeId) -> Option<Uuid> {
-        let id = texte(db, noeud, "id")?.parse().ok()?;
-        (self.noeud_de(id) == Some(noeud)).then_some(id)
+    pub(in crate::obrain) fn du_noeud(&self, noeud: NodeId) -> Option<Uuid> {
+        self.par_noeud.get(&noeud).copied()
     }
 
     /// The files that a note is linked to.

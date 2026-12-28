@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::aretes::{IMPORTE, MODIFIE, TOUCHE};
-use super::lectures::{atteints, noeud_du_fichier, Lu};
+use super::lectures::{atteints, noeud_du_fichier, requis};
 use super::{cibles, Etat, CONTIENT};
 use crate::neo4j::models::*;
 use crate::obrain::commit::commit_du_moteur;
@@ -440,7 +440,7 @@ impl ObrainGraphStore {
                 let touches = commit.map(|c| voisins(db, c, Direction::Outgoing, TOUCHE));
                 let decrire = |(fichier, arete)| {
                     Ok(CommitFileInfo {
-                        path: Lu::de(db, fichier).requis("path")?,
+                        path: requis(db, fichier, "path")?,
                         additions: entier(db, arete, "additions"),
                         deletions: entier(db, arete, "deletions"),
                     })
@@ -609,7 +609,7 @@ impl ObrainGraphStore {
             move |db, fichier| {
                 let lies = fichier.map(|f| aretes_de_type(db, f, Direction::Both, relation));
                 let lies = lies.into_iter().flatten();
-                lies.map(|(autre, arete)| decrire(db, Lu::de(db, autre).requis("path")?, arete))
+                lies.map(|(autre, arete)| decrire(db, requis(db, autre, "path")?, arete))
                     .collect()
             },
         )
@@ -635,7 +635,7 @@ impl ObrainGraphStore {
                     modifies.into_iter().flatten().map(|(n, _)| n).collect();
                 let par_import = atteints(db, &modifies, Direction::Incoming, IMPORTE, pas);
                 let noeuds = modifies.into_iter().chain(par_import);
-                let chemins = noeuds.map(|n| Lu::de(db, n).requis("path"));
+                let chemins = noeuds.map(|n| requis(db, n, "path"));
                 let chemins = chemins.collect::<Result<BTreeSet<String>>>()?;
                 Ok(chemins.into_iter().collect())
             },
@@ -665,7 +665,7 @@ pub(in crate::obrain) fn changent_avec(
     }
     let dire = |(noeud, (count, last_at))| {
         Ok(CoChanger {
-            path: Lu::de(db, noeud).requis("path")?,
+            path: requis(db, noeud, "path")?,
             count,
             last_at,
         })

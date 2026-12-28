@@ -49,7 +49,7 @@ use crate::graph::models::{
 };
 use crate::neo4j::analytics::bridge_synapses;
 use crate::obrain::note::supprimer_arete;
-use crate::obrain::synapse::{aretes_de, SYNAPSE};
+use crate::obrain::synapse::synapses_de;
 use crate::obrain::task::ecritures;
 use crate::obrain::vues::{aretes_de_type, texte, voisins};
 use crate::obrain::{trace, Ecriture, Etat, ObrainGraphStore};
@@ -426,8 +426,8 @@ impl ObrainGraphStore {
                 let mut synapses = Vec::new();
                 let mut liens: HashMap<String, Vec<(String, bool)>> = HashMap::new();
                 for (noeud, note) in notes {
-                    for synapse in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
-                        let autre = etat.notes.du_noeud(db, synapse.vers);
+                    for synapse in synapses_de(db, noeud, Direction::Outgoing)? {
+                        let autre = etat.notes.du_noeud(synapse.vers);
                         let (Some(autre), poids) = (autre, synapse.poids()?) else {
                             continue;
                         };

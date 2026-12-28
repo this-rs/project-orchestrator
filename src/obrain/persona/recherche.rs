@@ -27,7 +27,7 @@ use crate::obrain::code::IMPORTE;
 use crate::obrain::decision::effets::AFFECTE;
 use crate::obrain::entites::{etiquette, noeuds_de};
 use crate::obrain::featuregraph::INCLUT;
-use crate::obrain::synapse::{aretes_de, incidentes, SYNAPSE};
+use crate::obrain::synapse::{synapses_autour, synapses_de};
 use crate::obrain::trigger::refus_reserve;
 use crate::obrain::vues::{aretes_de_type, degre, texte, voisins};
 use crate::obrain::{Etat, ObrainGraphStore};
@@ -134,7 +134,7 @@ fn affinite(db: &ObrainDB, a: NodeId, b: NodeId) -> Result<(f64, f64)> {
     let possibles = notes_a.len() * notes_b.len();
     let mut synapses = 0;
     for note in &notes_a {
-        let vers_b = aretes_de(db, *note, Direction::Outgoing, SYNAPSE)?;
+        let vers_b = synapses_de(db, *note, Direction::Outgoing)?;
         synapses += vers_b.iter().filter(|s| notes_b.contains(&s.vers)).count();
     }
     let densite = match possibles {
@@ -313,11 +313,8 @@ impl ObrainGraphStore {
             };
             let mut poids_vers: BTreeMap<Uuid, Vec<f64>> = BTreeMap::new();
             for note in notes_utilisees(db, noeud) {
-                for synapse in incidentes(db, note)? {
-                    let autre = match synapse.de == note {
-                        true => synapse.vers,
-                        false => synapse.de,
-                    };
+                for synapse in synapses_autour(db, note)? {
+                    let autre = synapse.autre_que(note);
                     if etiquette(db, autre).as_deref() != Some("Note") {
                         continue;
                     }

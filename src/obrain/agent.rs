@@ -82,11 +82,12 @@ use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::note::{ecrire_proprietes_de_note, supprimer_arete};
-use super::synapse::{aretes_de, refus_si_notes_en_quarantaine, SYNAPSE};
+use super::synapse::{refus_si_notes_en_quarantaine, synapses_de};
 use super::trigger::{
     charger, cle_reservee, creer_noeud, indexer, instant, refus_reserve, requise, texte,
     uuid_requis, Lecteur,
 };
+use super::vues::{self, valeur};
 use super::{etiquettes, lire_l_etat, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::graph::rules::{
     rank_foundation, AccountableProvenance, AgentKnowledge, FoundationCandidate, KnowledgeScope,
@@ -261,13 +262,7 @@ fn resoudre(w: &Ecriture<'_>, cible: &Cible) -> Result<Option<NodeId>> {
             let voulu = id.to_string();
             let trouves: Vec<NodeId> = etiquettes::noeuds(w.db, label)
                 .into_iter()
-                .filter(|n| {
-                    w.db.get_node(*n).is_some_and(|nd| {
-                        nd.get_property("id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| s == voulu)
-                    })
-                })
+                .filter(|n| vues::texte(w.db, *n, "id").as_ref() == Some(&voulu))
                 .collect();
             match trouves.as_slice() {
                 [] => Ok(None),
@@ -279,13 +274,6 @@ fn resoudre(w: &Ecriture<'_>, cible: &Cible) -> Result<Option<NodeId>> {
             }
         }
     }
-}
-
-fn propriete_texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
-    db.get_node(noeud).and_then(|n| {
-        n.get_property(cle)
-            .and_then(|v| v.as_str().map(str::to_string))
-    })
 }
 
 // ============================================================================
@@ -595,7 +583,7 @@ impl ObrainGraphStore {
                         continue;
                     }
                     // `NOT (n.id IN $keep)` of a note with no `id` is null: not released.
-                    let Some(id) = propriete_texte(w.db, cible, "id") else {
+                    let Some(id) = vues::texte(w.db, cible, "id") else {
                         continue;
                     };
                     if !garder.contains(&id) {
@@ -661,12 +649,9 @@ impl ObrainGraphStore {
             for (note, noeud, fichiers) in retenues {
                 let mut liees: HashSet<Uuid> = HashSet::new();
                 for sens in [Direction::Outgoing, Direction::Incoming] {
-                    for synapse in aretes_de(db, noeud, sens, SYNAPSE)? {
-                        let autre = match sens {
-                            Direction::Outgoing => synapse.vers,
-                            _ => synapse.de,
-                        };
-                        let autre = etat.notes.du_noeud(db, autre).filter(|id| *id != note.id);
+                    for synapse in synapses_de(db, noeud, sens)? {
+                        let autre = etat.notes.du_noeud(synapse.autre_que(noeud));
+                        let autre = autre.filter(|id| *id != note.id);
                         let en_usage = |id: &Uuid| {
                             let statut = etat.notes.consulter(*id).map(|(n, ..)| n.status);
                             matches!(
@@ -746,7 +731,7 @@ impl ObrainGraphStore {
                         super::date_valeur(v, "at").map_err(|err| anyhow!("{quoi} : {err}"))?
                     }
                 };
-                let id = propriete_texte(db, cible, "id")
+                let id = vues::texte(db, cible, "id")
                     .and_then(|s| s.parse::<Uuid>().ok())
                     .ok_or_else(|| anyhow!("{quoi} : la note cible n'a pas d'`id` lisible"))?;
                 tous.push((id, score, at));
@@ -771,10 +756,8 @@ impl ObrainGraphStore {
                 // The raw presence, as Neo4j's `p.last_synced IS NOT NULL` reads
                 // it: a PRESENT-but-unreadable date is PRESENT (a `warn` at open,
                 // not an absence), so `project_synced` answers `true`.
-                let brute = db
-                    .get_node(noeud)
-                    .and_then(|n| n.get_property("last_synced").cloned())
-                    .is_some_and(|v| !matches!(v, Value::Null));
+                let brute = valeur(db, noeud, "last_synced");
+                let brute = brute.is_some_and(|v| !matches!(v, Value::Null));
                 return Ok(Some(brute));
             }
             if super::vues::projet_en_quarantaine(db, project_id) {
@@ -793,10 +776,7 @@ impl ObrainGraphStore {
             for (note, noeud) in etat.notes.avec_noeuds() {
                 // The raw property, as Neo4j's predicate reads it: the decoded note has
                 // already turned an unreadable rule into `None`.
-                let brute = match db
-                    .get_node(noeud)
-                    .and_then(|n| n.get_property("assertion_rule_json").cloned())
-                {
+                let brute = match valeur(db, noeud, "assertion_rule_json") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(v.as_str().map(str::to_string).ok_or_else(|| {
                         anyhow!(
@@ -811,10 +791,7 @@ impl ObrainGraphStore {
                 if !(a_une_regle || note.note_type == NoteType::Assertion) {
                     continue;
                 }
-                let verifiee = match db
-                    .get_node(noeud)
-                    .and_then(|n| n.get_property("last_checked_at").cloned())
-                {
+                let verifiee = match valeur(db, noeud, "last_checked_at") {
                     Some(v) => super::date_valeur(&v, "last_checked_at")
                         .map_err(|e| anyhow!("note {} : {e}", note.id))?,
                     None => None,
