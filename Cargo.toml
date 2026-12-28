@@ -224,7 +224,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # container is handled by `zip` above and the parsing by quick-xml, pinned to
 # the same minor as the rest of the lock. Its 0.42 API (names and text as str,
 # no `decode()`) is handled in `documents::extract::{docx, pptx, xml}`.
-quick-xml = { version = "0.42", optional = true }
+quick-xml = { version = "0.43", optional = true }
 
 # XLSX text extraction (feature `xlsx`). Spreadsheets are cell grids with shared
 # strings, typed values and several storage formats, so unlike DOCX/PPTX this is
