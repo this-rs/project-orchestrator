@@ -1,7 +1,11 @@
 #!/bin/bash
 # Le prochain PO (Obrain et les écrans en Leptos), posé sur un Mac à côté de celui qui sert.
 #
-#   installer [--port <port>] [--projet <dossier>]... [--sans-ouvrir]     pose, démarre et ouvre ; relancé : met à jour
+# La base est dite par qui le pose (`--base`), et jamais par ce fichier : rien de ce que ce dépôt livre ne passe un PO
+# d'une base à une autre (docs/migration/GATES.md, G3).
+#
+#   installer --base <base> [--port <port>] [--projet <dossier>]... [--sans-ouvrir]
+#                                   pose, démarre et ouvre ; relancé (sans --base) : met à jour
 #   po-next [ouvrir | etat | demarrer | arreter | journal | projet <dossier> | desinstaller [--oui]]
 #   po-next mes-donnees [--oui]     montre une copie des données de l'autre PO, en lecture seule
 #   po-next ma-base                 revient à sa base à lui, où l'on peut écrire et discuter
@@ -182,7 +186,7 @@ projet() {
 
 # ── Poser ──
 configurer() {
-  local port="$1"
+  local port="$1" base="$2"
   if [ -z "$port" ]; then
     port=6680
     while occupe "$port"; do port=$((port + 1)); done
@@ -196,7 +200,7 @@ configurer() {
     echo "  serve_frontend: true"
     echo "  frontend_path: $(entre_guillemets "$DOSSIER/ecrans")"
     echo "storage:"
-    echo "  backend: obrain"
+    echo "  backend: $base"
     echo "  obrain_path: $(entre_guillemets "$DOSSIER/base")"
     echo "  obrain_create: true"
     echo "chat:"
@@ -215,6 +219,14 @@ configurer() {
   } > "$CONFIG"
   # PO lit le premier `.env` qu'il trouve en remontant : celui-ci, vide, arrête la recherche.
   : > "$DOSSIER/.env"
+}
+
+demander_la_base() {
+  local reponse
+  [ -t 0 ] || refuser "dire sur quelle base le poser : --base obrain"
+  printf "Ce PO sert à essayer Obrain, à côté de l'autre. Lui faire une base Obrain à lui ? [O/n] " >&2
+  read -r reponse
+  case "$reponse" in '' | o | O | oui) echo obrain ;; *) refuser "rien n'est posé" ;; esac
 }
 
 service() {
@@ -236,9 +248,10 @@ PLIST
 }
 
 installer() {
-  local port="" ouvrir=1 projets=() source un
+  local port="" base="" ouvrir=1 projets=() source un
   while [ $# -gt 0 ]; do
     case "$1" in
+      --base) base="${2:?--base <base>}"; shift 2 ;;
       --port) port="${2:?--port <port>}"; shift 2 ;;
       --projet) projets+=("${2:?--projet <dossier>}"); shift 2 ;;
       --sans-ouvrir) ouvrir=; shift ;;
@@ -252,10 +265,15 @@ installer() {
   # Un dossier de ce nom qui n'est pas le nôtre n'est pas touché.
   if [ -e "$DOSSIER" ] && [ ! -f "$PLIST" ]; then refuser "$DOSSIER existe déjà et n'est pas un PO posé d'ici"; fi
 
+  if [ ! -f "$CONFIG" ]; then
+    [ -n "$base" ] || base="$(demander_la_base)"
+    [ "$base" = obrain ] || refuser "ce PO a sa propre base dans son dossier, et ne sait la faire que sur Obrain : --base obrain"
+  fi
+
   dire "== Je pose le prochain PO dans $DOSSIER"
   mkdir -p "$DOSSIER"
   service
-  [ -f "$CONFIG" ] || configurer "$port"
+  [ -f "$CONFIG" ] || configurer "$port" "$base"
   arreter
   printf '%s' "$PATH" > "$DOSSIER/chemin"
   rm -rf "${DOSSIER:?}/bin" "${DOSSIER:?}/ecrans"

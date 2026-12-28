@@ -523,6 +523,12 @@ diagrams:
     # revendique, le cablage est cite dans les SOURCES LUES du diagramme.
     covers:
       - "backend:src/{single_instance,stop}.rs"
+  - name: po-app-dir
+    owner: theotime
+    status: verified
+    file: docs/diagrams/po-app-dir.mmd
+    covers:
+      - "backend:src/app_dir.rs"
   - name: po-yaml
     owner: theotime
     status: verified

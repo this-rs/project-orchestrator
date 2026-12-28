@@ -36,6 +36,17 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v rustup > /dev/null || refuser "rustup n'est pas là : https://rustup.rs"
 cd "$RACINE"
+# Ce que `installer` demanderait à la fin, avant de compiler.
+case " $* " in
+  *" --base "*) ;;
+  *)
+    if [ ! -f "$HOME/.po-next/config.yaml" ]; then
+      printf "Ce PO sert à essayer Obrain, à côté de l'autre. Lui faire une base Obrain à lui ? [O/n] "
+      read -r reponse
+      case "$reponse" in '' | o | O | oui) set -- --base obrain "$@" ;; *) refuser "rien n'est fait" ;; esac
+    fi
+    ;;
+esac
 ICI="$RACINE/target/po-next" PIECES="$RACINE/target/po-next/pieces"
 export CARGO_TARGET_DIR="$ICI/compile"
 mkdir -p "$PIECES/bin"

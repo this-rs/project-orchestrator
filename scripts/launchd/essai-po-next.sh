@@ -24,7 +24,9 @@ avant="$(empreinte)"
 
 tar xzf "$archive" -C "$ici"
 dire "Poser"
-"$ici/po-next/installer" --port 16680 --projet "$depot" --sans-ouvrir
+! "$ici/po-next/installer" --sans-ouvrir < /dev/null || rater "posé sans dire sur quelle base"
+[ ! -e "$HOME/.po-next" ] || rater "un refus a laissé quelque chose"
+"$ici/po-next/installer" --base obrain --port 16680 --projet "$depot" --sans-ouvrir
 base=http://127.0.0.1:16680
 passe="$(sed -n 's/^    password_hash: "\(.*\)"$/\1/p' "$CONFIG")"
 [ "$(stat -f %Lp "$CONFIG")" = 600 ] || rater "la configuration, qui a des secrets, se lit par d'autres"
