@@ -19,22 +19,7 @@ const DIR_NAME: &str = "agent-tokens";
 /// The application directory the vault, the identity key and the transcripts
 /// already live in, plus our directory. Mirrors [`crate::chat::provider::transcripts::default_root`].
 pub fn default_root() -> PathBuf {
-    root_from(dirs::config_dir())
-}
-
-/// [`default_root`] over an explicit config dir, so that the fallback — no config dir — is
-/// tested instead of left to `dirs`.
-fn root_from(config: Option<PathBuf>) -> PathBuf {
-    let app = match config {
-        #[cfg(target_os = "windows")]
-        Some(c) => c.join("ProjectOrchestrator"),
-        #[cfg(not(target_os = "windows"))]
-        Some(c) => c.join("project-orchestrator"),
-        None => dirs::home_dir()
-            .map(|h| h.join(".project-orchestrator"))
-            .unwrap_or_else(|| PathBuf::from(".project-orchestrator")),
-    };
-    app.join(DIR_NAME)
+    crate::app_dir::get().join(DIR_NAME)
 }
 
 /// The file a session's token is (re)written to.
@@ -83,18 +68,5 @@ mod tests {
         assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    /// Le repli quand il n'y a pas de répertoire de configuration : la maison, puis le nom
-    /// du produit, puis `agent-tokens` — jamais une panique.
-    #[test]
-    fn the_default_root_falls_back_without_a_config_dir() {
-        let root = root_from(None);
-        assert!(root.ends_with(DIR_NAME), "{}", root.display());
-        assert!(
-            root.to_string_lossy().contains(".project-orchestrator"),
-            "{}",
-            root.display()
-        );
     }
 }
