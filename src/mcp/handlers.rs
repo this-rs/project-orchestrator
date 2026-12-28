@@ -1087,13 +1087,22 @@ impl ToolHandler {
     /// volume). The full payload goes to the artifact store `validate` reads from,
     /// so the handle outlives the session and a slice costs no re-execution. A
     /// projection that fails returns the untouched response: never a lost answer.
-    fn budget(&self, tool: &str, value: Value, full: bool) -> Value {
+    fn budget(&self, tool: &str, mut value: Value, full: bool) -> Value {
+        use super::protocol::PICTURE;
+        // A picture is no text to cut: cut, it is none any more. What is said with it is held to the budget.
+        let picture = value.as_object_mut().and_then(|it| it.remove(PICTURE));
+        if let Some(picture) = picture {
+            let mut said = self.budget(tool, value, full);
+            if let Some(all) = said.as_object_mut() {
+                all.insert(PICTURE.to_string(), picture);
+            }
+            return said;
+        }
         // Never project the tool that exists to bound things: `validate read` returns
         // the exact lines a caller asked for, and a slice over the budget would be
         // projected again — the reconstruction could never close (review of #1337,
         // case 2).
-        // Nor a picture, which is no text to cut.
-        if full || tool == "validate" || tool == "look_at_scene" {
+        if full || tool == "validate" {
             return value;
         }
         let store = crate::tool_digest::ArtifactStore::new(self.validator.store_dir());
@@ -4891,8 +4900,16 @@ impl ToolHandler {
                     }
                 }
                 let mut seen = http.post("/api/scenes/picture", &body).await?;
-                if let Some(picture) = seen.as_object_mut().and_then(|it| it.remove("png")) {
-                    seen[crate::mcp::protocol::PICTURE] = picture;
+                if let Some(all) = seen.as_object_mut() {
+                    if let Some(picture) = all.remove("png") {
+                        all.insert(crate::mcp::protocol::PICTURE.to_string(), picture);
+                    }
+                    // Each with the number that it has in the picture.
+                    if let Some(names) = all.get_mut("names").and_then(Value::as_array_mut) {
+                        for (n, name) in names.iter_mut().enumerate() {
+                            *name = json!(format!("{}: {}", n + 1, name.as_str().unwrap_or("")));
+                        }
+                    }
                 }
                 Ok(Some(seen))
             }
@@ -7709,6 +7726,12 @@ mod tests {
         }
         let nothing = json!({"action": "look_at_scene"});
         assert!(handler.handle("chat", Some(nothing)).await.is_err());
+        // Its picture goes to the model whole, however long; what is said with it does not.
+        let picture = json!("A".repeat(300_000));
+        let seen = json!({crate::mcp::protocol::PICTURE: picture, "unseen": ["b".repeat(300_000)]});
+        let said = handler.budget("chat", seen, false);
+        assert_eq!(said[crate::mcp::protocol::PICTURE], picture);
+        assert!(said["unseen"].to_string().len() < 10_000 && said.get("_budget").is_some());
     }
 
     #[tokio::test]
