@@ -131,7 +131,9 @@ async function verify(browser) {
   // An API response and its rendered projection can agree while both are
   // missing an edge. Compare them to the independent write manifest as well.
   const links = edges.filter(e=>e.type==='LINKED_TO').map(e=>[e.source,e.target])
-  const expectedLinks = notesInGraph.flatMap(id=>state.anchors[id].map(a=>[id,a.entity_id]))
+  // The graph of a project draws what is in it, and not the project itself.
+  const drawn = id => state.anchors[id].filter(a=>a.entity_type!=='project').map(a=>a.entity_id)
+  const expectedLinks = notesInGraph.flatMap(id=>drawn(id).map(target=>[id,target]))
   assert.deepEqual(links.sort(),expectedLinks.sort())
   for (const id of Object.values(state.search)) {
     const incident = await neighbors(id)
