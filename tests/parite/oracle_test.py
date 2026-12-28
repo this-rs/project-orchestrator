@@ -81,6 +81,27 @@ class DepotDuBanc(unittest.TestCase):
             verdicts = list(juger({route: gauche}, {route: droite}, [route]))
             self.assertEqual(verdicts[0][1:3], ("valeur", None))
 
+    def test_alertes_et_attention_comparent_aussi_les_dates_et_les_identifiants(self):
+        date = "2026-12-27T02:25:30Z"
+        for route, liste, entree in (
+            ("/api/alerts", "items", dict(id="a", alert_type="git_drift", created_at=date,
+                                         first_seen=date, last_seen=date, occurrence_count=3)),
+            ("/api/attention", "thinking", dict(id="a", since=date)),
+        ):
+            def verdict(avant, apres):
+                a, b = (lu({liste: [valeur]}) for valeur in (avant, apres))
+                return next(juger({route: a}, {route: b}, [route]))[1:3]
+
+            self.assertEqual(verdict(entree, entree), ("identique", ""))
+            for champ, valeur in entree.items():
+                with self.subTest(route=route, champ=champ):
+                    autre = 4 if isinstance(valeur, int) else "2026-12-28T02:25:30Z" if valeur == date else "b"
+                    modifiee = {**entree, champ: autre}
+                    incomplete = {cle: v for cle, v in entree.items() if cle != champ}
+                    for variante in (modifiee, incomplete):
+                        self.assertEqual(verdict(entree, variante), ("valeur", None))
+                        self.assertEqual(verdict(variante, entree), ("valeur", None))
+
 
 class Interprojets(unittest.TestCase):
     ids = dict(projet="a", voisin="b", plan_multi="p", tache_execution="x", tache_heritee="y",
