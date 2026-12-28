@@ -307,6 +307,8 @@ pub struct Transcript {
     go_on: BTreeSet<String>,
     /// What is kept of the turn under way, and how many times: who joins it is told all of it once more.
     kept: HashMap<String, usize>,
+    /// The last stored result can still be in the snapshot until the engine goes idle.
+    kept_end: Option<Box<Statement>>,
     unnamed: i64,
     /// Another turn that what was said changes: that of the question that a message answers.
     also: Option<usize>,
@@ -379,6 +381,40 @@ fn asked(questions: &Value) -> Vec<Asked> {
         })
     };
     all.iter().filter_map(one).collect()
+}
+
+/// The server stores an interrupted result in a neutral form, even when the
+/// live engine reports an error (chat::manager::stored_interrupted_result).
+/// Compare the same representation without changing the displayed event.
+fn same_result(stored: &Statement, incoming: &Statement) -> bool {
+    if stored == incoming {
+        return true;
+    }
+    let Statement::Result { stop_reason, .. } = incoming else {
+        return false;
+    };
+    if stop_reason.as_deref() != Some("interrupted") {
+        return false;
+    }
+    let mut normalized = incoming.clone();
+    if let Statement::Result {
+        subtype,
+        is_error,
+        error_message,
+        error_code,
+        result_text,
+        ..
+    } = &mut normalized
+    {
+        *subtype = "interrupted".into();
+        *is_error = false;
+        *error_message = None;
+        *error_code = None;
+        if result_text.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            *result_text = None;
+        }
+    }
+    stored == &normalized
 }
 
 /// What tells one event of a turn from another, for those that can be told twice.
@@ -592,6 +628,17 @@ impl Transcript {
         if matches!(said.event, Statement::CompactBoundary { .. }) {
             self.compacts = false;
         }
+        // The socket takes its snapshot before its last read of stored events. That
+        // read can already contain the end of the very turn about to be replayed.
+        // Keep only this turn's marks, even when two turns say the same words.
+        if matches!(said.event, Statement::ReplayComplete)
+            || (said.seq > 0
+                && (matches!(said.event, Statement::UserMessage { .. })
+                    || (self.kept_end.is_some() && goes_on(&said.event))))
+        {
+            self.kept.clear();
+            self.kept_end = None;
+        }
         if let Some(mark) = mark(&said.event) {
             if said.seq > 0 {
                 *self.kept.entry(mark).or_default() += 1;
@@ -606,6 +653,10 @@ impl Transcript {
         let at = ms(said.created_at);
         match &said.event {
             Statement::UserMessage { content } => {
+                if said.seq == 0 {
+                    self.kept.clear();
+                    self.kept_end = None;
+                }
                 self.also = self.answers(content);
                 let piece = Piece::Text {
                     said: content.clone(),
@@ -837,6 +888,19 @@ impl Transcript {
                 usage,
                 ..
             } => {
+                if said.seq > 0 {
+                    self.kept_end = Some(Box::new(said.event.clone()));
+                } else {
+                    self.kept.clear();
+                    let kept = self.kept_end.take();
+                    if said.replaying
+                        && kept
+                            .as_deref()
+                            .is_some_and(|it| same_result(it, &said.event))
+                    {
+                        return None;
+                    }
+                }
                 let turn = self.speaks(said);
                 let stopped = stop_reason.as_deref() == Some("interrupted");
                 self.ends(turn, at);
@@ -858,7 +922,6 @@ impl Transcript {
                     model: model.clone(),
                 });
                 it.pieces.extend(word.map(|it| Arc::new(Piece::Word(it))));
-                self.kept.clear();
                 Some(turn)
             }
             Statement::StreamingStatus { is_streaming } => {
@@ -1544,6 +1607,90 @@ mod tests {
             );
             assert_eq!(it.turns.len(), 4);
         }
+    }
+
+    #[test]
+    fn a_snapshot_can_overlap_the_last_stored_result() {
+        let turn = [user("go"), says("one"), end()];
+        for stored in 1..=3 {
+            // The engine can drop the prompt from the snapshot once it starts streaming.
+            for start in 0..=1 {
+                for stop in 2..=3 {
+                    let mut it = Transcript::of(&kept(&turn[..stored]));
+                    for event in &turn[start..stop] {
+                        let _ = it.hear(&again(event.clone()));
+                    }
+                    let _ = it.hear(&told(
+                        json!({"type":"streaming_status","is_streaming":true}),
+                    ));
+                    let _ = it.hear(&told(json!({"type":"replay_complete"})));
+                    if stored < 3 && stop < 3 {
+                        let _ = it.hear(&told(end()));
+                    }
+                    assert!(it.works);
+                    let _ = it.hear(&told(
+                        json!({"type":"streaming_status","is_streaming":false}),
+                    ));
+                    assert!(!it.works);
+                    assert_eq!(
+                        texts(&it),
+                        [vec!["go"], vec!["one"]],
+                        "{stored} stored, snapshot {start}..{stop}"
+                    );
+                    assert!(it.turns[1].end.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_turn_can_repeat_the_same_prompt_reply_and_result() {
+        let turn = [user("go"), says("one"), end()];
+        for stored in 0..=turn.len() {
+            let mut events = turn.to_vec();
+            events.extend_from_slice(&turn[..stored]);
+            let mut it = Transcript::of(&kept(&events));
+            if stored == 0 {
+                let _ = it.hear(&told(json!({"type":"replay_complete"})));
+                for event in &turn {
+                    let _ = it.hear(&told(event.clone()));
+                }
+            } else {
+                for event in &turn[1..] {
+                    let _ = it.hear(&again(event.clone()));
+                }
+            }
+            assert_eq!(
+                texts(&it),
+                [vec!["go"], vec!["one"], vec!["go"], vec!["one"]]
+            );
+            assert!(it.turns[1].end.is_some() && it.turns[3].end.is_some());
+        }
+    }
+
+    #[test]
+    fn only_a_replayed_interruption_can_match_its_neutral_stored_form() {
+        let saved = json!({"type":"result", "subtype":"interrupted", "stop_reason":"interrupted", "duration_ms":42});
+        let live = json!({"type":"result", "subtype":"error_during_execution", "is_error":true,
+            "result_text":" ", "error_message":"cancelled", "stop_reason":"interrupted", "duration_ms":42});
+        let history = kept(&[user("go"), says("one"), saved]);
+        let mut it = Transcript::of(&history);
+        assert_eq!(it.hear(&again(live.clone())).count(), 0);
+        assert_eq!(it.turns.len(), 2);
+        let mut it = Transcript::of(&history);
+        assert_eq!(it.hear(&told(live)).collect::<Vec<_>>(), [2]);
+        assert_eq!(it.turns.len(), 3);
+    }
+
+    #[test]
+    fn two_failures_of_the_same_duration_can_say_different_things() {
+        let error = |message: &str| json!({"type":"result","subtype":"error_during_execution","duration_ms":100,"is_error":true,"error_message":message});
+        let mut it = Transcript::of(&kept(&[user("go"), error("first")]));
+        assert_eq!(it.hear(&again(error("second"))).collect::<Vec<_>>(), [2]);
+        assert_eq!(texts(&it)[2], ["Wrong(\"second\")"]);
+        let mut same = Transcript::of(&kept(&[user("go"), error("first")]));
+        assert_eq!(same.hear(&again(error("first"))).count(), 0);
+        assert_eq!(same.turns.len(), 2);
     }
 
     #[test]

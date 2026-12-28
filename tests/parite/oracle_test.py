@@ -85,7 +85,7 @@ class DepotDuBanc(unittest.TestCase):
         date = "2026-12-27T02:25:30Z"
         for route, liste, entree in (
             ("/api/alerts", "items", dict(id="a", alert_type="git_drift", created_at=date,
-                                         first_seen=date, last_seen=date, occurrence_count=3)),
+                                         first_seen=date, last_seen=date, occurrence_count=3, priority=1.25)),
             ("/api/attention", "thinking", dict(id="a", since=date)),
         ):
             def verdict(avant, apres):
@@ -95,7 +95,7 @@ class DepotDuBanc(unittest.TestCase):
             self.assertEqual(verdict(entree, entree), ("identique", ""))
             for champ, valeur in entree.items():
                 with self.subTest(route=route, champ=champ):
-                    autre = 4 if isinstance(valeur, int) else "2026-12-28T02:25:30Z" if valeur == date else "b"
+                    autre = 4 if isinstance(valeur, (int, float)) else "2026-12-28T02:25:30Z" if valeur == date else "b"
                     modifiee = {**entree, champ: autre}
                     incomplete = {cle: v for cle, v in entree.items() if cle != champ}
                     for variante in (modifiee, incomplete):

@@ -10,7 +10,7 @@ use po_contract::tasks::{TaskStatus, TaskWhole};
 use po_scene::live::{Live as Going, Stage as How, Task};
 use po_scene::{Look, Picture};
 
-use super::stage::{Clock, Drawn, Hand};
+use super::stage::{Clock, Drawn, Hand, Mark, numbers};
 use super::{Board, Named};
 use crate::api::{self, encoded};
 use crate::nav;
@@ -23,8 +23,8 @@ impl Drawn for Going {
         Going::at(self, look)
     }
 
-    fn feet(&self, look: &Look) -> Vec<[f64; 2]> {
-        Going::feet(self, look)
+    fn marks(&self, look: &Look, _wide: f64) -> Vec<Mark> {
+        numbers(self.feet(look))
     }
 }
 

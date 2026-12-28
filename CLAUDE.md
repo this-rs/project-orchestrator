@@ -337,6 +337,7 @@ tests/
 - `GET /api/code/callgraph?function=...` - Function call graph, 404 when no function has this name
 - `GET /api/code/impact?target=...` - What a change to a file, or to a function (`target_type=function`), may touch
 - `GET /api/code/architecture` - Codebase overview (most connected files)
+- `GET /api/projects/{slug}/code/map?folder=...` - The code seen from above: folders and files with their size, their commits and their imports, for the 3D scenes
 - `POST /api/code/similar` - Find similar code (`{snippet}`)
 - `GET /api/code/trait-impls?trait_name=...` - Find trait implementations
 - `GET /api/code/type-traits?type_name=...` - Find traits for a type

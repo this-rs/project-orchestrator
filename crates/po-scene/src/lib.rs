@@ -13,6 +13,7 @@ mod opens;
 mod paint;
 mod space;
 mod stage;
+pub mod structure;
 mod tree;
 
 pub use eye::Picture;
@@ -24,10 +25,11 @@ use serde_json::{Map, Value};
 use machines::NAMES as MACHINES;
 use opens::Opens;
 use paint::TONES;
+use structure::{Code, Structure};
 use tree::Node;
 
 /// More than this is not read.
-const LONGEST: usize = 32_000;
+const LONGEST: usize = 64_000;
 const LABEL: usize = 60;
 /// A scene that says a later one was written for another screen.
 const VERSION: f64 = 1.0;
@@ -135,6 +137,10 @@ pub enum Told {
     Show(Show),
     /// A plan as it goes, by its id: what is seen of it comes from the server, and not from who wrote the block.
     Plan(String),
+    /// What something is made of, laid out from that.
+    Structure(Box<Structure>),
+    /// The code of a project: what it is made of comes from the server, and not from who wrote the block.
+    Code(Box<Code>),
 }
 
 /// What a colour stands for.
@@ -183,7 +189,29 @@ pub fn read(source: &str) -> Result<Told, Vec<String>> {
     if let Some(live) = all.get("live") {
         return plan(all, live).map(Told::Plan);
     }
+    if let Some(it) = all.get("structure") {
+        return structured(all, it);
+    }
     show(all).map(Told::Show)
+}
+
+fn structured(all: &Map<String, Value>, it: &Value) -> Result<Told, Vec<String>> {
+    const KNOWN: [&str; 3] = ["title", "caption", "structure"];
+    let read = structure::read(text(all, "title", 120), text(all, "caption", 400), it);
+    let strange = all.keys().filter(|it| !KNOWN.contains(&it.as_str()));
+    let wrong: Vec<String> = strange
+        .map(|field| {
+            format!(
+                "unknown field « {field} » next to structure ({})",
+                names(&KNOWN)
+            )
+        })
+        .collect();
+    match (read, wrong.is_empty()) {
+        (read, true) => read,
+        (Ok(_), false) => Err(wrong),
+        (Err(all), false) => Err(wrong.into_iter().chain(all).collect()),
+    }
 }
 
 /// `{"live": {"plan": "<uuid>"}}`, and nothing else.
@@ -586,7 +614,7 @@ mod tests {
     pub(crate) fn shown(source: &str) -> Result<Show, Vec<String>> {
         read(source).map(|it| match it {
             Told::Show(it) => it,
-            Told::Plan(id) => panic!("a plan: {id}"),
+            other => panic!("not a scene: {other:?}"),
         })
     }
 

@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=514 module_routes=514 operations=666 mcp_tools=34 mcp_actions=453 naive_route_occurrences=514
+# counts routes=515 module_routes=515 operations=667 mcp_tools=34 mcp_actions=453 naive_route_occurrences=515
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:867	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:858	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:859	internal=audit_gaps
@@ -602,15 +602,15 @@ R	/api/chat/sessions/{id}/work	GET	src/modules/chats.rs:66	tier=protected	h=sess
 R	/api/chat/subagents	POST	src/modules/chats.rs:122	tier=protected	h=talk::run_subagent
 R	/api/chat/team	GET	src/modules/team.rs:37	tier=protected	h=team
 R	/api/chat/team/message	POST	src/modules/team.rs:38	tier=protected	h=write
-R	/api/code/architecture	GET	src/modules/code.rs:77	tier=protected	h=architecture
+R	/api/code/architecture	GET	src/modules/code.rs:81	tier=protected	h=architecture
 R	/api/code/bridge	GET	src/modules/impact.rs:51	tier=protected	h=bridge
-R	/api/code/callgraph	GET	src/modules/code.rs:63	tier=protected	h=calls
-R	/api/code/class-hierarchy	GET	src/modules/code.rs:69	tier=protected	h=hierarchy
+R	/api/code/callgraph	GET	src/modules/code.rs:67	tier=protected	h=calls
+R	/api/code/class-hierarchy	GET	src/modules/code.rs:73	tier=protected	h=hierarchy
 R	/api/code/communities	GET	src/modules/analyses.rs:49	tier=protected	h=communities
 R	/api/code/communities/enrich	POST	src/modules/analyses.rs:50	tier=protected	h=analyse
 R	/api/code/context-card	GET	src/modules/structure.rs:69	tier=protected	h=card
 R	/api/code/context-cards/refresh	POST	src/modules/structure.rs:70	tier=protected	h=refresh
-R	/api/code/dependencies/{*file_path}	GET	src/modules/code.rs:59	tier=protected	h=dependencies
+R	/api/code/dependencies/{*file_path}	GET	src/modules/code.rs:63	tier=protected	h=dependencies
 R	/api/code/entry-points	GET	src/modules/analyses.rs:65	tier=protected	h=entry_points
 R	/api/code/find-bridges	POST	src/modules/structure.rs:77	tier=protected	h=bridges
 R	/api/code/fingerprint	GET	src/modules/structure.rs:66	tier=protected	h=fingerprint
@@ -619,8 +619,8 @@ R	/api/code/homeostasis	GET	src/modules/analyses.rs:58	tier=protected	h=balance
 R	/api/code/hotspots	GET	src/modules/analyses.rs:55	tier=protected	h=hotspots
 R	/api/code/impact	GET	src/modules/impact.rs:47	tier=protected	h=impact
 R	/api/code/impact/multi	GET	src/modules/impact.rs:48	tier=protected	h=impact_by_signals
-R	/api/code/impl-blocks	GET	src/modules/code.rs:68	tier=protected	h=impl_blocks
-R	/api/code/interface-implementors	GET	src/modules/code.rs:71	tier=protected	h=interface_implementors
+R	/api/code/impl-blocks	GET	src/modules/code.rs:72	tier=protected	h=impl_blocks
+R	/api/code/interface-implementors	GET	src/modules/code.rs:75	tier=protected	h=interface_implementors
 R	/api/code/isomorphic	GET	src/modules/structure.rs:65	tier=protected	h=alike
 R	/api/code/knowledge-gaps	GET	src/modules/analyses.rs:56	tier=protected	h=gaps
 R	/api/code/link-plausibility	POST	src/modules/structure.rs:74	tier=protected	h=plausibility
@@ -630,10 +630,10 @@ R	/api/code/predict-links	POST	src/modules/structure.rs:73	tier=protected	h=miss
 R	/api/code/processes	GET	src/modules/analyses.rs:63	tier=protected	h=processes
 R	/api/code/processes/detail	GET	src/modules/analyses.rs:64	tier=protected	h=process
 R	/api/code/processes/detect	POST	src/modules/analyses.rs:62	tier=protected	h=detect
-R	/api/code/references	GET	src/modules/code.rs:62	tier=protected	h=references
+R	/api/code/references	GET	src/modules/code.rs:66	tier=protected	h=references
 R	/api/code/risk-assessment	GET	src/modules/analyses.rs:57	tier=protected	h=risks
-R	/api/code/search	GET	src/modules/code.rs:53	tier=protected	h=search
-R	/api/code/similar	POST	src/modules/code.rs:55	tier=protected	h=similar
+R	/api/code/search	GET	src/modules/code.rs:57	tier=protected	h=search
+R	/api/code/similar	POST	src/modules/code.rs:59	tier=protected	h=similar
 R	/api/code/stress-test-cascade	POST	src/modules/structure.rs:80	tier=protected	h=one_after_the_other
 R	/api/code/stress-test-edge	POST	src/modules/structure.rs:79	tier=protected	h=without_a_link
 R	/api/code/stress-test-node	POST	src/modules/structure.rs:78	tier=protected	h=without_a_file
@@ -643,15 +643,15 @@ R	/api/code/structural-profile	POST	src/modules/structure.rs:57	tier=protected	h
 R	/api/code/structural-templates	GET	src/modules/structure.rs:64	tier=protected	h=templates
 R	/api/code/structural-twins	POST	src/modules/structure.rs:58	tier=protected	h=twins
 R	/api/code/structural-twins/cross-project	POST	src/modules/structure.rs:59	tier=protected	h=twins_elsewhere
-R	/api/code/subclasses	GET	src/modules/code.rs:70	tier=protected	h=subclasses
-R	/api/code/symbols/{*file_path}	GET	src/modules/code.rs:58	tier=protected	h=symbols
+R	/api/code/subclasses	GET	src/modules/code.rs:74	tier=protected	h=subclasses
+R	/api/code/symbols/{*file_path}	GET	src/modules/code.rs:62	tier=protected	h=symbols
 R	/api/code/topology/check	GET	src/modules/topology.rs:38	tier=protected	h=check
 R	/api/code/topology/check-file	POST	src/modules/topology.rs:39	tier=protected	h=check_file
 R	/api/code/topology/rules	GET	src/modules/topology.rs:42	tier=protected	h=list::<Rules>
 R	/api/code/topology/rules	POST	src/modules/topology.rs:42	tier=protected	h=create::<Rules>
 R	/api/code/topology/rules/{rule_id}	DELETE	src/modules/topology.rs:46	tier=protected	h=act::<Rules>
-R	/api/code/trait-impls	GET	src/modules/code.rs:66	tier=protected	h=implementors
-R	/api/code/type-traits	GET	src/modules/code.rs:67	tier=protected	h=traits
+R	/api/code/trait-impls	GET	src/modules/code.rs:70	tier=protected	h=implementors
+R	/api/code/type-traits	GET	src/modules/code.rs:71	tier=protected	h=traits
 R	/api/commits	POST	src/modules/commits.rs:49	tier=protected	h=create::<Commits>
 R	/api/commits/{commit_sha}/files	GET	src/modules/commits.rs:52	tier=protected	h=list::<Files>
 R	/api/components/{id}	DELETE	src/modules/components.rs:52	tier=protected	h=delete::<Components>
@@ -889,7 +889,8 @@ R	/api/projects/{slug}	DELETE	src/modules/projects.rs:56	tier=protected	h=delete
 R	/api/projects/{slug}	GET	src/modules/projects.rs:56	tier=protected	h=read::<Projects>
 R	/api/projects/{slug}	PATCH	src/modules/projects.rs:56	tier=protected	h=change::<Projects>
 R	/api/projects/{slug}/auto-roadmap	GET	src/modules/overviews.rs:76	tier=protected	h=read::<Remedies>
-R	/api/projects/{slug}/code/search	GET	src/modules/code.rs:54	tier=protected	h=search_in_project
+R	/api/projects/{slug}/code/map	GET	src/modules/code.rs:82	tier=protected	h=from_above
+R	/api/projects/{slug}/code/search	GET	src/modules/code.rs:58	tier=protected	h=search_in_project
 R	/api/projects/{slug}/embeddings/projection	GET	src/modules/overviews.rs:61	tier=protected	h=read::<Points>
 R	/api/projects/{slug}/graph	GET	src/modules/graphs.rs:56	tier=protected	h=of_a_project
 R	/api/projects/{slug}/health-dashboard	GET	src/modules/overviews.rs:73	tier=protected	h=read::<Health>

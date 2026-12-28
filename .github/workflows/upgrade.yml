@@ -359,9 +359,15 @@ jobs:
         env:
           PO_TEST_CHAT: "1"
         run: |
-          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
-            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/session-upgrade.cjs > "$RUNNER_TEMP/leptos-session-upgrade.json"
-          cat "$RUNNER_TEMP/leptos-session-upgrade.json"
+          # Race the initial snapshot against durable history on three fresh profiles.
+          # Every transfer, listener and restart must succeed. Stop on the first failure.
+          set -euo pipefail
+          for sample in 1 2 3; do
+            report="$RUNNER_TEMP/leptos-session-upgrade-$sample.json"
+            python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+              --next "$RUNNER_TEMP/candidate/dist/next" node e2e/session-upgrade.cjs > "$report"
+            cat "$report"
+          done
       - name: Reopen personal defaults and loopback provider without grants
         if: success() || failure()
         run: |

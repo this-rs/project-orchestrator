@@ -53,6 +53,7 @@ pub mod impact;
 pub mod layout;
 pub mod likeness;
 pub mod links;
+pub mod map;
 pub mod models;
 pub mod neighborhood;
 pub mod overview;

@@ -1469,6 +1469,12 @@ pub mod conformance {
             .unwrap()
             .expect("first id kept");
         assert_eq!(kept.occurrence_count, 2);
+        let said = AlertSeverity::Warning.weight() * (1.0 + 2.0_f64.ln() / 10.0);
+        assert!(
+            (kept.priority - said).abs() < 1e-6,
+            "what comes back comes higher: {} for {said}",
+            kept.priority
+        );
         assert!(
             store.get_alert(second.id).await.unwrap().is_none(),
             "the second id never became a node"

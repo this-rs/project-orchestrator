@@ -387,6 +387,37 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-stage > canvas { display: block; width: 100%; height: 100%; }
 .po-stage-foot { position: absolute; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: rgba(15, 17, 23, .72); color: #e5e7eb;
   font-size: 11px; font-weight: 600; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; translate: -50% -50%; pointer-events: none; }
+.po-scene--made .po-stage:not(.po-stage--wide) { width: 100%; height: auto; aspect-ratio: 16 / 9; min-height: 300px; max-height: 420px; }
+.po-stage-name { position: absolute; max-width: 160px; height: 17px; padding: 0 5px; border-radius: 4px; background: rgba(15, 17, 23, .76); color: #c7cbd6; font-size: 11px; line-height: 17px;
+  white-space: nowrap; translate: -50% -50%; pointer-events: none; }
+.po-stage-name--ground { color: #fff; font-weight: 600; }
+.po-made-place { display: flex; flex-wrap: wrap; gap: 0 4px; padding: 10px 12px 0; color: var(--po-ink-3); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.po-made-place > button { padding: 0; border: 0; background: none; color: var(--po-accent-ink); font: inherit; cursor: pointer; }
+.po-made-place > button:hover { text-decoration: underline; }
+.po-made-place > span { color: var(--po-ink-2); }
+.po-made-comes { margin: 0 !important; padding: 0 12px; }
+.po-made-comes:empty { display: none; }
+.po-made-of { color: var(--po-ink-3); font-size: 12px; }
+.po-made-links .po-chip > small { color: var(--po-ink-3); font-variant-numeric: tabular-nums; }
+.po-made-says { margin: 0 !important; padding: 10px 12px 0; color: var(--po-ink-2); font-size: 13px; line-height: 20px; }
+.po-made-measures { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 !important; padding: 10px 12px 0; font-size: 12px; line-height: 18px; }
+.po-made-measures > div { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-width: 0; }
+.po-made-measures dt { color: var(--po-ink-3); font-weight: 400; }
+.po-made-measures dd { margin: 0; color: var(--po-ink-2); }
+.po-made-ramp { display: flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.po-made-ramp > i { width: 64px; height: 8px; border-radius: 4px; }
+.po-made-about { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 10px 12px; font-size: 13px; line-height: 20px; }
+.po-made-about > div { width: 100%; }
+.po-made-about > select { width: 100%; max-width: 340px; min-height: 30px; height: 30px; padding-block: 0; font-size: 13px; }
+.po-made-card { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.po-made-card p { margin: 0 !important; }
+.po-made-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; overflow-wrap: anywhere; }
+.po-made-name > small { color: var(--po-ink-3); font-size: 12px; }
+.po-made-numbers { display: flex; flex-wrap: wrap; gap: 2px 16px; margin: 0 !important; padding: 0 !important; list-style: none; color: var(--po-ink-2); }
+.po-made-numbers > li { margin: 0 !important; list-style: none !important; }
+.po-made-numbers b { color: var(--po-ink); font-variant-numeric: tabular-nums; }
+.po-made-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.po-made-links > span { color: var(--po-ink-3); font-size: 12px; }
 .po-scene-named { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 !important; padding: 10px 12px !important; list-style: none; color: var(--po-ink-2); font-size: 13px; line-height: 20px; }
 .po-scene-named > li { display: flex; align-items: baseline; gap: 6px; min-width: 0; margin: 0; }
 .po-scene-named small { flex: none; color: var(--po-ink-3); font-size: 12px; }
@@ -409,6 +440,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 @media (pointer: coarse) {
   .po-scene > figcaption > .po-icon-button { width: 40px; height: 40px; }
   .po-scene-opens > select { min-height: 34px; height: 34px; font-size: 16px; }
+  .po-made-place { gap: 0 8px; line-height: 32px; padding-top: 4px; }
+  .po-made-about > select { min-height: 40px; height: 40px; font-size: 16px; }
 }
 .po-prose--folded { max-height: 320px; overflow: hidden; mask-image: linear-gradient(#000 75%, transparent); }
 /* What is measured: its name and its value on a line, how full it is, and what that means. */

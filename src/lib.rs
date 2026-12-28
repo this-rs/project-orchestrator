@@ -2727,6 +2727,10 @@ pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Res
         // Native sessions resume after a restart: their transcripts live on disk (P14).
         .with_native_transcripts(chat::provider::transcripts::default_root())
         .with_event_emitter(event_bus.clone())
+        .with_leptos_screens(
+            api::screens::Mode::detect(&config.frontend_path, options.leptos_only)
+                == api::screens::Mode::Leptos,
+        )
         .with_vault(vault.clone())
         // A default chat goes to Claude Code only when its CLI is on this machine (B2).
         .detecting_claude_cli();

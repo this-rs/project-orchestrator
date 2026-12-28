@@ -385,6 +385,8 @@ proc-macro2 = { version = "1", optional = true }
 # `mock-store` feature above). A dev-dependency on self is how Cargo enables a feature for
 # tests only; binaries and `cargo build` never see it.
 project-orchestrator = { path = ".", default-features = false, features = ["mock-store"] }
+# What an agent is told of the 3D scenes is checked by the crate that draws them.
+po-scene = { path = "crates/po-scene" }
 tokio-test = "0.4"
 # Paused clock for the periodic update-check test
 tokio = { workspace = true, features = ["test-util"] }

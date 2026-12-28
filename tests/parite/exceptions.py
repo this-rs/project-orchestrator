@@ -160,7 +160,7 @@ CHAMPS = {
     "/api/decisions/search-semantic": {"[].score": ARRONDI},
     "/api/plans/{plan_id}/tasks/{task_id}/context": {".similar_code[].relevance": ECHELLE},
     # depot.py fixe l'amont des deux copies à la même révision. Les identifiants,
-    # compteurs et dates des alertes restent donc soumis à la comparaison.
+    # compteurs, priorités et dates des alertes restent donc soumis à la comparaison.
     "/api/episodes": {".episodes[].id": RECOMPOSE, ".episodes[].collected_at": RECOMPOSE},
     "/api/projects/{slug}/embeddings/projection": {
         ".points[].x": AU_HASARD, ".points[].y": AU_HASARD,
