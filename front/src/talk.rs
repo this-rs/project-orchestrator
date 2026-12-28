@@ -7,4 +7,5 @@ pub mod fault;
 pub mod line;
 pub mod message;
 pub mod naming;
+pub mod timeline;
 pub mod transcript;

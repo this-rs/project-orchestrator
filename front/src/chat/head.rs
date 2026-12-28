@@ -13,13 +13,14 @@ use super::{Aside, Chat, View, at, title, tree};
 use crate::api;
 use crate::live::Line;
 use crate::nav::Concept;
+use crate::reading::Reading;
 use crate::shell::Here;
 use crate::talk::line::Talk;
 use crate::tr;
 use crate::ui::{Action, RowMenu, copied, icon, use_notices};
 
 /// What is said in it, once it is read.
-pub type Open = RwSignal<Option<(Heard, Talk)>>;
+pub type Open = RwSignal<Option<(Heard, Talk, Reading<Vec<ConversationSeen>>)>>;
 
 /// The buttons that every conversation has, one that has not begun too.
 #[component]
@@ -73,7 +74,7 @@ pub fn NewHead() -> impl IntoView {
 /// Whether what is said comes as it is said.
 #[component]
 fn State(open: Open) -> impl IntoView {
-    let line = Memo::new(move |_| open.get().map(|(_, talk)| talk.state.get()));
+    let line = Memo::new(move |_| open.get().map(|(_, talk, _)| talk.state.get()));
     let says = move || match line.get() {
         Some(Line::Open) => tr!("chatA-messages.panel.connected"),
         Some(Line::Cut) => tr!("chatA-messages.panel.reconnecting"),
@@ -128,7 +129,7 @@ pub fn Head(
         Some(view! { <a class=class href=to title=whole>{icon(drawing)}<bdi>{says}</bdi></a> })
     };
     let copy = move || {
-        let Some((heard, _)) = open.get_untracked() else {
+        let Some((heard, ..)) = open.get_untracked() else {
             return;
         };
         leptos::task::spawn_local(async move {
@@ -166,6 +167,11 @@ pub fn Head(
             true => tr!("chatA-messages.panel.hideTree"),
             false => tr!("chatA-messages.panel.showTree"),
         };
+        let in_times = move || chat.aside.get() == Some(Aside::Times);
+        let times_say = move || match in_times() {
+            true => tr!("session.timeline.hide"),
+            false => tr!("session.timeline.show"),
+        };
         let mut all = vec![Action::new(
             tr!("front.chat.rename"),
             lu::LuPencil,
@@ -182,6 +188,9 @@ pub fn Head(
             }));
         }
         if !whole {
+            all.push(Action::new(times_say(), lu::LuChartGantt, move || {
+                chat.shows_aside(Aside::Times)
+            }));
             all.push(Action::new(
                 tr!("chatA-messages.panel.copyChat"),
                 lu::LuClipboardCopy,
@@ -201,6 +210,8 @@ pub fn Head(
                     aria-label=tree_says title=tree_says on:click=move |_| chat.shows_aside(Aside::Tree)>{icon(lu::LuListTree)}</button>
             })}
             {whole.then(|| view! {
+                <button type="button" class="po-icon-button po-chat-wide" class:po-icon-button--on=in_times aria-pressed=move || in_times().to_string()
+                    aria-label=times_say title=times_say on:click=move |_| chat.shows_aside(Aside::Times)>{icon(lu::LuChartGantt)}</button>
                 <button type="button" class="po-icon-button po-chat-wide" aria-label=tr!("chatA-messages.panel.copyChat")
                     title=tr!("chatA-messages.panel.copyChat") on:click=move |_| copy()>{icon(lu::LuClipboardCopy)}</button>
             })}

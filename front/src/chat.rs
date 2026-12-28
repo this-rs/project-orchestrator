@@ -38,6 +38,7 @@ mod row;
 mod said;
 mod scope;
 mod stops;
+mod times;
 mod tool;
 mod tree;
 mod trouble;
@@ -98,6 +99,8 @@ pub enum View {
 pub enum Aside {
     /// Those that come from the same one.
     Tree,
+    /// When everything happened in it.
+    Times,
 }
 
 /// From so wide a window on, there is room for it next to the conversation. Under that, it is over it.

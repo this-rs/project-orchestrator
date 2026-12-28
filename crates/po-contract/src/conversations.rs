@@ -197,6 +197,24 @@ pub struct SpawnedBySeen {
     pub tool_use_id: Option<String>,
 }
 
+/// What a conversation read and wrote: `/api/chat/sessions/{id}/usage`. What nobody reported is not there, and is not zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSeen {
+    pub turns: u64,
+    /// The turns whose engine said what they used.
+    pub turns_with_usage: u64,
+    /// Those that the cache did not serve.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// What the cache served of all that was read, from 0 to 1.
+    #[serde(default)]
+    pub cache_hit_ratio: Option<f64>,
+}
+
 /// One of the conversations that come from another, however far: `/api/chat/sessions/{id}/tree`, the first one first.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Branch {
