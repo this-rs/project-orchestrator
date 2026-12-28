@@ -132,6 +132,8 @@ diagrams:
       - "backend:src/chat/place_confirmation.rs"
       - "backend:src/runner/ephemeral_worktree.rs"
       - "backend:src/neo4j/execution_place.rs"
+      - "backend:src/runner/repositories.rs"
+      - "backend:src/runner/repositories/obrain_restart.rs"
   - name: po-chat-agent-runtime
     owner: theotime
     status: verified
@@ -483,6 +485,7 @@ diagrams:
     covers:
       - "backend:crates/po-contract/src/**"
       - "backend:src/api/{screens,embedded_frontend}.rs"
+      - "backend:src/api/front_contract_tests/{providers,settings}.rs"
   - name: po-this-mount
     owner: theotime
     status: verified
