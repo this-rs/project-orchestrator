@@ -631,6 +631,18 @@ The files and the connections that the server holds open, and how many it refuse
 `max_connections`, `connections_rejected`, `accept_errors`. What cannot be counted is `null`, with
 its reason. See [File descriptors](../guides/file-descriptors.md).
 
+### GET /api/server/addresses -- Protected
+
+Where a phone, or another computer, finds this server.
+
+```json
+{ "public_url": "https://po.example", "is_open": true, "nearby": ["http://my-mac.local:8080", "http://192.168.1.20:8080"] }
+```
+
+`public_url` is `server.public_url`, and is absent without one. `is_open` says whether the server listens to its network;
+when it only listens to its own computer (`server.bind_addr: 127.0.0.1`), `nearby` is empty. The name of a Mac comes
+before its address, which its network can change.
+
 ### GET /api/setup-status -- Public
 
 `{ "configured": true }` once somebody went through the setup wizard.

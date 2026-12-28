@@ -10,7 +10,17 @@
     <link data-trunk rel="copy-dir" href="assets/fonts" />
     <link data-trunk rel="copy-dir" href="texts" />
     <link rel="icon" href="/next/favicon.ico" />
-    <link rel="apple-touch-icon" href="/next/logo-192.png" />
+    <!-- Put on the first screen of a phone, it opens as an application of its own. -->
+    <link data-trunk rel="copy-file" href="assets/app.webmanifest" />
+    <link data-trunk rel="copy-file" href="assets/app-192.png" />
+    <link data-trunk rel="copy-file" href="assets/app-512.png" />
+    <link data-trunk rel="copy-file" href="assets/app-apple.png" />
+    <link rel="manifest" href="/next/app.webmanifest" />
+    <link rel="apple-touch-icon" href="/next/app-apple.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PO" />
     <link rel="preload" href="/next/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link data-trunk rel="css" href="styles/po.css" />
     <link data-trunk rel="css" href="styles/chat.css" />

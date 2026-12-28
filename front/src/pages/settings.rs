@@ -17,6 +17,7 @@ use crate::tr;
 use crate::ui::{Choice, Fact, Facts, Field, Form, Page, Row, Section, Select, use_notices};
 
 mod desktop;
+mod phone;
 
 const PROVIDERS: &str = "/api/chat/providers";
 const MODELS: &str = "/api/chat/auto-models";
@@ -50,6 +51,7 @@ pub fn Settings() -> impl IntoView {
                 action=ViewFnOnce::from(|| view! { <a class="vw-bouton" href="/next/">{tr!("nav.workspaces")}</a> })>
                 <a class="po-link" href="/next/providers">{tr!("front.settings.providers")}</a>
                 {(admin && desktop::available()).then(|| view! { <desktop::Preferences /> })}
+                {phone::is_of_use().then(|| view! { <phone::Phone /> })}
                 {personal.then(|| view! { <MyModels /> })}
                 {show(limits, move |data| {
                     let edit = RwSignal::new(false);
