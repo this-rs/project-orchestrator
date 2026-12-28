@@ -6264,7 +6264,7 @@ dependencies = [
  "petgraph",
  "project-orchestrator",
  "proptest",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "rag-umap",
  "rand 0.10.5",
  "rand_core 0.6.4",
@@ -6446,6 +6446,15 @@ dependencies = [
  "encoding_rs",
  "memchr",
  "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
