@@ -1,6 +1,5 @@
 //! `SearchStore` on obrain — the 27 methods of the Meilisearch contract, served by
-//! the embedded BM25 text index of obrain. Nothing here is refused wholesale; the
-//! only refusal is a query the index cannot answer faithfully (see "Refused").
+//! the embedded text index of obrain.
 //!
 //! # Storage
 //!
@@ -30,43 +29,31 @@
 //! on obrain maintains it on every write (its write hooks), and every write of this
 //! adapter holds the writer lock.
 //!
-//! # Filters: AFTER the search, by over-fetching, never wrong
+//! # Filters
 //!
-//! obrain's `text_search(label, property, query, k)` takes no filter. A filter
-//! (project, language, path prefix, note type, status, importance, task) is applied
-//! to the hits afterwards. The search asks for `max(32, 4 × limit)` hits and
-//! multiplies `k` by 4 until `limit` documents pass the filter or the index returns
-//! fewer hits than asked (every document matching the query has been seen). The
-//! number of DOCUMENTS of the kind is not a bound: the index also holds nodes that
-//! are not served (a batch in progress, a quarantined node), which would otherwise
-//! use up the budget and leave a silent empty answer.
-//!
-//! The filter is checked twice: on the in-memory copy of the filterable fields
-//! (cheap, before reading the node) and on the document READ, so a document being
-//! rewritten is never returned with fields that contradict the filter.
+//! A filter (project, language, path prefix, note type, status, importance, task) is asked by the search
+//! itself (`text_search_words`), from the best document down, until `limit` pass: a filter that few
+//! documents pass leaves nothing out. It is asked of the in-memory copy of the filterable fields, then of
+//! the document READ, so a document being rewritten is never returned with fields that contradict it.
 //!
 //! # Score and order
 //!
 //! `SearchHit::score` is in `[0, 1]` and the hits are returned in decreasing score:
-//! `score = (1 − δ) × coverage + δ × b/(1 + b)` with `coverage` the fraction of the
-//! query's terms the document carries, `b` its raw BM25 score and `δ = 10⁻³`. The
-//! coverage decides (as Meilisearch's "words" rule ranks documents matching more of
-//! the query first); BM25 breaks ties. The score is ABSOLUTE for one query in one
-//! index (BM25 is computed on the same index statistics whatever the filter), so
-//! lists of several projects merged by score (`modules/code.rs`) keep one
-//! order, and a duplicate of the query scores ≥ 0.999 (`chat/feedback.rs`
-//! thresholds at 0.85 on the first hit). The order is computed over the documents
-//! of the window fetched above (at least `max(32, 4 × limit)` BM25 hits that pass
-//! the filter, or all of them): a document with full coverage but a BM25 rank past
-//! that window is not considered. Named, not hidden.
+//! `score = (1 − δ) × coverage + δ × b/(1 + b)` with `coverage` the share of the query that the document
+//! has, `b` its BM25 score on the same words and `δ = 10⁻³`. Each word counts for how rare it is, so
+//! that `how does the migration start` ranks by `migration`. The coverage decides (as Meilisearch's
+//! "words" rule ranks documents matching more of the query first); BM25 breaks ties. The score is
+//! ABSOLUTE for one query in one index (its statistics are the same whatever the filter), so lists of
+//! several projects merged by score (`modules/code.rs`) keep one order, and a duplicate of the query
+//! scores ≥ 0.999 (`chat/feedback.rs` thresholds at 0.85 on the first hit).
 //!
-//! # Differences with Meilisearch, all named
+//! # As Meilisearch, and where it differs
 //!
-//! - **Matching.** BM25 over whole tokens (lowercased, split on non-alphanumerics,
-//!   English stop words and tokens shorter than 2 bytes dropped), any query token
-//!   suffices (OR). Meilisearch also matches by prefix and tolerates typos.
-//! - **Ranking.** See "Score and order"; Meilisearch also ranks by attribute order
-//!   and proximity. The score is not Meilisearch's ranking score.
+//! - **Matching.** A word is a run of letters and digits, without its case nor its accents; a name in one
+//!   piece is found by its parts (`getNodeProperty` by `node`). The last word may still be being typed,
+//!   and a word that few documents have is found with a typo: one from five letters, two from nine, not
+//!   on the first letter (which Meilisearch allows) nor in a number.
+//! - **Ranking.** Meilisearch also ranks by attribute order and proximity. The score is not its own.
 //! - **Empty query.** A query with no alphanumeric character (`""`, `"*"`) is
 //!   Meilisearch's placeholder search: documents that pass the filters, here by
 //!   increasing `id`, with score 1.0.
@@ -86,13 +73,6 @@
 //!   JSON (`DecisionDocument::timestamp` is the string the caller wrote,
 //!   `NoteDocument::created_at` an integer), so there is no date for the single
 //!   decoder (`date_valeur`) to read.
-//!
-//! # Refused
-//!
-//! A query whose characters include alphanumerics but whose tokens are ALL dropped
-//! by the tokenizer (only English stop words — `"the"`, `"how are you"` — or
-//! one-character words) is refused by name (`SearchStore::search_*`), not answered
-//! empty: Meilisearch matches those words, this index cannot.
 //!
 //! # Quarantine
 //!
@@ -146,7 +126,6 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use nexus_claude::memory::{MemoryProvider, MessageDocument};
 use obrain_common::types::{NodeId, Value};
-use obrain_core::index::text::{SimpleTokenizer, Tokenizer};
 use obrain_engine::ObrainDB;
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
@@ -784,7 +763,6 @@ impl ObrainSearchStore {
     /// The best `limite` documents of kind `D` for `requete` that pass `filtre`.
     async fn chercher<D: Document>(
         &self,
-        methode: &'static str,
         requete: &str,
         limite: usize,
         filtre: Filtre,
@@ -794,9 +772,7 @@ impl ObrainSearchStore {
         let store = self.graphe();
         // On the blocking pool: the search reads nodes and runs the BM25 scoring.
         tokio::task::spawn_blocking(move || {
-            store.lire(|db, _| {
-                chercher_dans::<D>(db, &*lu.corpus()?, methode, &requete, limite, &*filtre)
-            })
+            store.lire(|db, _| chercher_dans::<D>(db, &*lu.corpus()?, &requete, limite, &*filtre))
         })
         .await
         .context("tâche bloquante obrain interrompue")?
@@ -855,23 +831,10 @@ fn document_lu<D: Document>(db: &ObrainDB, noeud: NodeId) -> Result<Option<D>> {
 fn chercher_dans<D: Document>(
     db: &ObrainDB,
     corpus: &Corpus,
-    methode: &'static str,
     requete: &str,
     limite: usize,
     filtre: &(dyn Fn(&Cles) -> bool + Send),
 ) -> Result<Vec<SearchHit<D>>> {
-    let g = D::GENRE;
-    let tokenizer = SimpleTokenizer::new();
-    let termes: Vec<String> = {
-        let mut t = tokenizer.tokenize(requete);
-        t.sort();
-        t.dedup();
-        t
-    };
-    // A query the index could not answer is refused whatever the corpus holds.
-    if termes.is_empty() && requete.chars().any(char::is_alphanumeric) {
-        return refus(methode, REFUS_REQUETE);
-    }
     if limite == 0 || corpus.docs.is_empty() {
         return Ok(Vec::new());
     }
@@ -881,8 +844,8 @@ fn chercher_dans<D: Document>(
     let passe = |lu: Option<D>| lu.filter(|d| filtre(&d.cles()));
     let lire_doc = |noeud: NodeId| document_lu(db, noeud).map(passe);
 
-    // The placeholder search: no term to match, no alphanumeric character either.
-    if termes.is_empty() {
+    // The placeholder search: no word to look for.
+    if !requete.chars().any(char::is_alphanumeric) {
         let mut out = Vec::new();
         for e in corpus.docs.values() {
             if out.len() == limite {
@@ -901,44 +864,43 @@ fn chercher_dans<D: Document>(
         return Ok(out);
     }
 
-    let mut k = limite.saturating_mul(4).max(32);
+    let label = D::GENRE.label();
+    let servi = |noeud: NodeId| {
+        // Not served: a batch in progress, a quarantined node.
+        let e = corpus
+            .par_noeud
+            .get(&noeud)
+            .and_then(|id| corpus.docs.get(id));
+        e.is_some_and(|e| filtre(&e.cles))
+    };
+    // A document that was rewritten or deleted since leaves its place to the next one.
+    let mut k = limite.saturating_add(8);
     loop {
         let hits = db
-            .text_search(g.label(), TEXTE, requete, k)
-            .map_err(|e| anyhow!("recherche texte de {} : {e}", g.label()))?;
-        let epuise = hits.len() < k;
-        let mut candidats: Vec<SearchHit<D>> = Vec::new();
-        for (noeud, bm25) in &hits {
-            let Some(id) = corpus.par_noeud.get(noeud) else {
-                continue; // not served: a batch in progress, a quarantined node
-            };
-            if !corpus.docs.get(id).is_some_and(|e| filtre(&e.cles)) {
-                continue;
+            .text_search_words(label, TEXTE, requete, k, servi)
+            .map_err(|e| anyhow!("recherche texte de {label} : {e}"))?;
+        let mut trouves = Vec::with_capacity(limite.min(hits.len()));
+        for hit in &hits {
+            if trouves.len() == limite {
+                break;
             }
-            let Some(document) = lire_doc(*noeud)? else {
-                continue;
-            };
-            let presents: HashSet<String> =
-                tokenizer.tokenize(&document.texte()).into_iter().collect();
-            let trouves = termes.iter().filter(|t| presents.contains(*t)).count();
-            candidats.push(SearchHit {
-                score: score(trouves as f64 / termes.len() as f64, *bm25),
-                document,
-            });
+            if let Some(document) = lire_doc(hit.node)? {
+                trouves.push(SearchHit {
+                    score: score(hit.coverage, hit.score),
+                    document,
+                });
+            }
         }
-        if candidats.len() >= limite || epuise {
-            // Stable: equal scores keep the BM25 order.
-            candidats.sort_by(|a, b| b.score.total_cmp(&a.score));
-            candidats.truncate(limite);
-            return Ok(candidats);
+        if trouves.len() == limite || hits.len() < k {
+            // Nothing tells equal ones apart: always the same order.
+            trouves.sort_by(|a, b| {
+                (b.score.total_cmp(&a.score)).then_with(|| a.document.id().cmp(b.document.id()))
+            });
+            return Ok(trouves);
         }
         k = k.saturating_mul(4);
     }
 }
-
-const REFUS_REQUETE: &str = "requête sans aucun terme que l'index texte d'obrain sache chercher \
-    (uniquement des mots vides anglais ou des mots d'un caractère) : Meilisearch les cherche, \
-    cet index les écarte ; répondre vide serait faux";
 
 /// The filter of a code search.
 fn filtre_code(langue: Option<&str>, slug: Option<&str>, prefixe: Option<&str>) -> Filtre {
@@ -1032,7 +994,6 @@ impl SearchStore for ObrainSearchStore {
         path_prefix: Option<&str>,
     ) -> Result<Vec<SearchHit<CodeDocument>>> {
         self.chercher::<CodeDocument>(
-            "SearchStore::search_code_with_scores",
             query,
             limit,
             filtre_code(language_filter, project_slug, path_prefix),
@@ -1097,7 +1058,6 @@ impl SearchStore for ObrainSearchStore {
         let slug = project_slug.map(str::to_string);
         Ok(sans_score(
             self.chercher::<DecisionDocument>(
-                "SearchStore::search_decisions_in_project",
                 query,
                 limit,
                 Box::new(move |c| slug.as_deref().is_none_or(|s| egal(&c.slug, s))),
@@ -1119,7 +1079,6 @@ impl SearchStore for ObrainSearchStore {
         let slugs = project_slugs.to_vec();
         Ok(sans_score(
             self.chercher::<DecisionDocument>(
-                "SearchStore::search_decisions_in_projects",
                 query,
                 limit,
                 Box::new(move |c| slugs.iter().any(|s| egal(&c.slug, s))),
@@ -1194,7 +1153,6 @@ impl SearchStore for ObrainSearchStore {
         importance: Option<&str>,
     ) -> Result<Vec<SearchHit<NoteDocument>>> {
         self.chercher::<NoteDocument>(
-            "SearchStore::search_notes_with_scores",
             query,
             limit,
             filtre_note(project_slug, note_type, status, importance),
