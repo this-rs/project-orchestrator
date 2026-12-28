@@ -64,7 +64,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | fait : combien de ses outils tournent encore se lit sans le déplier ; sa conversation s'ouvre depuis sa ligne |
 | Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | fait : coloré en Rust, sans bibliothèque |
 | Schémas (mermaid) et formules, agrandissables | `viz/mermaid`, `viz/math` | fait : dessinés par le serveur, en Rust ; React attend 1 Mo de plus |
-| Scènes 3D (```` ```iso-scene ````), et celle d'un plan en direct | `viz/iso`, `vendor/three-iso` (9 800 lignes) | manque |
+| Scènes 3D (```` ```iso-scene ````), et celle d'un plan en direct | `viz/iso`, `vendor/three-iso` (9 800 lignes) | fait : `crates/po-scene` (lire, placer, animer) et `front/src/ui/scene/` (WebGL 2, sans bibliothèque) ; chaque poste porte son numéro, repris dans la légende ; la caméra ne fait plus le tour toute seule, elle perdait la scène. Les objets sculptés (`sdf`), dont aucun agent n'entend parler, sont refusés en le disant |
 | Arbre de raisonnement, graphe d'impact, avancement, radar, fiche, protocole envoyés par le serveur | `viz/**`, `viz_block` | rien à porter : le serveur n'envoie jamais ces blocs |
 | Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
 | Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | fait : images, PDF, texte, son et vidéo se voient sur place, le reste se télécharge ; un fichier n'est lu que quand on le demande, les images que quand elles entrent à l'écran |

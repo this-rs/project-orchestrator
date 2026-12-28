@@ -17,6 +17,7 @@ mod notices;
 mod page;
 mod prose;
 mod row;
+mod scene;
 mod selection;
 mod sheet;
 mod size;
