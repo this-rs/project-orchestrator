@@ -76,6 +76,8 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/chat/:id") view=Conversation />
                     <Route path=path!("/chat/:id/timeline") view=Conversation />
                     <Route path=path!("/skills/manage") view=ManageSkills />
+                    <Route path=path!("/skills/explore") view=ExploreSkills />
+                    <Route path=path!("/skills/explore/:id") view=ExploreSkill />
                     <Route path=path!("/skills") view=Skills />
                     <Route path=path!("/skills/:id") view=Skill />
                     <Route path=path!("/personas/manage") view=ManagePersonas />

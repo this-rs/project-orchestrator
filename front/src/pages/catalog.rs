@@ -6,9 +6,10 @@ mod editor;
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 use po_contract::catalog::{
-    FeatureGraphSeen, FeatureGraphsSeen, Heading, PersonaSeen, ProtocolSeen, SkillSeen,
+    FeatureGraphSeen, FeatureGraphsSeen, Heading, PersonaSeen, ProtocolSeen,
 };
 use po_contract::events::EntityType;
+use po_contract::skills::SkillSeen;
 use po_contract::workspaces::ProjectProfile;
 use serde::Serialize;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use super::projects::page_of;
 use crate::address::{keep, settle};
 use crate::api::{self, Asked, Failure, with_query};
 use crate::live;
-use crate::nav::Concept;
+use crate::nav::{self, Concept};
 use crate::reading::{Answer, Known, Shape, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
@@ -298,6 +299,9 @@ fn catalog(kind: Catalog) -> impl IntoView {
             under=ViewFnOnce::from(move || view! {
                 <div class="po-filters-line">
                     <a class="vw-bouton" href=move || kind.concept().manage_at(&here.slug.read())>{tr!("front.catalog.manage")}</a>
+                    {(kind == Catalog::Skills).then(|| view! {
+                        <a class="vw-bouton" href=move || nav::explore_skills(&here.slug.read())>{tr!("siteSkills.skills.tabs.label")}</a>
+                    })}
                     <Search words=typed hint=tr!("front.catalog.search") />
                     <Select label=tr!("forms.field.project") choices=choices value=selected />
                 </div>
@@ -372,7 +376,7 @@ fn Entries(
     }
 }
 
-fn unavailable() -> Failure {
+pub(super) fn unavailable() -> Failure {
     Failure::Refused {
         status: 404,
         why: String::new(),
@@ -437,10 +441,16 @@ fn detail(kind: Catalog) -> impl IntoView {
                             }.into_any()
                         }
                     });
+                    let explore = (kind == Catalog::Skills).then(|| {
+                        let id = item.id();
+                        view! {
+                            <a class="vw-bouton" href=move || nav::explore_skill(&here.slug.read(), id)>{tr!("siteSkills.skillDetail.sections.details")}</a>
+                        }
+                    });
                     let facts = facts(here, &item);
                     view! {
                         <Page title=item.title() says=heading.description.clone().unwrap_or_default()
-                            action=ViewFnOnce::from(move || action)>
+                            action=ViewFnOnce::from(move || view! { {explore}{action} })>
                             <Section title=tr!("planDetail.details.title")><Facts items=facts /></Section>
                             {match item {
                                 Item::Protocol(protocol) => workflow(protocol).into_any(),
@@ -507,7 +517,11 @@ fn facts(here: Here, item: &Item) -> Vec<(String, AnyView)> {
     };
     match item {
         Item::Skill(it) => {
-            facts.extend(activity(&it.status, it.energy, it.activation_count));
+            facts.extend(activity(
+                &it.status.to_string(),
+                it.energy,
+                it.activation_count,
+            ));
             facts.extend([
                 (
                     tr!("forms.field.version"),

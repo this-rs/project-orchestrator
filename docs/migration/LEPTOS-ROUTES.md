@@ -48,7 +48,7 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `notes`, `notes/:noteId` | Notes, Note | #1614 checked the ordered list, three details and absence of deleted IDs. Separate loss tests cover pagination, search, filters, stale responses and restart. |
 | `decisions`, `decisions/:decisionId` | Decisions, Decision | #1614 checked a migrated link. Separate loss tests exercised creation and deletion. |
 | `code` | Code | Workspace search over paths and signatures. Full editor behavior remains unverified. |
-| `skills`, `skills/:id` | Skills, Skill | Scoped catalog, creation and editing name and description. |
+| `skills`, `skills/:id` | Skills, Skill | The catalogue scopes creation and edits by project slug. It links to `skills/manage` for imports and registry operations and to `skills/explore` for the extended list, which filters by project UUID, status and search text. The editor links to `skills/explore/:id` for metrics, health, members, triggers, templates, activation and export. Neither client adds members from this view. The [catalogue test](../../e2e/catalog.cjs) compares the two views before and after reopening Obrain. |
 | `personas`, `personas/:id` | Personas, Persona | Global and project filtering. |
 | `feature-graphs`, `feature-graphs/:id` | FeatureGraphs, FeatureGraph | Graph details and entity inclusion. Visual editing remains unverified. |
 | `protocols`, `protocols/:protocolId` | Protocols, Protocol | Basic edits and initial transition. Full state machine editing remains unverified. |

@@ -254,6 +254,31 @@ fn names_do_not_hide_each_other() {
     }
 }
 
+/// They were in the air while what they name was not there yet.
+#[test]
+fn a_name_comes_with_what_it_names_and_goes_up_with_it() {
+    let it = made(&folders());
+    let at = |seconds: f64| Look {
+        seconds,
+        aspect: 900.0 / 240.0,
+        ..Look::default()
+    };
+    let named = |seconds: f64| it.notes(&at(seconds), 900.0);
+    assert!(named(0.0).is_empty(), "{:?}", named(0.0));
+    let last = named(60.0);
+    for tenth in 0..40 {
+        for note in named(f64::from(tenth) / 10.0) {
+            let n = it.things.iter().position(|it| it.label == note.text);
+            let there_now = it.built(n.unwrap(), f64::from(tenth) / 10.0);
+            assert!(there_now > 0.1, "{note:?} at {tenth}");
+            let end = last.iter().find(|it| it.text == note.text).unwrap();
+            // Up is towards the top of the picture.
+            assert!(note.at[1] >= end.at[1] - 1e-9 && (note.at[0] - end.at[0]).abs() < 0.02);
+        }
+    }
+    assert!(named(0.6).len() < last.len());
+}
+
 #[test]
 fn it_says_what_is_known_of_a_thing_and_with_what_it_goes() {
     let mut all = folders();

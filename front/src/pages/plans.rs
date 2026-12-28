@@ -33,7 +33,7 @@ use po_contract::workspaces::ProjectSeen;
 const AT_ONCE: usize = 50;
 const IN_A_COLUMN: usize = 20;
 /// The filter that keeps everything.
-const ALL: &str = "";
+pub const ALL: &str = "";
 /// The priority of a plan that nobody gave one to.
 const IN_THE_MIDDLE: i32 = 5;
 
@@ -454,7 +454,7 @@ fn PlanRow(
 
 /// The project that it is for, in a line of facts.
 #[component]
-fn InProject(id: Option<Uuid>) -> impl IntoView {
+pub fn InProject(id: Option<Uuid>) -> impl IntoView {
     let here = Here::using();
     move || {
         let name = here.project_named(&id?.to_string())?;

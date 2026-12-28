@@ -48,16 +48,7 @@ use super::session_grants::{AskedCall, Asker, SessionGrant};
 /// The directory of the lasting rules under the application directory (where the vault,
 /// the identity key and the native transcripts already live).
 pub fn default_root() -> PathBuf {
-    let app = match dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        Some(c) => c.join("ProjectOrchestrator"),
-        #[cfg(not(target_os = "windows"))]
-        Some(c) => c.join("project-orchestrator"),
-        None => dirs::home_dir()
-            .map(|h| h.join(".project-orchestrator"))
-            .unwrap_or_else(|| PathBuf::from(".project-orchestrator")),
-    };
-    app.join("permission-rules")
+    crate::app_dir::get().join("permission-rules")
 }
 
 /// The largest rule file read back (a bigger one is ignored).

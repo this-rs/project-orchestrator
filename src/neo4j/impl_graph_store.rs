@@ -4446,14 +4446,13 @@ impl SkillStore for Neo4jClient {
     async fn rescope_skill(&self, skill_id: Uuid, project_id: Option<Uuid>) -> anyhow::Result<()> {
         self.rescope_skill(skill_id, project_id).await
     }
-    async fn list_skills(
+    async fn list_skills_among(
         &self,
-        project_id: Option<uuid::Uuid>,
-        status: Option<crate::skills::SkillStatus>,
+        wanted: &crate::skills::SkillsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<crate::skills::SkillNode>, usize)> {
-        self.list_skills(project_id, status, limit, offset).await
+        self.list_skills_among(wanted, limit, offset).await
     }
     async fn get_skill_members(
         &self,

@@ -128,7 +128,7 @@ impl Known for WorkspaceNode {
     }
 }
 
-impl Known for po_contract::catalog::SkillSeen {
+impl Known for po_contract::skills::SkillSeen {
     fn id(&self) -> Uuid {
         self.heading.id
     }

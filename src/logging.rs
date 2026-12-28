@@ -66,18 +66,7 @@ impl Default for LogSettings {
 
 /// `<app dir>/logs`, the app directory being the one that holds `config.yaml`.
 pub fn default_log_dir() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        let app_dir = config_dir.join("ProjectOrchestrator");
-        #[cfg(not(target_os = "windows"))]
-        let app_dir = config_dir.join("project-orchestrator");
-        app_dir.join("logs")
-    } else {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".project-orchestrator")
-            .join("logs")
-    }
+    crate::app_dir::get().join("logs")
 }
 
 impl LogSettings {

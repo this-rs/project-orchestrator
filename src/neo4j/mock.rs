@@ -18962,32 +18962,17 @@ impl SkillStore for MockGraphStore {
             None => anyhow::bail!(Missing::new("Skill", skill_id)),
         }
     }
-    async fn list_skills(
+    async fn list_skills_among(
         &self,
-        project_id: Option<Uuid>,
-        status: Option<crate::skills::SkillStatus>,
+        wanted: &crate::skills::SkillsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<crate::skills::SkillNode>, usize)> {
         let store = self.skills.read().await;
-        let mut filtered: Vec<_> = store
-            .values()
-            .filter(|s| match project_id {
-                Some(pid) => s.project_id == Some(pid) || s.project_id.is_none(),
-                None => s.project_id.is_none(),
-            })
-            .filter(|s| status.is_none_or(|st| s.status == st))
-            .cloned()
-            .collect();
-        // Sort by energy DESC, name ASC (consistent with Neo4j query)
-        filtered.sort_by(|a, b| {
-            b.energy
-                .partial_cmp(&a.energy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        let total = filtered.len();
-        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        let mut kept: Vec<_> = store.values().filter(|s| wanted.holds(s)).collect();
+        kept.sort_by(|a, b| wanted.order(a, b));
+        let total = kept.len();
+        let page = kept.into_iter().skip(offset).take(limit).cloned().collect();
         Ok((page, total))
     }
     async fn get_skill_members(

@@ -1511,26 +1511,20 @@ pub fn lifts_file_scope(
         && lifted_by_person
 }
 
-/// The application directory of project-orchestrator (`config.yaml`, `vault.json`,
-/// `identity.key`, documents, transcripts), as the server finds it.
-fn app_dir() -> Option<PathBuf> {
-    let config = dirs::config_dir()?;
-    Some(if cfg!(target_os = "windows") {
-        config.join("ProjectOrchestrator")
-    } else {
-        config.join("project-orchestrator")
-    })
-}
-
 /// Where the host keeps what [`deny_paths_for`] protects. [`HostPlaces::detect`] in production.
 #[derive(Debug, Clone, Default)]
 pub struct HostPlaces {
     /// The user's home directory.
     pub home: Option<PathBuf>,
-    /// The application directory of project-orchestrator ([`app_dir`]).
+    /// The directory of this PO (`config.yaml`, `vault.json`, `identity.key`, documents, transcripts:
+    /// [`crate::app_dir`]).
     pub app: Option<PathBuf>,
+    /// The directory of the PO of the account, when this one runs beside it: its secrets are no less secret.
+    pub first: Option<PathBuf>,
     /// The vault store.
     pub vault: Option<PathBuf>,
+    /// On Windows the account vault and grants live outside its main application directory.
+    pub account_vault_dir: Option<PathBuf>,
     /// The configuration file the server actually loaded (`--config`, the app directory or the
     /// working directory), made absolute.
     pub config: Option<PathBuf>,
@@ -1551,8 +1545,10 @@ impl HostPlaces {
         };
         Self {
             home: dirs::home_dir(),
-            app: app_dir(),
+            app: crate::app_dir::find(),
+            first: crate::app_dir::of_the_account().filter(|_| crate::app_dir::is_beside()),
             vault: Some(crate::vault::Vault::default_path()),
+            account_vault_dir: cfg!(target_os = "windows").then(|| crate::app_dir::vault_dir(None)),
             config: config.and_then(absolute),
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
@@ -1583,7 +1579,7 @@ const HOME_SECRETS: &[&str] = &[
 /// - `$CLAUDE_CONFIG_DIR` when set;
 /// - the vault store, the configuration file the server loaded and the `.env` next to it;
 /// - every entry of the application directory except `chat-neutral`, where sessions without a
-///   project WORK.
+///   project WORK; the same of the PO of the account, when this one runs beside it.
 ///
 /// The secret files are named even when absent, so one created later is still denied. Bash is
 /// a shell, not a sandbox: this list confines the file tools only.
@@ -1600,7 +1596,12 @@ pub fn deny_paths_for(places: &HostPlaces) -> Vec<PathBuf> {
             denied.push(dir.join(".env"));
         }
     }
-    if let Some(app) = &places.app {
+    for app in places
+        .app
+        .iter()
+        .chain(&places.first)
+        .chain(&places.account_vault_dir)
+    {
         for name in [
             "config.yaml",
             "vault.json",
@@ -3481,6 +3482,8 @@ mod tests {
     fn the_deny_list_names_the_secrets_and_spares_the_neutral_directory() {
         let home = tempfile::tempdir().unwrap();
         let app = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let account_vault = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let neutral = app.path().join(crate::chat::neutral_place::DIR_NAME);
         std::fs::create_dir_all(&neutral).unwrap();
@@ -3490,7 +3493,9 @@ mod tests {
         let places = HostPlaces {
             home: Some(home.path().to_path_buf()),
             app: Some(app.path().to_path_buf()),
+            first: Some(first.path().to_path_buf()),
             vault: Some(app.path().join("vault.json")),
+            account_vault_dir: Some(account_vault.path().to_path_buf()),
             config: Some(config.clone()),
             claude_config_dir: Some(claude_dir.clone()),
         };
@@ -3509,6 +3514,14 @@ mod tests {
             app.path().join("identity.key"),
             // An entry of the app directory nobody named yet.
             app.path().join("some-future-store.db"),
+            // The PO of the account, when this one runs beside it.
+            first.path().join("vault.json"),
+            account_vault.path().join("vault.json"),
+            account_vault.path().join("vault-grants.json"),
+            account_vault.path().join("vault-grants.json.lock"),
+            account_vault.path().join("vault-grants.json.tools.lock"),
+            first.path().join("identity.key"),
+            first.path().join("config.yaml"),
         ]);
         for path in &expected {
             assert!(denied.contains(path), "{path:?} not in {denied:?}");
