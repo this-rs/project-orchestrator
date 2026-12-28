@@ -7,6 +7,7 @@ use po_contract::objectives::MilestoneStatus;
 use po_contract::plans::PlanStatus;
 use po_contract::projects::ReleaseStatus;
 use po_contract::rfcs::RfcStatus;
+use po_contract::skills::SkillStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
 use serde::de::DeserializeOwned;
 
@@ -64,6 +65,10 @@ impl Tone {
 /// The statuses of a kind of thing: their word, their tone, and those that one can choose.
 pub trait Status: Clone + PartialEq + Send + Sync + 'static {
     fn all() -> Vec<Self>;
+    /// Those that one can choose from here, this one among them.
+    fn next(&self) -> Vec<Self> {
+        Self::all()
+    }
     fn tone(&self) -> Tone;
     fn word(&self) -> String;
 }
@@ -283,6 +288,37 @@ impl Status for ReleaseStatus {
     }
 }
 
+impl Status for SkillStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    /// One does not come back from the archives: that is an action of its own, which asks first.
+    fn next(&self) -> Vec<Self> {
+        let can = |to: &Self| to == self || (*to != Self::Archived && self.can_transition_to(*to));
+        Self::all().into_iter().filter(can).collect()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Active => Tone::Success,
+            Self::Emerging | Self::Imported => Tone::Info,
+            Self::Dormant => Tone::Neutral,
+            Self::Archived => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Active => tr!("ui.status.active"),
+            Self::Emerging => tr!("ui.status.emerging"),
+            Self::Imported => tr!("ui.status.imported"),
+            Self::Dormant => tr!("ui.status.dormant"),
+            Self::Archived => tr!("ui.status.archived"),
+        }
+    }
+}
+
 impl Status for StepStatus {
     fn all() -> Vec<Self> {
         Self::ALL.to_vec()
@@ -359,18 +395,28 @@ pub fn StatusChoice<S: Status>(
     on_choice: Callback<S>,
 ) -> impl IntoView {
     let label = move || tr!("ui.status.menuLabel", status = status.read().word());
-    view! {
-        <Menu label=Signal::derive(label) class="po-status-choice"
-            face=move || view! { {move || shown(&*status.read())}{icon(lu::LuChevronDown)} }>
-            {S::all().into_iter().map(|it| {
-                let (mine, chosen) = (it.clone(), it.clone());
-                let is_it = Signal::derive(move || *status.read() == mine);
-                view! {
-                    <MenuItem chosen=is_it on_choice=move || on_choice.run(chosen.clone())>
-                        {shown(&it)}
-                    </MenuItem>
-                }
-            }).collect_view()}
-        </Menu>
+    let next = Memo::new(move |_| status.read().next());
+    let choices = move |next: Vec<S>| {
+        let one = move |it: S| {
+            let (mine, chosen) = (it.clone(), it.clone());
+            let is_it = Signal::derive(move || *status.read() == mine);
+            view! {
+                <MenuItem chosen=is_it on_choice=move || on_choice.run(chosen.clone())>
+                    {shown(&it)}
+                </MenuItem>
+            }
+        };
+        view! {
+            <Menu label=Signal::derive(label) class="po-status-choice"
+                face=move || view! { {move || shown(&*status.read())}{icon(lu::LuChevronDown)} }>
+                {next.into_iter().map(one).collect_view()}
+            </Menu>
+        }
+        .into_any()
+    };
+    // Nowhere to go: it is only said.
+    move || match next.get() {
+        next if next.len() < 2 => shown(&*status.read()).into_any(),
+        next => choices(next),
     }
 }
