@@ -1570,6 +1570,8 @@ curl -H "Authorization: Bearer <JWT>" \
 }
 ```
 
+`from` waits for `to`.
+
 ### GET /api/plans/{plan_id}/critical-path -- Protected
 
 Get longest dependency chain.
@@ -1582,7 +1584,7 @@ curl -H "Authorization: Bearer <JWT>" \
 **Response:**
 ```json
 {
-  "path": [
+  "tasks": [
     {"id": "uuid", "title": "Task 1", "status": "completed"},
     {"id": "uuid", "title": "Task 2", "status": "pending"}
   ],
