@@ -1,6 +1,7 @@
 //! The 3D scenes that an agent describes in a text (```` ```iso-scene ````): they are checked, built before one's eyes, and
 //! one goes round them by hand. One that is wrong says what is to be corrected, and breaks nothing.
 
+mod code;
 mod flat;
 mod gl;
 mod made;
@@ -10,6 +11,7 @@ mod stage;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gloo_timers::callback::Interval;
 use icondata_lu as lu;
@@ -17,6 +19,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use po_scene::{Look, Picture, Scene, Show, Told};
 
+use self::code::Code;
 use self::made::Made;
 use self::plan::Plan;
 use self::stage::{Clock, Drawn, Hand, Mark, Stage, numbers};
@@ -51,7 +54,8 @@ struct Named {
 pub fn Shown(source: String) -> impl IntoView {
     match po_scene::read(&source) {
         Ok(Told::Plan(id)) => view! { <Plan id=id /> }.into_any(),
-        Ok(Told::Structure(it)) => view! { <Made it=*it /> }.into_any(),
+        Ok(Told::Structure(it)) => view! { <Made it=Signal::stored(Arc::from(it)) /> }.into_any(),
+        Ok(Told::Code(asked)) => view! { <Code asked=*asked /> }.into_any(),
         Ok(Told::Show(show)) => view! { <Described show=show /> }.into_any(),
         Err(wrong) => view! { <Refused wrong=wrong source=source /> }.into_any(),
     }

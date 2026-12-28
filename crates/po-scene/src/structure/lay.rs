@@ -46,7 +46,7 @@ impl Asked<'_> {
 
 /// How high the ground of what holds others is.
 const STEP: f64 = 0.16;
-const TALLEST: f64 = 4.2;
+pub(super) const TALLEST: f64 = 4.2;
 
 /// A city: the ground that a thing covers is how big it is, and what holds others is the ground under them.
 pub(super) fn city(asked: &Asked) -> Vec<Room> {

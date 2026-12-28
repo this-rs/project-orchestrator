@@ -3,9 +3,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use leptos::prelude::*;
-use po_scene::structure::{As, Structure, heats};
+use po_scene::structure::{As, Note, Structure, heats};
 use po_scene::{Look, Picture};
 use wasm_bindgen::JsValue;
 
@@ -17,23 +18,25 @@ use crate::tr;
 /// More links than this are counted.
 const LINKS: usize = 12;
 
-impl Drawn for Structure {
+/// What is on the stage: another one can take its place.
+struct Held(Arc<Structure>);
+
+impl Drawn for Held {
     fn at(&self, look: &Look) -> Picture {
-        Structure::at(self, look)
+        self.0.at(look)
     }
 
     fn marks(&self, look: &Look, wide: f64) -> Vec<Mark> {
-        let all = self.notes(look, wide).into_iter();
-        let one = |it: po_scene::structure::Note| Mark {
+        let one = |it: Note| Mark {
             at: it.at,
             text: it.text,
             is: if it.is_ground { Is::Ground } else { Is::Name },
         };
-        all.map(one).collect()
+        self.0.notes(look, wide).into_iter().map(one).collect()
     }
 
     fn moves(&self, look: &Look) -> bool {
-        Structure::moves(self, look)
+        self.0.moves(look)
     }
 
     fn is_chosen(&self) -> bool {
@@ -41,7 +44,7 @@ impl Drawn for Structure {
     }
 
     fn under(&self, look: &Look, at: [f64; 2]) -> Option<usize> {
-        Structure::under(self, look, at)
+        self.0.under(look, at)
     }
 }
 
@@ -55,36 +58,84 @@ fn number(n: f64) -> String {
         .unwrap_or(n.to_string())
 }
 
+/// What one can do with the thing of this place.
+pub type Acts = Callback<usize, AnyView>;
+
 #[component]
-pub fn Made(it: Structure) -> impl IntoView {
-    let title = match it.title.is_empty() {
-        true => tr!("front.scene.title"),
-        false => it.title.clone(),
+pub fn Made(
+    /// When it changes, the new one is built in the place of the other.
+    #[prop(into)]
+    it: Signal<Arc<Structure>>,
+    #[prop(optional)] acts: Option<Acts>,
+    /// Where one is, over the rest.
+    #[prop(optional, into)]
+    place: Option<ViewFn>,
+) -> impl IntoView {
+    let first = it.get_untracked();
+    let (hand, clock, changed) = (Hand::new(), Clock::new(), Trigger::new());
+    hand.only.set(first.chosen);
+    let held = Rc::new(RefCell::new(Held(first)));
+    Effect::new({
+        let held = StoredValue::new_local(held.clone());
+        move |_| {
+            let new = it.get();
+            let is_same = held.with_value(|held| Arc::ptr_eq(&held.borrow().0, &new));
+            if is_same {
+                return;
+            }
+            let chosen = new.chosen;
+            held.with_value(|held| held.borrow_mut().0 = new);
+            hand.looks(0.0, 0.0);
+            hand.only.set(chosen);
+            clock.again();
+            changed.notify();
+        }
+    });
+    let title = move || match it.with(|it| it.title.clone()) {
+        it if it.is_empty() => tr!("front.scene.title"),
+        it => it,
     };
-    let label = if it.caption.is_empty() {
-        title.clone()
-    } else {
-        it.caption.clone()
+    let caption = move || it.with(|it| it.caption.clone());
+    let label = move || {
+        Some(caption())
+            .filter(|it| !it.is_empty())
+            .unwrap_or_else(title)
     };
-    let caption = StoredValue::new(it.caption.clone());
-    let kept = StoredValue::new(it.clone());
-    let (hand, clock) = (Hand::new(), Clock::new());
+    let place = StoredValue::new(place);
     let says = move || {
         view! {
-            {caption.with_value(|it| (!it.is_empty()).then(|| view! { <p class="po-made-says" dir="auto">{it.clone()}</p> }))}
-            {kept.with_value(measured)}
-            <div class="po-made-about" aria-live="polite">{move || kept.with_value(|it| about(it, hand))}</div>
+            {place.get_value().map(|it| it.run())}
+            {move || Some(caption()).filter(|it| !it.is_empty()).map(|it| view! { <p class="po-made-says" dir="auto">{it}</p> })}
+            {move || it.with(|it| measured(it))}
+            <div class="po-made-about">
+                {move || it.with(|it| choice(it, hand))}
+                <div aria-live="polite">{move || it.with(|it| about(it, hand, acts))}</div>
+            </div>
         }
     };
     view! {
-        <Board scene=Rc::new(RefCell::new(it)) changed=Trigger::new() title=Signal::stored(title) label=Signal::stored(label)
+        <Board scene=held changed=changed title=Signal::derive(title) label=Signal::derive(label)
             hand=hand clock=clock named=Signal::stored(Vec::new()) hidden=Signal::stored(0) says=says />
+    }
+}
+
+/// All of its things, for whoever does not touch the scene.
+fn choice(it: &Structure, hand: Hand) -> impl IntoView + use<> {
+    let choose =
+        move |event: web_sys::Event| hand.only.set(event_target_value(&event).parse().ok());
+    let names = it.names().into_iter().enumerate();
+    let value = move || hand.only.get().map(|it| it.to_string()).unwrap_or_default();
+    view! {
+        <select class="vw-champ-saisie" aria-label=tr!("front.scene.made.choose") on:change=choose prop:value=value>
+            <option value="">{tr!("front.scene.made.choose")}</option>
+            {names.map(|(n, name)| view! { <option value=n.to_string()>{name}</option> }).collect_view()}
+        </select>
     }
 }
 
 /// Of what the sizes, the heights and the colours are.
 fn measured(it: &Structure) -> Option<impl IntoView + use<>> {
-    let [size, height, heat] = it.measures().map(ToString::to_string);
+    let [size, height, heat, _] = it.measures().map(ToString::to_string);
     let shape = match it.how {
         As::City => tr!("front.scene.made.ground"),
         As::Layers | As::Web => tr!("front.scene.made.size"),
@@ -110,50 +161,54 @@ fn measured(it: &Structure) -> Option<impl IntoView + use<>> {
     })
 }
 
-/// What is chosen, and the choice of another one.
-fn about(it: &Structure, hand: Hand) -> impl IntoView + use<> {
-    let only = hand.only.get();
-    let choose =
-        move |event: web_sys::Event| hand.only.set(event_target_value(&event).parse().ok());
-    let known = only.and_then(|n| it.about(n));
-    let linked = |says: String, all: &[usize]| {
+/// What is known of what is chosen.
+fn about(it: &Structure, hand: Hand, acts: Option<Acts>) -> Option<impl IntoView + use<>> {
+    let n = hand.only.get()?;
+    let known = it.about(n)?;
+    let [.., weight] = it.measures().map(ToString::to_string);
+    let linked = |says: String, all: &[(usize, f64)]| {
         let more = all.len().saturating_sub(LINKS);
-        let names: Vec<(usize, String)> = all
-            .iter()
-            .take(LINKS)
-            .map(|n| (*n, it.name(*n).to_string()))
-            .collect();
+        let names = all.iter().take(LINKS).map(|(n, much)| {
+            // How strong a link is, where it is said of what.
+            let much = (!weight.is_empty()).then(|| number(*much));
+            (*n, it.name(*n).to_string(), much)
+        });
+        let names: Vec<_> = names.collect();
         (!all.is_empty()).then(|| view! {
             <p class="po-made-links">
                 <span>{says}</span>
-                {names.into_iter().map(|(n, name)| view! {
-                    <button type="button" class="po-chip" dir="auto" on:click=move |_| hand.only.set(Some(n))>{name}</button>
+                {names.into_iter().map(|(n, name, much)| view! {
+                    <button type="button" class="po-chip" dir="auto" on:click=move |_| hand.only.set(Some(n))>
+                        {name}{much.map(|it| view! { " " <small>{it}</small> })}
+                    </button>
                 }).collect_view()}
                 {(more > 0).then(|| view! { <span>{tr!("chatA-tools.viz.iso.live.more", count = more)}</span> })}
             </p>
         })
     };
-    let card = known.map(|about| view! {
+    let whole = known
+        .inside
+        .iter()
+        .rev()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let is_linked = !known.to.is_empty() || !known.from.is_empty();
+    Some(view! {
         <div class="po-made-card">
-            <p class="po-made-name"><strong dir="auto">{about.label}</strong>
-                {(!about.inside.is_empty()).then(|| view! { <small dir="auto">{about.inside.iter().rev().cloned().collect::<Vec<_>>().join(" / ")}</small> })}
+            <p class="po-made-name"><strong dir="auto">{known.label}</strong>
+                {(!whole.is_empty()).then(|| view! { <small dir="auto">{whole}</small> })}
             </p>
-            {(!about.text.is_empty()).then(|| view! { <p dir="auto">{about.text}</p> })}
-            {(!about.measures.is_empty()).then(|| view! {
+            {(!known.text.is_empty()).then(|| view! { <p dir="auto">{known.text}</p> })}
+            {(!known.measures.is_empty()).then(|| view! {
                 <ul class="po-made-numbers">
-                    {about.measures.into_iter().map(|(of, n)| view! { <li><b>{number(n)}</b>" "<span dir="auto">{of}</span></li> }).collect_view()}
+                    {known.measures.into_iter().map(|(of, n)| view! { <li><b>{number(n)}</b>" "<span dir="auto">{of}</span></li> }).collect_view()}
                 </ul>
             })}
-            {linked(tr!("front.scene.made.to"), &about.to)}
-            {linked(tr!("front.scene.made.from"), &about.from)}
+            {linked(tr!("front.scene.made.to"), &known.to)}
+            {linked(tr!("front.scene.made.from"), &known.from)}
+            {(is_linked && !weight.is_empty()).then(|| view! { <p class="po-made-of" dir="auto">{tr!("front.scene.made.strength", of = weight)}</p> })}
+            {acts.map(|it| it.run(n))}
         </div>
-    });
-    let names = it.names();
-    view! {
-        <select class="vw-champ-saisie" aria-label=tr!("front.scene.made.choose") on:change=choose>
-            <option value="" selected=only.is_none()>{tr!("front.scene.made.choose")}</option>
-            {names.into_iter().enumerate().map(|(n, name)| view! { <option value=n.to_string() selected=only == Some(n)>{name}</option> }).collect_view()}
-        </select>
-        {card}
-    }
+    })
 }

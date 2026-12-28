@@ -11220,6 +11220,55 @@ async fn how_the_code_is_laid_out() {
 }
 
 #[tokio::test]
+async fn the_code_of_a_project_is_seen_from_above() {
+    let (_dir, project, graph, api) = a_project_to_explore().await;
+    let at = |file: &str| format!("{}/{file}", project.root_path);
+    let (status, all) = api.get("/api/projects/test-project/code/map").await;
+    assert_eq!((status, &all["files"]), (200, &json!(5)));
+    assert_eq!(
+        (&all["folder"], &all["is_counted"]),
+        (&json!(""), &json!(false))
+    );
+    let first = &all["parts"][0];
+    assert_eq!(
+        (&first["path"], &first["kind"], &first["files"]),
+        (&json!("src"), &json!("folder"), &json!(3))
+    );
+    assert_eq!(first.get("commits"), None, "nobody counted them");
+    let place = |all: &Value, path: &str| {
+        let parts = all["parts"].as_array().unwrap();
+        parts.iter().position(|it| it["path"] == path).unwrap()
+    };
+    let lock = place(&all, "src/lock.rs");
+    assert_eq!(all["parts"][lock]["inside"], json!(place(&all, "src")));
+    let links = all["links"].as_array().unwrap();
+    assert!(links.iter().any(|it| it[1] == json!(lock)), "{links:?}");
+
+    let counted = project_orchestrator::neo4j::models::FileChurnScore {
+        path: at("src/lock.rs"),
+        commit_count: 6,
+        total_churn: 0,
+        co_change_count: 0,
+        churn_score: 1.0,
+    };
+    graph.batch_update_churn_scores(&[counted]).await.unwrap();
+    let (_, src) = api
+        .get("/api/projects/test-project/code/map?folder=src")
+        .await;
+    assert_eq!(
+        (&src["folder"], &src["files"], &src["is_counted"]),
+        (&json!("src"), &json!(3), &json!(true))
+    );
+    let lock = &src["parts"][place(&src, "src/lock.rs")];
+    assert_eq!((&lock["commits"], lock.get("inside")), (&json!(6.0), None));
+
+    for nowhere in ["test-project/code/map?folder=src/none", "nobody/code/map"] {
+        let (status, _) = api.get(&format!("/api/projects/{nowhere}")).await;
+        assert_eq!(status, 404, "{nowhere}");
+    }
+}
+
+#[tokio::test]
 async fn what_a_change_may_touch() {
     let (_dir, project, graph, api) = a_project_to_explore().await;
     let at = |file: &str| format!("{}/{file}", project.root_path);

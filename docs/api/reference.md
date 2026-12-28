@@ -853,6 +853,35 @@ curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/projects/my-project/code/search?q=authentication&limit=10"
 ```
 
+### GET /api/projects/{slug}/code/map -- Protected
+
+The code of a project seen from above: its folders and its files, as deep as there is room for (at most 260 parts), the
+biggest first. `folder` is a path from the root of the project; without it, all of it. An unknown folder is a 404.
+
+```bash
+curl -H "Authorization: Bearer <JWT>" \
+  "http://localhost:8080/api/projects/my-project/code/map?folder=src/chat"
+```
+
+```json
+{
+  "folder": "src/chat", "files": 214, "is_counted": true,
+  "parts": [
+    {"path": "src/chat/provider", "kind": "folder", "files": 41, "symbols": 1630, "commits": 5.2},
+    {"path": "src/chat/provider/mod.rs", "inside": 0, "kind": "file", "files": 1, "symbols": 88, "commits": 31.0},
+    {"path": "src/chat/provider", "inside": 0, "kind": "rest", "files": 17, "symbols": 210, "commits": 2.1}
+  ],
+  "links": [[1, 2, 6]]
+}
+```
+
+- `inside`: the place, in `parts`, of the folder that holds a part. A folder that holds none here is too small for what it
+  holds to be seen: one asks for it alone. `rest`: the small ones of a folder, together, under the path of the folder.
+- `symbols`: the functions and the types. `commits`: how many changed each file, on average; absent as long as the changes of
+  the project were not counted (`is_counted`).
+- `links`: `[from, to, imports]`, between parts that hold no other one here; the 5 000 strongest. `outside`: how many imports
+  of a part go out of the folder that was asked, and how many come from there; absent when there is none.
+
 ### GET /api/projects/{project}/roadmap -- Protected
 
 Get aggregated roadmap view. `{project}` is the project's id or its slug.

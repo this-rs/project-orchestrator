@@ -15,6 +15,7 @@
 //! - `GET   /api/code/subclasses`
 //! - `GET   /api/code/interface-implementors`
 //! - `GET   /api/code/architecture`
+//! - `GET   /api/projects/{slug}/code/map`
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
@@ -24,6 +25,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::try_join_all;
+use po_contract::code::CodeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -32,7 +34,9 @@ use super::projects::project;
 use super::{workspace, Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::graph::algorithms::into_ranked;
+use crate::graph::cpu::run_cpu;
 use crate::graph::layout::{LanguageStats, Layout, ModuleInfo};
+use crate::graph::map::{self, Known};
 use crate::graph::models::RankedList;
 use crate::meilisearch::indexes::{CodeDocument, SearchHit};
 use crate::neo4j::models::*;
@@ -75,6 +79,7 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .with_state(state.clone());
     let layout = Router::new()
         .route("/api/code/architecture", get(architecture))
+        .route("/api/projects/{slug}/code/map", get(from_above))
         .with_state(state.clone());
     vec![
         Entity::new("code_found", "codes_found", found),
@@ -790,4 +795,43 @@ async fn architecture(State(state): Server, Query(of): Query<Part>) -> Answer<Ar
         total_orphan_files,
         communities: communities.into_iter().map(community).collect(),
     }))
+}
+
+#[derive(Deserialize)]
+struct Place {
+    /// From the directory of the project; when it is not said, all of it.
+    #[serde(default)]
+    folder: String,
+}
+
+/// `GET /api/projects/{slug}/code/map`: a folder seen from above.
+async fn from_above(
+    State(state): Server,
+    Path(slug): Path<String>,
+    Query(of): Query<Place>,
+) -> Answer<CodeMap> {
+    let code = &state.orchestrator;
+    let store = code.neo4j();
+    let id = project(store, &slug).await?.id;
+    let files = store.describe_files(Some(id)).await?;
+    let (counted, imports, policy) = futures::try_join!(
+        store.get_top_hotspots(id, files.len().max(1)),
+        store.get_project_import_edges(id),
+        code.path_policy(id),
+    )?;
+    let commits: Vec<_> = counted
+        .into_iter()
+        .map(|it| (it.path, it.commit_count))
+        .collect();
+    let seen = run_cpu(move || {
+        let known = Known {
+            files: &files,
+            commits: &commits,
+            imports: &imports,
+            root: policy.stored_root(),
+        };
+        map::map(&known, &of.folder).ok_or(of.folder)
+    });
+    let nowhere = |folder| AppError::NotFound(format!("No folder {folder} in {slug}"));
+    Ok(Json(seen.await?.map_err(nowhere)?))
 }

@@ -1595,11 +1595,15 @@ pub const SECTION_SCENES: &str = r#"## 3D scenes
 
 The interface draws a fenced `iso-scene` block (JSON only, at most one per answer) as a 3D scene that the person turns and touches. Use one when the shape of something says more than prose, never for plain text, and still say it in words.
 
-**What something is made of** — code, a data model, services, a plan, a budget: its real parts, what holds what, what goes to what, how much there is of each. Read them with your tools first; never make up a number.
+**The code of a project**: name it, the server gives its folders, its files, how much each holds, how often it changes and what imports what. The person opens the folders one after the other. `{"title":"Where the chat lives","structure":{"code":{"project":"<slug>","folder":"src/chat"},"chosen":"src/chat/manager.rs"}}`
+
+- folder and chosen (what is lit first, with its imports) are paths from the root of the project; both are optional.
+
+**What something else is made of** — a data model, services, a budget, a part of the code that you group your own way: its real parts, what holds what, what goes to what, how much there is of each. Read them with your tools first; never make up a number.
 
 ```iso-scene
 {"title":"src/ by size and churn","structure":{
- "measures":{"size":"lines","height":"commits in 90 days"},
+ "measures":{"size":"lines","height":"commits in 90 days","weight":"imports"},
  "things":[
   {"id":"chat"},
   {"id":"manager","label":"manager.rs","in":"chat","size":15120,"height":82},
@@ -1611,7 +1615,8 @@ The interface draws a fenced `iso-scene` block (JSON only, at most one per answe
 
 - things (1 to 400): id, label (≤ 60 chars), in (the id of what holds it, 6 levels), size, height, heat (how warm its colour is), tone, text (said when it is touched).
 - links (at most 600): from, to, weight, flow (true: something is seen going there).
-- measures: of what size, height and heat are, with the unit. Each one that is used must be said.
+- measures: of what size, height, heat and weight are, with the unit. Each one that is used must be said.
+- chosen: the id of what is lit first, with its links.
 - as: city (what holds others is the ground; size is the area, height the height), layers (what comes from others is after them; no cycle), web (what is linked is near). Normally omit it: what you give decides.
 - Put the small ones together ("42 others") rather than leave them out without a word.
 
@@ -3812,6 +3817,17 @@ mod tests {
             .find(|it| it.starts_with(r#"{"title":"Release""#))
             .expect("machines");
         assert!(matches!(read(one), Ok(Told::Show(_))), "{:?}", read(one));
+        let code = section
+            .split('`')
+            .find(|it| it.contains(r#""structure":{"code""#))
+            .expect("the code of a project");
+        let Ok(Told::Code(code)) = read(code) else {
+            panic!("{:?}", read(code));
+        };
+        assert_eq!(
+            (&*code.folder, &*code.chosen),
+            ("src/chat", "src/chat/manager.rs")
+        );
         let after = |name: &str| {
             let list = section.split_once(name).expect(name).1;
             list.split_once('.').map_or(list, |it| it.0).split(", ")
@@ -3831,8 +3847,8 @@ mod tests {
         }
         let live = r#"{"live":{"plan":"5e3c2a10-0000-4000-8000-000000000001"}}"#;
         assert!(matches!(read(live), Ok(Told::Plan(_))));
-        // About 800 tokens, in each conversation: no more.
-        assert!(section.len() < 3_600, "{} characters", section.len());
+        // About 1 000 tokens, in each conversation: no more.
+        assert!(section.len() < 4_400, "{} characters", section.len());
     }
 
     #[test]

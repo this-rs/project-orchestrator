@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use machines::NAMES as MACHINES;
 use opens::Opens;
 use paint::TONES;
-use structure::Structure;
+use structure::{Code, Structure};
 use tree::Node;
 
 /// More than this is not read.
@@ -139,6 +139,8 @@ pub enum Told {
     Plan(String),
     /// What something is made of, laid out from that.
     Structure(Box<Structure>),
+    /// The code of a project: what it is made of comes from the server, and not from who wrote the block.
+    Code(Box<Code>),
 }
 
 /// What a colour stands for.
@@ -188,12 +190,12 @@ pub fn read(source: &str) -> Result<Told, Vec<String>> {
         return plan(all, live).map(Told::Plan);
     }
     if let Some(it) = all.get("structure") {
-        return structured(all, it).map(|it| Told::Structure(Box::new(it)));
+        return structured(all, it);
     }
     show(all).map(Told::Show)
 }
 
-fn structured(all: &Map<String, Value>, it: &Value) -> Result<Structure, Vec<String>> {
+fn structured(all: &Map<String, Value>, it: &Value) -> Result<Told, Vec<String>> {
     const KNOWN: [&str; 3] = ["title", "caption", "structure"];
     let read = structure::read(text(all, "title", 120), text(all, "caption", 400), it);
     let strange = all.keys().filter(|it| !KNOWN.contains(&it.as_str()));

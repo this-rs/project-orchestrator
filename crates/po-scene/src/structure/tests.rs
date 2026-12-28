@@ -1,9 +1,13 @@
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::*;
+use crate::Told;
 
 fn made(structure: &Value) -> Structure {
-    read("T".into(), String::new(), structure).unwrap_or_else(|wrong| panic!("{wrong:?}"))
+    match read("T".into(), String::new(), structure) {
+        Ok(Told::Structure(it)) => *it,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn wrong(structure: &Value) -> String {
@@ -127,6 +131,14 @@ fn what_is_wrong_is_said_and_nothing_is_guessed() {
     has(
         &one(json!({"id": "b", "heat": 3})),
         "measures.heat: say of what it is",
+    );
+    has(
+        &json!({"things": [{"id": "a"}, {"id": "b"}], "links": [{"from": "a", "to": "b", "weight": 2}]}),
+        "measures.weight: say of what it is",
+    );
+    has(
+        &json!({"things": [{"id": "a"}], "chosen": "z"}),
+        "chosen: « z » is not a thing",
     );
     has(
         &one(json!({"id": "b", "in": "z"})),
@@ -255,15 +267,15 @@ fn it_says_what_is_known_of_a_thing_and_with_what_it_goes() {
         known.measures,
         [("lines".into(), 100.0), ("commits".into(), 9.0)]
     );
-    assert_eq!(it.about(7).unwrap().from, [3, 4]);
+    assert_eq!(it.about(7).unwrap().from, [(3, 1.0), (4, 1.0)]);
+    assert_eq!(it.about(0).unwrap().to, [(7, 2.0)]);
     // Of what holds others, nothing was measured.
     assert!(it.about(0).unwrap().measures.is_empty());
     assert_eq!(it.names()[6], "chat / tools / files");
     // Chosen, a folder shows where what it holds goes, and nothing of the rest.
     let seen = |n: usize| {
-        (0..8)
-            .filter(|it_| it.goes_with(*it_, n))
-            .collect::<Vec<_>>()
+        let lit = it.lit(Some(n));
+        (0..8).filter(|it| lit[*it]).collect::<Vec<_>>()
     };
     assert_eq!(seen(0), [0, 2, 3, 4, 5, 6, 7]);
     assert_eq!(seen(7), [1, 3, 4, 7]);
@@ -295,13 +307,11 @@ fn nothing_moves_once_it_is_built_but_what_goes_along_its_links() {
 
 #[test]
 fn the_biggest_ones_are_drawn_in_a_few_groups_and_always_the_same_way() {
-    let things: Vec<Value> = (0..THINGS)
+    let things: Vec<Value> = (0..400)
         .map(|n| json!({"id": n.to_string(), "size": n % 37}))
         .collect();
-    let links: Vec<Value> = (0..LINKS)
-        .map(
-            |n| json!({"from": (n % THINGS).to_string(), "to": ((n * 7 + 1) % THINGS).to_string()}),
-        )
+    let links: Vec<Value> = (0..600)
+        .map(|n| json!({"from": (n % 400).to_string(), "to": ((n * 7 + 1) % 400).to_string()}))
         .filter(|it| it["from"] != it["to"])
         .collect();
     let all = json!({"as": "web", "measures": {"size": "x"}, "things": things, "links": links});
@@ -312,4 +322,78 @@ fn the_biggest_ones_are_drawn_in_a_few_groups_and_always_the_same_way() {
         ..Look::default()
     };
     assert!(one.at(&look).groups.len() <= 4);
+}
+
+#[test]
+fn a_folder_that_goes_everywhere_goes_to_folders_and_not_to_each_file() {
+    let mut things = vec![json!({"id": "a"}), json!({"id": "b"}), json!({"id": "c"})];
+    let mut links = Vec::new();
+    for n in 0..20 {
+        for folder in ["a", "b", "c"] {
+            things.push(json!({"id": format!("{folder}{n}"), "in": folder, "size": 1}));
+        }
+        links.push(json!({"from": format!("a{n}"), "to": format!("b{n}"), "weight": 2}));
+        links.push(json!({"from": format!("c{n}"), "to": "a0"}));
+        links.push(json!({"from": format!("a{n}"), "to": format!("a{}", (n + 1) % 20)}));
+    }
+    let it = made(
+        &json!({"measures": {"size": "lines", "weight": "imports"}, "things": things, "links": links}),
+    );
+    assert_eq!(it.how, As::City);
+    let shown: Vec<_> = it
+        .shown(Some(0))
+        .iter()
+        .map(|it| (it.from, it.to, it.weight))
+        .collect();
+    assert_eq!(shown, [(0, 1, 40.0), (2, 0, 20.0)]);
+    let known = it.about(0).unwrap();
+    assert_eq!((known.to, known.from), (vec![(1, 40.0)], vec![(2, 20.0)]));
+    // One of its files goes to one file, and that is what is said.
+    assert_eq!(it.about(6).unwrap().to, [(7, 2.0), (9, 1.0)]);
+    // Nothing is chosen: there are too many of them for a city.
+    assert!(it.shown(None).is_empty());
+    // An end is over what stands there, and not in it.
+    assert!(it.roof(0)[2] > it.rooms[0].top()[2]);
+}
+
+#[test]
+fn the_code_of_a_project_is_only_named() {
+    let read = |it: Value| read("T".into(), String::new(), &it);
+    let it = read(
+        json!({"code": {"project": "po", "folder": "/src/chat/"}, "chosen": "src/chat/a.rs", "as": "web"}),
+    );
+    let code = Code {
+        title: "T".into(),
+        project: "po".into(),
+        folder: "src/chat".into(),
+        how: Some(As::Web),
+        chosen: "src/chat/a.rs".into(),
+        ..Code::default()
+    };
+    assert_eq!(it, Ok(Told::Code(Box::new(code))));
+    let wrong = |it: Value| read(it).unwrap_err().join("; ");
+    assert!(wrong(json!({"code": {}})).contains("code.project"));
+    assert!(wrong(json!({"code": "po"})).contains("must be an object"));
+    assert!(wrong(json!({"code": {"project": "po", "depth": 3}})).contains("depth"));
+    assert!(wrong(json!({"code": {"project": "po"}, "things": []})).contains("things"));
+}
+
+#[test]
+fn a_colour_says_of_which_group_it_is_even_when_one_holds_almost_all() {
+    let one = |id: &str, inside: &str, size: usize| match inside {
+        "" => json!({"id": id, "size": size}),
+        _ => json!({"id": id, "in": inside, "size": size}),
+    };
+    let it = made(&json!({"measures": {"size": "lines"}, "things": [
+        {"id": "src"}, {"id": "docs"}, {"id": "chat", "in": "src"}, {"id": "api", "in": "src"},
+        one("a", "chat", 60), one("b", "chat", 30), one("c", "api", 40), one("d", "src", 5), one("e", "docs", 8), one("f", "", 1)
+    ]}));
+    let color = |id: usize| it.colors[id];
+    assert_eq!(color(4), color(5));
+    let all: std::collections::HashSet<_> = [4, 6, 7, 8, 9].map(color).into();
+    assert_eq!(all.len(), 5, "chat, api, src, docs, and what is in none");
+    // The biggest one has the first colour, and those of nothing are all the same.
+    assert_eq!(color(4), TONES[0].1);
+    let flat = made(&json!({"things": [{"id": "a"}, {"id": "b"}]}));
+    assert_eq!(flat.colors[0], flat.colors[1]);
 }

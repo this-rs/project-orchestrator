@@ -2,27 +2,16 @@
 //! stands for something else: a size, a height and a warmth are measures, and the scene says of what.
 
 mod lay;
+mod read;
 #[cfg(test)]
 mod tests;
 
-use serde_json::{Map, Value};
-
 use self::lay::{Asked, Room};
+pub(crate) use self::read::read;
 use crate::eye::{Eye, Picture};
 use crate::paint::{plain, Look as Matter, Paint, Piece, GHOST, TONES};
 use crate::space::{add, between, ease, long, span, sub, times, Frame, Solid, V3};
 use crate::stage::{Flat, Look};
-
-const FIELDS: [&str; 5] = ["things", "links", "as", "measures", "v"];
-const THING: [&str; 8] = [
-    "id", "label", "in", "size", "height", "heat", "tone", "text",
-];
-const LINK: [&str; 4] = ["from", "to", "weight", "flow"];
-const MEASURES: [&str; 3] = ["size", "height", "heat"];
-const THINGS: usize = 400;
-const LINKS: usize = 600;
-const DEPTH: usize = 6;
-const LABEL: usize = 60;
 
 /// From little to much: one colour, which comes out of the dark.
 const HEATS: [&str; 7] = [
@@ -36,9 +25,10 @@ const DIM: &str = "#262a38";
 const BOARD: V3 = [12.6, 8.6, 0.2];
 const GROUND: [&str; 3] = ["#1f2433", "#2a3044", "#363d55"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum As {
     /// What holds others is the ground under them; a size is a surface, a height is a height.
+    #[default]
     City,
     /// What comes from others is after them.
     Layers,
@@ -46,29 +36,56 @@ pub enum As {
     Web,
 }
 
-const ALL_AS: [(&str, As); 3] = [("city", As::City), ("layers", As::Layers), ("web", As::Web)];
-
-#[derive(Debug, Clone, PartialEq)]
-struct Thing {
-    label: String,
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Thing {
+    pub label: String,
     /// What is said of it when it is chosen.
-    text: String,
-    inside: Option<usize>,
-    size: f64,
-    height: Option<f64>,
-    heat: Option<f64>,
-    tone: Option<&'static str>,
+    pub text: String,
+    /// The place of the one that holds it.
+    pub inside: Option<usize>,
+    pub size: Option<f64>,
+    pub height: Option<f64>,
+    pub heat: Option<f64>,
+    pub tone: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Link {
-    from: usize,
-    to: usize,
-    weight: f64,
-    is_flow: bool,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Link {
+    pub from: usize,
+    pub to: usize,
+    pub weight: f64,
+    /// Something is seen going there.
+    pub is_flow: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// What a structure is made from. The places are those of `things`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Given {
+    pub title: String,
+    pub caption: String,
+    /// When it is not said, what is given decides.
+    pub how: Option<As>,
+    /// Of what are the sizes, the heights, the heats and the weights: nothing for one that is not used.
+    pub measures: [String; 4],
+    pub things: Vec<Thing>,
+    pub links: Vec<Link>,
+    pub chosen: Option<usize>,
+}
+
+/// The code of a project, that the server knows: whoever wrote the block only names it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Code {
+    pub title: String,
+    pub caption: String,
+    pub project: String,
+    /// From the directory of the project; empty for all of it.
+    pub folder: String,
+    pub how: Option<As>,
+    /// The path of what is looked at first; empty for nothing.
+    pub chosen: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Structure {
     pub title: String,
     pub caption: String,
@@ -76,7 +93,11 @@ pub struct Structure {
     things: Vec<Thing>,
     links: Vec<Link>,
     /// Of what each measure is.
-    measures: [String; 3],
+    measures: [String; 4],
+    /// What is looked at first.
+    pub chosen: Option<usize>,
+    /// Which ones hold others.
+    grounds: Vec<bool>,
     rooms: Vec<Room>,
     colors: Vec<&'static str>,
 }
@@ -99,255 +120,105 @@ pub struct About {
     pub inside: Vec<String>,
     /// Each measure that was said of it, and of what it is.
     pub measures: Vec<(String, f64)>,
-    pub from: Vec<usize>,
-    pub to: Vec<usize>,
+    /// What goes to it, or to what it holds, and how much, the most first.
+    pub from: Vec<(usize, f64)>,
+    pub to: Vec<(usize, f64)>,
 }
 
-fn unknown(all: &Map<String, Value>, known: &[&str], at: &str, wrong: &mut Vec<String>) {
-    for field in all.keys().filter(|it| !known.contains(&it.as_str())) {
-        wrong.push(format!(
-            "{at}: unknown field « {field} » ({})",
-            known.join(", ")
-        ));
-    }
-}
-
-fn said<'a>(all: &'a Map<String, Value>, name: &str) -> &'a str {
-    all.get(name).and_then(Value::as_str).unwrap_or("").trim()
-}
-
-fn number(
-    all: &Map<String, Value>,
-    name: &str,
-    most: f64,
-    at: &str,
-    wrong: &mut Vec<String>,
-) -> Option<f64> {
-    let it = all.get(name)?;
-    let read = it.as_f64().filter(|it| (0.0..=most).contains(it));
-    if read.is_none() {
-        wrong.push(format!("{at}: {name} = {it} (expected 0 to {most})"));
-    }
-    read
-}
-
-/// `structure` of a block.
-pub(crate) fn read(title: String, caption: String, it: &Value) -> Result<Structure, Vec<String>> {
-    let mut wrong = Vec::new();
-    let Some(all) = it.as_object() else {
-        return Err(vec!["structure must be an object".into()]);
-    };
-    unknown(all, &FIELDS, "structure", &mut wrong);
-    let listed = |name: &str| {
-        all.get(name)
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-    };
-    let (things, links) = (listed("things"), listed("links"));
-    if !(1..=THINGS).contains(&things.len()) {
-        wrong.push(format!(
-            "structure.things takes 1 to {THINGS} things ({})",
-            things.len()
-        ));
-    }
-    if links.len() > LINKS {
-        wrong.push(format!(
-            "structure.links takes at most {LINKS} links ({})",
-            links.len()
-        ));
-    }
-    if !wrong.is_empty() {
-        return Err(wrong);
-    }
-    let ids: Vec<&str> = things
-        .iter()
-        .map(|it| it.as_object().map_or("", |it| said(it, "id")))
-        .collect();
-    let find = |id: &str| ids.iter().position(|it| *it == id);
-    let mut read = Vec::new();
-    for (n, it) in things.iter().enumerate() {
-        let at = format!("thing {}", n + 1);
-        let Some(it) = it.as_object() else {
-            wrong.push(format!("{at}: must be an object"));
-            continue;
-        };
-        unknown(it, &THING, &at, &mut wrong);
-        match ids[n] {
-            "" => wrong.push(format!("{at}: needs an id")),
-            id if find(id) != Some(n) => {
-                wrong.push(format!("{at}: the id « {id} » is already taken"))
+impl Given {
+    /// Laid out. The places that it speaks of are those of its things: whoever gives it made sure of that.
+    pub fn made(self) -> Result<Structure, Vec<String>> {
+        let Self {
+            title,
+            caption,
+            how,
+            measures,
+            things,
+            links,
+            chosen,
+        } = self;
+        let many = things.len();
+        let links: Vec<Link> = links
+            .into_iter()
+            .filter(|it| it.from < many && it.to < many && it.from != it.to)
+            .collect();
+        let pairs: Vec<(usize, usize)> = links.iter().map(|it| (it.from, it.to)).collect();
+        let ranks = lay::ranks(many, &pairs);
+        let inside: Vec<Option<usize>> = things.iter().map(|it| it.inside).collect();
+        let has_size = things.iter().any(|it| it.size.is_some());
+        let how = how.unwrap_or_else(|| {
+            let holds = inside.iter().any(Option::is_some);
+            // Only a city shows a height, and how much there is of what is held.
+            if things.iter().any(|it| it.height.is_some())
+                || (holds && has_size)
+                || pairs.is_empty()
+            {
+                return As::City;
             }
-            _ => {}
-        }
-        let inside = it.get("in").map(|_| said(it, "in"));
-        let holder = inside.and_then(find).filter(|it| *it != n);
-        if let (Some(id), None) = (inside, holder) {
-            wrong.push(format!("{at}: in « {id} », which is not another thing"));
-        }
-        let tone = it.get("tone").map(|_| said(it, "tone"));
-        let color = tone.and_then(crate::paint::tone);
-        if let (Some(name), None) = (tone, color) {
-            wrong.push(format!(
-                "{at}: unknown tone « {name} » ({})",
-                TONES.map(|it| it.0).join(", ")
-            ));
-        }
-        let label = Some(said(it, "label"))
-            .filter(|it| !it.is_empty())
-            .unwrap_or(ids[n]);
-        read.push(Thing {
-            label: label.chars().take(LABEL).collect(),
-            text: said(it, "text").chars().take(240).collect(),
-            inside: holder,
-            size: number(it, "size", 1e12, &at, &mut wrong).unwrap_or(0.0),
-            height: number(it, "height", 1e12, &at, &mut wrong),
-            heat: number(it, "heat", 1e12, &at, &mut wrong),
-            tone: color,
+            if ranks.is_some() {
+                As::Layers
+            } else {
+                As::Web
+            }
         });
-    }
-    let mut goes = Vec::new();
-    for (n, it) in links.iter().enumerate() {
-        let at = format!("link {}", n + 1);
-        let Some(it) = it.as_object() else {
-            wrong.push(format!("{at}: must be an object"));
-            continue;
+        if how == As::Layers && ranks.is_none() {
+            return Err(vec![
+                "as layers: some of the links go round, so that nothing comes first (web shows them)".into(),
+            ]);
+        }
+        let mut grounds = vec![false; many];
+        inside.iter().flatten().for_each(|n| grounds[*n] = true);
+        // What holds others is a ground: it has no height.
+        let ends = things.iter().zip(&grounds).filter(|it| !it.1);
+        let highest = ends.filter_map(|it| it.0.height).fold(1e-12, f64::max);
+        // When no size is said, all of them are as big.
+        let size: Vec<f64> = things
+            .iter()
+            .map(|it| {
+                if has_size {
+                    it.size.unwrap_or(0.0)
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let high: Vec<Option<f64>> = things
+            .iter()
+            .map(|it| it.height.map(|it| it / highest))
+            .collect();
+        let asked = Asked {
+            inside: &inside,
+            size: &size,
+            high: &high,
+            links: &pairs,
         };
-        unknown(it, &LINK, &at, &mut wrong);
-        match (find(said(it, "from")), find(said(it, "to"))) {
-            (Some(from), Some(to)) if from != to => goes.push(Link {
-                from,
-                to,
-                weight: number(it, "weight", 1e12, &at, &mut wrong).unwrap_or(1.0),
-                is_flow: it.get("flow").and_then(Value::as_bool).unwrap_or(false),
-            }),
-            _ => wrong.push(format!(
-                "{at}: from « {} » to « {} », which are not two things",
-                said(it, "from"),
-                said(it, "to")
-            )),
-        }
+        let rooms = match how {
+            As::City => lay::city(&asked),
+            As::Layers => lay::layers(&asked, &ranks.unwrap_or_default()),
+            As::Web => lay::web(&asked),
+        };
+        let colors = colors(&things);
+        let chosen = chosen.filter(|it| *it < many);
+        Ok(Structure {
+            title,
+            caption,
+            how,
+            things,
+            links,
+            measures,
+            chosen,
+            grounds,
+            rooms,
+            colors,
+        })
     }
-    if !wrong.is_empty() {
-        return Err(wrong);
-    }
-    let inside: Vec<Option<usize>> = read.iter().map(|it| it.inside).collect();
-    let far = |n: usize| {
-        let mut at = inside[n];
-        let mut far = 1;
-        while let (Some(next), true) = (at, far <= DEPTH) {
-            (at, far) = (inside[next], far + 1);
-        }
-        far
-    };
-    if (0..read.len()).any(|n| far(n) > DEPTH) {
-        wrong.push(format!(
-            "things hold each other at most {DEPTH} deep, and none holds what holds it"
-        ));
-    }
-    // A picture of numbers that nobody named says nothing: it only looks as if it did.
-    let named = all.get("measures").and_then(Value::as_object);
-    if let Some(all) = named {
-        unknown(all, &MEASURES, "measures", &mut wrong);
-    }
-    let measures = MEASURES.map(|it| {
-        named
-            .map_or("", |all| said(all, it))
-            .chars()
-            .take(40)
-            .collect::<String>()
-    });
-    let used = [
-        things.iter().any(|it| it.get("size").is_some()),
-        read.iter().any(|it| it.height.is_some()),
-        read.iter().any(|it| it.heat.is_some()),
-    ];
-    for ((name, is_used), says) in MEASURES.iter().zip(used).zip(&measures) {
-        if is_used && says.is_empty() {
-            wrong.push(format!("measures.{name}: say of what it is, with its unit (« functions », « commits in 90 days »)"));
-        }
-    }
-    let pairs: Vec<(usize, usize)> = goes.iter().map(|it| (it.from, it.to)).collect();
-    let ranks = lay::ranks(read.len(), &pairs);
-    let how = match all.get("as").map(|_| said(all, "as")) {
-        None if !pairs.is_empty() && ranks.is_some() => As::Layers,
-        None if !pairs.is_empty() && !used[1] => As::Web,
-        None => As::City,
-        Some(name) => match ALL_AS.iter().find(|it| it.0 == name) {
-            Some(it) => it.1,
-            None => {
-                wrong.push(format!(
-                    "as: unknown « {name} » ({})",
-                    ALL_AS.map(|it| it.0).join(", ")
-                ));
-                As::City
-            }
-        },
-    };
-    if how == As::Layers && ranks.is_none() {
-        wrong.push(
-            "as layers: some of the links go round, so that nothing comes first (web shows them)"
-                .into(),
-        );
-    }
-    if !wrong.is_empty() {
-        return Err(wrong);
-    }
-    let highest = read
-        .iter()
-        .filter_map(|it| it.height)
-        .fold(0.0, f64::max)
-        .max(1e-12);
-    let size: Vec<f64> = read
-        .iter()
-        .map(|it| if used[0] { it.size } else { 1.0 })
-        .collect();
-    let high: Vec<Option<f64>> = read
-        .iter()
-        .map(|it| it.height.map(|it| it / highest))
-        .collect();
-    let asked = Asked {
-        inside: &inside,
-        size: &size,
-        high: &high,
-        links: &pairs,
-    };
-    let rooms = match how {
-        As::City => lay::city(&asked),
-        As::Layers => lay::layers(&asked, &ranks.unwrap_or_default()),
-        As::Web => lay::web(&asked),
-    };
-    let colors = colors(&read);
-    Ok(Structure {
-        title,
-        caption,
-        how,
-        things: read,
-        links: goes,
-        measures,
-        rooms,
-        colors,
-    })
 }
 
 /// By how much, when that is what it says; or by which of the first ones holds each.
 fn colors(things: &[Thing]) -> Vec<&'static str> {
     let hottest = things.iter().filter_map(|it| it.heat).fold(0.0, f64::max);
     let is_warm = things.iter().any(|it| it.heat.is_some());
-    let first = |mut n: usize| {
-        while let Some(next) = things[n].inside {
-            n = next;
-        }
-        n
-    };
-    let holds = |n: usize| things.iter().any(|it| it.inside == Some(n));
-    let mut groups: Vec<usize> = Vec::new();
-    for n in 0..things.len() {
-        let first = first(n);
-        if holds(first) && !groups.contains(&first) {
-            groups.push(first);
-        }
-    }
+    let groups = groups(things);
     let one = |(n, it): (usize, &Thing)| match (it.heat, it.tone) {
         (Some(heat), _) => {
             let at = heat / hottest.max(1e-12) * (HEATS.len() - 1) as f64;
@@ -355,13 +226,67 @@ fn colors(things: &[Thing]) -> Vec<&'static str> {
         }
         (None, Some(tone)) => tone,
         (None, None) if is_warm => HEATS[0],
-        (None, None) => {
-            let group = groups.iter().position(|it| *it == first(n));
-            // Nobody holds anything: they are all the same.
-            group.map_or("#818cf8", |it| TONES.get(it).map_or(OTHER, |it| it.1))
-        }
+        (None, None) => TONES.get(groups[n]).map_or(OTHER, |it| it.1),
     };
     things.iter().enumerate().map(one).collect()
+}
+
+/// Which group each thing is of, the biggest being the first: what holds it, or, when almost all of it is in one of those, what
+/// that one holds. What nothing holds is a group too.
+fn groups(things: &[Thing]) -> Vec<usize> {
+    const ALMOST_ALL: f64 = 0.55;
+    let many = things.len();
+    let mut grounds = vec![false; many];
+    things
+        .iter()
+        .filter_map(|it| it.inside)
+        .for_each(|n| grounds[n] = true);
+    let ends: Vec<usize> = (0..many).filter(|n| !grounds[*n]).collect();
+    let has_size = things.iter().any(|it| it.size.is_some());
+    let weight = |n: usize| {
+        if has_size {
+            things[n].size.unwrap_or(0.0)
+        } else {
+            1.0
+        }
+    };
+    let all: f64 = ends.iter().map(|n| weight(*n)).sum();
+    let mut opened: Vec<usize> = Vec::new();
+    loop {
+        // The widest one that holds it, of those that are not opened.
+        let of = |mut n: usize| {
+            let mut group = grounds[n].then_some(n).filter(|n| !opened.contains(n));
+            while let Some(next) = things[n].inside {
+                if opened.contains(&next) {
+                    return group.or(Some(next));
+                }
+                (n, group) = (next, Some(next));
+            }
+            group
+        };
+        let mut sums: Vec<(Option<usize>, f64)> = Vec::new();
+        for n in &ends {
+            let group = of(*n);
+            match sums.iter_mut().find(|it| it.0 == group) {
+                Some(sum) => sum.1 += weight(*n),
+                None => sums.push((group, weight(*n))),
+            }
+        }
+        sums.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        if let Some((Some(first), sum)) = sums.first() {
+            let holds = |n: usize| things[n].inside == Some(*first) && grounds[n];
+            if *sum > ALMOST_ALL * all && !opened.contains(first) && (0..many).any(holds) {
+                opened.push(*first);
+                continue;
+            }
+        }
+        let rank = |n| {
+            sums.iter()
+                .position(|it| it.0 == of(n))
+                .unwrap_or(sums.len())
+        };
+        return (0..many).map(rank).collect();
+    }
 }
 
 /// A name as it is written on the picture.
@@ -380,7 +305,7 @@ fn there([right, away, up]: V3) -> V3 {
 
 impl Structure {
     fn holds(&self, n: usize) -> bool {
-        self.things.iter().any(|it| it.inside == Some(n))
+        self.grounds[n]
     }
 
     fn deep(&self, mut n: usize) -> usize {
@@ -401,15 +326,103 @@ impl Structure {
         false
     }
 
-    /// Whether it is seen when another one is chosen: that one, what it holds, what holds it, and what they are linked to.
-    fn goes_with(&self, n: usize, chosen: usize) -> bool {
-        let of = |it: usize| it == chosen || self.is_within(it, chosen);
-        of(n)
-            || self.is_within(chosen, n)
-            || self
+    /// Whether it is this one, or this one holds it.
+    fn is_part(&self, n: usize, of: usize) -> bool {
+        n == of || self.is_within(n, of)
+    }
+
+    /// The links that are seen: all of them, or those of the one that is chosen and of what it holds. When there are too
+    /// many of these, only what they go to is said, as a whole: a folder, and not each of its files.
+    fn shown(&self, chosen: Option<usize>) -> Vec<Link> {
+        const MANY: usize = 24;
+        let Some(chosen) = chosen else {
+            // In a city, all the links at once hide it: they are seen when they are few, or when one asks for them.
+            let is_quiet = self.how == As::City && self.links.len() > 40;
+            return self
                 .links
                 .iter()
-                .any(|it| (it.from == n && of(it.to)) || (it.to == n && of(it.from)))
+                .filter(|it| it.is_flow || !is_quiet)
+                .copied()
+                .collect();
+        };
+        let ends = |it: &Link| [it.from, it.to].map(|n| self.is_part(n, chosen));
+        let its: Vec<Link> = self
+            .links
+            .iter()
+            .filter(|it| ends(it).contains(&true))
+            .copied()
+            .collect();
+        if its.len() <= MANY {
+            return its;
+        }
+        // The widest one that holds it, and not what is chosen.
+        let whole = |mut n: usize| {
+            while let Some(next) = self.things[n].inside {
+                if self.is_part(chosen, next) {
+                    break;
+                }
+                n = next;
+            }
+            n
+        };
+        let mut all: Vec<Link> = Vec::new();
+        for it in its {
+            let (from, to) = match ends(&it) {
+                [true, false] => (chosen, whole(it.to)),
+                [false, true] => (whole(it.from), chosen),
+                _ => continue,
+            };
+            match all.iter_mut().find(|it| (it.from, it.to) == (from, to)) {
+                Some(link) => {
+                    link.weight += it.weight;
+                    link.is_flow |= it.is_flow;
+                }
+                None => all.push(Link { from, to, ..it }),
+            }
+        }
+        all
+    }
+
+    /// Which ones are seen when one is chosen: that one, what it holds, what holds it, and what they are linked to.
+    fn lit(&self, chosen: Option<usize>) -> Vec<bool> {
+        let Some(chosen) = chosen else {
+            return vec![true; self.things.len()];
+        };
+        let its: Vec<bool> = (0..self.things.len())
+            .map(|n| self.is_part(n, chosen))
+            .collect();
+        let mut lit = its.clone();
+        for it in &self.links {
+            lit[it.from] |= its[it.to];
+            lit[it.to] |= its[it.from];
+        }
+        for it in self.shown(Some(chosen)) {
+            (lit[it.from], lit[it.to]) = (true, true);
+        }
+        let mut at = self.things[chosen].inside;
+        while let Some(next) = at {
+            lit[next] = true;
+            at = self.things[next].inside;
+        }
+        lit
+    }
+
+    /// Where a link leaves a thing of a city: from its roof, or from that of what stands in its middle.
+    fn roof(&self, n: usize) -> V3 {
+        let [right, away, up] = self.rooms[n].top();
+        if !self.holds(n) {
+            return [right, away, up];
+        }
+        let is_under = |it: &Room| {
+            let is_in = |k: usize, at: f64| (it.at[k]..=it.at[k] + it.size[k]).contains(&at);
+            is_in(0, right) && is_in(1, away)
+        };
+        let roofs = self
+            .rooms
+            .iter()
+            .filter(|it| is_under(it))
+            .map(|it| it.top()[2]);
+        [right, away, roofs.fold(up, f64::max)]
     }
 
     /// How far it is built: what holds others first, and from the left to the right.
@@ -420,14 +433,17 @@ impl Structure {
     }
 
     /// The way of a link, as short pieces: over what it passes, or bent from one sheet to the next.
-    fn way(&self, it: &Link) -> Vec<V3> {
+    fn way(&self, it: &Link, many: usize) -> Vec<V3> {
         let (a, b) = (&self.rooms[it.from], &self.rooms[it.to]);
-        let parts = if self.links.len() > 160 { 6 } else { 12 };
+        let parts = if many > 80 { 6 } else { 14 };
         let (from, to, lean): (V3, V3, V3) = match self.how {
             As::City => {
-                let (from, to) = (a.top(), b.top());
+                let (from, to) = (self.roof(it.from), self.roof(it.to));
                 let far = long(sub(from, to));
-                (from, to, [0.0, 0.0, 0.8 + 0.45 * far])
+                // Over what stands between them, and not out of the picture.
+                let over =
+                    (0.8 + 0.45 * far).min((lay::TALLEST + 1.2 - from[2].max(to[2])).max(0.6));
+                (from, to, [0.0, 0.0, over])
             }
             As::Layers => {
                 let (mut from, mut to) = (a.middle(), b.middle());
@@ -474,12 +490,13 @@ impl Structure {
                 plain("#171b27"),
             );
         }
+        let lit = self.lit(chosen);
         for (n, room) in self.rooms.iter().enumerate() {
             let built = self.built(n, seconds);
             if built < 0.02 {
                 continue;
             }
-            let is_seen = chosen.is_none_or(|it| self.goes_with(n, it));
+            let is_seen = lit[n];
             let is_ground = self.how == As::City && self.holds(n);
             let mut look = match is_ground {
                 true => plain(GROUND[self.deep(n).min(GROUND.len() - 1)]),
@@ -521,19 +538,16 @@ impl Structure {
     }
 
     fn sent(&self, p: &mut Paint, chosen: Option<usize>, seconds: f64, look: &Look) {
-        let most = self.links.iter().map(|it| it.weight).fold(1e-12, f64::max);
-        for (n, it) in self.links.iter().enumerate() {
+        let links = self.shown(chosen);
+        let most = links.iter().map(|it| it.weight).fold(1e-12, f64::max);
+        for (n, it) in links.iter().enumerate() {
             let built = self
                 .built(it.from, seconds - 0.7)
                 .min(self.built(it.to, seconds - 0.7));
-            let is_seen = chosen.is_none_or(|chosen| self.is_of(it, chosen));
-            // In a city, all the links at once hide it: they are seen when they are few, or when one asks for them.
-            let is_quiet =
-                self.how == As::City && self.links.len() > 40 && chosen.is_none() && !it.is_flow;
-            if built < 0.02 || !is_seen || is_quiet {
+            if built < 0.02 {
                 continue;
             }
-            let way: Vec<V3> = self.way(it).into_iter().map(there).collect();
+            let way: Vec<V3> = self.way(it, links.len()).into_iter().map(there).collect();
             let r = 0.012 + 0.03 * (it.weight / most).sqrt();
             let color = if self.how == As::City {
                 "#c9cfdf"
@@ -596,15 +610,9 @@ impl Structure {
     /// Whether something moves in it: until it is built, and then what goes along its links.
     pub fn moves(&self, look: &Look) -> bool {
         const BUILT: f64 = 4.5;
-        let goes = |it: &Link| it.is_flow || look.only.is_some_and(|n| self.is_of(it, n));
+        let is_of = |it: &Link, n| self.is_part(it.from, n) || self.is_part(it.to, n);
+        let goes = |it: &Link| it.is_flow || look.only.is_some_and(|n| is_of(it, n));
         !look.is_still && (look.seconds < BUILT || self.links.iter().any(goes))
-    }
-
-    /// It goes to this one, or comes from it, or from what it holds.
-    fn is_of(&self, it: &Link, n: usize) -> bool {
-        [it.from, it.to]
-            .iter()
-            .any(|it| *it == n || self.is_within(*it, n))
     }
 
     /// The names that there is room for in a picture of `wide` points: those that hold others first, then the biggest.
@@ -614,9 +622,8 @@ impl Structure {
         let eye = self.eye(look);
         let high = wide / look.aspect.max(0.1);
         let chosen = look.only.filter(|it| *it < self.things.len());
-        let mut all: Vec<usize> = (0..self.things.len())
-            .filter(|n| chosen.is_none_or(|it| self.goes_with(*n, it)))
-            .collect();
+        let lit = self.lit(chosen);
+        let mut all: Vec<usize> = (0..self.things.len()).filter(|n| lit[*n]).collect();
         let weighs = |n: usize| self.rooms[n].size.iter().product::<f64>();
         all.sort_by(|a, b| {
             let rank = |n: usize| {
@@ -720,8 +727,24 @@ impl Structure {
             inside.push(self.things[next].label.clone());
             at = self.things[next].inside;
         }
-        let size = (!self.holds(n) && !self.measures[0].is_empty()).then_some(it.size);
-        let measures = [size, it.height, it.heat].into_iter().zip(&self.measures);
+        let measures = [it.size, it.height, it.heat]
+            .into_iter()
+            .zip(&self.measures);
+        let (mut from, mut to) = (Vec::<(usize, f64)>::new(), Vec::<(usize, f64)>::new());
+        for link in self.shown(Some(n)) {
+            let (all, other) = match [link.from, link.to].map(|it| self.is_part(it, n)) {
+                [true, false] => (&mut to, link.to),
+                [false, true] => (&mut from, link.from),
+                _ => continue,
+            };
+            match all.iter_mut().find(|it| it.0 == other) {
+                Some(known) => known.1 += link.weight,
+                None => all.push((other, link.weight)),
+            }
+        }
+        for all in [&mut from, &mut to] {
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        }
         Some(About {
             label: it.label.clone(),
             text: it.text.clone(),
@@ -729,18 +752,8 @@ impl Structure {
             measures: measures
                 .filter_map(|(it, of)| Some((of.clone(), it?)))
                 .collect(),
-            from: self
-                .links
-                .iter()
-                .filter(|it| it.to == n)
-                .map(|it| it.from)
-                .collect(),
-            to: self
-                .links
-                .iter()
-                .filter(|it| it.from == n)
-                .map(|it| it.to)
-                .collect(),
+            from,
+            to,
         })
     }
 
@@ -767,9 +780,15 @@ impl Structure {
         self.things.iter().filter_map(|it| it.heat).reduce(f64::max)
     }
 
-    /// Of what are its surface or its volume, its height, and its warmth; nothing for one that is not said.
-    pub fn measures(&self) -> [&str; 3] {
-        [0, 1, 2].map(|n| &*self.measures[n])
+    /// Of what are its surface or its volume, its height, its warmth, and how strong its links are; nothing for one that is
+    /// not said.
+    pub fn measures(&self) -> [&str; 4] {
+        [0, 1, 2, 3].map(|n| &*self.measures[n])
+    }
+
+    /// Whether it holds others.
+    pub fn is_ground(&self, n: usize) -> bool {
+        self.grounds.get(n).is_some_and(|it| *it)
     }
 }
 

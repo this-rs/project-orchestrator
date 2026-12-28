@@ -47,14 +47,19 @@ what (`links`) and how much there is of each (`size`, `height`, `heat`).
 |---|---|
 | `things` (1 to 400) | `id`, `label` (60 characters), `in` (6 deep), `size`, `height`, `heat`, `tone`, `text` (240 characters: said when it is chosen) |
 | `links` (at most 600) | `from`, `to`, `weight`, `flow` (something is seen going there) |
-| `measures` | of what `size`, `height` and `heat` are. One that is used and not said is refused: a picture of numbers that nobody named only looks as if it said something |
-| `as` | `city`, `layers`, `web`; when it is not said, what is given decides |
+| `measures` | of what `size`, `height`, `heat` and `weight` are. One that is used and not said is refused: a picture of numbers that nobody named only looks as if it said something |
+| `as` | `city`, `layers`, `web`; when it is not said, what is given decides: a height, or sizes in what holds them, make a city |
+| `chosen` | the `id` of what is lit first, with its links |
+| `code` | instead of `things`: `{"project": "<slug>", "folder": "src/chat"}`. The server says what it is made of (`GET /api/projects/{slug}/code/map`), and one goes from a folder to those that it holds. `chosen` is a path |
 
 - `city`: what holds others is the ground under them, a size is an area, a height is a height. More than 40 links are only
-  seen for what one chooses.
+  seen for what one chooses; and when what one chooses has more than 24, they go to folders, and not to each of their files.
 - `layers`: what comes from others is on a sheet after them. Refused when the links go round.
 - `web`: what is linked is near. The same is always laid out the same way.
-- A colour is a `heat` (one hue, from dark to light), or a `tone`, or the first of those that hold it: six colours, then grey.
+- A colour is a `heat` (one hue, from dark to light), or a `tone`, or the group that it is of: six colours for the biggest
+  groups, then grey. When almost all is in one of them, the groups are what that one holds.
+
+A screen that has the data makes a `structure::Given`, and `made()` lays it out: `read` does the same from a block.
 
 `Structure::notes` gives the names that there is room for, `under` what is at a place of the picture, `about` what is known
 of a thing, and `moves` whether the next picture is another one: one that is built and in which nothing goes is not drawn
