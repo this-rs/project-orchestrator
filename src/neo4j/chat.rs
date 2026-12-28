@@ -3166,94 +3166,8 @@ impl Neo4jClient {
 
     /// Get all plans, tasks, and RFCs linked to a session (via both AgentExecution and ASSOCIATED_WITH).
     pub async fn get_session_links(&self, session_id: Uuid) -> Result<LinkedSessionInfo> {
-        let q = query(
-            r#"
-            MATCH (s:ChatSession {id: $session_id})
-
-            // Path A: runner tasks via AgentExecution
-            OPTIONAL MATCH (ae:AgentExecution {session_id: $session_id})-[:EXECUTES]->(t_runner:Task)
-            OPTIONAL MATCH (p_runner:Plan)-[:HAS_TASK]->(t_runner)
-
-            // Path B: ASSOCIATED_WITH tasks
-            OPTIONAL MATCH (s)-[aw_t:ASSOCIATED_WITH]->(t_assoc:Task)
-            OPTIONAL MATCH (p_assoc:Plan)-[:HAS_TASK]->(t_assoc)
-
-            // Path C: ASSOCIATED_WITH plans
-            OPTIONAL MATCH (s)-[aw_p:ASSOCIATED_WITH]->(p_direct:Plan)
-
-            WITH collect(DISTINCT {id: t_runner.id, title: t_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: t_assoc.id, title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
-                 collect(DISTINCT {id: p_runner.id, title: p_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_assoc.id, title: p_assoc.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_direct.id, title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
-
-            WITH [t IN raw_tasks WHERE t.id IS NOT NULL | t] AS tasks,
-                 [p IN raw_plans WHERE p.id IS NOT NULL | p] AS plans
-
-            // Get RFCs for these plans
-            UNWIND CASE WHEN size(plans) = 0 THEN [null] ELSE plans END AS plan_item
-            OPTIONAL MATCH (rfc:Note {note_type: 'rfc'})-[:LINKED_TO]->(pn:Plan)
-            WHERE plan_item IS NOT NULL AND pn.id = plan_item.id
-
-            WITH tasks, plans,
-                 collect(DISTINCT {id: rfc.id, content: rfc.content}) AS raw_rfcs
-
-            RETURN tasks,
-                   plans,
-                   [r IN raw_rfcs WHERE r.id IS NOT NULL | r] AS rfcs
-            "#,
-        )
-        .param("session_id", session_id.to_string());
-
-        let mut result = self.graph.execute(q).await?;
-        let mut info = LinkedSessionInfo::default();
-
-        if let Some(row) = result.next().await? {
-            // Parse tasks (`parse_linked_tasks`: a task without title is kept).
-            if let Ok(tasks_val) = row.get::<serde_json::Value>("tasks") {
-                info.linked_tasks = parse_linked_tasks(&tasks_val);
-            }
-            // Parse plans
-            if let Ok(plans_val) = row.get::<serde_json::Value>("plans") {
-                if let Some(arr) = plans_val.as_array() {
-                    for p in arr {
-                        if let (Some(id_str), Some(title)) = (
-                            p.get("id").and_then(|v| v.as_str()),
-                            p.get("title").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let source = p
-                                    .get("source")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("manual")
-                                    .to_string();
-                                info.linked_plans.push(LinkedPlanInfo {
-                                    id,
-                                    title: title.to_string(),
-                                    source,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            // Parse RFCs
-            if let Ok(rfcs_val) = row.get::<serde_json::Value>("rfcs") {
-                if let Some(arr) = rfcs_val.as_array() {
-                    for r in arr {
-                        if let (Some(id_str), Some(content)) = (
-                            r.get("id").and_then(|v| v.as_str()),
-                            r.get("content").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                info.linked_rfcs.push(LinkedRfcInfo::of_note(id, content));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(info)
+        let mut links = self.get_session_links_batch(&[session_id]).await?;
+        Ok(links.remove(&session_id).unwrap_or_default())
     }
 
     /// Get all sessions linked to a plan (via runner execution, direct ASSOCIATED_WITH, or task association).
@@ -3378,11 +3292,11 @@ impl Neo4jClient {
             OPTIONAL MATCH (s)-[aw_p:ASSOCIATED_WITH]->(p_direct:Plan)
 
             WITH sid,
-                 collect(DISTINCT {id: t_runner.id, title: t_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: t_assoc.id, title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
-                 collect(DISTINCT {id: p_runner.id, title: p_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_assoc.id, title: p_assoc.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_direct.id, title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
+                 collect(DISTINCT {way: 0, id: t_runner.id, at: toString(t_runner.created_at), title: t_runner.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 1, id: t_assoc.id, at: toString(t_assoc.created_at), title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
+                 collect(DISTINCT {way: 0, id: p_runner.id, at: toString(p_runner.created_at), title: p_runner.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 1, id: p_assoc.id, at: toString(p_assoc.created_at), title: p_assoc.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 2, id: p_direct.id, at: toString(p_direct.created_at), title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
 
             WITH sid,
                  [t IN raw_tasks WHERE t.id IS NOT NULL | t] AS tasks,
@@ -3394,7 +3308,7 @@ impl Neo4jClient {
             WHERE plan_item IS NOT NULL AND pn.id = plan_item.id
 
             WITH sid, tasks, plans,
-                 collect(DISTINCT {id: rfc.id, content: rfc.content}) AS raw_rfcs
+                 collect(DISTINCT {id: rfc.id, at: toString(rfc.created_at), content: rfc.content}) AS raw_rfcs
 
             RETURN sid,
                    tasks,
@@ -3414,52 +3328,8 @@ impl Neo4jClient {
                 Err(_) => continue,
             };
 
-            let mut info = LinkedSessionInfo::default();
-
-            // Parse tasks: the same contract as `get_session_links` (`parse_linked_tasks`).
-            if let Ok(tasks_val) = row.get::<serde_json::Value>("tasks") {
-                info.linked_tasks = parse_linked_tasks(&tasks_val);
-            }
-            // Parse plans
-            if let Ok(plans_val) = row.get::<serde_json::Value>("plans") {
-                if let Some(arr) = plans_val.as_array() {
-                    for p in arr {
-                        if let (Some(id_str), Some(title)) = (
-                            p.get("id").and_then(|v| v.as_str()),
-                            p.get("title").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let source = p
-                                    .get("source")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("manual")
-                                    .to_string();
-                                info.linked_plans.push(LinkedPlanInfo {
-                                    id,
-                                    title: title.to_string(),
-                                    source,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            // Parse RFCs
-            if let Ok(rfcs_val) = row.get::<serde_json::Value>("rfcs") {
-                if let Some(arr) = rfcs_val.as_array() {
-                    for r in arr {
-                        if let (Some(id_str), Some(content)) = (
-                            r.get("id").and_then(|v| v.as_str()),
-                            r.get("content").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                info.linked_rfcs.push(LinkedRfcInfo::of_note(id, content));
-                            }
-                        }
-                    }
-                }
-            }
-
+            let read = |name: &str| row.get::<serde_json::Value>(name).unwrap_or_default();
+            let info = links_of(&read("tasks"), &read("plans"), &read("rfcs"));
             map.insert(sid, info);
         }
         Ok(map)
@@ -4270,56 +4140,107 @@ mod agent_identity_neo4j {
     }
 }
 
-/// The linked tasks of a `get_session_links` / `get_session_links_batch` row: one entry
-/// per link (a task linked by two paths comes twice, with each source). A task's title is
-/// optional (`TaskNode::title`): a task without one is kept with an empty title, never
-/// dropped — both reads answer the same, and the objective reminder shows it by its
-/// description. An entry without a parsable id is skipped.
-pub(crate) fn parse_linked_tasks(tasks_val: &serde_json::Value) -> Vec<LinkedTaskInfo> {
-    let Some(arr) = tasks_val.as_array() else {
-        return vec![];
-    };
-    arr.iter()
-        .filter_map(|t| {
-            let id = t.get("id")?.as_str()?.parse::<Uuid>().ok()?;
-            Some(LinkedTaskInfo {
-                id,
-                title: t
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                source: t
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("manual")
-                    .to_string(),
+/// What a session is linked to, from a row of `get_session_links_batch`.
+///
+/// Neo4j collects in no order, and an order is what these lists are read by: the last one is the one
+/// that a conversation works on now. In each, those that the runner gave come first, then those that
+/// somebody associated; within each, the oldest first. It is the order of the other store.
+///
+/// One entry per link: a task linked by two paths comes twice, with each source. A task's title is
+/// optional (`TaskNode::title`): one without it is kept with an empty title, never dropped, and the
+/// objective reminder shows it by its description. An entry without a parsable id is skipped.
+fn links_of(
+    tasks: &serde_json::Value,
+    plans: &serde_json::Value,
+    rfcs: &serde_json::Value,
+) -> LinkedSessionInfo {
+    fn said<'a>(it: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+        it.get(name)?.as_str()
+    }
+    fn in_order(all: &serde_json::Value) -> Vec<(Uuid, &serde_json::Value)> {
+        let all = all.as_array().into_iter().flatten();
+        let mut all: Vec<_> = all
+            .filter_map(|it| {
+                let at = said(it, "at").and_then(|at| parse_ts(at).ok());
+                let way = it.get("way").and_then(serde_json::Value::as_i64);
+                let id = said(it, "id")?.parse::<Uuid>().ok()?;
+                Some(((way, at, id, said(it, "source")), it))
             })
-        })
-        .collect()
+            .collect();
+        all.sort_by_key(|(key, _)| *key);
+        all.into_iter().map(|(key, it)| (key.2, it)).collect()
+    }
+    let source = |it: &serde_json::Value| said(it, "source").unwrap_or("manual").to_string();
+    LinkedSessionInfo {
+        linked_tasks: in_order(tasks)
+            .into_iter()
+            .map(|(id, it)| LinkedTaskInfo {
+                id,
+                title: said(it, "title").unwrap_or_default().to_string(),
+                source: source(it),
+            })
+            .collect(),
+        linked_plans: in_order(plans)
+            .into_iter()
+            .filter_map(|(id, it)| {
+                Some(LinkedPlanInfo {
+                    id,
+                    title: said(it, "title")?.to_string(),
+                    source: source(it),
+                })
+            })
+            .collect(),
+        linked_rfcs: in_order(rfcs)
+            .into_iter()
+            .filter_map(|(id, it)| Some(LinkedRfcInfo::of_note(id, said(it, "content")?)))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
-mod linked_tasks_parse_tests {
+mod links_tests {
     use super::*;
+    use serde_json::{json, Value};
 
-    /// Both reads keep a task without title (empty title) and one entry per link.
+    /// A task without a title is kept, and each link is an entry.
     #[test]
     fn a_task_without_title_is_kept_and_each_link_is_an_entry() {
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let rows = serde_json::json!([
-            {"id": a.to_string(), "title": "Titled", "source": "runner"},
-            {"id": a.to_string(), "title": "Titled", "source": "auto"},
-            {"id": b.to_string(), "title": null, "source": "auto"},
-            {"id": "not-a-uuid", "title": "x"},
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let tasks = json!([
+            {"way": 1, "id": a.to_string(), "title": "Titled", "source": "auto"},
+            {"way": 0, "id": a.to_string(), "title": "Titled", "source": "runner"},
+            {"way": 1, "id": b.to_string(), "title": null, "source": "auto"},
+            {"way": 0, "id": "not-a-uuid", "title": "x"},
         ]);
-        let tasks = parse_linked_tasks(&rows);
-        assert_eq!(tasks.len(), 3, "{tasks:?}");
-        assert_eq!(tasks[2].id, b);
-        assert_eq!(tasks[2].title, "");
-        assert_eq!(
-            (tasks[0].source.as_str(), tasks[1].source.as_str()),
-            ("runner", "auto")
-        );
+        let tasks = links_of(&tasks, &Value::Null, &Value::Null).linked_tasks;
+        let seen = tasks.iter().map(|it| (it.id, &*it.title, &*it.source));
+        let expected = [
+            (a, "Titled", "runner"),
+            (a, "Titled", "auto"),
+            (b, "", "auto"),
+        ];
+        assert!(seen.eq(expected), "{tasks:?}");
+    }
+
+    /// Neo4j gives them in any order; the dates are not compared as texts: `.5Z` is after `Z`.
+    #[test]
+    fn what_a_session_is_linked_to_comes_the_oldest_first() {
+        let id = |n: u128| Uuid::from_u128(n).to_string();
+        let plans = json!([
+            {"way": 2, "id": id(1), "at": "2026-01-01T00:00:00Z", "title": "direct", "source": "manual"},
+            {"way": 1, "id": id(2), "at": "2026-03-01T00:00:00.5Z", "title": "late", "source": "runner"},
+            {"way": 1, "id": id(9), "at": "2026-03-01T00:00:00Z", "title": "soon", "source": "runner"},
+            {"way": 1, "id": id(8), "at": "2026-03-01T00:00:00Z", "title": "first", "source": "runner"},
+            {"way": 1, "id": id(7), "title": null},
+        ]);
+        let rfcs = json!([
+            {"id": id(4), "at": "2026-02-01T00:00:00Z", "content": "# Two"},
+            {"id": id(5), "at": "2026-01-01T00:00:00Z", "content": "# One"},
+        ]);
+        let links = links_of(&Value::Null, &plans, &rfcs);
+        let titles: Vec<&str> = links.linked_plans.iter().map(|it| &*it.title).collect();
+        assert_eq!(titles, ["first", "soon", "late", "direct"]);
+        let titles: Vec<&str> = links.linked_rfcs.iter().map(|it| &*it.title).collect();
+        assert_eq!(titles, ["One", "Two"]);
     }
 }
