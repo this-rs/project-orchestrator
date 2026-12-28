@@ -1629,6 +1629,8 @@ The interface draws a fenced `iso-scene` block (JSON only, at most one per answe
 
 **A plan of Project Orchestrator, as it goes**: {"live":{"plan":"<uuid>"}} and nothing else.
 
+**Look at it before you give it**: `chat(action: "look_at_scene", scene: "<the JSON>")` gives you the picture as the person will first see it, with a number for each name, and says what cannot be seen from there (around and over, in degrees, go round it). Does it show what you are about to say? If what matters is hidden, too small or lost among the rest, correct the scene and look again, then answer with the block. A live plan needs no look.
+
 An unknown field, a wrong name or a number out of its bounds refuses the scene."#;
 
 // ============================================================================
@@ -3828,6 +3830,11 @@ mod tests {
             (&*code.folder, &*code.chosen),
             ("src/chat", "src/chat/manager.rs")
         );
+        // The tool that it sends to is one that there is.
+        let looks = crate::mcp::tools::all_tools();
+        let chat = looks.iter().find(|it| it.name == "chat").unwrap();
+        let actions = chat.input_schema.properties.as_ref().unwrap()["action"]["enum"].to_string();
+        assert!(section.contains("look_at_scene") && actions.contains("look_at_scene"));
         let after = |name: &str| {
             let list = section.split_once(name).expect(name).1;
             list.split_once('.').map_or(list, |it| it.0).split(", ")

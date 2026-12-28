@@ -73,6 +73,7 @@ mod rfcs;
 mod roadmap;
 mod routing;
 mod runner_feedback;
+mod scenes;
 mod server;
 mod sharing;
 mod sign_in;
@@ -176,6 +177,7 @@ pub fn routes(state: &OrchestratorState) -> Router<OrchestratorState> {
         sharing::domain(state),
         documents::domain(state),
         figures::domain(state),
+        scenes::domain(state),
         refs::domain(state),
         hooks::domain(state),
         delegations::domain(state),

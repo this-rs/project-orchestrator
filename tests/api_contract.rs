@@ -241,6 +241,37 @@ async fn a_diagram_is_drawn_and_one_that_is_none_says_why() {
     assert!(status == 400 && why["error"].is_string(), "{why}");
 }
 
+/// An agent looks at what it wrote before a person does.
+#[tokio::test]
+async fn a_scene_is_seen_and_one_that_is_wrong_says_all_that_is() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let look = |body: Value| api.ask("POST", "/api/scenes/picture", Some(body));
+    let scene = json!({"structure": {"measures": {"size": "lines"}, "things": [
+        {"id": "chat"}, {"id": "manager", "in": "chat", "size": 40}, {"id": "plan", "in": "chat", "size": 9}]}});
+    let (status, seen) = look(json!({"scene": scene.to_string()})).await;
+    assert_eq!(status, 200, "{seen}");
+    let png = seen["png"].as_str().unwrap();
+    // How every PNG begins.
+    assert!(png.starts_with("iVBORw0KGgo"), "{}", &png[..20]);
+    assert_eq!(
+        (&seen["width"], &seen["height"]),
+        (&json!(960), &json!(540))
+    );
+    assert_eq!(seen["names"], json!(["chat", "manager", "plan"]));
+    assert_eq!((&seen["unnamed"], &seen["unseen"]), (&json!(0), &json!([])));
+    let (_, round) = look(json!({"scene": scene.to_string(), "around": 90})).await;
+    assert_ne!(round["png"], seen["png"]);
+
+    let wrong = json!({"structure": {"things": [{"id": "a", "colour": "red"}, {"id": "a"}]}});
+    let (status, why) = look(json!({"scene": wrong.to_string()})).await;
+    let why = why["error"].as_str().unwrap();
+    assert!(status == 400 && why.matches("\n- ").count() >= 2, "{why}");
+    let plan = r#"{"live":{"plan":"5e3c2a10-0000-4000-8000-000000000001"}}"#;
+    assert_eq!(look(json!({"scene": plan})).await.0, 400);
+    let code = r#"{"structure":{"code":{"project":"nowhere"}}}"#;
+    assert_eq!(look(json!({"scene": code})).await.0, 404);
+}
+
 #[tokio::test]
 async fn the_constraints_of_a_plan() {
     let graph = Arc::new(MockGraphStore::new());

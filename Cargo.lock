@@ -6984,6 +6984,8 @@ dependencies = [
 name = "po-scene"
 version = "0.1.0"
 dependencies = [
+ "png",
+ "po-contract",
  "serde_json",
 ]
 

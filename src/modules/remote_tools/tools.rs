@@ -269,7 +269,7 @@ async fn use_tool(
     let routes = remote.routes.get_or_init(routes).clone();
     let tools = ToolHandler::new(RouterClient::new(routes, token.map(str::to_string)));
     let done = match tools.handle(&asked.name, asked.arguments).await {
-        Ok(says) => ToolCallResult::success(json_to_compact(&says)),
+        Ok(says) => ToolCallResult::of(says, json_to_compact),
         Err(e) => {
             tracing::warn!(tool = %asked.name, "a remote tool failed: {e}");
             ToolCallResult::error(e.to_string())

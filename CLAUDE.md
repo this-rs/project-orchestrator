@@ -129,7 +129,7 @@ The MCP server exposes **22 mega-tools**, each with an `action` parameter to sel
 | `workspace_milestone` | 11 | Cross-project milestones |
 | `resource` | 7 | Shared API contracts, schemas |
 | `component` | 9 | Service topology and dependencies |
-| `chat` | 23 | Chat sessions, messages, delegation |
+| `chat` | 24 | Chat sessions, messages, delegation |
 | `feature_graph` | 10 | Feature graphs, auto-build from code |
 | `code` | 54 | Code search, call graphs, impact analysis, communities, health, processes, shape of the files, bridge, topology firewall |
 | `admin` | 44 | Sync, watch, Knowledge Fabric, neural maintenance, skills |
@@ -244,7 +244,7 @@ src/
 └── main.rs              # CLI entry point
 
 crates/po-contract/      # What the server answers, as types shared with the screens in Leptos
-crates/po-scene/         # The 3D scenes that an agent describes (```iso-scene): checked, laid out, told at any moment
+crates/po-scene/         # The 3D scenes that an agent describes (```iso-scene): checked, laid out, told at any moment, drawn (`still`)
 front/                   # The screens in Leptos (WebAssembly, no npm), served under /next/ next to the
                          # React ones they replace one by one. Its own workspace: see front/README.md
 
@@ -565,6 +565,7 @@ event: error             → {"message": "..."}
 - `GET /api/documents/{id}`, `/chunks`, `/raw`, `DELETE /api/documents/{id}` — One: what is known of it, its text, its bytes
 - `GET /api/refs/search`, `/kinds` — What the `#` of the composer proposes
 - `POST /api/figures` — The picture (SVG) of a diagram in the language of Mermaid; 400 says why it is none
+- `POST /api/scenes/picture` — A 3D scene (`iso-scene`) as a picture (PNG), what its numbers name and what is hidden; 400 says all that is to be corrected
 
 ### Events WebSocket
 - Opened by the session cookie or by `?ticket=` (`POST /auth/ws-ticket`); the client says `ready`, and is told `auth_ok`

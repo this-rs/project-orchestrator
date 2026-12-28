@@ -768,6 +768,7 @@
  "front.scene.depth": "Perspective",
  "front.scene.front": "From the front",
  "front.scene.hint": "Drag to turn it, with two fingers to move it, pinch or scroll to zoom. A double tap puts it back.",
+ "front.scene.looks": "Looks at its 3D scene",
  "front.scene.made.choose": "Touch something, or choose it here",
  "front.scene.made.colour": "Colour",
  "front.scene.made.from": "Comes from",

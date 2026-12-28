@@ -810,9 +810,18 @@ async fn from_above(
     Path(slug): Path<String>,
     Query(of): Query<Place>,
 ) -> Answer<CodeMap> {
+    seen_from_above(&state, &slug, of.folder).await.map(Json)
+}
+
+/// A folder of a project, from its root; empty for all of it.
+pub(super) async fn seen_from_above(
+    state: &OrchestratorState,
+    slug: &str,
+    folder: String,
+) -> Result<CodeMap> {
     let code = &state.orchestrator;
     let store = code.neo4j();
-    let id = project(store, &slug).await?.id;
+    let id = project(store, slug).await?.id;
     let files = store.describe_files(Some(id)).await?;
     let (counted, imports, policy) = futures::try_join!(
         store.get_top_hotspots(id, files.len().max(1)),
@@ -830,8 +839,8 @@ async fn from_above(
             imports: &imports,
             root: policy.stored_root(),
         };
-        map::map(&known, &of.folder).ok_or(of.folder)
+        map::map(&known, &folder).ok_or(folder)
     });
     let nowhere = |folder| AppError::NotFound(format!("No folder {folder} in {slug}"));
-    Ok(Json(seen.await?.map_err(nowhere)?))
+    seen.await?.map_err(nowhere)
 }
