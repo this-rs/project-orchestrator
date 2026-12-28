@@ -1589,6 +1589,43 @@ The body is JSON data only; an unknown field refuses the scene:
 - tone: green, indigo, amber, red, violet, sky. build.mode: parallel, sequential, waves.
 - One object: {"title":"...","ast":NODE}. NODE kinds: use (ref: agent, screen, chip, flag, arrow, server, document, node, step), group (children), slab (size), sphere or ring (r), puck or cone (r, h), tube (to, r), lathe (profile, seg), capsule (r, h), torus (r, t), repeat (shape, positions 1-128 — the shape counts once); optional at, rot, tone, mat, motion. Vectors [x,y,z]; sizes 0.01-6; at most 8 levels, 160 shapes. Prefer a mech."#;
 
+/// The same for the screens in Leptos (`front/`), which also lay a thing out from what it is made of. The contract is the
+/// crate `po-scene`, which draws it: `tests::the_scenes_of_the_leptos_screens_are_told_as_they_are_read`.
+pub const SECTION_SCENES: &str = r#"## 3D scenes
+
+The interface draws a fenced `iso-scene` block (JSON only, at most one per answer) as a 3D scene that the person turns and touches. Use one when the shape of something says more than prose, never for plain text, and still say it in words.
+
+**What something is made of** — code, a data model, services, a plan, a budget: its real parts, what holds what, what goes to what, how much there is of each. Read them with your tools first; never make up a number.
+
+```iso-scene
+{"title":"src/ by size and churn","structure":{
+ "measures":{"size":"lines","height":"commits in 90 days"},
+ "things":[
+  {"id":"chat"},
+  {"id":"manager","label":"manager.rs","in":"chat","size":15120,"height":82},
+  {"id":"composer","label":"composer.rs","in":"chat","size":2140,"height":17},
+  {"id":"neo4j"},
+  {"id":"plan","label":"plan.rs","in":"neo4j","size":2210,"height":9}],
+ "links":[{"from":"manager","to":"plan","weight":14}]}}
+```
+
+- things (1 to 400): id, label (≤ 60 chars), in (the id of what holds it, 6 levels), size, height, heat (how warm its colour is), tone, text (said when it is touched).
+- links (at most 600): from, to, weight, flow (true: something is seen going there).
+- measures: of what size, height and heat are, with the unit. Each one that is used must be said.
+- as: city (what holds others is the ground; size is the area, height the height), layers (what comes from others is after them; no cycle), web (what is linked is near). Normally omit it: what you give decides.
+- Put the small ones together ("42 others") rather than leave them out without a word.
+
+**How something goes**, when it has no parts to show: 2 to 5 symbolic machines, `{"title":"Release","stations":[{"mech":"dependency-graph","tone":"violet","label":"Plan"},{"mech":"parallel-lanes","label":"Build","after":[0]}]}`
+
+- mech: drawers, dependency-graph, parallel-lanes, knowledge-graph, local-vault, skill-cartridge, stair-procedure, consent-gate, model-selector, reach-devices. after: the indices that it waits for.
+- tone: green, indigo, amber, red, violet, sky.
+
+**One object**, in its own shape: {"title":"...","ast":NODE}. NODE kinds: use (ref: agent, screen, chip, flag, arrow, server, document, node, step), group (children), slab (size), sphere or ring (r), puck or cone (r, h), tube (to, r), lathe (profile, seg), capsule (r, h), torus (r, t), repeat (shape, positions 1-128); optional at, rot, tone, mat, name. Vectors [x,y,z]; sizes 0.01-6; at most 8 levels, 160 shapes.
+
+**A plan of Project Orchestrator, as it goes**: {"live":{"plan":"<uuid>"}} and nothing else.
+
+An unknown field, a wrong name or a number out of its bounds refuses the scene."#;
+
 // ============================================================================
 // Tool Reference Groups — selective rendering of TOOL_REFERENCE
 // ============================================================================
@@ -3753,6 +3790,49 @@ mod tests {
         assert!(section.contains(&format!("{MAX_SHAPES} shapes")));
         // Concise: about 410 tokens (cl100k), well under 2 000 characters.
         assert!(section.len() < 1_700, "{} chars", section.len());
+    }
+
+    /// All that the section says of a scene is read by the crate that draws it: there is no copy of its contract here.
+    #[test]
+    fn the_scenes_of_the_leptos_screens_are_told_as_they_are_read() {
+        use po_scene::{read, Told};
+        let section = SECTION_SCENES;
+        let shown = section
+            .split_once("```iso-scene\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|it| it.0)
+            .expect("an example");
+        assert!(
+            matches!(read(shown), Ok(Told::Structure(_))),
+            "{:?}",
+            read(shown)
+        );
+        let one = section
+            .split('`')
+            .find(|it| it.starts_with(r#"{"title":"Release""#))
+            .expect("machines");
+        assert!(matches!(read(one), Ok(Told::Show(_))), "{:?}", read(one));
+        let after = |name: &str| {
+            let list = section.split_once(name).expect(name).1;
+            list.split_once('.').map_or(list, |it| it.0).split(", ")
+        };
+        for mech in after("- mech: ") {
+            let scene = format!(r#"{{"title":"T","stations":[{{"mech":"{mech}"}}]}}"#);
+            assert!(read(&scene).is_ok(), "{mech}: {:?}", read(&scene));
+        }
+        for tone in after("- tone: ") {
+            let things = format!(r#"{{"structure":{{"things":[{{"id":"a","tone":"{tone}"}}]}}}}"#);
+            assert!(read(&things).is_ok(), "{tone}: {:?}", read(&things));
+        }
+        for how in ["city", "layers", "web"] {
+            assert!(section.contains(how));
+            let things = format!(r#"{{"structure":{{"as":"{how}","things":[{{"id":"a"}}]}}}}"#);
+            assert!(read(&things).is_ok(), "{how}: {:?}", read(&things));
+        }
+        let live = r#"{"live":{"plan":"5e3c2a10-0000-4000-8000-000000000001"}}"#;
+        assert!(matches!(read(live), Ok(Told::Plan(_))));
+        // About 800 tokens, in each conversation: no more.
+        assert!(section.len() < 3_600, "{} characters", section.len());
     }
 
     #[test]
