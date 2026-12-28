@@ -458,6 +458,28 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-ours-one { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; padding: 10px 12px; border: 1px solid var(--po-line); border-radius: 8px; }
 .po-ours-one > p { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px; margin: 0; }
 .po-ours-one > p > b { flex: 1 1 60%; min-width: 0; font-weight: 600; }
+.po-ours-far, .po-ours-place { color: var(--po-ink-3); }
+.po-ours-place { direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+.po-ours-gist { flex: 1 0 100%; color: var(--po-ink-2); }
+.po-ours-use { display: flex; flex: 1 0 100%; gap: 8px; min-width: 0; }
+.po-ours-use > b { flex: none; min-width: 30px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.po-ours code { overflow-wrap: anywhere; font-size: 12px; }
+.po-ours-bar { flex: none; width: 64px; height: 5px; border-radius: 3px; background: linear-gradient(90deg, var(--po-info) var(--po-share), var(--po-line-strong) var(--po-share)); }
+[dir="rtl"] .po-ours-bar { background: linear-gradient(-90deg, var(--po-info) var(--po-share), var(--po-line-strong) var(--po-share)); }
+.po-ours-risk--high, .po-ours-risk--critical { color: var(--po-danger); }
+.po-ours-risk--medium { color: var(--po-warning); }
+.po-ours-chips > .po-ours { display: flex; flex-wrap: wrap; gap: 4px; border: 0; border-radius: 0; }
+.po-ours-chips > .po-ours > li, .po-ours-chips > .po-ours > li + li { padding: 2px 8px; border: 1px solid var(--po-line); border-radius: 6px; background: var(--po-card); }
+.po-ours-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px 16px; margin: 0; }
+.po-ours-facts > div { min-width: 0; }
+.po-ours-facts dt { color: var(--po-ink-3); font-size: 11px; }
+.po-ours-facts dd { margin: 0; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.po-ours-one details > summary, .po-ours-thought summary { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--po-ink-3); font-size: 12px; cursor: pointer; list-style: none; }
+.po-ours-one details > summary::-webkit-details-marker { display: none; }
+.po-ours-one details > summary > .po-icon { flex: none; width: 12px; height: 12px; transition: rotate var(--po-quick); }
+.po-ours-one details[open] > summary > .po-icon { rotate: 90deg; }
+[dir="rtl"] .po-ours-one details:not([open]) > summary > .po-icon { rotate: 180deg; }
+.po-ours-one details > :not(summary) { margin-top: 6px; }
 .po-ours-one > h4 { display: flex; gap: 8px; margin: 4px 0 0; color: var(--po-ink-3); font-size: 12px; font-weight: 500; }
 .po-raw { justify-self: start; min-height: 24px; font-size: 12px; }
 

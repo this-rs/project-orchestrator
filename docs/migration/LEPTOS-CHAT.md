@@ -59,7 +59,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Grep et Glob par fichier et par dossier, le motif surligné ; les trois sorties de Grep | `SearchToolRenderer` | fait |
 | Web : le site, la question, les résultats, marqués comme venant de dehors | `WebToolRenderer` | fait |
 | Listes de tâches cochées, avec leur avancement | `TodoWriteRenderer` | fait |
-| Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | partiel : sans le graphe d'appels, ni les arbres de raisonnement |
+| Les outils de PO dessinés : listes, fiches avec un lien, code, graphe d'appels, avancement | `tools/mcp/**` | fait : qui appelle quoi, ce qu'une modification touche, les symboles, les références, ce qui attend quoi (dessiné quand il y a plus qu'une file), les vagues, le raisonnement ; toute autre réponse est mise en page par ses noms, là où React montre du JSON. Une dépendance va dans le bon sens ; dans React elle est à l'envers |
 | Les images qu'un outil rend | `toolResultImages` | fait : pour tout outil, agrandies d'un geste ; leur texte est dit à côté |
 | Un sous-agent : son nom, sa couleur, ce qu'il fait, sa conversation | `AgentGroup`, `AgentToolRenderer` | fait : combien de ses outils tournent encore se lit sans le déplier ; sa conversation s'ouvre depuis sa ligne |
 | Le texte : code colorié et copiable, tableaux, cases, citations | `MarkdownText`, `CodeBlock` | fait : coloré en Rust, sans bibliothèque |
