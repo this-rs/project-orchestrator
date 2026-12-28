@@ -71,8 +71,8 @@ body[data-chat-pulled] { cursor: col-resize; user-select: none; }
 .po-chats .po-filters-panel { flex-direction: column; align-items: stretch; }
 .po-chats .po-filters-panel .vw-champ { width: 100%; max-width: none; }
 .po-chats .po-filters-panel[hidden] { display: none; }
-.po-switch-line { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--po-ink-3); font-size: 12px; cursor: pointer; }
-.po-switch-line > input { accent-color: var(--po-accent-full); }
+.po-auto-line { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--po-ink-3); font-size: 12px; cursor: pointer; }
+.po-auto-line > input { accent-color: var(--po-accent-full); }
 .po-chats-all { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 12px; }
 .po-content .po-chats-all { overflow: visible; }
 .po-chats-all > .po-rows { margin: 12px; }
@@ -209,7 +209,7 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 
 /* 5. What was said goes under where one writes. -------------------------------------------------- */
 .po-chat-talk { position: relative; display: flex; flex: 1; flex-direction: column; min-height: 0; }
-.po-chat-said { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px calc(var(--po-dock, 96px) + 12px);
+.po-chat-said { flex: 1; min-height: 0; scroll-padding: 12px 0 calc(var(--po-dock, 96px) + 12px); overflow-y: auto; overscroll-behavior: contain; padding: 16px 16px calc(var(--po-dock, 96px) + 12px);
   scroll-padding-bottom: var(--po-dock, 96px); }
 .po-chat-said:focus-visible { outline: 2px solid var(--po-accent); outline-offset: -2px; }
 .po-chat-measure, .po-dock > * { width: 100%; max-width: 860px; margin-inline: auto; }
@@ -237,6 +237,7 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-works > i:nth-child(2) { animation-delay: 140ms; }
 .po-works > i:nth-child(3) { animation-delay: 280ms; }
 .po-works > span { margin-inline-start: 6px; }
+.po-works > .po-link { min-height: 24px; margin-inline-start: 8px; color: var(--po-ink-3); font-size: 12px; }
 @keyframes po-bounce { 0%, 60%, 100% { opacity: .35; } 30% { opacity: 1; transform: translateY(-3px); } }
 
 /* A call takes a line: how it went, what it is, on what; all of it is under. */
@@ -264,11 +265,86 @@ p.po-stand > .po-icon { color: var(--po-ink-3); }
 .po-call-whole { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 4px 12px 12px; }
 .po-call-whole > * { margin-block: 0; }
 .po-call-whole > .po-link { justify-self: start; min-height: 24px; margin-top: -4px; font-size: 12px; }
+.po-call-inside > .po-link { justify-self: start; min-height: 24px; font-size: 12px; }
 .po-call-inside { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding-inline-start: 12px;
   border-inline-start: 2px solid var(--po-line-strong); }
 .po-call--many { border-style: dashed; background: none; }
 .po-call--many[open] { border-style: solid; }
 .po-call-all { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 2px 8px 8px; }
+
+/* What goes on, in a line over what one writes; one line for each once it is unfolded. */
+.po-around { border-radius: 12px; font-size: 12px; overflow: hidden; }
+.po-around:not(:has(> *)) { display: none; }
+.po-around > * + * { border-top: 1px solid var(--po-line); }
+.po-around-line { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 30px; padding: 0 10px; border: 0; background: none; color: var(--po-ink-2); font: inherit; text-align: start; cursor: pointer; }
+.po-around-line:hover, .po-around-all > li:hover { background: var(--po-hover); }
+.po-around-line > .po-icon { flex: none; width: 14px; height: 14px; color: var(--po-ink-3); transition: rotate var(--po-quick) var(--po-ease); }
+.po-around-line[aria-expanded="true"] > .po-icon { rotate: 180deg; }
+.po-around-what { flex: 1 1 0; display: flex; align-items: center; gap: 10px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.po-around-what > span { flex: none; display: inline-flex; align-items: center; gap: 5px; }
+.po-around-what > bdi { min-width: 0; overflow: hidden; color: var(--po-ink-3); text-overflow: ellipsis; }
+.po-around-what .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); }
+.po-around-time { flex: none; color: var(--po-ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.po-around-time:empty { display: none; }
+.po-around-all { max-height: min(240px, 30dvh); margin: 0; padding: 0; overflow: auto; border-top: 1px solid var(--po-line); list-style: none; }
+.po-around-all:empty { display: none; }
+.po-around-all > li { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 0 6px 0 10px; }
+.po-around-all > li > bdi { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--po-ink); text-overflow: ellipsis; white-space: nowrap; }
+.po-around-all > li > a:not(.po-icon-button) { flex: 1 1 0; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 4px 4px 0; color: inherit; text-decoration: none; }
+.po-around-all > .po-around-under { padding-inline-start: 28px; }
+.po-around-all .po-icon-button { flex: none; width: 26px; height: 26px; }
+.po-around-all .po-icon-button > .po-icon { width: 13px; height: 13px; }
+.po-around-all > li > .po-around-time:last-child { padding-inline-end: 6px; }
+.po-around-who { flex: none; display: grid; color: var(--po-ink-3); }
+.po-around-who > .po-icon { width: 14px; height: 14px; }
+.po-around-task { flex: 1 1 0; display: grid; min-width: 0; color: var(--po-ink); }
+.po-around-task > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-around-task > small { color: var(--po-ink-3); font-size: 11px; }
+.po-around-opens { flex: 1 1 0; min-width: 0; min-height: 32px; padding: 0; border: 0; overflow: hidden; background: none; color: var(--po-ink-2); font: inherit; text-align: start; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.po-around-opens:hover { color: var(--po-ink); text-decoration: underline; }
+.po-around-name { margin: 0; padding: 6px 10px 4px; border-top: 1px solid var(--po-line); color: var(--po-ink-3); }
+.po-around-name + .po-around-all { border-top: 0; }
+.po-around-stop { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 32px; padding: 0 10px; border: 0; border-top: 1px solid var(--po-line); background: none; color: var(--po-ink-2); font: inherit; cursor: pointer; }
+.po-around-stop:hover:not(:disabled) { background: var(--po-hover); color: var(--po-danger); }
+.po-around-stop > .po-icon { width: 12px; height: 12px; }
+.po-around-told { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 6px 10px; color: var(--po-warning); }
+.po-around-told--went { color: var(--po-ink-2); }
+.po-around-told > .po-icon { flex: none; width: 13px; height: 13px; margin-top: 2px; }
+.po-stop { display: grid; gap: 10px; min-width: 0; }
+.po-stop > *, .po-stop h3 { margin: 0; }
+.po-stop h3 { font-weight: 500; }
+.po-stop .po-hint, .po-call-whole .po-hint, .po-moments .po-hint { margin: 0; padding: 0; }
+.po-stop-quick { display: flex; flex-wrap: wrap; gap: 6px; }
+.po-stop-all { margin: 4px 0 0; padding: 0; list-style: none; }
+.po-stop-all label { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 34px; padding: 0 8px; border-radius: 8px; cursor: pointer; }
+.po-stop-all label:hover { background: var(--po-hover); }
+.po-stop-all .po-icon { flex: none; width: 14px; height: 14px; color: var(--po-ink-3); }
+.po-stop-all bdi { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The call that one asked to see. */
+.po-call--shown { animation: po-shown 1.6s var(--po-ease); }
+@keyframes po-shown { 0%, 40% { border-color: var(--po-accent); box-shadow: 0 0 0 3px var(--po-accent-soft); } }
+@media (pointer: coarse) { .po-around-line, .po-around-stop { min-height: 40px; } .po-around-all > li, .po-around-all > li > a:not(.po-icon-button), .po-around-opens { min-height: 44px; } .po-around-all .po-icon-button { width: 40px; height: 40px; } }
+
+/* What runs beside: how far it is, and how it goes. */
+.po-call-far { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.po-call > summary > .po-status { flex: none; font-size: 12px; }
+.po-call > summary > b.po-typed-name { font: 500 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-caret { display: inline-block; width: 7px; height: 14px; margin-inline-start: 2px; vertical-align: -2px; background: var(--po-success); animation: po-beat 1.1s steps(2, jump-none) infinite; }
+.po-workers { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; margin: 0; padding: 0; list-style: none; }
+.po-workers > li { min-width: 0; padding: 6px 10px; border: 1px solid var(--po-line); border-radius: 8px; background: var(--vw-surface-2); }
+.po-workers p { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; }
+.po-workers b { flex: 1 1 0; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.po-workers .po-status { flex: none; font-size: 12px; }
+.po-workers .po-hint { overflow: hidden; font: 11px/16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.po-moments { display: grid; gap: 2px; max-height: 240px; margin: 4px 0 0; padding: 0; overflow: auto; list-style: none; font-size: 12px; }
+.po-moments > li { display: flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--po-ink-2); }
+.po-moments :is(time, code) { flex: none; color: var(--po-ink-3); font-variant-numeric: tabular-nums; }
+.po-moments b { flex: none; font-weight: 500; }
+.po-moments span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-tags { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; }
+.po-facts-all { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 2px 12px; margin: 0; font-size: 12px; }
+.po-facts-all dt { color: var(--po-ink-3); }
+.po-facts-all dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
 
 /* How it went, before one reads: a line of its colour; for several, as much of each as there are. */
 .po-rail { flex: none; display: block; width: 2px; height: 18px; border-radius: 2px; background: var(--po-line-strong); }
@@ -466,11 +542,11 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
 .po-dock > * { pointer-events: auto; }
 /* What goes under it ends there: nothing is read in the few pixels that are left below. */
 .po-dock::before { content: ""; position: absolute; z-index: -1; inset: auto 0 0; height: 28px; background: linear-gradient(transparent, var(--po-raised) 70%); }
-.po-composer, .po-queue, .po-dock-says, .po-talk-down { border: 1px solid rgba(255, 255, 255, .1); background: rgba(24, 27, 38, .78);
+.po-composer, .po-queue, .po-around, .po-dock-says, .po-talk-down { border: 1px solid rgba(255, 255, 255, .1); background: rgba(24, 27, 38, .78);
   -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .05), 0 8px 24px rgba(0, 0, 0, .28); }
 @media (prefers-reduced-transparency: reduce) {
-  .po-composer, .po-queue, .po-dock-says, .po-talk-down { background: var(--po-over); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .po-composer, .po-queue, .po-around, .po-dock-says, .po-talk-down { background: var(--po-over); -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 .po-dock > .po-talk-down { position: absolute; inset-inline: 0; bottom: 100%; display: grid; place-items: center; width: 34px; height: 34px;
   padding: 0; border-radius: 50%; color: var(--po-ink-2); cursor: pointer; }
@@ -506,6 +582,108 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   border: 1.5px dashed var(--po-accent); border-radius: 13px; background: color-mix(in srgb, var(--po-over) 88%, var(--po-accent)); color: var(--po-accent-ink);
   font-size: 13px; font-weight: 500; pointer-events: none; }
 .po-composer-drop > .po-icon { width: 15px; height: 15px; }
+
+/* What it runs on: the one line of what one writes says it, and is cut before what one presses. */
+.po-composer-runs { container: runs / inline-size; flex: 1; display: flex; align-items: center; gap: 4px; min-width: 0; }
+.po-runs { min-width: 0; height: 28px; padding: 0 9px; gap: 6px; border: 1px solid var(--po-line); border-radius: 14px; color: var(--po-ink-2);
+  font: inherit; font-size: 12px; cursor: pointer; }
+.po-runs:hover { background: var(--po-hover); color: var(--po-ink); }
+.po-runs > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-runs > small { flex: 0 1 auto; min-width: 24px; overflow: hidden; color: var(--po-ink-3); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+.po-runs b { color: var(--po-warning); font-weight: 500; }
+.po-runs:not(.po-runs--engine) { flex: none; }
+.po-runs.po-menu-button > .po-icon:last-child { flex: none; width: 11px; height: 11px; }
+.po-runs > .po-runs-short { display: none; }
+@container runs (max-width: 400px) {
+  .po-runs > .po-runs-long { display: none; }
+  .po-runs > .po-runs-short { display: block; }
+}
+.po-mode { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--po-ink-3); }
+.po-mode--trust { background: var(--po-success); }
+.po-mode--edits { background: var(--po-info); }
+.po-mode--asks { background: var(--po-warning); }
+.po-mode--off { background: var(--po-danger); }
+.po-menu-item > small { margin-inline-start: auto; color: var(--po-ink-3); font-size: 11px; }
+
+.po-panel { width: min(var(--po-panel), calc(100vw - 16px)); max-width: none; padding: 0; overflow-y: auto; overscroll-behavior: contain; font-size: 13px; outline: 0; }
+.po-panel-says { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin: 0; padding: 8px 14px; border-bottom: 1px solid var(--po-line); color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-panel-says > span { flex: 1 1 100%; }
+.po-panel-says > span:has(+ .po-link) { flex: 1; }
+.po-panel-says--moves { background: color-mix(in srgb, var(--po-warning) 8%, transparent); color: var(--po-ink-2); }
+.po-panel-says--wrong { color: var(--po-danger); }
+.po-panel .po-link { min-height: 24px; padding: 0; font-size: 12px; }
+.po-auto { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--po-line); background: none; color: inherit;
+  font: inherit; text-align: start; cursor: pointer; }
+.po-auto:hover { background: var(--po-hover); }
+.po-auto > span { flex: 1; }
+.po-auto b, .po-auto small { display: block; }
+.po-auto b { font-weight: 500; }
+.po-auto small { color: var(--po-ink-3); font-size: 12px; line-height: 16px; }
+.po-auto > i { flex: none; width: 34px; height: 20px; padding: 2px; border-radius: 10px; background: rgba(255, 255, 255, .14); transition: background var(--po-quick); }
+.po-auto > i::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: translate var(--po-quick) var(--po-ease); }
+.po-auto[aria-checked="true"] > i { background: var(--po-accent-full); }
+.po-auto[aria-checked="true"] > i::before { translate: 14px 0; }
+[dir="rtl"] .po-auto[aria-checked="true"] > i::before { translate: -14px 0; }
+.po-efforts { padding: 10px 14px; border-bottom: 1px solid var(--po-line); }
+.po-efforts > h3 { margin: 0 0 7px; font-size: 13px; font-weight: 500; }
+.po-efforts > div { display: flex; flex-wrap: wrap; gap: 5px; }
+.po-efforts > p { margin: 7px 0 0; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-efforts > p:empty { display: none; }
+.po-chip[aria-checked="true"] { border-color: transparent; background: var(--po-accent-soft); color: var(--po-accent-ink); }
+.po-chip:disabled { opacity: .6; cursor: default; }
+.po-chip--old:not([aria-checked="true"]) { border-color: transparent; color: var(--po-ink-3); }
+.po-engines--rest { opacity: .55; }
+.po-engines--rest:hover, .po-engines--rest:focus-within { opacity: 1; }
+.po-engine { padding: 6px 14px 8px; }
+.po-engine + .po-engine { border-top: 1px solid var(--po-line); }
+.po-engine > div:first-child { display: flex; align-items: center; gap: 8px; }
+.po-engine > p, .po-models > p { margin: 2px 0 4px; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-engine > p > code { font: 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-engine-name { flex: 1; display: flex; align-items: center; gap: 7px; min-width: 0; min-height: 30px; padding: 0; border: 0; background: none; color: inherit; font: inherit;
+  text-align: start; cursor: pointer; }
+.po-engine-name:disabled { color: var(--po-ink-3); cursor: default; }
+.po-engine-name > b { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.po-engine-name > small { flex: none; color: var(--po-ink-3); font-size: 11.5px; }
+.po-engine-name > .po-engine-count { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.po-engine-name > .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); transition: rotate var(--po-quick); }
+.po-engine-name[aria-expanded="true"] > .po-icon { rotate: 180deg; }
+.po-check, .po-pick { border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.po-check { flex: none; display: grid; place-items: center; width: 24px; height: 30px; margin-inline-start: -4px; padding: 0; }
+.po-check > i, .po-pick > i { flex: none; display: grid; place-items: center; width: 15px; height: 15px; border: 1px solid var(--po-edge); border-radius: 4px; }
+:is(.po-check, .po-pick):is([aria-checked="true"], [aria-checked="mixed"]) > i { border-color: var(--po-accent-full); background: var(--po-accent-full); }
+:is(.po-check, .po-pick)[aria-checked="true"] > i::before { content: ""; width: 8px; height: 4px; margin-top: -2px; border: solid #fff; border-width: 0 0 1.6px 1.6px; rotate: -45deg; }
+.po-check[aria-checked="mixed"] > i::before { content: ""; width: 7px; height: 1.6px; background: #fff; }
+.po-models { padding-top: 2px; }
+.po-models > input { width: 100%; height: 32px; margin-bottom: 4px; padding: 0 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .16); color: var(--po-ink); font: inherit; }
+.po-pick { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 32px; padding: 3px 6px; border-radius: 7px; text-align: start; }
+.po-pick:hover { background: var(--po-hover); }
+.po-pick > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.po-pick > small { flex: none; color: var(--po-ink-3); font-size: 11.5px; }
+.po-family { display: flex; align-items: baseline; gap: 10px; padding: 3px 0; }
+.po-family > span { flex: none; display: flex; align-items: center; gap: 7px; width: 76px; }
+.po-family > span > i { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--po-ink-3); }
+.po-family--opus > span > i { background: var(--po-violet); }
+.po-family--fable > span > i { background: #fb7185; }
+.po-family--sonnet > span > i { background: var(--po-info); }
+.po-family--haiku > span > i { background: var(--po-success); }
+.po-family--mythos > span > i { background: var(--po-warning); }
+.po-family > div { display: flex; flex-wrap: wrap; gap: 4px; }
+.po-family .po-chip { min-width: 40px; padding-inline: 8px; text-align: center; font-variant-numeric: tabular-nums; }
+.po-quota { display: flex; gap: 8px; margin: 2px 0 6px; padding: 7px 9px; border-radius: 8px; background: color-mix(in srgb, var(--po-warning) 9%, transparent); font-size: 12px; line-height: 17px; }
+.po-quota > .po-icon { flex: none; width: 13px; height: 13px; margin-top: 2px; color: var(--po-warning); }
+.po-quota > p { margin: 0; }
+.po-quota span, .po-quota small, .po-quota b { display: block; font-weight: 500; }
+.po-quota span { font-weight: 400; }
+.po-quota small { color: var(--po-ink-3); font-weight: 400; }
+.po-quota .po-link { margin-inline-end: 12px; }
+
+.po-composer-off { display: flex; align-items: flex-start; gap: 7px; margin: 2px 3px 4px; padding: 7px 9px; border-radius: 9px; background: color-mix(in srgb, var(--po-warning) 9%, transparent);
+  color: var(--po-ink-2); font-size: 12.5px; line-height: 18px; }
+.po-composer-off > .po-icon { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--po-warning); }
+
+/* The message that one looked for. */
+.po-turn--found { border-radius: 12px; animation: po-found 2.4s ease-out; }
+@keyframes po-found { from { background: var(--po-accent-soft); box-shadow: 0 0 0 8px var(--po-accent-soft); } }
 
 /* The files: how far each went is the line under it. */
 .po-attachments, .po-pointing { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 3px 3px 5px; list-style: none; }
@@ -599,7 +777,12 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
   .po-attached > .po-icon-button { width: 40px; }
   .po-pointed, .po-pointed > .po-icon-button { height: 34px; }
   .po-pointed > .po-icon-button { width: 34px; }
-  .po-queue li > textarea { font-size: 16px; }
+  .po-queue li > textarea, .po-models > input { font-size: 16px; }
+  .po-runs { height: 40px; border-radius: 20px; }
+  .po-pick, .po-engine-name { min-height: 44px; }
+  .po-check { width: 40px; height: 44px; margin-inline-start: -12px; }
+  .po-models > input { height: 40px; }
+  .po-panel .po-link { min-height: 40px; }
   .po-queue li > .po-icon-button { width: 38px; height: 38px; }
   .po-chip { height: 34px; padding-inline: 13px; border-radius: 17px; }
   .po-namer li { min-height: 48px; }
@@ -608,4 +791,117 @@ ul.po-covers ul { padding-inline-start: 16px; list-style: circle; }
 @media (prefers-reduced-motion: reduce) {
   .po-chat, .po-main { transition: none; }
   .po-welcome > *, .po-pulse::after, .po-dot--works, .po-works > i, .po-rail--runs, .po-send--waits > .po-icon { animation: none; }
+  .po-turn--found { animation: none; outline: 2px solid var(--po-accent); outline-offset: 6px; }
 }
+
+/* What is asked of whoever is here, and that no message answers: over what one writes, and never as high as the page. */
+.po-demand { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; max-height: min(56dvh, 460px); padding: 10px 12px 12px; border: 1px solid rgba(251, 191, 36, .45); border-radius: 14px;
+  background: color-mix(in srgb, var(--po-warning) 7%, rgba(24, 27, 38, .88)); color: var(--po-ink-2); font-size: 13px; line-height: 19px; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%); box-shadow: 0 8px 24px rgba(0, 0, 0, .28); }
+.po-demand .vw-champ-saisie, .po-demand .vw-bouton, .po-opening .vw-champ-saisie { min-height: 38px; }
+.po-demand--over { border-color: var(--po-line); background: rgba(24, 27, 38, .88); }
+.po-demand > p { margin: 0; overflow-wrap: anywhere; }
+.po-demand-head { display: flex; align-items: flex-start; gap: 8px; min-height: 24px; color: var(--po-ink); font-weight: 500; }
+.po-demand-head > .po-icon { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--po-warning); }
+.po-demand--over > .po-demand-head > .po-icon { color: var(--po-ink-3); }
+.po-demand-head > span { flex: 1; min-width: 0; }
+.po-demand-head code { color: var(--po-warning); font: 13px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-demand-head > .po-icon-button { flex: none; width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+.po-demand-why { color: var(--po-ink-3); font-size: 12.5px; }
+.po-demand-path > code { font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--po-ink); }
+.po-demand-task > a { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; color: var(--po-accent-ink); }
+.po-demand-task > a > .po-icon { flex: none; width: 13px; height: 13px; }
+.po-demand-task bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-demand .po-link { min-height: 0; padding: 0; font-size: inherit; }
+.po-pass { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.po-pass > label { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px 6px; color: var(--po-ink-3); font-size: 12px; }
+.po-pass > label > .po-icon { width: 13px; height: 13px; }
+.po-pass > label > input { grid-column: 1 / -1; }
+p.po-pass-done.po-pass-done { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--po-success); font-size: 12.5px; outline: 0; }
+.po-pass-done > .po-icon { flex: none; width: 13px; height: 13px; }
+.po-opening { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.po-opening > div:last-child { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.po-secret-value { display: flex; align-items: center; gap: 4px; }
+.po-secret-value > input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-secret-given { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--po-ink-3); font-size: 12px; }
+.po-secret-given > .vw-champ { flex: 0 1 auto; min-width: 0; }
+.po-secret-given > .vw-bouton { margin-inline-start: auto; }
+.po-held > .po-opening, .po-held > .po-pass-done { flex: 1 1 100%; }
+.po-engine > .po-allows { margin: 4px 0; }
+.po-allows { display: grid; gap: 6px; padding: 9px 10px; border: 1px solid rgba(251, 191, 36, .4); border-radius: 10px; font-size: 12.5px; line-height: 18px; }
+.po-allows > b { font-weight: 500; overflow-wrap: anywhere; }
+.po-allows > p { margin: 0; color: var(--po-ink-3); font-size: 12px; }
+.po-allows > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.po-allows .vw-bouton { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+
+/* What every conversation may do, and what was allowed for good. */
+.po-menu > hr { height: 1px; margin: 4px 0; border: 0; background: var(--po-line); }
+.po-modes { grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); }
+.po-modes > legend { grid-column: 1 / -1; font-weight: 500; }
+.po-modes b > .po-mode { display: inline-block; margin-inline-end: 7px; vertical-align: 1px; }
+.po-rules { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.po-rules > h3 { margin: 0; font-size: 13px; font-weight: 500; }
+.po-rules > p { margin: -4px 0 0; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-patterns { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.po-patterns:empty { display: none; }
+.po-patterns > li { display: flex; align-items: center; max-width: 100%; border: 1px solid var(--po-edge); border-radius: 8px; background: var(--po-card); }
+.po-patterns code { min-width: 0; padding-inline-start: 9px; font: 12px/20px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-patterns button { flex: none; display: grid; place-items: center; width: 30px; height: 30px; padding: 0; border: 0; background: none; color: var(--po-ink-3); cursor: pointer; }
+.po-patterns button:hover { color: var(--po-ink); }
+.po-patterns button > .po-icon { width: 12px; height: 12px; }
+.po-pattern { display: flex; gap: 6px; }
+.po-pattern > input { flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+.po-often { display: flex; flex-wrap: wrap; gap: 5px; }
+.po-often:empty { display: none; }
+.po-often > .po-chip > .po-icon { width: 11px; height: 11px; margin-inline-end: 4px; }
+.po-lasting { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.po-lasting > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; padding: 8px 10px; border: 1px solid var(--po-line); border-radius: 10px; }
+.po-lasting code { font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.po-lasting p { grid-row: 2; margin: 0; color: var(--po-ink-3); font-size: 11.5px; }
+.po-lasting p > b { color: var(--po-danger); font-weight: 500; }
+.po-lasting p > em { color: var(--po-warning); font-style: normal; }
+.po-lasting button { grid-column: 2; grid-row: 1 / 3; }
+.po-lasting--off > code { color: var(--po-ink-3); text-decoration: line-through; }
+
+/* What an engine ran into, and what there is to do about it. */
+.po-trouble { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; padding: 10px 12px 12px; border: 1px solid rgba(248, 113, 113, .4); border-radius: 12px;
+  background: color-mix(in srgb, var(--po-danger) 7%, var(--po-card)); color: var(--po-ink-2); font-size: 13px; line-height: 19px; }
+.po-trouble--way { border-color: rgba(251, 191, 36, .45); background: color-mix(in srgb, var(--po-warning) 7%, var(--po-card)); }
+.po-dock .po-trouble { max-height: min(56dvh, 460px); border-radius: 14px; background: color-mix(in srgb, var(--po-danger) 9%, rgba(24, 27, 38, .92)); overflow-y: auto; overscroll-behavior: contain;
+  -webkit-backdrop-filter: blur(14px) saturate(150%); backdrop-filter: blur(14px) saturate(150%); box-shadow: 0 8px 24px rgba(0, 0, 0, .28); }
+.po-dock .po-trouble--way { background: color-mix(in srgb, var(--po-warning) 7%, rgba(24, 27, 38, .92)); }
+.po-trouble > p { margin: 0; overflow-wrap: anywhere; }
+.po-trouble-head { display: flex; align-items: flex-start; gap: 8px; min-height: 22px; color: var(--po-ink); }
+.po-trouble-head > .po-icon { flex: none; width: 15px; height: 15px; margin-top: 2px; color: var(--po-danger); }
+.po-trouble--way > .po-trouble-head > .po-icon { color: var(--po-warning); }
+.po-trouble-head > b { flex: 1; min-width: 0; font-weight: 500; }
+.po-trouble-head > .po-icon-button { flex: none; width: 32px; height: 32px; margin: -6px -6px -6px 0; }
+.po-trouble-more { color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-trouble-types { display: flex; align-items: center; gap: 4px; padding: 2px 2px 2px 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .24); }
+.po-trouble-types > code { flex: 1; min-width: 0; font: 12.5px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; user-select: all; }
+.po-trouble-types > .po-icon-button { flex: none; width: 32px; height: 32px; }
+.po-trouble ol { display: grid; gap: 5px; margin: 0; padding-inline-start: 18px; }
+.po-trouble pre { max-height: 96px; margin: 0; padding: 7px 10px; border: 1px solid var(--po-line); border-radius: 8px; background: rgba(0, 0, 0, .24); font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.po-trouble .po-link { min-height: 0; padding: 0; font-size: inherit; }
+.po-trouble-does { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; color: var(--po-ink-3); font-size: 12px; }
+.po-trouble-does .vw-bouton { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.po-trouble-line { flex: 1 1 100%; margin: 0; }
+.po-reply:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.po-outage { border-color: rgba(248, 113, 113, .4); }
+.po-outage > .po-icon { color: var(--po-danger); }
+.po-outage b { font-weight: 500; color: var(--po-ink); }
+.po-outage small { display: block; color: var(--po-ink-3); font-size: 11.5px; overflow-wrap: anywhere; }
+.po-word .po-link { min-height: 0; padding: 0; font-size: inherit; }
+
+/* What a conversation goes without: a mark, and the whole of it when one looks. */
+.po-runs.po-runs--lacks { flex: none; width: 28px; padding: 0; justify-content: center; border-color: transparent; color: var(--po-warning); }
+.po-runs.po-runs--lacks > .po-icon:last-child { width: 15px; height: 15px; }
+.po-lacks-title { margin: 0; padding: 11px 14px 9px; border-bottom: 1px solid var(--po-line); font-size: 13px; font-weight: 500; }
+.po-lacks { padding: 9px 14px 11px; }
+.po-lacks + .po-lacks { border-top: 1px solid var(--po-line); }
+.po-lacks > h4 { margin: 0; color: var(--po-ink); font-size: 12.5px; font-weight: 500; }
+.po-lacks > p { margin: 1px 0 6px; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-lacks > ul { margin: 0; padding-inline-start: 16px; list-style: disc; font-size: 12.5px; line-height: 18px; }
+.po-lacks li + li { margin-top: 5px; }
+.po-lacks li::marker { color: var(--po-ink-3); }

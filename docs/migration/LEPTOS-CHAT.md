@@ -13,7 +13,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Un bouton dans l'en-tête de toutes les pages l'ouvre ; il porte ce qui attend une réponse | `layout`, `ChatPanel` | partiel : sans ce qui attend une réponse |
 | Trois formes : fermé, posé à droite (320 à 800 px, à la souris), plein écran ; sur téléphone, plein écran | `ChatPanel` | fait : la largeur se garde, et se règle aussi au clavier |
 | L'adresse le garde (`?chat=<id>&chatView=open`) : un rechargement rouvre la même conversation | `useChatUrlSync`, `chatUrlState` | fait |
-| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans les réglages, rattacher, ni l'arbre des agents ; renommer et supprimer en plus |
+| L'en-tête : l'état du direct, le titre qui prend la place, l'espace ou le projet en dessous ; nouveau, réglages (pastille du mode), rattacher, copier en markdown, arbre des agents, plein écran, fermer ; sur téléphone, dans un menu | `ChatHeaderTitle`, `ChatPanel` | partiel : sans rattacher ni l'arbre des agents ; renommer et supprimer en plus. Les réglages de permission s'ouvrent depuis le mode, à côté de ce qu'on écrit : c'est lui qu'ils règlent |
 | Le composeur flotte sur la conversation, qui défile dessous ; la dernière ligne reste dégagée | `ComposerDock` | fait |
 | Sur iPhone, le bas suit le clavier | `useVisualViewportHeight` | fait, à voir sur un iPhone |
 | Plein écran : les conversations à gauche, la conversation au milieu, l'arbre ou la chronologie à droite | `timelineRoom` | partiel : sans l'arbre ni la chronologie ; passer d'une forme à l'autre ne relit ni ne redessine rien |
@@ -23,7 +23,7 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
 | Aujourd'hui, Hier, 7 jours, 30 jours, Plus ancien ; page par page | `SessionList`, `sessionListUtils` | fait |
-| Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | partiel : l'extrait ouvre la conversation, pas encore le message |
+| Chercher dans ce qui a été dit, avec l'extrait, et arriver sur le message trouvé | `SessionList`, `chatScrollToTurnAtom` | fait : le message est mis en évidence, avec ce qui l'entoure ; on lit la suite, ou l'on retourne à la fin. React ne le trouve que parmi les derniers messages lus |
 | Filtres : projet, fournisseur, celles des agents | `SessionList` | partiel : sans le fournisseur ; « celles des agents » agit, alors que dans React rien ne les demandait au serveur |
 | Une ligne : titre, heure, ce qu'elle fait (travaille, surveille, attend une réponse, au repos), portée, nombre de messages, fournisseur, modèle, coût, dossier, plans, RFC et tâches liés | `SessionRow`, `sessionActivity` | fait |
 | Ses sous-conversations se déplient ; d'où elle vient (agent, plan, déclencheur) | `ChildrenIndicator`, `spawnLabel` | fait : leur nombre vient avec la liste, elles sont lues quand on les déplie (React les demandait pour chaque ligne) |
@@ -38,14 +38,14 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Entrée envoie ; pendant une réponse, cela attend son tour ; ⌘/Ctrl + Entrée part tout de suite | `ChatInput`, `sendNowShortcut` | fait |
 | Le brouillon reste, par conversation, par espace de travail pour une neuve ; il suit la conversation qui s'ouvre et revient si elle ne s'ouvre pas | `atoms/chat`, `docs/chat-drafts.md` | fait : aux mêmes endroits que React, on retrouve son texte en passant de l'un à l'autre |
 | La boîte grandit jusqu'à 240 px, puis défile | `ChatInput` | fait |
-| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans le refus d'une image quand le modèle n'en lit pas, ni son agrandissement. Au-delà de dix, on le dit ; React les laisse tomber en silence |
+| Fichiers : trombone, coller, déposer n'importe où dans la fenêtre ; envoyés dès qu'on les choisit, progression, vignette, retrait ; l'envoi attend le dernier ; un échec le bloque ; dix au plus ; une image refusée quand le modèle n'en lit pas | `attachmentState`, `Attachments`, `useWindowFileDrop` | partiel : sans l'agrandissement d'une image. Au-delà de dix, on le dit ; React les laisse tomber en silence |
 | `#` cherche une chose de PO, `@` un persona ou une compétence : au clavier, par genre ; en feuille sur téléphone ; déposer une chose de l'app dans le chat | `RefPicker`, `refs/**` | partiel : sans déposer une chose de l'app dans le chat |
 | La file : modifier sur place, reprendre, passer devant, envoyer maintenant (deux clics) ; elle vit sur le serveur | `MessageQueueBar`, `messageQueue` | fait ; elle dit en plus ce que chaque message porte, et parle les treize langues |
-| Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | manque |
-| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | manque |
-| L'effort de réflexion, dans le même menu | `EffortSection` | manque |
+| Le mode de permission de cette conversation (demander, lecture seule, accepter les écritures…) | `ChatInput`, `toolPolicy` | fait |
+| Où elle tourne : Auto, un modèle, plusieurs ; par fournisseur, familles et versions, recherche ; quota, coffre fermé, consentement ; changer en cours de conversation, l'historique suit | `RoutingSelectionMenu`, `ModelFamilyPicker`, `ProviderModelPicker` | fait : le coffre s'ouvre dans le menu quand la clé d'un fournisseur y est ; le consentement s'y donne aussi, après avoir lu où part ce qui est dit (React ne le propose qu'une fois le message refusé). Changer de fournisseur attend toujours le message suivant ; React l'envoie dès qu'on choisit s'il y a un brouillon, et perd ses fichiers |
+| L'effort de réflexion, dans le même menu | `EffortSection` | fait |
 | Une question de l'agent se répond dans le composeur, sans toucher au brouillon | `QuestionComposer`, `useQuestionAnswer` | fait |
-| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | manque |
+| Quand il est éteint, il dit pourquoi : pas de fournisseur, instance supprimée, miroir en lecture seule | `ChatPanel` | fait : choisir un autre fournisseur le rallume, et l'on dit où en ajouter un |
 
 ## 4. Lire
 
@@ -68,27 +68,29 @@ Le chat n'est pas une page : il est posé à côté de n'importe quelle page, et
 | Arbre de raisonnement, graphe d'impact, avancement, radar, fiche, protocole envoyés par le serveur | `viz/**`, `viz_block` | rien à porter : le serveur n'envoie jamais ces blocs |
 | Une chose citée par l'agent (`#plan:…`) devient un lien | `citeRefsPlugin`, `CitedRefChip` | fait : seulement ce que le serveur a lu |
 | Les fichiers et les références d'un message | `AttachmentCard`, `AttachmentPreviewDialog`, `ReferenceChip` | partiel : les références mènent à leur page, les fichiers n'ont que leur nom |
-| Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | partiel : on dit combien il y en a en tout, le milieu ne se lit pas encore |
+| Une réponse trop longue, dont le serveur garde le milieu : la lire en entier | rien : React montre la marque telle quelle | fait : le milieu se lit d'un geste, par morceaux de 256 Kio, et tout outil dessine alors sa réponse entière |
 | Sous un message : copier en markdown, l'heure, la durée, les jetons lus et écrits, le coût | `ChatMessageBubble` | fait |
 | Ce que la session offre (outils, serveurs), à son début | `SystemInitBlock` | fait |
-| Changement de modèle, d'effort, de fournisseur ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | partiel : sans l'effort ni le fournisseur |
+| Changement de modèle, d'effort, de fournisseur ; fin de session ; reprise ; limite de tours et « Continuer » ; nouvel essai | `*Block` | fait |
 | Le contexte se resserre : le trou noir, puis ce qui a été gardé | `CompactionFlow`, `CompactBoundaryBlock` | partiel : une ligne |
 
 ## 5. Ce qui se passe autour
 
 | Ce qu'il fait | Dans React | État |
 |---|---|---|
-| Ce qui tourne, sur une ligne au-dessus du composeur : exécutions, workflows, agents, commandes, moniteurs ; déplié, une ligne chacun, montrer, arrêter celui-là | `ActivityBar`, `runningActivity` | manque |
-| Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | manque |
-| Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | manque |
-| Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | manque |
-| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | manque |
+| Ce qui tourne, sur une ligne au-dessus du composeur : exécutions, workflows, agents, commandes, moniteurs ; déplié, une ligne chacun, montrer, arrêter celui-là | `ActivityBar`, `runningActivity` | fait : « montrer » déplie l'appel où qu'il soit replié. Un agent de PO et sa conversation n'y sont qu'une fois. Ce qui n'a rien dit depuis une heure ne passe plus pour en cours ; dans React, si, à vie |
+| Sur quoi elle travaille : plans et tâches liés, encore ouverts, l'étape en cours | `WorkBar`, `workInProgress` | fait : une requête (`/work`), au lieu de deux par tâche liée |
+| Les tâches de fond dessinées : terminal, agents d'un workflow, flux d'un moniteur | `BackgroundActivityCard` | fait : dans l'appel qui les a lancées ; les appels d'un agent de fond s'ouvrent comme ceux du tour. Une fin dite entre deux tours est lue ; React la compte comme un avis du fournisseur. Une ligne JSON d'un moniteur reste une ligne ; dans React elle disparaît |
+| Arrêter les outils : lesquels, ou tous | `StopToolsDialog`, `CancelAllTools` | fait : une seule demande par clic, jamais rejouée ; ce qui en est advenu reste dit jusqu'à la fin de la chose, sans avoir à le confirmer |
+| Les exécutions détachées, leur coût ; le fil d'Ariane d'une sous-conversation ; l'arbre des agents | `DetachedRunsPanel`, `SessionBreadcrumb`, `DiscussionTreeView` | partiel : celles qui tournent et les finies, leur coût, leur conversation ; sans le détail d'une exécution, le fil d'Ariane ni l'arbre |
 | La chronologie : pistes ou arbre, zoom, retour au message | `ChatTimelinePanel`, `timeline/**` | manque |
 | Autoriser une fois, pour la session, toujours ; ce que l'accord couvre, montré avant ; la destination d'un appel web | `PermissionRequestBlock` | fait ; un fournisseur qui ne garde rien pour la session le dit en refusant, et non avant |
-| Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | manque |
-| Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner` | manque |
-| « Exécuter dans X ? » | `ExecPlaceConfirmTray` | manque |
-| Pourquoi une conversation ne s'ouvre pas, et ce qu'on peut y faire ; panne d'un fournisseur ; ce que ce modèle ne sait pas faire | `ProviderStateCard`, `SessionOpenError`, `EngineBanner`, `ProviderOutageBanner` | manque |
+| Les réglages de permission, et les accords durables que l'on retire | `PermissionSettingsPanel`, `LastingPermissionRules` | fait : un mode que personne n'a touché repart tel quel |
+| Un secret demandé se donne au coffre, jamais dans la conversation ; ouvrir le coffre sur place ; ce qu'un tour muet attend, et depuis quand (le coffre, un modèle qui ne répond pas) | `SecretRequestTray`, `VaultUnlock`, `VaultWaitBanner`, `ModelWaitBanner` | fait : l'attente se retrouve après un rechargement, et compte depuis son début ; dans React elle est perdue |
+| « Exécuter dans X ? » | `ExecPlaceConfirmTray` | fait : avec la tâche qui le demande et le temps qui reste ; répondue ailleurs, la carte s'en va |
+| Pourquoi une conversation ne s'ouvre pas, ou un tour échoue, et ce qu'on peut y faire | `ProviderStateCard`, `SessionOpenError` | fait : au-dessus de ce qu'on écrit, qui reste écrit ; dans le fil, seul le dernier échec propose d'agir, et renvoie le message avec ses fichiers et ses références (React n'en renvoie que le texte, et seulement pour le coffre) |
+| La panne d'un fournisseur ; il est revenu | `ProviderOutageBanner`, `SessionEventBlock` | fait |
+| Ce que cette conversation ne sait pas faire, et à qui la faute : le serveur, le moteur, le modèle, ou personne n'a mesuré | `EngineBanner`, `PolicyOnlyBanner`, `RemoteNoToolsBanner` | fait : une marque à côté du modèle, et le détail quand on la presse ; React l'étale au-dessus de ce qu'on écrit jusqu'à ce qu'on le replie. Sans les raisons d'une route d'images refusée |
 
 ## 6. D'où l'on vient
 

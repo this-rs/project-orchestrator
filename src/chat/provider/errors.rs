@@ -933,6 +933,18 @@ mod tests {
         let body = failure.to_json();
         assert_eq!(body["code"], serde_json::json!(code));
         assert_eq!(body["error"], serde_json::json!(failure.message.clone()));
+        // As the screens read it, to say what there is to do.
+        let read: po_contract::engines::Fault = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            (read.code.as_str(), &read.message),
+            (code, &failure.message)
+        );
+        assert_eq!(read.provider_id, failure.provider_id);
+        assert_eq!(
+            (read.action, read.program),
+            (failure.action.clone(), failure.program.clone())
+        );
+        assert_eq!(read.retryable, Some(failure.retryable));
         assert_eq!(body["provider_id"], serde_json::json!("deepseek-prod"));
         assert!(body.get("status").is_none());
         let text = body.to_string();

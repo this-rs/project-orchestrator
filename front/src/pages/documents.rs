@@ -71,7 +71,7 @@ fn kind_of(document: &Document) -> (Icon, String) {
 fn refused(name: &str, why: &Failure) -> String {
     let formats = || tr!("siteRest.upload.formats");
     let (status, says) = match why {
-        Failure::Refused { status, why } => (*status, why.trim()),
+        Failure::Refused { status, why, .. } => (*status, why.trim()),
         Failure::Late => return tr!("siteRest.upload.timeout", name = name),
         Failure::Unreachable => return tr!("siteRest.upload.noConnection", name = name),
         Failure::Inconsistent | Failure::Unreadable { .. } => {

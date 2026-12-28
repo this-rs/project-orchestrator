@@ -40,9 +40,13 @@ fn opens(event: &web_sys::Event) -> bool {
 }
 
 /// Under the button, or above it when it is low on the screen. Never out of it.
-fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_end: bool) {
+fn place(
+    menu: &web_sys::HtmlElement,
+    button: &web_sys::HtmlElement,
+    from_the_end: bool,
+    most: f64,
+) {
     const GAP: f64 = 4.0;
-    const WIDTH: f64 = 256.0;
     let Some(window) = web_sys::window() else {
         return;
     };
@@ -54,7 +58,7 @@ fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_en
     } else {
         format!(
             "right:auto;left:{}px",
-            at.left().min(width - WIDTH - 8.0).max(8.0)
+            at.left().min(width - most - 8.0).max(8.0)
         )
     };
     let along = if at.bottom() > height * 0.6 {
@@ -70,7 +74,7 @@ fn place(menu: &web_sys::HtmlElement, button: &web_sys::HtmlElement, from_the_en
             at.bottom() + GAP
         )
     };
-    let _ = menu.set_attribute("style", &format!("{across};{along}"));
+    let _ = menu.set_attribute("style", &format!("--po-panel:{most}px;{across};{along}"));
 }
 
 fn items(menu: &web_sys::HtmlElement) -> Vec<web_sys::HtmlElement> {
@@ -105,7 +109,7 @@ pub fn Menu<F: IntoView + 'static>(
 
     let before = move |event: web_sys::Event| {
         if let (true, Some(menu), Some(button)) = (opens(&event), menu.get(), button.get()) {
-            place(&menu, &button, from_the_end);
+            place(&menu, &button, from_the_end, 256.0);
         }
     };
     let after = move |event: web_sys::Event| {
@@ -141,6 +145,44 @@ pub fn Menu<F: IntoView + 'static>(
         <div node_ref=menu id=id class="po-menu" popover="auto" role="menu" aria-label=label
             on:keydown=moves on:toggle=after on:beforetoggle=before>
             {children()}
+        </div>
+    }
+}
+
+/// A button, and a panel that it opens. What is in it is made when it opens, and stays while one works in it.
+#[component]
+pub fn Opens<F: IntoView + 'static>(
+    #[prop(into)] label: Signal<String>,
+    face: impl FnOnce() -> F + 'static,
+    #[prop(optional, into)] class: String,
+    /// How wide it is, where there is room.
+    width: f64,
+    children: ChildrenFn,
+) -> impl IntoView {
+    let id = unique("panel");
+    let (panel, button) = (NodeRef::<html::Div>::new(), NodeRef::<html::Button>::new());
+    let is_open = RwSignal::new(false);
+    let before = move |event: web_sys::Event| {
+        if let (true, Some(panel), Some(button)) = (opens(&event), panel.get(), button.get()) {
+            is_open.set(true);
+            place(&panel, &button, false, width);
+        }
+    };
+    let after = move |event: web_sys::Event| {
+        is_open.set(opens(&event));
+        if let Some(panel) = panel.get().filter(|_| opens(&event)) {
+            let _ = panel.focus();
+        }
+    };
+    let children = StoredValue::new(children);
+    view! {
+        <button type="button" node_ref=button class=format!("po-menu-button {class}") popovertarget=id.clone()
+            aria-haspopup="dialog" aria-expanded=move || is_open.get().to_string() aria-label=label title=label>
+            {face()}
+        </button>
+        <div node_ref=panel id=id class="po-menu po-panel" popover="auto" role="dialog" tabindex="-1" aria-label=label
+            on:toggle=after on:beforetoggle=before>
+            <Show when=move || is_open.get()>{children.with_value(|it| it())}</Show>
         </div>
     }
 }

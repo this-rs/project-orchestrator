@@ -5,17 +5,22 @@
 //! of the React screens, so that one passes from the ones to the others with the same conversation.
 
 mod address;
+mod around;
 mod asks;
+mod beside;
 mod call;
 mod called;
 mod cited;
 mod composer;
+mod demands;
 mod doing;
 mod draft;
+mod engine;
 mod export;
 mod files;
 mod head;
 mod heard;
+mod held;
 mod list;
 mod namer;
 mod panel;
@@ -25,7 +30,9 @@ mod rename;
 mod row;
 mod said;
 mod scope;
+mod stops;
 mod tool;
+mod trouble;
 mod welcome;
 
 use leptos::prelude::*;
@@ -80,6 +87,10 @@ pub struct Chat {
     lists: RwSignal<bool>,
     /// Where one that begins opens: a project, by its id, `none`, or all of the workspace when it is empty.
     scope: RwSignal<String>,
+    /// The message that one looked for in it, until it is there.
+    sought: RwSignal<Option<(Uuid, heard::Sought)>>,
+    /// What the one that begins runs on.
+    wants: RwSignal<engine::Wants>,
     /// Something wrote in the place of whoever writes: the cursor goes there.
     writes: Trigger,
 }
@@ -98,6 +109,8 @@ impl Chat {
             width: RwSignal::new(width.clamp(WIDTHS.0, WIDTHS.1)),
             lists: RwSignal::new(false),
             scope: RwSignal::new(String::new()),
+            sought: RwSignal::new(None),
+            wants: RwSignal::new(engine::Wants::default()),
             writes: Trigger::new(),
         };
         provide_context(chat);
@@ -119,6 +132,12 @@ impl Chat {
     }
 
     pub fn opens(&self, id: Uuid) {
+        self.shows(Some(id));
+    }
+
+    /// On a message of it.
+    fn opens_at(&self, id: Uuid, to: heard::Sought) {
+        self.sought.set(Some((id, to)));
         self.shows(Some(id));
     }
 

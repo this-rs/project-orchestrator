@@ -381,7 +381,7 @@ without an answer.
 | `POST /api/chat/sessions/{id}/interrupt` | body `{scope?: "turn_and_tools"\|"turn", cascade?}`, or nothing; always `200`: `delivered` says whether a turn was stopped, `cascade: {stopped, total}` what became of the sessions it opened |
 | `POST /api/chat/sessions/{id}/close` | ends the turn and the program, keeps the session: the next message starts it again. Closing twice is a `200`; `409` when another instance has it |
 | `PUT /api/chat/sessions/{id}/effort` | body `{effort: "auto"\|"low"\|...\|"max"\|null}` (human only); `400` `invalid_effort` or `effort_not_supported` (with `supported`) |
-| `POST /api/chat/sessions/{id}/switch-provider` | body `{provider, model?, message}` (human only): a new session there, told what was said, and this one closed. `400` `same_provider` / `empty_message` |
+| `POST /api/chat/sessions/{id}/switch-provider` | body `{provider, model?, message, attachments?, refs?}`, the last two as for a message (human only): a new session there, told what was said, and this one closed. `400` `same_provider` / `empty_message` |
 | `POST /api/chat/subagents` | body `{prompt, description?, subagent_type?, session_id?}`, by the token of an agent session: a sub-agent of that session, whose report comes later as a message |
 | `GET /api/chat/sessions/{id}/background-tasks` | `{tasks}`: the monitors and the background commands that run |
 
@@ -418,11 +418,27 @@ List what was said and done in a session: each event as the stream gave it, with
 |-----------|------|-------------|
 | `limit` | integer | Max items (default 50, at most 1000) |
 | `offset` | integer | Items to skip |
+| `around` | number | A time, in seconds since the epoch: the page that has it in its middle. `offset` is then in the answer |
+
+A tool result that was too long for a model is kept apart: the `tool_result` has its start and its end, around
+`...(result spilled: <key>, <N> bytes)...`, and a `tool_result_spill` event says `{key, tool_result_id, bytes}`.
 
 ```bash
 curl -H "Authorization: Bearer <JWT>" \
   "http://localhost:8080/api/chat/sessions/{id}/messages?limit=50&offset=0"
 ```
+
+### GET /api/chat/sessions/{id}/work -- Protected
+
+What the conversation works on: `{plans: [{id, title, status}], tasks: [{id, title, status, plan_id, done, steps, step}]}`.
+The tasks that it is linked to and that are `in_progress` or `blocked`, with how many of their steps are over and the one
+that is under way; the plans that are `in_progress`, and those of these tasks. The 50 last links of each kind are looked at.
+
+### GET /api/chat/sessions/{id}/spilled/{key} -- Protected
+
+All of such a result: `{text, bytes, next}`, 256 KiB at most at once. `next` is the `from` of the rest, and is not there at
+the end. `seq`: the rank of the `tool_result`, when it is known; without it, the text is looked for among the last 2 000
+events. 404 when there is none, 400 when `from` is in the middle of a character.
 
 ### GET /api/chat/search -- Protected
 

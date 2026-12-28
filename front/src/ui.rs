@@ -32,7 +32,7 @@ pub use filters::{Choice, FilterBar, Search, Select};
 pub use gauge::{Gauge, Gauges, percent};
 pub use icon::icon;
 pub use listing::Listing;
-pub use menu::{Action, Confirm, Menu, MenuItem, RowMenu};
+pub use menu::{Action, Confirm, Menu, MenuItem, Opens, RowMenu};
 pub use more::More;
 pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
 pub use page::{
@@ -42,5 +42,5 @@ pub use prose::{Prose, Rewrites, Written};
 pub use row::{Each, Row, Rows};
 pub use selection::{RemoveAll, Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};
-pub use size::size;
+pub use size::{size, span};
 pub use status::{Priority, Status, StatusChoice, Tone, shown, stands};

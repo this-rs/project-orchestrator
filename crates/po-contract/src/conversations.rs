@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::engines::{Pick, Runs};
+
 /// The conversations that are about one thing: what `/api/chat/anchored-sessions` answers, a page at a time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnchoredPage {
@@ -86,6 +88,8 @@ pub struct AnchorSeen {
 pub struct ConversationSeen {
     #[serde(flatten)]
     pub session: SessionSeen,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     pub workspace_slug: Option<String>,
     pub project_slug: Option<String>,
     pub preview: Option<String>,
@@ -115,6 +119,8 @@ pub struct ConversationSeen {
     pub linked_tasks: Vec<Subject>,
     #[serde(default)]
     pub linked_rfcs: Vec<Subject>,
+    #[serde(flatten)]
+    pub runs: Runs,
 }
 
 /// What opened a conversation that nobody opened by hand: `runner`, `pipeline`, `gate`, `trigger`, `conversation`,
@@ -125,6 +131,12 @@ pub struct SpawnedBySeen {
     pub kind: String,
     #[serde(default)]
     pub parent_session_id: Option<Uuid>,
+    /// The plan that a run of the runner is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    /// The call that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
 }
 
 /// The conversations where something was said: `/api/chat/search`.
@@ -163,6 +175,17 @@ pub struct HistoryPage {
     pub offset: usize,
     pub total_count: usize,
     pub messages: Vec<HistoryEvent>,
+}
+
+/// A part of an answer that was too long to be said to a model: `GET /api/chat/sessions/{id}/spilled/{key}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spilled {
+    pub text: String,
+    /// How long all of it is.
+    pub bytes: u64,
+    /// Where the rest begins. None: this is the end.
+    #[serde(default)]
+    pub next: Option<u64>,
 }
 
 /// What was said or done, as it is kept, and as `/ws/chat/{id}` tells it.
@@ -304,6 +327,9 @@ pub enum Statement {
         stop_reason: Option<String>,
         #[serde(default)]
         error_message: Option<String>,
+        /// What the engine ran into, when it is known: `rate_limited`, `auth_required`…
+        #[serde(default)]
+        error_code: Option<String>,
         #[serde(default)]
         usage: Option<Usage>,
     },
@@ -324,6 +350,17 @@ pub enum Statement {
         /// `{ name, status }`.
         #[serde(default)]
         mcp_servers: Vec<Value>,
+        #[serde(default)]
+        permission_mode: Option<String>,
+        #[serde(default)]
+        policy_mode: Option<String>,
+        #[serde(default)]
+        capabilities: Option<crate::engines::Capabilities>,
+        /// What this conversation goes without: `images`, `compaction`, `nexus_tools`… None: it did not say.
+        #[serde(default)]
+        degraded_features: Option<Vec<String>>,
+        #[serde(default)]
+        provider: Option<crate::engines::Ran>,
     },
     StreamingStatus {
         is_streaming: bool,
@@ -349,8 +386,71 @@ pub enum Statement {
         #[serde(default)]
         message: String,
     },
+    /// The server closed what it ran on: `closed`, `idle`, `error`. The next message opens it again.
+    SessionClosed {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// It goes on with another engine, which was told what was said before.
+    ProviderSwitched {
+        from_provider: String,
+        to_provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        relayed_entries: Option<u64>,
+        /// The oldest ones, which had no room.
+        #[serde(default)]
+        omitted_entries: Option<u64>,
+    },
+    /// The same, when it went on in another conversation: it is said in both.
+    ConversationRelayed {
+        #[serde(default)]
+        to_session_id: String,
+        from_provider: String,
+        to_provider: String,
+        #[serde(default)]
+        relayed_entries: u64,
+        #[serde(default)]
+        omitted_entries: u64,
+        /// `user`, `auto`.
+        #[serde(default)]
+        moved_by: Option<String>,
+    },
+    /// An engine answers nobody any more, or does again.
+    ProviderOutage {
+        provider_id: String,
+        /// `down`, `up`.
+        phase: String,
+        #[serde(default)]
+        cause: Option<String>,
+        #[serde(default)]
+        failures: u32,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+    },
     ModelChanged {
         model: String,
+    },
+    /// What its tools may do from here on, in the words of its engine, and in those of all.
+    PermissionModeChanged {
+        mode: String,
+        #[serde(default)]
+        policy_mode: Option<String>,
+    },
+    /// How hard its model thinks from here on. None: it did not say.
+    EffortChanged {
+        #[serde(default)]
+        effort: Option<String>,
+        /// What was asked, when it is something else.
+        #[serde(default)]
+        requested: Option<String>,
+        /// `user`, `auto`, `default`.
+        #[serde(default)]
+        source: Option<String>,
+        /// `segment_simple`, `stalled_turn`, `not_supported`…
+        #[serde(default)]
+        reason: Option<String>,
     },
     CompactBoundary {
         #[serde(default)]
@@ -373,6 +473,50 @@ pub enum Statement {
         /// The call that started it.
         #[serde(default)]
         correlation_id: Option<String>,
+        /// What it called, or what it was given back, when its engine says it apart.
+        #[serde(default)]
+        tool: Option<BesideTool>,
+    },
+    /// Where a command that was left to itself, a sub-agent or a workflow is, in the words of its engine.
+    Workflow {
+        /// `task_started`, `task_progress`, `task_updated`, `task_notification`: this one is the last.
+        #[serde(default)]
+        subtype: String,
+        #[serde(default)]
+        data: Value,
+    },
+    /// Those that run now, all of them, each time.
+    ActiveTasksUpdate {
+        #[serde(default)]
+        tasks: Vec<BesideTask>,
+    },
+    /// The agent asks for a secret. What is typed goes to the safe, and is never said here.
+    SecretRequest {
+        id: Uuid,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        exists: bool,
+    },
+    SecretRequestResolved {
+        id: Uuid,
+    },
+    /// What its engine says of itself: it waits for somebody, or for a model.
+    ProviderNotice {
+        /// `credentials_locked`, `model_retry`, `model_recovered`…
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: String,
+        /// `action_required`, `latency`, `diagnostic`.
+        #[serde(default)]
+        severity: String,
+        #[serde(default)]
+        data: Option<Value>,
     },
     /// The socket: who listens was recognised.
     AuthOk,
@@ -383,6 +527,83 @@ pub enum Statement {
     EventsLagged,
     #[serde(other)]
     Other,
+}
+
+/// What a conversation works on: the plans and the tasks that it is about, and that are not over.
+/// `GET /api/chat/sessions/{id}/work`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkSeen {
+    pub plans: Vec<PlanWorked>,
+    pub tasks: Vec<TaskWorked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanWorked {
+    pub id: Uuid,
+    pub title: String,
+    pub status: crate::plans::PlanStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskWorked {
+    pub id: Uuid,
+    pub title: String,
+    pub status: crate::tasks::TaskStatus,
+    /// Its plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<Uuid>,
+    /// Its steps that are over, and all of them.
+    pub done: usize,
+    pub steps: usize,
+    /// The step that is under way, or the first that is not over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<String>,
+}
+
+/// A call of something that runs beside: its input when it is made, what came back when it is over.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BesideTool {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub input: Option<Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// Its first lines.
+    #[serde(default)]
+    pub result_head: Option<String>,
+}
+
+/// A monitor, or a command that was left to itself, for as long as it runs.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct BesideTask {
+    /// The call that started it: `cancel-task` takes it.
+    pub id: String,
+    /// `monitor`, `bash_background`.
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    /// RFC 3339.
+    #[serde(default)]
+    pub started_at: String,
+}
+
+/// `GET /api/chat/sessions/{id}/background-tasks`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BesideTasks {
+    #[serde(default)]
+    pub tasks: Vec<BesideTask>,
+}
+
+/// What was told to stop: `POST /api/chat/sessions/{id}/cancel-task/{task}` and `cancel-tools`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Cut {
+    /// The processes that got the signal. They may go on for a while.
+    #[serde(default)]
+    pub killed_pids: Vec<u32>,
+    /// It was asked too many times.
+    #[serde(default)]
+    pub capped: bool,
 }
 
 /// Something that a message points at: `#plan:…` for a thing, `@skill:…` for who does something.
@@ -461,10 +682,16 @@ pub enum Ask<'a> {
         refs: &'a [Point],
     },
     /// The answer to a question of the engine.
-    InputResponse { id: &'a str, content: &'a str },
+    InputResponse {
+        id: &'a str,
+        content: &'a str,
+    },
     QueueOp {
         #[serde(flatten)]
         op: QueueChange<'a>,
+    },
+    SetPermissionMode {
+        mode: &'a str,
     },
 }
 
@@ -510,8 +737,7 @@ pub struct Rename<'a> {
     pub title: &'a str,
 }
 
-/// The first message of a conversation, and where it opens. It grants nothing, and chooses no provider: those of the server
-/// hold.
+/// The first message of a conversation, where it opens, and what it runs on. What is not said is what the server chooses.
 #[derive(Debug, Default, Serialize)]
 pub struct StartConversation<'a> {
     pub message: &'a str,
@@ -525,6 +751,19 @@ pub struct StartConversation<'a> {
     pub attachments: &'a [Uuid],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub refs: &'a [Point],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<&'a str>,
+    /// `primary`: that model and no other. `mixed`: PO chooses among those of `routing_pool`. `full`: among all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub routing_pool: &'a [Pick],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]

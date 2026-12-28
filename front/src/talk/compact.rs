@@ -44,14 +44,15 @@ pub fn shortened(text: &str) -> &str {
     }
 }
 
-/// The server keeps the middle of a very long answer for itself, and says how long all of it is: the start, that size, and
-/// the end.
-pub fn cut(text: &str) -> Option<(&str, u64, &str)> {
+/// The server keeps the middle of a very long answer for itself, under a name, and says how long all of it is: the start,
+/// that name and that size, and the end.
+pub fn cut(text: &str) -> Option<(&str, (&str, u64), &str)> {
     const SAYS: &str = "\n...(result spilled: ";
     let at = text.find(SAYS)?;
     let (said, end) = text[at + SAYS.len()..].split_once(")...\n")?;
-    let bytes = said.rsplit_once(", ")?.1.strip_suffix(" bytes")?;
-    Some((&text[..at], bytes.parse().ok()?, end))
+    let (key, bytes) = said.rsplit_once(", ")?;
+    let bytes = bytes.strip_suffix(" bytes")?.parse().ok()?;
+    Some((&text[..at], (key, bytes), end))
 }
 
 struct Line<'a> {
@@ -230,7 +231,8 @@ mod tests {
     fn the_middle_that_is_not_there_is_not_read_as_a_line() {
         let said =
             "a\nb\n...(result spilled: df7d2219-7491-4764-a550-d3e903bd9801, 20596 bytes)...\nc\nd";
-        assert_eq!(cut(said), Some(("a\nb", 20_596, "c\nd")));
+        let it = ("df7d2219-7491-4764-a550-d3e903bd9801", 20_596);
+        assert_eq!(cut(said), Some(("a\nb", it, "c\nd")));
         assert_eq!(cut("a\n...(result spilled: x)...\nb"), None);
         assert_eq!(cut("a"), None);
     }

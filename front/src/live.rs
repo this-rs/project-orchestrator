@@ -35,7 +35,12 @@ pub struct Live {
     pub line: RwSignal<Line>,
     changed: StoredValue<HashMap<EntityType, ArcTrigger>>,
     all: Trigger,
+    /// A task waits for somebody to say where it may write.
+    places: Trigger,
 }
+
+/// What a change of a task says when it waits for that.
+const ASKS_A_PLACE: &str = "execution_place_confirmation_required";
 
 struct Wire {
     socket: Option<WebSocket>,
@@ -55,6 +60,7 @@ pub fn provide() -> Live {
         line: RwSignal::new(Line::Opening),
         changed: StoredValue::new(HashMap::new()),
         all: Trigger::new(),
+        places: Trigger::new(),
     };
     let wire = Rc::new(RefCell::new(Wire {
         socket: None,
@@ -99,6 +105,12 @@ impl Live {
         if let Some(trigger) = trigger {
             trigger.track();
         }
+    }
+
+    /// The same, for the places that somebody has to allow: the other changes of a task say nothing of them.
+    pub fn follow_places(&self) {
+        self.all.track();
+        self.places.track();
     }
 
     fn tell(&self, what: &EntityType) {
@@ -222,6 +234,9 @@ fn heard(live: Live, wire: &Shared, said: &str) {
         Decision::Apply => {}
     }
     if let Some(event) = event {
+        if event.payload.get("event").and_then(|it| it.as_str()) == Some(ASKS_A_PLACE) {
+            live.places.notify();
+        }
         held.told.push(event.entity_type);
         if held.soon.is_none() {
             let wire = wire.clone();

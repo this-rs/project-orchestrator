@@ -15,7 +15,9 @@ use super::head::{Head, NewHead, Open};
 use super::heard::{AT_ONCE, Heard, Kept, read, the_last, watches};
 use super::scope::Scope;
 use super::welcome::Welcome;
-use super::{Chat, at, called, composer, draft, export, piece};
+use super::{
+    Chat, around, at, beside, called, composer, demands, draft, export, held, piece, stops, tool,
+};
 use crate::api;
 use crate::live::{self, Line};
 use crate::reading::{Answer, Reading, reading};
@@ -221,8 +223,28 @@ fn Said(
     on_cleanup(move || {
         open.try_set(None);
     });
-    watches(heard.end, heard.follows);
+    provide_context(tool::whole::Of(id));
+    provide_context(beside::Followed {
+        runs: heard.runs,
+        shows: heard.shows,
+    });
+    leptos::task::spawn_local(heard.asks_what_runs());
+    let stops = stops::Stops::new(id, heard, session);
+    watches(heard);
     heard.to_the_end();
+    let notices = use_notices();
+    // Somebody looked for a message of it: it is shown, and not its end.
+    Effect::new(move |_| {
+        let Some((_, to)) = chat.sought.get().filter(|it| it.0 == id) else {
+            return;
+        };
+        chat.sought.set(None);
+        leptos::task::spawn_local(async move {
+            if let Err(why) = heard.goes_to(to).await {
+                notices.failed(why.said());
+            }
+        });
+    });
     // What it is about, and its title, change with what is said in it.
     Effect::new(move |before: Option<bool>| {
         let works = heard.works.get();
@@ -231,15 +253,26 @@ fn Said(
         }
         works
     });
+    // It goes on with another engine: what it runs on is read again.
+    Effect::new(move |before: Option<Option<String>>| {
+        let engine = heard.standing.with(|it| it.engine.clone());
+        if before.is_some_and(|before| before != engine) {
+            session.again();
+        }
+        engine
+    });
     let reads = RwSignal::new(false);
-    let notices = use_notices();
-    let more = move |_| {
+    let more = move |later: bool| {
         if reads.get_untracked() {
             return;
         }
         reads.set(true);
         leptos::task::spawn_local(async move {
-            if let Err(why) = heard.more().await {
+            let read = match later {
+                true => heard.later().await,
+                false => heard.more().await,
+            };
+            if let Err(why) = read {
                 notices.failed(why.said());
             }
             reads.try_set(false);
@@ -253,8 +286,13 @@ fn Said(
         let by = it.as_ref()?.spawned_by.as_ref()?;
         by.parent_session_id.filter(|_| by.kind == "conversation")
     });
+    // Somebody talks in it, and not an agent: what is asked of a person is asked there.
+    let is_held = Memo::new(move |_| {
+        let it = it.read();
+        it.as_ref()
+            .is_some_and(|it| it.spawned_by.is_none() && it.mirror_of.is_none())
+    });
     let waits = Memo::new(move |_| heard.asked.get());
-    let project = Signal::derive(move || it.read().as_ref()?.project_slug.clone());
     let empty = move || heard.turns.read().is_empty() && !heard.works.get();
     let higher = Callback::new(move |()| {
         if heard.follows.get_untracked() {
@@ -265,7 +303,7 @@ fn Said(
         <div class="po-chat-said" tabindex="0" role="region" aria-label=tr!("chatA-messages.panel.chatTitle")>
             <div class="po-chat-measure">
                 <Show when=move || heard.earlier.get()>
-                    <button class="vw-bouton po-more" type="button" disabled=reads on:click=more>{tr!("front.chat.earlier")}</button>
+                    <button class="vw-bouton po-more" type="button" disabled=reads on:click=move |_| more(false)>{tr!("front.chat.earlier")}</button>
                 </Show>
                 <Show when=empty><Empty title=tr!("front.chat.empty") /></Show>
                 <ol class="po-turns" aria-live="polite" aria-busy=move || heard.works.get().to_string()>
@@ -273,16 +311,28 @@ fn Said(
                         <Speaks key=turn.0 turn=turn.1 heard=heard mirror=mirror />
                     </For>
                 </ol>
-                <Show when=move || heard.works.get()>
-                    <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span></p>
+                <Show when=move || heard.away.get()>
+                    <button class="vw-bouton po-more" type="button" disabled=reads on:click=move |_| more(true)>{tr!("front.chat.later")}</button>
+                </Show>
+                <Show when=move || heard.works.get() && !heard.away.get()>
+                    <p class="po-works" role="status"><i></i><i></i><i></i><span>{tr!("front.chat.works")}</span>
+                        <Show when=move || stops.can.get()>
+                            <button type="button" class="po-link" on:click=move |_| stops.chooses.set(true)>{tr!("front.chat.stopTools")}</button>
+                        </Show>
+                    </p>
                 </Show>
                 <div node_ref=heard.end class="po-talk-end"></div>
             </div>
         </div>
         <Dock on_height=higher>
-            <Show when=move || !heard.follows.get()>
+            <Show when=move || heard.away.get()>
+                <p class="po-dock-says" role="status">{icon(lu::LuHistory)}<span>{tr!("front.chat.passage")}</span>
+                    <button type="button" class="po-link" on:click=move |_| heard.goes_to_the_end()>{tr!("front.chat.toTheEnd")}</button>
+                </p>
+            </Show>
+            <Show when=move || !heard.follows.get() && !heard.away.get()>
                 <button type="button" class="po-talk-down" aria-label=tr!("chatA-page.scrollBottom")
-                    title=tr!("chatA-page.scrollBottom") on:click=move |_| heard.to_the_end()>{icon(lu::LuArrowDown)}</button>
+                    title=tr!("chatA-page.scrollBottom") on:click=move |_| heard.goes_to_the_end()>{icon(lu::LuArrowDown)}</button>
             </Show>
             <Show when=move || !mirror.get() fallback=|| view! { <p class="po-dock-says">{icon(lu::LuEye)}{tr!("front.chat.readOnly")}</p> }>
                 {move || parent.get().map(|parent| view! {
@@ -291,17 +341,22 @@ fn Said(
                         <button type="button" class="po-link" on:click=move |_| chat.opens(parent)>{tr!("chatA-messages.panel.openParent")}</button>
                     </p>
                 })}
+                <demands::Secrets id=id heard=heard />
+                <demands::Places is_held=is_held />
+                <held::Outages heard=heard />
+                <held::Held heard=heard />
+                <around::Around id=id heard=heard seen=session stops=stops />
                 <composer::Queue heard=heard talk=talk />
                 {move || waits.get().map(|it| view! { <Waits it=it heard=heard talk=talk /> })}
                 // What one was writing, and its files, wait there.
-                <div hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk project=project /></div>
+                <div class="po-reply" hidden=move || waits.read().is_some()><composer::Reply id=id heard=heard talk=talk seen=session /></div>
             </Show>
         </Dock>
     }
 }
 
 /// `820`, `12.4k`, `1.2M`.
-fn few(n: u64) -> String {
+pub fn few(n: u64) -> String {
     let short = |n: f64, unit: &str| {
         let said = if n < 100.0 {
             format!("{n:.1}")
@@ -373,12 +428,15 @@ fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -
     };
     let block = move |(it, _): (Block, usize)| match it {
         Block::One(rank) => one(rank).into_any(),
-        Block::Many(first) => {
+        Block::Many(first) | Block::Beside(first) => {
             let many = Memo::new(move |_| {
                 let blocks = blocks.read();
                 let known = blocks.iter().find(|known| known.0 == it);
                 known.map_or(0, |it| it.1)
             });
+            if matches!(it, Block::Beside(_)) {
+                return view! { <beside::Several turn=turn first=first many=many /> }.into_any();
+            }
             view! {
                 <called::Group turn=turn first=first many=many>
                     <For each=move || first..first + many.get() key=|rank| *rank let(rank)>{one(rank)}</For>
@@ -393,7 +451,7 @@ fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -
         Voice::Assistant => pieces.into_any(),
     };
     view! {
-        <li class=class id=format!("turn-{key}") data-chat-voice=if voice == Voice::Person { "person" } else { "assistant" }>
+        <li class=class class=("po-turn--found", move || heard.found.get() == Some(key)) id=format!("turn-{key}") data-chat-voice=if voice == Voice::Person { "person" } else { "assistant" }>
             <span class="po-unseen">{named}</span>
             {pieces}
             {foot}

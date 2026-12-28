@@ -3,11 +3,17 @@
 //! Every event says what changed ([`Transcript::hear`]): a page draws that turn again, and not the others. Nothing here
 //! knows a browser.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use po_contract::conversations::{Consent, HistoryEvent, Reference, Statement, Usage, Waiting};
+use po_contract::conversations::{
+    BesideTask, Consent, HistoryEvent, Reference, Statement, Usage, Waiting,
+};
+use po_contract::engines::{Capabilities, Fault};
 use serde_json::Value;
+
+use super::beside::{Beside, Kind, Told, Under, first};
+use super::fault;
 
 /// Who speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +57,8 @@ pub enum Piece {
     Call(Call),
     Permission(Permission),
     Question(Question),
+    /// What runs beside the turn, when the call that started it is not here.
+    Beside(Arc<Beside>),
     Word(Word),
 }
 
@@ -58,10 +66,39 @@ pub enum Piece {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
     Wrong(String),
+    /// What its engine ran into: there is something to do about it.
+    Fault(Box<Fault>),
+    /// What its engine says while it goes on, and that somebody has to see to.
+    Notice(String),
+    /// It went on with another engine. The other conversation is where it did, when it is not this one.
+    Moved {
+        from: String,
+        to: String,
+        /// What was told again, and what had no room.
+        told: Option<(u64, u64)>,
+        by_itself: bool,
+        there: Option<String>,
+    },
+    /// An engine answers nobody any more, or does again: for how long it did not.
+    Outage {
+        engine: String,
+        is_back: bool,
+        cause: Option<String>,
+        lasted: Option<u64>,
+    },
+    /// The server closed what it ran on, and why. The next message opens it again.
+    Closed(String),
     /// The program that worked is gone. The next message starts another one.
     Gone(String),
     MaxTurns,
     Model(String),
+    /// How hard its model thinks from there on: what was asked when it is something else, who asked, and why.
+    Effort {
+        effort: Option<String>,
+        requested: Option<String>,
+        source: Option<String>,
+        reason: Option<String>,
+    },
     /// What it can call from here on: its tools, and the servers that lend some, each with whether it answers.
     Begins {
         model: Option<String>,
@@ -73,11 +110,6 @@ pub enum Word {
         attempt: u32,
         of: u32,
         why: String,
-    },
-    /// Said by what runs beside the turn.
-    Beside {
-        source: String,
-        said: String,
     },
 }
 
@@ -104,10 +136,12 @@ pub struct Call {
     pub began: Option<i64>,
     pub ended: Option<i64>,
     pub result: Option<String>,
+    /// The rank of its result, among all that is kept.
+    pub rank: Option<i64>,
     /// What the sub-agent that it started says and does.
     pub inside: Vec<Arc<Piece>>,
-    /// What it says after its result, when it goes on beside the turn.
-    pub lines: Vec<String>,
+    /// What it does after its result, when it goes on beside the turn.
+    pub beside: Option<Arc<Beside>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,16 +197,75 @@ struct Place {
     inside: Option<usize>,
 }
 
-/// So many of the lines that something says beside the turn are kept: the last ones.
-const LINES: usize = 40;
+/// What the conversation runs on, as it last said it itself.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Standing {
+    /// What its tools may do.
+    pub mode: Option<String>,
+    pub model: Option<String>,
+    /// How hard its model thinks. `Some(None)`: it said that it does not know.
+    pub effort: Option<Option<String>>,
+    pub capabilities: Option<Capabilities>,
+    /// The engine, once it changed.
+    pub engine: Option<String>,
+    /// What it goes without.
+    pub lacks: Vec<String>,
+}
+
+/// Why a turn that is under way says nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    /// The key of its engine is in the safe, and nobody opened it. It goes on by itself once somebody did.
+    Safe,
+    /// Its model did not answer, and is asked again.
+    Model {
+        again: Option<Again>,
+        /// In the words of the server, when it did not count.
+        says: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Again {
+    pub attempt: u64,
+    pub of: u64,
+    pub in_ms: i64,
+}
+
+/// An engine that answers nobody, since it was last said.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outage {
+    pub engine: String,
+    pub cause: Option<String>,
+    pub failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hold {
+    pub why: Why,
+    /// The first time that it was said, and not the last one.
+    pub since: Option<i64>,
+}
 
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub turns: Vec<Turn>,
+    pub standing: Standing,
     /// Something is under way.
     pub works: bool,
     pub waiting: Vec<Waiting>,
+    hold: Option<Hold>,
+    /// The engines that are gone, the first one first.
+    pub outages: Vec<Outage>,
+    /// The commands and the monitors that run, as the server follows them. None: it did not say.
+    pub runs: Option<Vec<BesideTask>>,
     calls: HashMap<String, Place>,
+    /// Those whose call is not here, by its name: their turn, and their piece.
+    alone: HashMap<String, (usize, usize)>,
+    /// The call that started each of those that an engine names by itself.
+    started: HashMap<String, String>,
+    /// The calls that go on beside the turn.
+    go_on: BTreeSet<String>,
     /// What is kept of the turn under way, and how many times: who joins it is told all of it once more.
     kept: HashMap<String, usize>,
     unnamed: i64,
@@ -182,6 +275,25 @@ pub struct Transcript {
 
 fn ms(seconds: Option<f64>) -> Option<i64> {
     seconds.map(|it| (it * 1000.0).round() as i64)
+}
+
+/// Whether the turn says something, or is over: nothing holds it any more.
+fn goes_on(said: &Statement) -> bool {
+    matches!(
+        said,
+        Statement::UserMessage { .. }
+            | Statement::AssistantText { .. }
+            | Statement::StreamDelta { .. }
+            | Statement::PartialText { .. }
+            | Statement::Thinking { .. }
+            | Statement::ToolUse { .. }
+            | Statement::Result { .. }
+            | Statement::Error { .. }
+            | Statement::SessionError { .. }
+            | Statement::StreamingStatus {
+                is_streaming: false
+            }
+    )
 }
 
 /// What a call gave: a text, or the texts of its blocks, or whatever it is.
@@ -246,6 +358,16 @@ fn mark(said: &Statement) -> Option<String> {
         Statement::AskUserQuestion { id, .. } => format!("question {id}"),
         Statement::Error { message, .. } => format!("error {message}"),
         Statement::ModelChanged { model } => format!("model {model}"),
+        Statement::EffortChanged {
+            effort, requested, ..
+        } => format!("effort {effort:?} {requested:?}"),
+        Statement::Workflow { subtype, data } => format!("stage {subtype} {data}"),
+        Statement::BackgroundOutput {
+            source,
+            content,
+            correlation_id,
+            ..
+        } => format!("beside {source} {correlation_id:?} {content}"),
         _ => return None,
     })
 }
@@ -270,7 +392,14 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
                 return before.push_str(text);
             }
         }
-        Statement::StreamDelta { .. } | Statement::Other => return,
+        Statement::StreamDelta { .. }
+        | Statement::SecretRequest { .. }
+        | Statement::SecretRequestResolved { .. }
+        | Statement::Other => return,
+        // It says how many times it was asked: only the last one is of use.
+        Statement::ProviderNotice { kind, .. } if kind == MODEL_RETRY => told.retain(
+            |it| !matches!(&it.event, Statement::ProviderNotice { kind, .. } if kind == MODEL_RETRY),
+        ),
         Statement::AssistantText {
             parent_tool_use_id: None,
             ..
@@ -281,10 +410,18 @@ pub fn remembers(told: &mut Vec<HistoryEvent>, said: HistoryEvent) {
         Statement::PendingQueue { .. } => {
             told.retain(|it| !matches!(it.event, Statement::PendingQueue { .. }));
         }
+        Statement::ActiveTasksUpdate { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::ActiveTasksUpdate { .. }));
+        }
+        Statement::PermissionModeChanged { .. } => {
+            told.retain(|it| !matches!(it.event, Statement::PermissionModeChanged { .. }));
+        }
         _ => {}
     }
     told.push(said);
 }
+
+const MODEL_RETRY: &str = "model_retry";
 
 impl Transcript {
     /// What is kept, from its first event on.
@@ -346,15 +483,72 @@ impl Transcript {
         self.turns[rank]
             .pieces
             .insert(pieces, Arc::new(Piece::Word(word)));
-        for place in self.calls.values_mut() {
-            if place.turn == rank && place.piece >= pieces {
-                place.piece += 1;
+        let calls = self.calls.values_mut();
+        let calls = calls.map(|it| (it.turn, &mut it.piece));
+        let alone = self.alone.values_mut();
+        let alone = alone.map(|(turn, piece)| (*turn, piece));
+        for (turn, piece) in calls.chain(alone) {
+            if turn == rank && *piece >= pieces {
+                *piece += 1;
             }
         }
         Some(rank)
     }
 
+    /// What went wrong: what there is to do about it, when it is known.
+    fn wrong(&self, code: Option<&str>, says: String) -> Word {
+        let fault = code.and_then(|code| {
+            fault::known(Fault {
+                code: code.to_string(),
+                message: says.clone(),
+                provider_id: self.standing.engine.clone(),
+                ..Fault::default()
+            })
+        });
+        match fault {
+            Some(it) => Word::Fault(Box::new(it)),
+            None => Word::Wrong(says),
+        }
+    }
+
+    /// What the turn under way waits for, when it said it.
+    pub fn held(&self) -> Option<&Hold> {
+        self.hold.as_ref().filter(|_| self.works)
+    }
+
+    /// An engine says something of itself. What it waits for lasts from the first time that it says it.
+    fn holds(&mut self, at: Option<i64>, kind: &str, is_locked: bool, says: &str, data: &Value) {
+        let why = match kind {
+            _ if is_locked => Why::Safe,
+            MODEL_RETRY => {
+                let count = |name: &str| data.get(name).and_then(Value::as_u64);
+                let again = || {
+                    Some(Again {
+                        attempt: count("attempt")?,
+                        of: count("max_attempts")?,
+                        in_ms: i64::try_from(count("delay_ms")?).ok()?,
+                    })
+                };
+                Why::Model {
+                    again: again(),
+                    says: says.to_string(),
+                }
+            }
+            "model_recovered" => return self.hold = None,
+            _ => return,
+        };
+        let same = |it: &&Hold| std::mem::discriminant(&it.why) == std::mem::discriminant(&why);
+        let since = self.hold.as_ref().filter(same).and_then(|it| it.since);
+        self.hold = Some(Hold {
+            why,
+            since: since.or(at),
+        });
+    }
+
     fn takes(&mut self, said: &HistoryEvent) -> Option<usize> {
+        if goes_on(&said.event) {
+            self.hold = None;
+        }
         if let Some(mark) = mark(&said.event) {
             if said.seq > 0 {
                 *self.kept.entry(mark).or_default() += 1;
@@ -477,8 +671,9 @@ impl Transcript {
                     began: at,
                     ended: None,
                     result: None,
+                    rank: None,
                     inside: Vec::new(),
-                    lines: Vec::new(),
+                    beside: None,
                 });
                 Some(self.adds(said, parent_tool_use_id.as_deref(), call))
             }
@@ -500,6 +695,7 @@ impl Transcript {
                 let went = if *is_error { Went::Wrong } else { Went::Well };
                 let called = self.call(id, |call| {
                     (call.went, call.result) = (went, Some(result.clone()));
+                    call.rank = Some(said.seq).filter(|it| *it > 0);
                     call.ended = call.ended.or(at);
                 });
                 called.or(answered)
@@ -594,12 +790,23 @@ impl Transcript {
                 model,
                 stop_reason,
                 error_message,
+                error_code,
                 usage,
                 ..
             } => {
                 let turn = self.speaks(said);
                 let stopped = stop_reason.as_deref() == Some("interrupted");
                 self.ends(turn, at);
+                let word = match subtype.as_str() {
+                    "error_max_turns" => Some(Word::MaxTurns),
+                    "error_during_execution"
+                        if !stopped && stop_reason.as_deref() != Some("completed") =>
+                    {
+                        let why = error_message.clone().or_else(|| result_text.clone());
+                        Some(self.wrong(error_code.as_deref(), why.unwrap_or_default()))
+                    }
+                    _ => None,
+                };
                 let it = &mut self.turns[turn];
                 it.end = Some(End {
                     ms: *duration_ms,
@@ -607,16 +814,6 @@ impl Transcript {
                     usd: *cost_usd,
                     model: model.clone(),
                 });
-                let word = match subtype.as_str() {
-                    "error_max_turns" => Some(Word::MaxTurns),
-                    "error_during_execution"
-                        if !stopped && stop_reason.as_deref() != Some("completed") =>
-                    {
-                        let why = error_message.clone().or_else(|| result_text.clone());
-                        Some(Word::Wrong(why.unwrap_or_default()))
-                    }
-                    _ => None,
-                };
                 it.pieces.extend(word.map(|it| Arc::new(Piece::Word(it))));
                 self.kept.clear();
                 Some(turn)
@@ -629,8 +826,74 @@ impl Transcript {
                 self.waiting.clone_from(messages);
                 None
             }
-            Statement::Error { message, .. } => {
-                Some(self.adds(said, None, Piece::Word(Word::Wrong(message.clone()))))
+            Statement::Error { message, code, .. } => {
+                let word = self.wrong(code.as_deref(), message.clone());
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::SessionClosed { reason } => {
+                let why = reason.clone().unwrap_or_else(|| "closed".into());
+                let turn = self.adds(said, None, Piece::Word(Word::Closed(why)));
+                self.ends(turn, at);
+                self.works = false;
+                Some(turn)
+            }
+            Statement::ProviderSwitched {
+                from_provider,
+                to_provider,
+                relayed_entries,
+                omitted_entries,
+                ..
+            } => {
+                self.standing.engine = Some(to_provider.clone());
+                let word = Word::Moved {
+                    from: from_provider.clone(),
+                    to: to_provider.clone(),
+                    told: relayed_entries.map(|it| (it, omitted_entries.unwrap_or_default())),
+                    by_itself: false,
+                    there: None,
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::ConversationRelayed {
+                to_session_id,
+                from_provider,
+                to_provider,
+                relayed_entries,
+                omitted_entries,
+                moved_by,
+            } => {
+                let word = Word::Moved {
+                    from: from_provider.clone(),
+                    to: to_provider.clone(),
+                    told: Some((*relayed_entries, *omitted_entries)),
+                    by_itself: moved_by.as_deref() == Some("auto"),
+                    there: Some(to_session_id.clone()),
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
+            Statement::ProviderOutage {
+                provider_id,
+                phase,
+                cause,
+                failures,
+                duration_ms,
+            } => {
+                let is_back = phase == "up";
+                self.outages.retain(|it| it.engine != *provider_id);
+                if !is_back {
+                    self.outages.push(Outage {
+                        engine: provider_id.clone(),
+                        cause: cause.clone(),
+                        failures: *failures,
+                    });
+                }
+                let word = Word::Outage {
+                    engine: provider_id.clone(),
+                    is_back,
+                    cause: cause.clone(),
+                    lasted: *duration_ms,
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
             }
             Statement::SessionError { message, .. } => {
                 let turn = self.adds(said, None, Piece::Word(Word::Gone(message.clone())));
@@ -642,8 +905,43 @@ impl Transcript {
                 model,
                 tools,
                 mcp_servers,
-            } => self.begins(said, model, tools, mcp_servers),
+                permission_mode,
+                policy_mode,
+                capabilities,
+                degraded_features,
+                ..
+            } => {
+                let now = &mut self.standing;
+                if let Some(lacks) = degraded_features {
+                    now.lacks.clone_from(lacks);
+                }
+                let mode = policy_mode.as_ref().or(permission_mode.as_ref());
+                now.mode = mode.or(now.mode.as_ref()).cloned();
+                now.model = model.as_ref().or(now.model.as_ref()).cloned();
+                now.capabilities = capabilities.as_ref().or(now.capabilities.as_ref()).cloned();
+                self.begins(said, model, tools, mcp_servers)
+            }
+            Statement::PermissionModeChanged { mode, policy_mode } => {
+                self.standing.mode = Some(policy_mode.as_ref().unwrap_or(mode).clone());
+                None
+            }
+            Statement::EffortChanged {
+                effort,
+                requested,
+                source,
+                reason,
+            } => {
+                self.standing.effort = Some(effort.clone());
+                let word = Word::Effort {
+                    effort: effort.clone(),
+                    requested: requested.clone().filter(|it| Some(it) != effort.as_ref()),
+                    source: source.clone(),
+                    reason: reason.clone(),
+                };
+                Some(self.adds(said, None, Piece::Word(word)))
+            }
             Statement::ModelChanged { model } => {
+                self.standing.model = Some(model.clone());
                 Some(self.adds(said, None, Piece::Word(Word::Model(model.clone()))))
             }
             Statement::CompactBoundary { pre_tokens } => {
@@ -662,31 +960,177 @@ impl Transcript {
                     why: error_message.clone(),
                 }),
             )),
-            Statement::BackgroundOutput {
-                source,
-                content,
-                correlation_id,
-            } => {
-                let line = |call: &mut Call| {
-                    call.lines.push(content.clone());
-                    let more = call.lines.len().saturating_sub(LINES);
-                    call.lines.drain(..more);
-                };
-                let known = correlation_id.as_deref().and_then(|id| self.call(id, line));
-                Some(known.unwrap_or_else(|| {
-                    let word = Word::Beside {
-                        source: source.clone(),
-                        said: content.clone(),
-                    };
-                    self.adds(said, None, Piece::Word(word))
-                }))
+            Statement::BackgroundOutput { .. } | Statement::Workflow { .. } => {
+                let told = Told::of(&said.event, at)?;
+                Some(self.goes_on_beside(said, told))
             }
-            Statement::AuthOk
+            Statement::ActiveTasksUpdate { tasks } => {
+                self.runs = Some(tasks.clone());
+                None
+            }
+            Statement::ProviderNotice {
+                kind,
+                code,
+                message,
+                severity,
+                data,
+            } => {
+                const LOCKED: &str = "credentials_locked";
+                let is_locked = severity == "action_required"
+                    && (kind == LOCKED || code.as_deref() == Some(LOCKED));
+                let data = data.as_ref().unwrap_or(&Value::Null);
+                self.holds(at, kind, is_locked, message, data);
+                if severity != "action_required" {
+                    return None;
+                }
+                let says = match is_locked {
+                    true => fault::title(LOCKED).unwrap_or_default(),
+                    false => message.clone(),
+                };
+                // It is said each time that the turn asks: once is enough to know why it waited.
+                let word = Word::Notice(says);
+                let turn = self.turns.last();
+                let is_there = turn.is_some_and(|it| {
+                    let words = it.pieces.iter();
+                    words
+                        .rev()
+                        .any(|it| matches!(&**it, Piece::Word(it) if *it == word))
+                });
+                (!is_there).then(|| self.adds(said, None, Piece::Word(word)))
+            }
+            // The safe says which ones wait: they are read there.
+            Statement::SecretRequest { .. }
+            | Statement::SecretRequestResolved { .. }
+            | Statement::AuthOk
             | Statement::AuthError
             | Statement::ReplayComplete
             | Statement::EventsLagged
             | Statement::Other => None,
         }
+    }
+
+    /// What runs beside is with the call that started it. Without it, all that is said of one thing is together, where it was
+    /// said first.
+    fn goes_on_beside(&mut self, said: &HistoryEvent, told: Told) -> usize {
+        if let (Some(id), Some(task)) = (&told.id, &told.task) {
+            self.started.insert(task.clone(), id.clone());
+        }
+        let started = || self.started.get(told.task.as_ref()?).cloned();
+        let id = told.id.clone().or_else(started).or(told.task.clone());
+        if let Some(id) = &id
+            && self.calls.contains_key(id)
+        {
+            self.go_on.insert(id.clone());
+            let turn = self.call(id, |call| {
+                let new = || Arc::new(Beside::new(Some(id.clone())));
+                Arc::make_mut(call.beside.get_or_insert_with(new)).takes(told);
+            });
+            // A question is in the place of its call.
+            return turn.unwrap_or_else(|| self.calls[id].turn);
+        }
+        let last = self.turns.last();
+        let last = last.filter(|it| it.voice == Voice::Assistant);
+        let is_theirs = last.is_some();
+        let place = match &id {
+            Some(id) => self.alone.get(id).copied(),
+            None => last.and_then(|turn| {
+                let is_it = |it: &Arc<Piece>| match &**it {
+                    Piece::Beside(it) => told.goes_with(it),
+                    _ => false,
+                };
+                let piece = turn.pieces.iter().rposition(is_it)?;
+                Some((self.turns.len() - 1, piece))
+            }),
+        };
+        let (turn, piece) = place.unwrap_or_else(|| {
+            // It is said after the end of the turn, most of the time: it does not begin another one.
+            let turn = match is_theirs {
+                true => self.turns.len() - 1,
+                false => self.speaks(said),
+            };
+            let pieces = &mut self.turns[turn].pieces;
+            pieces.push(Arc::new(Piece::Beside(Arc::new(Beside::new(id.clone())))));
+            let place = (turn, pieces.len() - 1);
+            if let Some(id) = id {
+                self.alone.insert(id, place);
+            }
+            place
+        });
+        if let Piece::Beside(it) = Arc::make_mut(&mut self.turns[turn].pieces[piece]) {
+            Arc::make_mut(it).takes(told);
+        }
+        turn
+    }
+
+    fn called(&self, id: &str) -> Option<&Call> {
+        let Place {
+            turn,
+            piece,
+            inside,
+        } = *self.calls.get(id)?;
+        let Piece::Call(it) = &**self.turns.get(turn)?.pieces.get(piece)? else {
+            return None;
+        };
+        match inside {
+            None => Some(it),
+            Some(rank) => match &**it.inside.get(rank)? {
+                Piece::Call(it) => Some(it),
+                _ => None,
+            },
+        }
+    }
+
+    /// What it does, in the words of whoever called it.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        let said = self.called(id)?.input.get("description")?.as_str()?;
+        Some(first(said).to_string()).filter(|it| !it.is_empty())
+    }
+
+    /// The turn where it is.
+    pub fn turn_of(&self, id: &str) -> Option<i64> {
+        let place = self.calls.get(id).map(|it| it.turn);
+        let turn = place.or_else(|| Some(self.alone.get(id)?.0))?;
+        Some(self.turns.get(turn)?.key)
+    }
+
+    /// The agents and the workflows that go on, as far as what was said tells it.
+    pub fn under_way(&self) -> Vec<Under> {
+        let beside = self.go_on.iter().filter_map(|id| {
+            let call = self.called(id)?;
+            Under::of(id, Some(call), call.beside.as_ref()?)
+        });
+        let alone = self.alone.iter().filter_map(|(id, (turn, piece))| {
+            match &**self.turns.get(*turn)?.pieces.get(*piece)? {
+                Piece::Beside(it) => Under::of(id, None, it),
+                _ => None,
+            }
+        });
+        // One that the turn waits for says nothing before its end.
+        let last = self.turns.last().filter(|_| self.works);
+        let waited = last.into_iter().flat_map(|it| &it.pieces).filter_map(|it| {
+            let Piece::Call(call) = &**it else {
+                return None;
+            };
+            let is_one = ["task", "agent"]
+                .iter()
+                .any(|it| call.tool.eq_ignore_ascii_case(it));
+            if !is_one || call.went != Went::Runs || call.beside.is_some() {
+                return None;
+            }
+            let said = |name: &str| call.input.get(name)?.as_str().map(first);
+            let title = said("description").or_else(|| said("subagent_type"));
+            Some(Under {
+                id: call.id.clone(),
+                kind: Kind::Agent,
+                title: title.or_else(|| said("prompt")).map(str::to_string),
+                began: call.began,
+                far: None,
+                until: None,
+            })
+        });
+        let mut all: Vec<Under> = beside.chain(alone).chain(waited).collect();
+        all.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
+        all
     }
 
     fn name(&mut self, seq: i64) -> i64 {
@@ -896,6 +1340,7 @@ mod tests {
             Piece::Call(it) => format!("{} {:?} {}", it.tool, it.went, it.inside.len()),
             Piece::Permission(it) => format!("{:?}", it.stands),
             Piece::Question(it) => format!("? {:?} {}", it.answer, it.expired),
+            Piece::Beside(it) => format!("beside {}", it.many),
             Piece::Word(it) => format!("{it:?}"),
         };
         let turn = |it: &Turn| it.pieces.iter().map(text).collect();
@@ -1022,12 +1467,44 @@ mod tests {
     }
 
     #[test]
+    fn what_it_runs_on_is_what_it_said_last() {
+        let begins = json!({"type": "system_init", "model": "m", "tools": ["Bash"], "permission_mode": "default", "policy_mode": "ask",
+            "capabilities": {"images": false, "tools": true}});
+        let mut it = Transcript::of(&kept(&[user("go"), begins]));
+        assert_eq!(it.standing.mode.as_deref(), Some("ask"));
+        assert_eq!(it.standing.model.as_deref(), Some("m"));
+        assert_eq!(it.standing.effort, None);
+        let images = it.standing.capabilities.as_ref().and_then(|it| it.images);
+        assert_eq!(images, Some(false));
+        // The mode says itself where one writes, and not in what was said.
+        let mode = json!({"type": "permission_mode_changed", "mode": "plan"});
+        assert!(changed(&mut it, mode).is_empty());
+        let _ = it.hear(&told(json!({"type": "model_changed", "model": "n"})));
+        let effort = json!({"type": "effort_changed", "effort": "high", "requested": "max", "source": "user", "reason": "not_supported"});
+        let _ = it.hear(&told(effort));
+        let _ = it.hear(&told(
+            json!({"type": "effort_changed", "effort": null, "source": "default"}),
+        ));
+        assert_eq!(it.standing.mode.as_deref(), Some("plan"));
+        assert_eq!(it.standing.model.as_deref(), Some("n"));
+        assert_eq!(it.standing.effort, Some(None));
+        let said = &texts(&it)[1];
+        assert!(
+            said[2].starts_with("Effort { effort: Some(\"high\"), requested: Some(\"max\")"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
     fn a_program_that_says_late_that_it_starts_begins_no_turn() {
         let starts = |tools: &[&str]| json!({"type": "system_init", "model": "m", "tools": tools});
+        let goes =
+            || json!({"type": "workflow", "subtype": "task_progress", "data": {"task_id": "t"}});
         let mut it = Transcript::of(&kept(&[
             user("go"),
             call("a"),
             says("Done."),
+            goes(),
             end(),
             starts(&["Bash"]),
         ]));
@@ -1038,10 +1515,11 @@ mod tests {
         assert!(is_a_start(&it, 0) && it.turns[1].end.is_some());
         // Its calls are still found where they are.
         assert_eq!(it.hear(&told(result("a"))).collect::<Vec<_>>(), [1]);
-        assert_eq!(texts(&it)[1][1], "Bash Well 0");
+        let _ = it.hear(&told(goes()));
+        assert_eq!(texts(&it)[1][1..], ["Bash Well 0", "Done.", "beside 2"]);
         // Another one, since: it comes after.
         let _ = it.hear(&told(starts(&["Bash", "Read"])));
-        assert!(is_a_start(&it, 3), "{:?}", texts(&it));
+        assert!(is_a_start(&it, 4), "{:?}", texts(&it));
         assert_eq!(it.turns.len(), 2);
         // Or in the middle of its turn.
         let it = Transcript::of(&kept(&[user("go"), call("a"), starts(&["Bash"])]));
@@ -1066,6 +1544,13 @@ mod tests {
         ]));
         assert_eq!(texts(&it)[1][0], "Bash Runs 3");
         assert_eq!(it.turns[1].pieces.len(), 2);
+        // All that is said of one thing is in one place, whatever is said between.
+        let alone = json!({"type": "background_output", "source": "Monitor", "content": "again"});
+        let _ = it.hear(&told(alone));
+        let Piece::Beside(monitor) = &*it.turns[1].pieces[1] else {
+            panic!()
+        };
+        assert_eq!(monitor.lines, ["alone", "again"]);
         let _ = it.hear(&told(end()));
         let Piece::Call(agent) = &*it.turns[1].pieces[0] else {
             panic!()
@@ -1075,7 +1560,87 @@ mod tests {
             _ => None,
         });
         assert_eq!(went.collect::<Vec<_>>(), [Went::Well, Went::Cut]);
-        assert_eq!(agent.lines, ["tick"]);
+        assert_eq!(agent.beside.as_ref().unwrap().lines, ["tick"]);
+    }
+
+    #[test]
+    fn what_goes_on_after_the_turn_stays_with_what_started_it() {
+        let stage = |subtype: &str, data: Value| json!({"type": "workflow", "subtype": subtype, "data": data});
+        let mut it = Transcript::of(&kept(&[
+            user("go"),
+            call("bash"),
+            result("bash"),
+            stage(
+                "task_started",
+                json!({"task_id": "t", "tool_use_id": "bash", "task_type": "local_bash"}),
+            ),
+            end(),
+        ]));
+        // Its engine has another name for it.
+        let over = stage(
+            "task_updated",
+            json!({"task_id": "t", "patch": {"status": "killed"}}),
+        );
+        assert_eq!(it.hear(&told(over)).collect::<Vec<_>>(), [1]);
+        let Piece::Call(bash) = &*it.turns[1].pieces[0] else {
+            panic!()
+        };
+        assert_eq!(bash.beside.as_ref().unwrap().data["status"], "killed");
+        // Of those that nobody started here, each has its place, and none begins a turn.
+        for id in ["a", "b", "a"] {
+            let _ = it.hear(&told(stage("task_progress", json!({"task_id": id}))));
+        }
+        let alone = it.turns[1].pieces[1..].iter().map(|it| match &**it {
+            Piece::Beside(it) => (it.id.as_deref(), it.many),
+            _ => panic!(),
+        });
+        let alone: Vec<_> = alone.collect();
+        assert_eq!(alone, [(Some("a"), 2), (Some("b"), 1)]);
+        assert_eq!((it.turns.len(), it.runs.as_ref()), (2, None));
+        let task =
+            json!({"id": "a", "kind": "monitor", "started_at": "2026-12-27T10:00:00Z", "pid": 3});
+        let _ = it.hear(&told(
+            json!({"type": "active_tasks_update", "tasks": [task]}),
+        ));
+        assert_eq!(it.runs.as_ref().unwrap()[0].kind, "monitor");
+        assert_eq!((it.turn_of("a"), it.turn_of("none")), (Some(2), None));
+    }
+
+    #[test]
+    fn who_works_is_known_until_its_end() {
+        let agent = |id: &str| json!({"type": "tool_use", "id": id, "tool": "Agent", "input": {"description": "Look\nwell"}});
+        let mut it = Transcript::of(&kept(&[user("go"), agent("a"), agent("b")]));
+        let who = |it: &Transcript| {
+            let all = it.under_way().into_iter();
+            all.map(|it| (it.id, it.title.unwrap_or_default()))
+                .collect::<Vec<_>>()
+        };
+        let named = |all: &[&str]| {
+            all.iter()
+                .map(|it| (it.to_string(), "Look".to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(who(&it), [], "nothing works");
+        let _ = it.hear(&told(
+            json!({"type": "streaming_status", "is_streaming": true}),
+        ));
+        assert_eq!(who(&it), named(&["a", "b"]));
+        let _ = it.hear(&told(result("a")));
+        assert_eq!(who(&it), named(&["b"]));
+        // It gave a receipt, and goes on after the turn.
+        let goes = json!({"type": "background_output", "source": "assistant", "content": "I look.", "correlation_id": "a"});
+        for said in [
+            goes,
+            result("b"),
+            end(),
+            json!({"type": "streaming_status", "is_streaming": false}),
+        ] {
+            let _ = it.hear(&told(said));
+        }
+        assert_eq!(who(&it), named(&["a"]));
+        let over = json!({"type": "workflow", "subtype": "task_notification", "data": {"tool_use_id": "a"}});
+        let _ = it.hear(&told(over));
+        assert_eq!(who(&it), []);
     }
 
     #[test]
@@ -1133,6 +1698,58 @@ mod tests {
         assert!(again.works);
         let keys = |it: &Transcript| it.turns.iter().map(|it| it.key).collect::<Vec<_>>();
         assert_eq!(keys(&again), keys(&whole));
+    }
+
+    #[test]
+    fn a_turn_that_waits_says_for_what_until_it_goes_on() {
+        let status = |works: bool| json!({"type": "streaming_status", "is_streaming": works});
+        let notice = |kind: &str, severity: &str, at: i64, data: Value| json!({"type": "provider_notice", "kind": kind, "severity": severity, "message": "…", "data": data, "created_at": at});
+        let count = |attempt: u64| json!({"attempt": attempt, "max_attempts": 5, "delay_ms": 2000});
+        let retry = |n: u64, at: i64| notice("model_retry", "latency", at, count(n));
+        let locked = |at: i64| notice("credentials_locked", "action_required", at, Value::Null);
+        let mut it = Transcript::of(&kept(&[user("go")]));
+        let _ = changed(&mut it, status(true));
+        assert_eq!(it.held(), None);
+        // It counts from the first time, however many times it is said.
+        for (n, at) in [(1, 10), (2, 14)] {
+            assert_eq!(changed(&mut it, retry(n, at)), Vec::<usize>::new());
+        }
+        let hold = it.held().unwrap();
+        assert_eq!(hold.since, Some(10_000));
+        assert!(matches!(
+            hold.why,
+            Why::Model {
+                again: Some(Again {
+                    attempt: 2,
+                    of: 5,
+                    ..
+                }),
+                ..
+            }
+        ));
+        // Something else holds it now: that has a beginning of its own.
+        let _ = changed(&mut it, locked(20));
+        let _ = changed(&mut it, locked(25));
+        let safe = Hold {
+            why: Why::Safe,
+            since: Some(20_000),
+        };
+        assert_eq!(it.held(), Some(&safe));
+        let _ = changed(&mut it, delta("Here"));
+        assert_eq!(it.held(), None);
+        let _ = changed(&mut it, locked(30));
+        // A turn that is over waits for nothing, and neither does one that is read again long after.
+        let _ = changed(&mut it, end());
+        assert_eq!(it.held(), None);
+        let old = Transcript::of(&kept(&[user("go"), locked(3)]));
+        assert_eq!(old.held(), None);
+        let _ = changed(&mut it, status(true));
+        let _ = changed(&mut it, retry(1, 40));
+        let _ = changed(
+            &mut it,
+            notice("model_recovered", "diagnostic", 41, Value::Null),
+        );
+        assert_eq!(it.held(), None);
     }
 
     #[test]

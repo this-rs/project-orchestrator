@@ -79,15 +79,17 @@ pub fn gist(text: &str) -> String {
     said
 }
 
+/// Its first letter is a great one.
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|it| it.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
+}
+
 /// A name of the wire that has no word here: `in_review` → `In review`.
 pub fn spelled(name: &str) -> String {
     let said = name.replace('_', " ");
-    let said = said.trim();
-    let mut letters = said.chars();
-    match letters.next() {
-        Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => String::new(),
-    }
+    capital(said.trim())
 }
 
 /// What is left to show under the title: all of it, without what is the title already, as a heading or alone.

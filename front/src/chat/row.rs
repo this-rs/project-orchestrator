@@ -45,8 +45,14 @@ fn opened_by(it: &SpawnedBySeen, mirror: bool) -> (&'static str, String) {
     }
 }
 
+/// What it cost, when it is worth a word.
+pub fn cost(it: &ConversationSeen) -> Option<String> {
+    let usd = it.total_cost_usd.filter(|it| *it >= 0.005);
+    usd.map(|usd| format!("${usd:.2}"))
+}
+
 /// `claude-opus-4-5-20251101` is `opus-4-5`.
-fn short_model(model: &str) -> &str {
+pub fn short_model(model: &str) -> &str {
     let model = model.strip_prefix("claude-").unwrap_or(model);
     match model.rsplit_once('-') {
         Some((name, day)) if day.len() == 8 && day.bytes().all(|it| it.is_ascii_digit()) => name,
@@ -189,7 +195,7 @@ fn Facts(it: ConversationSeen) -> impl IntoView {
         (all.len() > 1 || known.is_none_or(|it| it.kind != "claude_code")).then_some(says)
     });
     let model = (!it.model.is_empty()).then(|| short_model(&it.model).to_string());
-    let costs = it.total_cost_usd.filter(|it| *it >= 0.005);
+    let costs = cost(&it);
     let origin = it.spawned_by.as_ref();
     let origin = origin.map(|origin| opened_by(origin, it.mirror_of.is_some()));
     // One without a project works in a folder that the server made: its name says nothing to anybody.
@@ -206,7 +212,7 @@ fn Facts(it: ConversationSeen) -> impl IntoView {
             <span>{trn!("chatA-page.messagesOne", "chatA-page.messagesMany", it.message_count)}</span>
             {move || provider.get().map(|it| view! { <span class="po-provider">{it}</span> })}
             {(mode.is_some() || model.is_some()).then(|| view! { <span title=it.model>{mode}<bdi>{model}</bdi></span> })}
-            {costs.map(|usd| view! { <span>{format!("${usd:.2}")}</span> })}
+            {costs.map(|it| view! { <span>{it}</span> })}
             {origin.map(|(tone, says)| view! { <span class=format!("po-origin po-origin--{tone}")>{icon(lu::LuGitBranch)}{says}</span> })}
         </p>
         <Subjects folder=folder all=subjects />

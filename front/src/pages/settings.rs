@@ -23,13 +23,6 @@ const MODELS: &str = "/api/chat/auto-models";
 const ROLES: &str = "/api/chat/roles";
 const LIMITS: &str = "/api/chat/delegation-limits";
 
-fn administrator() -> bool {
-    match session::using().get_untracked() {
-        Session::In(user) => user.is_none_or(|account| account.is_root),
-        _ => false,
-    }
-}
-
 fn save_button(open: RwSignal<bool>) -> impl IntoView {
     view! {
         <button type="button" class="vw-bouton vw-bouton--petit" on:click=move |_| open.set(true)>
@@ -49,7 +42,7 @@ fn succeeded(done: Callback<()>) -> impl Fn() + Copy + Send + 'static {
 #[component]
 pub fn Settings() -> impl IntoView {
     let personal = matches!(session::using().get_untracked(), Session::In(Some(_)));
-    let admin = administrator();
+    let admin = session::decides_for_all();
     let limits = reading(|| api::get::<DelegationLimits>(LIMITS));
     view! {
         <main class="po-alone">
@@ -332,7 +325,7 @@ fn ServerRoles(
     done: Callback<()>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
-    let admin = administrator();
+    let admin = session::decides_for_all();
     let chosen = |role: &Option<Role>| {
         role.as_ref()
             .map(|r| r.provider.clone())

@@ -44,6 +44,7 @@ MUETTES = {
 }
 # Le même refus des deux côtés : son code, sa raison.
 NEGATIFS = {
+    "/api/chat/sessions/{id}/spilled/{key}": (404, "aucune réponse n'a été coupée ici : `modules::chats` lit la route"),
     "/api/chat/team": (403, "réservée à une conversation"),
     "/api/epistemic/{id}/journal": (404, SANS_OBSERVATION),
     "/api/epistemic/{id}/standing": (404, SANS_OBSERVATION),

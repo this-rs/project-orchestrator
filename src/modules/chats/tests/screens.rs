@@ -1,12 +1,17 @@
 //! What the screens in Leptos read of a conversation is what it says, and what they say in it is understood.
 
 use po_contract::conversations::{
-    Ask, Consent, HistoryEvent, Permit, Point, QueueChange, Reference, Rename, Reply,
-    StartConversation, Statement, Usage, Waiting,
+    Ask, BesideTask, BesideTool, Consent, HistoryEvent, Permit, Point, QueueChange, Reference,
+    Rename, Reply, StartConversation, Statement, Usage, Waiting,
 };
 
+use po_contract::engines::{self, Engines, Move, Pick, Route, Think};
+
 use super::*;
-use crate::chat::types::ChatRequest;
+use crate::chat::effort::EffortChoice;
+use crate::chat::provider::cognitive::{LearningStage, ProviderRoutingMode, RoutingScope};
+use crate::chat::provider::listing;
+use crate::chat::types::{ChatRequest, ChatSession, SessionRoutingRequest};
 use crate::modules::live::conversation::Asks;
 
 /// As a socket tells it.
@@ -26,6 +31,7 @@ fn made(said: Value) -> ChatEvent {
 
 #[test]
 fn the_screens_read_each_event_that_they_show() {
+    const ID: &str = "0f3c2a10-0000-4000-8000-000000000002";
     let input = json!({"command": "ls"});
     let some = |it: &str| Some(it.to_string());
     let pairs = [
@@ -151,6 +157,7 @@ fn the_screens_read_each_event_that_they_show() {
                 model: some("m"),
                 stop_reason: some("completed"),
                 error_message: None,
+                error_code: None,
                 usage: Some(Usage {
                     input_tokens: Some(20),
                     output_tokens: Some(10),
@@ -185,11 +192,42 @@ fn the_screens_read_each_event_that_they_show() {
         ),
         (
             json!({"type": "system_init", "cli_session_id": "c", "model": "m", "tools": ["Bash"],
-                "mcp_servers": [{"name": "po", "status": "connected"}]}),
+                "mcp_servers": [{"name": "po", "status": "connected"}], "permission_mode": "default", "policy_mode": "ask",
+                "capabilities": {"images": false, "tools": true, "context_window": {"value": 8000, "source": "probed"}},
+                "degraded_features": ["message_queue"], "provider": {"id": "home", "kind": "openai_compatible"}}),
             Statement::SystemInit {
                 model: some("m"),
                 tools: vec!["Bash".into()],
                 mcp_servers: vec![json!({"name": "po", "status": "connected"})],
+                permission_mode: some("default"),
+                policy_mode: some("ask"),
+                capabilities: Some(engines::Capabilities {
+                    images: Some(false),
+                    tools: Some(true),
+                    context_window: Some(engines::Window { value: Some(8000) }),
+                    ..Default::default()
+                }),
+                degraded_features: Some(vec!["message_queue".into()]),
+                provider: Some(engines::Ran {
+                    id: "home".into(),
+                    kind: some("openai_compatible"),
+                }),
+            },
+        ),
+        (
+            json!({"type": "permission_mode_changed", "mode": "plan", "policy_mode": "plan_only"}),
+            Statement::PermissionModeChanged {
+                mode: "plan".into(),
+                policy_mode: some("plan_only"),
+            },
+        ),
+        (
+            json!({"type": "effort_changed", "effort": "high", "requested": "max", "source": "user", "reason": "not_supported"}),
+            Statement::EffortChanged {
+                effort: some("high"),
+                requested: some("max"),
+                source: some("user"),
+                reason: some("not_supported"),
             },
         ),
         (
@@ -235,6 +273,104 @@ fn the_screens_read_each_event_that_they_show() {
                 source: "Monitor".into(),
                 content: "tick".into(),
                 correlation_id: some("t"),
+                tool: None,
+            },
+        ),
+        (
+            json!({"type": "background_output", "source": "tool_result", "content": "", "received_at": "2026-12-27T00:00:00Z", "tool": {"name": "Read", "input": input, "is_error": true, "result_head": "no"}}),
+            Statement::BackgroundOutput {
+                source: "tool_result".into(),
+                content: String::new(),
+                correlation_id: None,
+                tool: Some(BesideTool {
+                    name: "Read".into(),
+                    input: Some(input.clone()),
+                    is_error: true,
+                    result_head: some("no"),
+                }),
+            },
+        ),
+        (
+            json!({"type": "workflow", "subtype": "task_started", "data": {"task_id": "t"}}),
+            Statement::Workflow {
+                subtype: "task_started".into(),
+                data: json!({"task_id": "t"}),
+            },
+        ),
+        (
+            json!({"type": "active_tasks_update", "tasks": [{"id": "t", "kind": "bash_background", "description": "d", "started_at": "2026-12-27T00:00:00Z", "last_seen_at": "2026-12-27T00:00:00Z", "pid": 3}]}),
+            Statement::ActiveTasksUpdate {
+                tasks: vec![BesideTask {
+                    id: "t".into(),
+                    kind: "bash_background".into(),
+                    description: "d".into(),
+                    started_at: "2026-12-27T00:00:00Z".into(),
+                }],
+            },
+        ),
+        (
+            json!({"type": "secret_request", "id": ID, "name": "KEY", "reason": "publish", "exists": true}),
+            Statement::SecretRequest {
+                id: ID.parse().unwrap(),
+                name: "KEY".into(),
+                reason: "publish".into(),
+                exists: true,
+            },
+        ),
+        (
+            json!({"type": "secret_request_resolved", "id": ID, "outcome": "granted"}),
+            Statement::SecretRequestResolved {
+                id: ID.parse().unwrap(),
+            },
+        ),
+        (
+            json!({"type": "provider_notice", "kind": "model_retry", "code": "overloaded", "message": "again", "severity": "latency",
+                "data": {"attempt": 1, "max_attempts": 5, "delay_ms": 2000}}),
+            Statement::ProviderNotice {
+                kind: "model_retry".into(),
+                code: some("overloaded"),
+                message: "again".into(),
+                severity: "latency".into(),
+                data: Some(json!({"attempt": 1, "max_attempts": 5, "delay_ms": 2000})),
+            },
+        ),
+        (
+            json!({"type": "provider_outage", "provider_id": "home", "phase": "up", "failures": 0,
+                "started_at": "2026-12-27T00:00:00Z", "duration_ms": 65000}),
+            Statement::ProviderOutage {
+                provider_id: "home".into(),
+                phase: "up".into(),
+                cause: None,
+                failures: 0,
+                duration_ms: Some(65_000),
+            },
+        ),
+        (
+            json!({"type": "provider_switched", "session_id": "s", "from_provider": "a", "to_provider": "b", "model": "m", "relayed_entries": 4}),
+            Statement::ProviderSwitched {
+                from_provider: "a".into(),
+                to_provider: "b".into(),
+                model: "m".into(),
+                relayed_entries: Some(4),
+                omitted_entries: None,
+            },
+        ),
+        (
+            json!({"type": "conversation_relayed", "from_session_id": "s", "to_session_id": "t", "from_provider": "a", "to_provider": "b",
+                "relayed_entries": 4, "omitted_entries": 1, "moved_by": "auto"}),
+            Statement::ConversationRelayed {
+                to_session_id: "t".into(),
+                from_provider: "a".into(),
+                to_provider: "b".into(),
+                relayed_entries: 4,
+                omitted_entries: 1,
+                moved_by: some("auto"),
+            },
+        ),
+        (
+            json!({"type": "session_closed", "session_id": "s", "reason": "idle"}),
+            Statement::SessionClosed {
+                reason: some("idle"),
             },
         ),
         // One that they do not show.
@@ -341,6 +477,10 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
         json!({"content": "hi", "attachments": [id], "refs": named})
     );
     serde_json::from_value::<crate::modules::chats::talk::Message>(next).unwrap();
+    let pool = ["m", "n"].map(|model| Pick {
+        provider: "e".into(),
+        model: model.into(),
+    });
     let first = StartConversation {
         message: "hi",
         cwd: "/w",
@@ -348,12 +488,26 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
         project_slug: Some("p"),
         attachments: &[id],
         refs: &refs,
+        permission_mode: Some("plan_only"),
+        provider: Some("e"),
+        model: Some("m"),
+        routing_mode: Some("mixed"),
+        routing_pool: &pool,
+        effort: Some("high"),
     };
     let first = serde_json::to_value(first).unwrap();
     let first: ChatRequest = serde_json::from_value(first).unwrap();
     assert_eq!((first.message.as_str(), first.cwd.as_str()), ("hi", "/w"));
     assert_eq!((first.attachments, json!(first.refs)), (vec![id], named));
     assert_eq!(first.project_slug.as_deref(), Some("p"));
+    assert_eq!(first.permission_mode.as_deref(), Some("plan_only"));
+    let named = (first.provider.as_deref(), first.model.as_deref());
+    assert_eq!(named, (Some("e"), Some("m")));
+    assert_eq!(
+        json!([first.routing_mode, first.routing_pool]),
+        json!(["mixed", pool])
+    );
+    assert_eq!(first.effort.as_deref(), Some("high"));
     assert_eq!(first.workspace_slug.as_deref(), Some("w"));
     assert_eq!(
         serde_json::to_value(Permit {
@@ -366,5 +520,94 @@ fn what_the_screens_say_in_a_conversation_is_understood() {
     assert_eq!(
         serde_json::to_value(Rename { title: "a" }).unwrap(),
         json!({"title": "a"})
+    );
+}
+
+#[test]
+fn what_the_screens_change_of_a_conversation_is_understood() {
+    let pool = [Pick {
+        provider: "e".into(),
+        model: "m".into(),
+    }];
+    let route = |auto, routing_pool| {
+        let said = serde_json::to_value(Route { auto, routing_pool }).unwrap();
+        serde_json::from_value::<SessionRoutingRequest>(said).unwrap()
+    };
+    let to_po = route(true, &[]);
+    assert_eq!((to_po.auto, to_po.routing_pool.len()), (true, 0));
+    let to_one = route(false, &pool);
+    assert_eq!(
+        (to_one.auto, json!(to_one.routing_pool)),
+        (false, json!(pool))
+    );
+    for (effort, expected) in [
+        (None, None),
+        (Some("auto"), Some("auto")),
+        (Some("max"), Some("max")),
+    ] {
+        let said = serde_json::to_value(Think { effort }).unwrap();
+        let read = EffortChoice::from_body(&said).unwrap();
+        assert_eq!(read.map(EffortChoice::as_str), expected);
+    }
+    let id = Uuid::new_v4();
+    let refs = [Point {
+        kind: "plan".into(),
+        id: id.to_string(),
+    }];
+    let to = Move {
+        provider: "e",
+        model: "m",
+        message: "go on",
+        attachments: &[id],
+        refs: &refs,
+    };
+    let to = serde_json::to_value(to).unwrap();
+    serde_json::from_value::<crate::modules::chats::talk::Elsewhere>(to).unwrap();
+}
+
+/// What a conversation runs on, and what it could.
+#[test]
+fn the_screens_read_the_engines() {
+    let said = json!({
+        "id": Uuid::new_v4(), "cwd": "/w", "model": "m", "created_at": "2026-12-27T00:00:00Z", "updated_at": "2026-12-27T00:00:00Z",
+        "message_count": 1, "provider_id": "e", "routed_by": "request", "routing_mode": "mixed",
+        "routing_pool": [{"provider": "e", "model": "m"}], "effort": "high", "effort_applied": "medium",
+        "capabilities": {"images": true, "set_model_live": false},
+    });
+    let session: ChatSession = serde_json::from_value(said).unwrap();
+    let read = serde_json::to_value(session).unwrap();
+    let read: po_contract::conversations::ConversationSeen = serde_json::from_value(read).unwrap();
+    let runs = read.runs;
+    let said = [
+        &runs.routing_mode,
+        &runs.routed_by,
+        &runs.effort,
+        &runs.effort_applied,
+    ];
+    let said = said.map(|it| it.as_deref().unwrap_or_default());
+    assert_eq!(said, ["mixed", "request", "high", "medium"]);
+    assert_eq!(runs.routing_pool.unwrap()[0].model, "m");
+    assert_eq!(runs.capabilities.unwrap().set_model_live, Some(false));
+
+    let health = listing::HealthEntry::unknown();
+    let claude = listing::builtin_claude_code(health, vec![], true);
+    let mut all = listing::assemble(vec![claude], None, true, &[]);
+    all.routing = Some(listing::RoutingSummary {
+        mode: ProviderRoutingMode::Full,
+        stage: LearningStage::Shadow,
+        scope: RoutingScope::Global,
+    });
+    let read: Engines = serde_json::from_value(serde_json::to_value(all).unwrap()).unwrap();
+    assert_eq!(read.default_provider.as_deref(), Some("claude-code"));
+    let claude = &read.providers[0];
+    assert_eq!(
+        (claude.kind.as_str(), claude.health.state.as_str()),
+        ("claude_code", "unknown")
+    );
+    assert_eq!(claude.allowed_for_project, Some(true));
+    let rule = read.routing.unwrap();
+    assert_eq!(
+        (rule.mode.as_str(), rule.stage.as_str()),
+        ("full", "shadow")
     );
 }
