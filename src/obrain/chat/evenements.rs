@@ -447,8 +447,8 @@ impl ObrainGraphStore {
     }
 
     /// For a base copied from Neo4j: reads every event once, so that none is found unreadable later, and
-    /// counts in each session the turns that its events recorded. Answers how many events it read.
-    pub async fn reprendre_les_conversations(&self) -> Result<usize> {
+    /// counts in each session the turns that its events recorded.
+    pub async fn reprendre_les_conversations(&self) -> Result<Repris> {
         let mut lus = 0;
         for session in self.sessions_dans_l_ordre()? {
             let lire = |db: &ObrainDB, places: Vec<Place>| {
@@ -467,8 +467,22 @@ impl ObrainGraphStore {
             self.compter_les_tours(session, tours).await?;
             lus += siens;
         }
-        Ok(lus)
+        let tous = self.lire(|db, _| Ok(etiquettes::noeuds(db, EVENEMENT).len()))?;
+        Ok(Repris {
+            lus,
+            sans_conversation: tous.saturating_sub(lus),
+        })
     }
+}
+
+/// What [`ObrainGraphStore::reprendre_les_conversations`] went through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Repris {
+    /// The events read, each in its conversation.
+    pub lus: usize,
+    /// The events that no conversation holds: they were already so in the base this one is a copy of. They
+    /// stay in the graph, and no history shows them.
+    pub sans_conversation: usize,
 }
 
 /// Every event of a session goes, inside [`ecritures`].

@@ -414,10 +414,13 @@ async fn a_copied_base_is_read_through_once() {
     let named = session.to_string();
     let store = hurt(store, &path, move |db| {
         db.remove_node_property(node_of(db, "ChatSession", "id", &named), "_tours");
+        // Its conversation went without it, before the copy.
+        db.create_node(&["ChatEvent"]);
     });
     let store = store.await;
     assert_eq!(turns(&store).await, []);
-    assert_eq!(store.reprendre_les_conversations().await.unwrap(), 3);
+    let read = store.reprendre_les_conversations().await.unwrap();
+    assert_eq!((read.lus, read.sans_conversation), (3, 1));
     assert_eq!(turns(&store).await, [("low".to_string(), 1, 0, 0)]);
     assert_eq!(turns(&again(&store, &path).await).await.len(), 1);
 
