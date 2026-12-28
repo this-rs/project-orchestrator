@@ -1,3 +1,6 @@
+mod anchors;
+use anchors::{Editor, Manage};
+
 use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::conversations::{AnchorSeen, Anchored, AnchoredPage};
@@ -14,13 +17,14 @@ use crate::ui::{Empty, Fact, RelativeTime, Row, Rows, RowsToCome, Section, Tone,
 /// The conversations about one thing.
 #[component]
 pub fn Conversations(
-    /// `decision`, `note`: what they are about, on the wire.
+    /// `decision`, `note`, `task` or `plan` on the wire.
     of: &'static str,
     id: Uuid,
 ) -> impl IntoView {
     const AT_ONCE: usize = 20;
     let (here, live) = (Here::using(), live::using());
     let most = RwSignal::new(AT_ONCE);
+    let editor = RwSignal::new(None::<Editor>);
     let page = reading(move || {
         live.follow(EntityType::ChatSession);
         let limit = most.get().min(100).to_string();
@@ -34,6 +38,7 @@ pub fn Conversations(
         async move { api::get::<AnchoredPage>(&at).await }
     });
     let row = move |Anchored { session, anchor }: Anchored| {
+        let selected = session.clone();
         let title = crate::chat::title_of(&session);
         let title = title.unwrap_or_else(|| tr!("anchors.linked.untitled"));
         let AnchorSeen { roles, state, .. } = anchor;
@@ -47,6 +52,12 @@ pub fn Conversations(
         let (tone, state) = anchor_state(&state);
         view! {
             <Row title=title href=here.leads_to("chat_session", &session.id.to_string())
+                menu=ViewFnOnce::from(move || view! {
+                    <button type="button" class="vw-bouton vw-bouton--petit po-menu-button"
+                        on:click=move |_| editor.set(Some(Editor::Session(selected.clone())))>
+                        {tr!("front.anchorForm.manage")}
+                    </button>
+                })
                 leading=ViewFnOnce::from(|| icon(lu::LuMessageSquare))
                 trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
                 facts=ViewFnOnce::from(move || view! {
@@ -62,6 +73,12 @@ pub fn Conversations(
     };
     view! {
         <Section title=tr!("anchors.linked.title") says=tr!("anchors.linked.description")
+            action=ViewFnOnce::from(move || view! {
+                <button type="button" class="vw-bouton vw-bouton--petit"
+                    on:click=move |_| editor.set(Some(Editor::Choose))>
+                    {tr!("front.anchorForm.link")}
+                </button>
+            })
             count=Signal::derive(move || page.ready().filter(|page| page.next_cursor.is_none()).map(|page| page.items.len()))>
             {move || match page.get() {
                 Answer::Waiting => view! { <RowsToCome rows=2 /> }.into_any(),
@@ -80,6 +97,7 @@ pub fn Conversations(
                 }.into_any(),
             }}
         </Section>
+        <Manage of=of id=id editor=editor refresh=Callback::new(move |()| page.again()) />
     }
 }
 

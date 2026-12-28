@@ -36,10 +36,13 @@ env:
 jobs:
   parite:
     name: Parité REST Neo4j / Obrain
-    # Un brouillon ne la déclenche pas : une compilation complète, puis deux lectures de toutes les routes.
-    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    # Sur la branche de qualification, les bases éphémères sont aussi
+    # vérifiées avant la revue. Les autres brouillons restent inchangés.
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/qualify-leptos-cutover')
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # L’exécution 52168826079 a pris 104 min avant les deux répétitions.
+    # Les 120 min ont expiré pendant le dernier retour après 301 lectures.
+    timeout-minutes: 180
     permissions:
       contents: read
       packages: read
@@ -101,6 +104,7 @@ jobs:
 
       # Une compilation pour tout : elle donne aussi `target/debug/orchestrator`.
       - name: Copier un Neo4j réel (G7)
+        id: copie
         env:
           PO_MIGRATION_TEST_NEO4J: bolt://127.0.0.1:17687
         run: |
@@ -110,22 +114,29 @@ jobs:
           grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' /tmp/copie.log
 
       # Les tests laissent leurs nœuds d'essai, et ne videraient plus une base de cette taille.
+      # Une erreur de l'oracle interrompt le travail avant la compilation.
+      # Si un test G7 échoue après compilation, les autres mesures restent utiles.
+      - name: Vérifier la présence du serveur pour les mesures suivantes
+        id: binaire
+        if: ${{ !cancelled() && (steps.copie.outcome == 'success' || steps.copie.outcome == 'failure') }}
+        run: test -x target/debug/orchestrator
+
       - name: Vider la source, et lui donner des recherches exactes
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.binaire.outcome == 'success' }}
         run: |
           docker exec ${{ job.services.neo4j.id }} cypher-shell 'MATCH (n) DETACH DELETE n'
           docker exec -i ${{ job.services.neo4j.id }} cypher-shell < tests/parite/index.cypher
 
       - name: Lire les mêmes routes sur la source et sur la copie (G6)
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.binaire.outcome == 'success' }}
         env:
           NEO4J_URI: bolt://127.0.0.1:17687
           MEILISEARCH_URL: http://127.0.0.1:17700
           MEILISEARCH_KEY: test-master-key
-        run: tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
+        run: bash tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite"
 
       - name: Relever la forme de la source, puis la vider
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.binaire.outcome == 'success' }}
         env:
           BASE: ${{ job.services.neo4j.id }}
         run: |
@@ -139,7 +150,7 @@ jobs:
           python3 tests/parite/parite_rest.py schema "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/parite/copie.json"
 
       - name: Rendre la copie à Neo4j après d'autres écritures, et relire les mêmes routes (G10)
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.binaire.outcome == 'success' }}
         env:
           BASE: ${{ job.services.neo4j.id }}
           NEO4J_URI: bolt://127.0.0.1:17687
@@ -147,7 +158,7 @@ jobs:
           MEILISEARCH_KEY: test-master-key
         run: |
           etat=0
-          tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite" retour || etat=1
+          bash tests/parite/parite.sh target/debug/orchestrator "$RUNNER_TEMP/parite" retour || etat=1
           docker exec -i "$BASE" cypher-shell --format plain < tests/parite/forme.cypher |
             tail -n +2 | tr -d '"' > "$RUNNER_TEMP/forme-rendue.txt"
           python3 tests/parite/parite_rest.py formes "$RUNNER_TEMP/forme-source.txt" "$RUNNER_TEMP/forme-rendue.txt" || etat=1
@@ -156,7 +167,7 @@ jobs:
       # La commande à jouer sur la vraie base. Ici, sur celle qui vient d'être rendue : sans journal, comme la première
       # fois, puis avec les lectures du banc.
       - name: Répéter la bascule de bout en bout (G7 à G10)
-        if: success() || failure()
+        if: ${{ !cancelled() && steps.binaire.outcome == 'success' }}
         env:
           NEO4J: ${{ job.services.neo4j.id }}
           MEILISEARCH: ${{ job.services.meilisearch.id }}
@@ -172,6 +183,7 @@ jobs:
         run: |
           for tableau in parite/rapport parite/monde-retour parite/monde-bis-retour \
             repetition-sans-journal/repetition repetition/repetition repetition/rejeu repetition/rejeu-retour; do
+            test -f "$RUNNER_TEMP/$tableau.md" || continue
             printf '\n## %s\n\n' "$tableau"
             cat "$RUNNER_TEMP/$tableau.md" || true
           done | tee -a "$GITHUB_STEP_SUMMARY"
@@ -182,5 +194,20 @@ jobs:
         with:
           name: parite-rest
           path: ${{ runner.temp }}/parite/*.*
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Conserver les rapports déjà publiés dans le résumé, même si le dernier
+      # retour est interrompu. Ne pas archiver les copies des bases ni le journal.
+      - name: Garder les mesures des deux répétitions
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: parite-repetitions
+          path: |
+            ${{ runner.temp }}/repetition-sans-journal/repetition.md
+            ${{ runner.temp }}/repetition/repetition.md
+            ${{ runner.temp }}/repetition/rejeu.md
+            ${{ runner.temp }}/repetition/rejeu-retour.md
           retention-days: 7
           if-no-files-found: ignore

@@ -81,7 +81,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/runner" --no-save playwright@1.62.1
           export NODE_PATH="$RUNNER_TEMP/runner/node_modules"
           "$NODE_PATH/.bin/playwright" install --with-deps chromium
-          python3 e2e/launch.py --react react/dist node e2e/convergence.cjs > "$RUNNER_TEMP/convergence.json"
+          python3 e2e/launch.py --without-checkout --react react/dist node e2e/convergence.cjs > "$RUNNER_TEMP/convergence.json"
           python3 -c 'import json,sys; assert not json.load(open(sys.argv[1]))["skipped"]' "$RUNNER_TEMP/convergence.json"
       - uses: actions/upload-artifact@v7
         with:

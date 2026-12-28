@@ -2,6 +2,8 @@
 
 The test launches Chromium on the two applications served by one Project Orchestrator process. The React notes list and detail run at `/workspace/<slug>/notes` and the Leptos equivalents at `/next/workspace/<slug>/notes`. They share the browser session. Mutations come from independent authenticated HTTP requests.
 
+The notes test uses a software project without a checkout. At creation and every reopen, the launcher checks its identity and the absence of watched paths and projects. This avoids starting source-based skill discovery alongside maintenance. The background heartbeat still runs. Every returned note must match a confirmed write, including the complete unfiltered list. The separate watcher scenario continues to use a real source directory.
+
 ## Revisions to run together
 
 - [Project Orchestrator #1610](https://github.com/this-rs/project-orchestrator/pull/1610) carries the server, Leptos application and this suite.
@@ -25,7 +27,7 @@ tools="$(mktemp -d)"
 npm install --prefix "$tools" --no-save playwright@1.62.1
 "$tools/node_modules/.bin/playwright" install chromium
 export NODE_PATH="$tools/node_modules"
-PO_TEST_SEMANTIC=1 python3 e2e/launch.py node e2e/convergence.cjs > convergence.json
+PO_TEST_SEMANTIC=1 python3 e2e/launch.py --without-checkout node e2e/convergence.cjs > convergence.json
 ```
 
 Use `PO_CHROMIUM=/absolute/path/to/chromium` for an existing browser. The launcher's `--binary`, `--react` and `--next` options precede `node` and override the built executable and asset directories. The launcher creates a temporary database, test account, workspace and project, and checks the native backend and both HTML entry points before running the browser. The restart opens the same database with creation disabled. The test refuses non-loopback origins and a nonempty notes fixture. It only deletes IDs it created. Use the launcher with a disposable database.
@@ -41,6 +43,23 @@ cargo test --locked --no-default-features --features mock-store --lib filtered_s
 Its three synchronous waves of 1,500 events overflow the real broadcast receiver. It checks the server-generated `missed` message and the next filtered write on both the legacy and opt-in sockets. It does not involve a browser. The browser test controls downstream loss separately so that the affected screens and the exact missing operation are reproducible.
 
 The default burst is 1,500 real PATCH requests with eight concurrent workers and a GET to confirm each write. Increase it with `PO_TEST_BURST` or set it to `0` for development. `PO_TEST_TIMEOUT_MS` defaults to 45,000 per convergence assertion. `PO_TEST_SEMANTIC=1` starts the repository's deterministic vector fixture and tests the search endpoint and native index. It does not evaluate model quality. Disabled tests are listed under `skipped`. Require exit code 0, the full workload and an empty `skipped` for a complete run.
+
+## Native receiver overflow with two live Chromium tabs
+
+Use the Playwright prefix above. Only the Rust client is needed. From the repository root, with Trunk, Chromium and the WebAssembly target installed, run
+
+```sh
+lab=$(mktemp -d)
+(cd front && trunk build --locked --release --dist "$lab/dist/next")
+PO_LAG_DIST="$lab/dist" PO_LAG_REPORT="$lab/receiver-lag.json" \
+  cargo test --locked --no-default-features --features obrain-backend --lib -- \
+  --ignored chromium_recovers_after_real_receiver_lag --nocapture --test-threads=1
+test -s "$lab/receiver-lag.json"
+```
+
+The test owns a temporary Obrain database and both listeners of one PO router. Chromium uses the first listener. A second listener continues processing writes while the first listener is paused. Each of three rounds creates, changes and deletes one note of each type. A separate native subscriber checks the six IDs before the test publishes 1,500 unrelated plan notifications. These notifications displace the note events in the server queue. The client observes frames through Playwright without rewriting them.
+
+The report needs three rounds with two successful views apiece. Each view must see the server's loss marker, a different revision and the full ordered result of its own filter, with no delivered note events, reconnection or page reload. The unfiltered view must read beyond offset 100. The synthetic plan notifications in this experiment are distinct from the 1,500 persisted note updates in the relay experiment. The pause controls the schedule and measures recovery after release. It does not measure typical server load.
 
 ## Evidence and failure modes
 

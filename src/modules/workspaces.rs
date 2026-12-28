@@ -17,7 +17,7 @@ use axum::routing::get;
 use axum::Router;
 use chrono::Utc;
 use po_contract::projects::AddProjectRequest;
-use po_contract::workspaces::{CreateWorkspaceRequest, UpdateWorkspaceRequest};
+use po_contract::workspaces::{slug_of, CreateWorkspaceRequest, UpdateWorkspaceRequest};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -219,13 +219,6 @@ impl Delete for Workspaces {
         self.0.delete_workspace(id).await?;
         Ok(event(id, CrudAction::Deleted))
     }
-}
-
-/// The slug that a name gives: it may not be one ([`validate_slug`]).
-fn slug_of(name: &str) -> String {
-    let name = name.to_lowercase().replace(' ', "-");
-    let kept = |c: &char| c.is_alphanumeric() || *c == '-';
-    name.chars().filter(kept).collect()
 }
 
 /// From 2 to 64 lowercase letters, digits and hyphens; it begins and ends with a letter or a digit.

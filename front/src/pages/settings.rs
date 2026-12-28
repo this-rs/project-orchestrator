@@ -16,12 +16,18 @@ use crate::session::{self, Session};
 use crate::tr;
 use crate::ui::{Choice, Fact, Facts, Field, Form, Page, Row, Section, Select, use_notices};
 
+mod catalog_policy;
+mod chat_policy;
+mod checks;
 mod desktop;
+mod routing;
 
 const PROVIDERS: &str = "/api/chat/providers";
 const MODELS: &str = "/api/chat/auto-models";
 const ROLES: &str = "/api/chat/roles";
 const LIMITS: &str = "/api/chat/delegation-limits";
+
+pub(super) use crate::session::decides_for_all as administrator;
 
 fn save_button(open: RwSignal<bool>) -> impl IntoView {
     view! {
@@ -51,6 +57,7 @@ pub fn Settings() -> impl IntoView {
                 <a class="po-link" href="/next/providers">{tr!("front.settings.providers")}</a>
                 {(admin && desktop::available()).then(|| view! { <desktop::Preferences /> })}
                 {personal.then(|| view! { <MyModels /> })}
+                {admin.then(|| view! { <chat_policy::ChatPolicy /> })}
                 {show(limits, move |data| {
                     let edit = RwSignal::new(false);
                     let done = Callback::new(move |()| limits.again());
@@ -188,6 +195,7 @@ pub fn Providers() -> impl IntoView {
     let roles = reading(|| api::get::<Roles>(ROLES));
     let create = RwSignal::new(false);
     let can_add = matches!(session::using().get_untracked(), Session::In(Some(_)));
+    let admin = administrator();
     let done = Callback::new(move |()| providers.again());
     view! {
         <main class="po-alone">
@@ -219,6 +227,7 @@ pub fn Providers() -> impl IntoView {
                     }))}
                     {move || create.get().then(|| view! { <Instance open=create done=done /> })}
                 </Section>
+                {admin.then(|| view! { <catalog_policy::CatalogPolicy /> <routing::Routing /> <checks::Checks /> })}
                 {show(roles, move |current| {
                     view! { <ServerRoles current=current providers=providers done=Callback::new(move |()| roles.again()) /> }.into_any()
                 })}

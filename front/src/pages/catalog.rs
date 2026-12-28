@@ -9,6 +9,7 @@ use po_contract::catalog::{
     FeatureGraphSeen, FeatureGraphsSeen, Heading, PersonaSeen, ProtocolSeen,
 };
 use po_contract::events::EntityType;
+use po_contract::skills::SkillSeen;
 use po_contract::workspaces::ProjectProfile;
 use serde::Serialize;
 use uuid::Uuid;
@@ -20,7 +21,7 @@ use super::projects::page_of;
 use crate::address::{keep, settle};
 use crate::api::{self, Asked, Failure, with_query};
 use crate::live;
-use crate::nav::Concept;
+use crate::nav::{self, Concept};
 use crate::reading::{Answer, Known, Shape, reading};
 use crate::shell::{Here, all_of};
 use crate::tr;
@@ -31,6 +32,7 @@ use crate::ui::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Catalog {
+    Skills,
     Personas,
     Protocols,
     FeatureGraphs,
@@ -38,6 +40,7 @@ enum Catalog {
 
 #[derive(Clone, PartialEq, Serialize)]
 enum Item {
+    Skill(SkillSeen),
     Persona(PersonaSeen),
     Protocol(ProtocolSeen),
     Graph(FeatureGraphSeen),
@@ -52,6 +55,7 @@ impl Known for Item {
 impl Item {
     fn heading(&self) -> &Heading {
         match self {
+            Self::Skill(it) => &it.heading,
             Self::Persona(it) => &it.heading,
             Self::Protocol(it) => &it.heading,
             Self::Graph(it) => &it.heading,
@@ -74,6 +78,9 @@ impl Item {
 
     fn summary(&self) -> String {
         match self {
+            Self::Skill(it) => format!("{} · v{} · {}", it.status, it.version, it.tags.join(", "))
+                .trim_end_matches(" · ")
+                .to_owned(),
             Self::Persona(it) => format!(
                 "{} · {}",
                 it.status,
@@ -91,6 +98,7 @@ impl Item {
 impl Catalog {
     fn concept(self) -> Concept {
         match self {
+            Self::Skills => Concept::Skills,
             Self::Personas => Concept::Personas,
             Self::Protocols => Concept::Protocols,
             Self::FeatureGraphs => Concept::FeatureGraphs,
@@ -99,6 +107,7 @@ impl Catalog {
 
     fn event(self) -> EntityType {
         match self {
+            Self::Skills => EntityType::Skill,
             Self::Personas => EntityType::Persona,
             Self::Protocols => EntityType::Protocol,
             Self::FeatureGraphs => EntityType::FeatureGraph,
@@ -107,6 +116,7 @@ impl Catalog {
 
     fn path(self) -> &'static str {
         match self {
+            Self::Skills => "/api/skills",
             Self::Personas => "/api/personas",
             Self::Protocols => "/api/protocols",
             Self::FeatureGraphs => "/api/feature-graphs",
@@ -129,8 +139,13 @@ impl Catalog {
         let query = [("project_id", Some(id.as_str()))];
         let at = self.path();
         let mut items: Vec<Item> = match self {
+            Self::Skills => all_of(at, &query)
+                .await?
+                .into_iter()
+                .map(Item::Skill)
+                .collect(),
             Self::Personas => {
-                // Protocols already include global entries. Personas expose a separate route.
+                // Skills and protocols already include global entries. Personas expose a separate route.
                 let mut people = all_of::<PersonaSeen>(at, &query).await?;
                 let global = api::get::<Vec<PersonaSeen>>("/api/personas/global").await?;
                 people.extend(
@@ -160,6 +175,7 @@ impl Catalog {
     async fn one(self, id: Uuid) -> Asked<Item> {
         let at = format!("{}/{id}", self.path());
         match self {
+            Self::Skills => api::get(&at).await.map(Item::Skill),
             Self::Personas => api::get(&at).await.map(Item::Persona),
             Self::Protocols => api::get(&at).await.map(Item::Protocol),
             Self::FeatureGraphs => api::get(&at).await.map(Item::Graph),
@@ -167,6 +183,14 @@ impl Catalog {
     }
 }
 
+#[component]
+pub fn Skills() -> impl IntoView {
+    catalog(Catalog::Skills)
+}
+#[component]
+pub fn Skill() -> impl IntoView {
+    detail(Catalog::Skills)
+}
 #[component]
 pub fn Personas() -> impl IntoView {
     catalog(Catalog::Personas)
@@ -274,6 +298,10 @@ fn catalog(kind: Catalog) -> impl IntoView {
             })
             under=ViewFnOnce::from(move || view! {
                 <div class="po-filters-line">
+                    <a class="vw-bouton" href=move || kind.concept().manage_at(&here.slug.read())>{tr!("front.catalog.manage")}</a>
+                    {(kind == Catalog::Skills).then(|| view! {
+                        <a class="vw-bouton" href=move || nav::explore_skills(&here.slug.read())>{tr!("siteSkills.skills.tabs.label")}</a>
+                    })}
                     <Search words=typed hint=tr!("front.catalog.search") />
                     <Select label=tr!("forms.field.project") choices=choices value=selected />
                 </div>
@@ -348,7 +376,7 @@ fn Entries(
     }
 }
 
-fn unavailable() -> Failure {
+pub(super) fn unavailable() -> Failure {
     Failure::Refused {
         status: 404,
         why: String::new(),
@@ -413,10 +441,16 @@ fn detail(kind: Catalog) -> impl IntoView {
                             }.into_any()
                         }
                     });
+                    let explore = (kind == Catalog::Skills).then(|| {
+                        let id = item.id();
+                        view! {
+                            <a class="vw-bouton" href=move || nav::explore_skill(&here.slug.read(), id)>{tr!("siteSkills.skillDetail.sections.details")}</a>
+                        }
+                    });
                     let facts = facts(here, &item);
                     view! {
                         <Page title=item.title() says=heading.description.clone().unwrap_or_default()
-                            action=ViewFnOnce::from(move || action)>
+                            action=ViewFnOnce::from(move || view! { {explore}{action} })>
                             <Section title=tr!("planDetail.details.title")><Facts items=facts /></Section>
                             {match item {
                                 Item::Protocol(protocol) => workflow(protocol).into_any(),
@@ -482,6 +516,27 @@ fn facts(here: Here, item: &Item) -> Vec<(String, AnyView)> {
         ]
     };
     match item {
+        Item::Skill(it) => {
+            facts.extend(activity(
+                &it.status.to_string(),
+                it.energy,
+                it.activation_count,
+            ));
+            facts.extend([
+                (
+                    tr!("forms.field.version"),
+                    it.version.to_string().into_any(),
+                ),
+                (Concept::Notes.name(), it.note_count.to_string().into_any()),
+                (
+                    Concept::Decisions.name(),
+                    it.decision_count.to_string().into_any(),
+                ),
+            ]);
+            if !it.tags.is_empty() {
+                facts.push((tr!("forms.field.tags"), it.tags.join(", ").into_any()));
+            }
+        }
         Item::Persona(it) => {
             facts.extend(activity(&it.status, it.energy, it.activation_count));
             facts.push((tr!("anchors.role.origin"), it.origin.clone().into_any()));
@@ -591,6 +646,7 @@ mod tests {
         let here = Uuid::from_u128(1);
         let elsewhere = Uuid::from_u128(2);
         for kind in [
+            Catalog::Skills,
             Catalog::Personas,
             Catalog::Protocols,
             Catalog::FeatureGraphs,

@@ -493,6 +493,7 @@ fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -
         Voice::Person => ("po-turn po-turn--person", tr!("front.chat.user")),
         Voice::Assistant => ("po-turn", tr!("front.chat.assistant")),
     };
+    let speaker = Memo::new(move |_| turn.with(Turn::speaker));
     let blocks = Memo::new(move |_| turn.with(called::blocks));
     let end = Memo::new(move |_| turn.with(|turn| turn.end.clone()));
     let at = Memo::new(move |_| turn.with(|turn| turn.at));
@@ -562,8 +563,11 @@ fn Speaks(key: i64, turn: ArcRwSignal<Turn>, heard: Heard, mirror: Memo<bool>) -
         Voice::Assistant => pieces.into_any(),
     };
     view! {
-        <li class=class class=("po-turn--found", move || heard.found.get() == Some(key)) id=format!("turn-{key}") data-chat-voice=if voice == Voice::Person { "person" } else { "assistant" }>
-            <span class="po-unseen">{named}</span>
+        <li class=class class=("po-turn--found", move || heard.found.get() == Some(key)) id=format!("turn-{key}") data-chat-voice=move || speaker.get().map(|voice| match voice {
+            Voice::Person => "person",
+            Voice::Assistant => "assistant",
+        })>
+            <span class="po-unseen">{move || speaker.get().map(|_| named.clone())}</span>
             {pieces}
             {foot}
         </li>

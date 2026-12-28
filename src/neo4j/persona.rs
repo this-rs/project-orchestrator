@@ -610,7 +610,7 @@ impl Neo4jClient {
 
     /// Add KNOWS relation: Persona -> File (with weight, MERGE + SET)
     /// Accepts both absolute paths (/Users/.../src/foo.rs) and relative paths (src/foo.rs).
-    /// Relative paths are matched with ENDS WITH + '/' prefix guard to avoid partial matches: of
+    /// Relative paths match exactly or after a slash. Of
     /// several files, one of the project of the persona, then the one nearest to the root.
     pub async fn add_persona_file(
         &self,
@@ -629,7 +629,7 @@ impl Neo4jClient {
         } else {
             r#"
             MATCH (p:Persona {id: $persona_id}), (f:File)
-            WHERE f.path ENDS WITH $file_path AND f.path ENDS WITH ('/' + $file_path)
+            WHERE (f.path = $file_path OR f.path ENDS WITH ('/' + $file_path))
             WITH p, f
             ORDER BY coalesce(f.project_id = p.project_id, false) DESC, size(f.path), f.path
             LIMIT 1
@@ -659,7 +659,7 @@ impl Neo4jClient {
         } else {
             r#"
             MATCH (p:Persona {id: $persona_id})-[r:KNOWS]->(f:File)
-            WHERE f.path ENDS WITH $file_path AND f.path ENDS WITH ('/' + $file_path)
+            WHERE (f.path = $file_path OR f.path ENDS WITH ('/' + $file_path))
             DELETE r
             "#
         };
@@ -1065,11 +1065,11 @@ impl Neo4jClient {
             r#"
             CALL {
                 MATCH (p:Persona {project_id: $project_id})-[r:KNOWS]->(f:File)
-                WHERE f.path ENDS WITH $file_path AND f.path ENDS WITH ('/' + $file_path) AND p.status <> 'archived'
+                WHERE (f.path = $file_path OR f.path ENDS WITH ('/' + $file_path)) AND p.status <> 'archived'
                 RETURN p, r.weight AS weight
                 UNION
                 MATCH (p:Persona {project_id: $project_id})-[:SCOPED_TO]->(fg:FeatureGraph)-[:INCLUDES_ENTITY]->(f:File)
-                WHERE f.path ENDS WITH $file_path AND f.path ENDS WITH ('/' + $file_path) AND p.status <> 'archived'
+                WHERE (f.path = $file_path OR f.path ENDS WITH ('/' + $file_path)) AND p.status <> 'archived'
                 RETURN p, 0.3 AS weight
             }
             WITH p, max(weight) AS weight

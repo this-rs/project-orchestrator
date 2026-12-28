@@ -175,6 +175,19 @@ pub struct ProjectNamed {
     pub slug: String,
 }
 
+/// Explicit task-level execution target. None inherits the plan's default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskExecutionProject {
+    pub project_id: Option<Uuid>,
+    pub effective_project_id: Option<Uuid>,
+    pub projects: Vec<crate::plans::PlanProject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetTaskExecutionProjectRequest {
+    pub project_id: Uuid,
+}
+
 /// A commit that is linked to a task, or to a plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommitSeen {

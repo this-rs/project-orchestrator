@@ -344,6 +344,13 @@ fn WorkspaceChoice() -> impl IntoView {
             </a>
             <Menu label=Signal::derive(|| tr!("shell.switchWorkspace")) class="po-workspace-choice"
                 face=move || view! { <span>{move || here.name()}</span>{icon(lu::LuChevronDown)} }>
+                <MenuItem on_choice=move || go.with_value(|go| go("/", Default::default()))>
+                    {tr!("nav.workspaces")}
+                </MenuItem>
+                <MenuItem on_choice=move || go.with_value(|go| {
+                    let slug = encoded(&here.slug.get_untracked());
+                    go(&format!("/workspace/{slug}/manage"), Default::default())
+                })>{tr!("front.spaces.manage")}</MenuItem>
                 <For each=others key=|it| it.id let(it)>
                     <MenuItem on_choice={
                         let page = if nav::standalone() { "overview" } else { "decisions" };

@@ -131,3 +131,31 @@ test('one conversation is followed as the changes are', async () => {
   socket.close()
   assert.deepEqual(paths, ['/ws/chat/' + id + '?last_event=42'])
 })
+
+test('native anchor writes keep If-Match and return a stale version conflict without retrying', async () => {
+  const anchors = '/api/chat/sessions/e596d591-ea48-4910-a3ed-34111a5dce71/anchors'
+  const anchor = anchors + '/77c4a8ba-99e9-4606-acf4-fab997f7e408'
+  for (const origin of ['tauri://localhost', 'http://tauri.localhost']) {
+    const seen = []
+    const { window } = load(async (command, { request }) => {
+      assert.equal(command, 'po_request')
+      const headers = new Headers(request.headers)
+      seen.push([request.method, request.path, headers.get('if-match')])
+      assert.equal(headers.has('x-extra'), false)
+      return { status: 409, headers: [['etag', '"9"']], body: '{"current":{"version":9,"anchors":[]}}' }
+    }, origin + '/index.html')
+    for (const [method, path, version] of [
+      ['POST', anchors, '"0"'], ['PATCH', anchor, '"7"'], ['DELETE', anchor, '"8"'],
+    ]) {
+      const response = await window.fetch(origin + path, {
+        method, headers: { 'If-Match': version, 'X-Extra': 'ignored' },
+      })
+      assert.equal(response.status, 409)
+      assert.equal(response.headers.get('etag'), '"9"')
+      assert.deepEqual(await response.json(), { current: { version: 9, anchors: [] } })
+    }
+    assert.deepEqual(seen, [
+      ['POST', anchors, '"0"'], ['PATCH', anchor, '"7"'], ['DELETE', anchor, '"8"'],
+    ])
+  }
+})

@@ -147,6 +147,45 @@ async function exercise(client, kind, fixture) {
   return { kind, id, name: finalName, path, saved }
 }
 
+// Both ways into the extended view must resolve the same object as the editor.
+// Use the project UUID in the explorer and its slug in the original catalogue.
+async function exploreSkill({ page }, fixture, skill, phase) {
+  const list = root + '/skills/explore'
+  const detail = list + '/' + skill.id
+  await page.goto(root + '/skills/' + skill.id)
+  await title(page, skill.name)
+  await page.locator('.po-page a[href="' + detail + '"]').click()
+  const check = async () => {
+    await page.waitForURL(url => url.pathname === detail)
+    await title(page, skill.name)
+    await page.locator('.po-thing .po-fact').getByText(fixture.software.name, { exact: true }).waitFor(visible)
+    assert.equal(await page.locator('.po-thing-says').innerText(), skill.saved.description)
+    assert.equal(await page.locator('.po-page code').filter({ hasText: skill.id }).innerText(), skill.id)
+  }
+  await check()
+  await page.locator('.po-parent[href="' + list + '"]').click()
+  await page.waitForURL(url => url.pathname === list)
+  await page.locator('.po-page a[href="' + root + '/skills/manage"]').waitFor(visible)
+  const query = new URLSearchParams({ project: fixture.software.id, q: skill.name })
+  await page.goto(list + '?' + query)
+  const found = row(page, 'skills/explore', skill.id)
+  await found.waitFor(visible)
+  assert.equal(await found.innerText(), skill.name)
+  assert.equal(await row(page, 'skills/explore', fixture.foreign.id).count(), 0)
+  assert.equal(await row(page, 'skills/explore', fixture.scoped.id).count(), 0)
+  await found.click()
+  await check()
+  assert.equal(fixture.foreign.project_id, env.PO_TEST_PROJECT)
+  await page.goto(list + '?project=' + fixture.foreign.project_id)
+  await page.locator('.po-empty a[href="' + list + '"]').waitFor(visible)
+  assert.equal(await page.locator('.po-page .po-row-link, .po-page-head button').count(), 0)
+  await page.goto(list + '/' + fixture.foreign.id)
+  await page.locator('.po-empty a[href="' + root + '/skills"]').waitFor(visible)
+  assert.equal(await page.getByText(fixture.foreign.name, { exact: true }).count(), 0)
+  assert.equal(await page.locator('.po-thing-does').count(), 0)
+  evidence.push({ test: 'same skill in both views and foreign detail excluded', phase, id: skill.id })
+}
+
 async function scopesAndPages(client, fixture, skill) {
   const { page, request } = client
   const { software, work, foreign, scoped, global } = fixture
@@ -240,6 +279,7 @@ async function qualify(browser) {
   const fixture = await setup(client.request)
   const written = []
   for (const kind of kinds) written.push(await exercise(client, kind, fixture))
+  await exploreSkill(client, fixture, written[0], 'before restart')
   await scopesAndPages(client, fixture, written[0])
   await switchWorkspace(client, fixture, written[0])
   await client.context.close()
@@ -260,6 +300,7 @@ async function qualify(browser) {
       await after.page.locator('.po-row-title').getByText('catalog_fixture', { exact: true }).waitFor(visible)
     }
   }
+  await exploreSkill(after, fixture, written[0], 'after restart')
   await after.context.close()
   assert.deepEqual(errors, [])
   evidence.push({ test: 'native Obrain restart and fresh login', screens: written.length })

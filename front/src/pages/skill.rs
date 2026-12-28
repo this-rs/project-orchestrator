@@ -34,20 +34,36 @@ use crate::{tr, trn};
 /// One skill: what it knows, what makes it come up, and how it does.
 #[component]
 pub fn Skill() -> impl IntoView {
-    let (live, id) = (live::using(), named_here());
-    let skill = reading(move || {
-        live.follow(EntityType::Skill);
-        let id = id.get();
-        async move { api::get::<SkillSeen>(&format!("/api/skills/{}", api::encoded(&id))).await }
-    });
-    let without = Without {
-        not_there: tr!("siteSkills.skillDetail.notFound"),
-        back: tr!("siteSkills.skillDetail.parent.allSkills"),
-        failed: tr!("siteSkills.skillDetail.loadFailed"),
-    };
-    let title = |it: &SkillSeen| it.heading.name.clone();
-    let page = move |id, it| view! { <Whole id=id it=it skill=skill /> };
-    view! { <One of=skill among=Concept::Skills title=title without=without page=page /> }
+    let address = named_here();
+    super::skills::with_projects(move |projects| {
+        let live = live::using();
+        let id = Uuid::parse_str(&address.read()).ok();
+        let skill = reading(move || {
+            live.follow(EntityType::Skill);
+            let projects = projects.clone();
+            async move {
+                let id = id.ok_or_else(super::catalog::unavailable)?;
+                let it: SkillSeen = api::get(&at(id)).await?;
+                if it.heading.id != id
+                    || it
+                        .heading
+                        .project_id
+                        .is_some_and(|p| !projects.contains(&p))
+                {
+                    return Err(super::catalog::unavailable());
+                }
+                Ok(it)
+            }
+        });
+        let without = Without {
+            not_there: tr!("siteSkills.skillDetail.notFound"),
+            back: tr!("siteSkills.skillDetail.parent.allSkills"),
+            failed: tr!("siteSkills.skillDetail.loadFailed"),
+        };
+        let title = |it: &SkillSeen| it.heading.name.clone();
+        let page = move |id, it| view! { <Whole id=id it=it skill=skill /> };
+        view! { <One of=skill among=Concept::Skills title=title without=without page=page /> }
+    })
 }
 
 /// What is open above the page.
@@ -79,7 +95,7 @@ fn Whole(id: Uuid, it: Memo<Option<SkillSeen>>, skill: Reading<SkillSeen>) -> im
     let doing = RwSignal::new(None::<Doing>);
     let go = StoredValue::new_local(use_navigate());
     let to_the_list = move || {
-        let list = Concept::Skills.at(&here.slug.get_untracked());
+        let list = nav::explore_skills(&here.slug.get_untracked());
         go.try_with_value(|go| go(nav::within(&list), Default::default()));
     };
     let export = move || {
@@ -142,7 +158,7 @@ fn Whole(id: Uuid, it: Memo<Option<SkillSeen>>, skill: Reading<SkillSeen>) -> im
         says.filter(|it| !it.is_empty())
             .map(|says| view! { <p class="po-thing-says"><bdi>{says}</bdi></p> })
     };
-    let list = move || Concept::Skills.at(&here.slug.read());
+    let list = move || nav::explore_skills(&here.slug.read());
     let done = Callback::new(move |()| skill.again());
     view! {
         <article class="po-page">

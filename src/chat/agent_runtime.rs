@@ -1530,7 +1530,30 @@ impl AgentSessionHandle {
             self.question_open.store(true, Ordering::SeqCst);
         }
         match &event {
-            ChatEvent::StreamDelta { text, .. } => self.streaming_text.lock().await.push_str(text),
+            ChatEvent::StreamDelta {
+                text,
+                parent_tool_use_id: None,
+                ..
+            } => self.streaming_text.lock().await.push_str(text),
+            // partial_text has no parent field. A child's final text is retained
+            // with its tool id, but its fragments never belong to the main draft.
+            ChatEvent::StreamDelta { .. } => {}
+            ChatEvent::AssistantText {
+                content,
+                parent_tool_use_id: None,
+            } if !content.is_empty() => {
+                // A joining client gets the structured texts followed by the
+                // unfinished draft. Publish the transition under both locks,
+                // in the same order as the local and remote snapshot readers.
+                let mut draft = self.streaming_text.lock().await;
+                let mut events = self.streaming_events.lock().await;
+                if draft.starts_with(content.as_str()) {
+                    draft.drain(..content.len());
+                } else if content.starts_with(draft.as_str()) {
+                    draft.clear();
+                }
+                events.push(event.clone());
+            }
             // `active_tasks_update` is a snapshot, never replayed (the client reads
             // `GET .../background-tasks` when it joins), as on the Claude Code engine.
             ChatEvent::StreamingStatus { .. }

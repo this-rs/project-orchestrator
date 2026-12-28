@@ -2,6 +2,7 @@
 """Build a separate unsigned Tauri qualification bundle. Never stage in desktop/dist."""
 import argparse
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,35 @@ REPO = HERE.parents[1]
 COMMANDS = ["po_transport", "po_request", "po_ws_open", "po_ws_send", "po_ws_close"]
 GLUE = re.compile(r"po[-_]front(?:-[0-9a-f]{12,})?\.js$")
 WASM = re.compile(r"po[-_]front(?:-[0-9a-f]{12,})?_bg\.wasm$")
+CSS = re.compile(r"(po|chat)(?:-[0-9a-f]+)?\.css")
+
+
+class Stylesheets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "link" and "stylesheet" in (values.get("rel") or "").lower().split():
+            self.links.append(values.get("href"))
+
+
+def check_stylesheets(names, html):
+    """Trunk emits two stylesheets. The chat rules follow the base rules."""
+    sheets = {}
+    for name in names:
+        if match := CSS.fullmatch(name):
+            key = match.group(1)
+            require(key not in sheets, f"duplicate {key} stylesheet")
+            sheets[key] = name
+    require(sheets.keys() == {"po", "chat"}, "expected the po and chat stylesheets")
+    links = Stylesheets()
+    links.feed(html)
+    links.close()
+    require(links.links == ["/next/" + sheets[key] for key in ("po", "chat")],
+            "incorrect stylesheet references")
+    return sheets.values()
 
 
 def require(ok, message):
@@ -53,13 +83,14 @@ def check_dist(dist):
             scripts.append(name)
         elif WASM.fullmatch(name):
             wasm.append(name)
-        else:
+        elif not CSS.fullmatch(name):
             require(re.fullmatch(r"(?:fonts/[^/]+\.(?:woff2|txt)|texts/[a-z]+\.json|"
-                                 r"logo-[0-9]+\.png|favicon\.ico|po(?:-[0-9a-f]+)?\.css|"
+                                 r"logo-[0-9]+\.png|favicon\.ico|"
                                  r"po[-_]front(?:_bg\.wasm)?\.d\.ts)", name),
                     f"unexpected asset {name}")
     require(len(scripts) == len(wasm) == 1, "expected one Trunk module and one WASM binary")
     html = (dist / "index.html").read_text()
+    check_stylesheets((p.removeprefix("next/") for p in files), html)
     require("/next/" + scripts[0] in html and "/next/native.js" in html and "/assets/" not in html,
             "wrong boot scripts")
     require((dist / "next/native.js").read_bytes() == (HERE / "native.js").read_bytes(),
@@ -87,14 +118,19 @@ def prepare(next_dir, desktop, target):
     return check_dist(dist)
 
 
-def prepare_host(desktop, target):
+def prepare_host(desktop, target, *, macos_probe=False):
     """Provide the complete native workspace before Trunk resolves po-contract."""
     app = desktop / "src-tauri"
     src = REPO / "desktop/src-tauri"
     (app / "src").mkdir(parents=True)
     (app / "capabilities").mkdir()
     shutil.copytree(src / "icons", app / "icons")
-    shutil.copyfile(src / "Cargo.toml", app / "Cargo.toml")
+    manifest = (src / "Cargo.toml").read_text()
+    require(manifest.count("[features]") == 1, "expected desktop features")
+    (app / "Cargo.toml").write_text(manifest.replace("[features]", "[features]\nqualification-probe = []"))
+    if macos_probe:
+        for name in ("macos_probe.rs", "macos_probe.js"):
+            shutil.copyfile(HERE / name, app / "src" / name)
     for name in ("ipc.rs", "ws_bridge.rs"):
         shutil.copyfile(src / "src" / name, app / "src" / name)
     shutil.copyfile(HERE / "main.rs", app / "src/main.rs")
@@ -174,9 +210,10 @@ def verify(package, expected, *, built_here=False):
     return report
 
 
-def build(out):
+def build(out, *, macos_probe=False):
     require(sys.platform in {"darwin", "linux"}, "only Linux deb and macOS app are qualified here")
     kind = "app" if sys.platform == "darwin" else "deb"
+    require(not macos_probe or kind == "app", "the WKWebView probe requires macOS")
     require(not out.exists(), "choose a new output directory")
     with tempfile.TemporaryDirectory(prefix="po-leptos-desktop-") as work:
         root = Path(work).resolve()
@@ -195,20 +232,29 @@ def build(out):
         env = os.environ.copy()
         env.pop("TAURI_CONFIG", None)
         env["CARGO_TARGET_DIR"] = str(root / "target")
-        prepare_host(root / "desktop", kind)
+        prepare_host(root / "desktop", kind, macos_probe=macos_probe)
         subprocess.run(["trunk", "build", "--release", "--locked", "--dist", str(root / "web")],
                        cwd=root / "front", env={**env, "CARGO_TARGET_DIR": str(root / "web-target")}, check=True)
         files = prepare(root / "web", root / "desktop", kind)
+        features = "custom-protocol,project-orchestrator/obrain-backend"
+        extra_bins = []
+        if macos_probe:
+            shutil.rmtree(root / "web-target")
+            features += ",qualification-probe"
+            extra_bins = ["--bin", "orchestrator"]
         subprocess.run(["cargo", "build", "--locked", "--release", "--no-default-features",
-                        "--features", "obrain-backend", "--bin", "mcp_server"], cwd=root, env=env, check=True)
+                        "--features", "obrain-backend", "--bin", "mcp_server", *extra_bins],
+                       cwd=root, env=env, check=True)
         subprocess.run(["cargo", "tauri", "build", "--ci", "--no-sign", "--bundles", kind, "--",
-                        "--locked", "--no-default-features", "--features",
-                        "custom-protocol,project-orchestrator/obrain-backend"],
+                        "--locked", "--no-default-features", "--features", features],
                        cwd=root / "desktop/src-tauri", env=env, check=True)
         packages = list((root / "target/release/bundle").glob("*/*." + kind))
         require(len(packages) == 1, "expected one package")
         report = verify(packages[0], {"frontend": files}, built_here=True)
         out.mkdir(parents=True)
+        if macos_probe:
+            # Sibling migration CLI for this run only, never a resource in the app.
+            shutil.copy2(root / "target/release/orchestrator", out / "orchestrator")
         package = out / packages[0].name
         if kind == "app":
             shutil.copytree(packages[0], package, symlinks=True)
@@ -221,9 +267,11 @@ def build(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="new output directory, or existing package with --verify")
-    parser.add_argument("--verify", action="store_true", help="compare a package with its sibling resources.json")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="compare a package with its sibling resources.json")
+    mode.add_argument("--macos-probe", action="store_true", help="build the disposable WKWebView test and CLI")
     args = parser.parse_args()
     if args.verify:
         verify(args.out, json.loads((args.out.parent / "resources.json").read_text()))
     else:
-        build(args.out.resolve())
+        build(args.out.resolve(), macos_probe=args.macos_probe)

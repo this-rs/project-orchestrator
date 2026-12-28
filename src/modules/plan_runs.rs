@@ -31,6 +31,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
+use po_contract::plans::ExpectedPlan;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -47,6 +48,7 @@ use crate::neo4j::agent_execution::{AgentExecutionNode, CostBreakdownRow, CostGr
 use crate::neo4j::models::{PlanNode, PlanStatus, TaskStatus};
 use crate::neo4j::GraphStore;
 use crate::runner::pull_request::{self, PullRequest};
+use crate::runner::repositories::{ExpectedMultiProjectScope, PlanApproval};
 use crate::runner::vector::{
     compare_vectors, predict_run, ComparisonResult, ExecutionVector, RunPrediction,
 };
@@ -156,6 +158,19 @@ struct RunPlanRequest {
     model: Option<String>,
     /// For each session: the only budget that a provider without prices can have
     max_tokens: Option<u64>,
+    /// Optional precondition on the primary project and every task's effective
+    /// project in the prepared waves. Requires two or more actual checkouts.
+    expected_multi_project_scope: Option<ExpectedMultiProjectScope>,
+    /// Full precondition of a reviewed start. Omission keeps older clients
+    /// compatible. A present but null or incomplete review must fail closed.
+    #[serde(default, deserialize_with = "review")]
+    expected_plan: Option<ExpectedPlan>,
+}
+
+fn review<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<ExpectedPlan>, D::Error> {
+    ExpectedPlan::deserialize(input).map(Some)
 }
 
 /// What makes the runs of this server, whoever starts them: nothing does on a server that has no conversations.
@@ -222,7 +237,20 @@ impl Sign for UnderWay {
             model: req.model,
             max_tokens: req.max_tokens,
         });
-        let start = runner.start(id, source, req.cwd, req.project_slug).await;
+        let start = runner
+            .start_with_scope(
+                id,
+                source,
+                req.cwd,
+                req.project_slug,
+                req.expected_multi_project_scope,
+                req.expected_plan.map(|expected| PlanApproval {
+                    expected,
+                    max_cost_usd: req.max_cost_usd,
+                    max_tokens: req.max_tokens,
+                }),
+            )
+            .await;
         // The run tells of itself.
         Ok(Written::quietly(start.map_err(not_started)?))
     }
@@ -331,7 +359,17 @@ impl Update for UnderWay {
             return Err(AppError::BadRequest(why.into()));
         }
         let run = going(plan).await?;
-        PlanRunner::update_budget(run, usd).await.map_err(over)?;
+        // A disconnected client must not cancel the in-memory publication
+        // while the store's blocking worker is still committing this change.
+        use crate::runner::runner::BudgetUpdateError;
+        let graph = self.0.orchestrator.neo4j_arc();
+        tokio::spawn(async move { PlanRunner::update_budget(graph.as_ref(), run, usd).await })
+            .await
+            .map_err(|why| AppError::Internal(why.into()))?
+            .map_err(|why| match why {
+                BudgetUpdateError::Refused(message) => AppError::Conflict(message),
+                BudgetUpdateError::Persistence(error) => AppError::Internal(error),
+            })?;
         let answer = json!({"updated": true, "run_id": run, "max_cost_usd": usd});
         Ok(Written::quietly(answer))
     }
@@ -690,5 +728,92 @@ impl Read for Costs {
             to,
             groups: groups.await?,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod scope_tests {
+    use super::RunPlanRequest;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    // Let the repository restart fixture exercise the actual POST decoder
+    // without constructing a chat manager or dispatching a plan.
+    #[cfg(all(
+        feature = "obrain-backend",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(crate) fn restart_request(
+        body: serde_json::Value,
+    ) -> (
+        super::ExpectedMultiProjectScope,
+        super::PlanApproval,
+        crate::runner::state::RunLimits,
+    ) {
+        let req: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(req.cwd, body["cwd"].as_str().unwrap());
+        assert_eq!(req.project_slug.as_deref(), body["project_slug"].as_str());
+        assert_eq!(req.triggered_by.as_deref(), Some("manual"));
+        assert!(req.provider.is_none() && req.model.is_none());
+        let limits = crate::runner::state::RunLimits {
+            budget: crate::runner::state::RunBudget {
+                max_cost_usd: req.max_cost_usd.unwrap(),
+                // A separate server-wide run cap, never the per-session limit.
+                max_tokens: Some(48),
+            },
+            session_max_tokens: req.max_tokens,
+        };
+        let approval = super::PlanApproval {
+            expected: req.expected_plan.unwrap(),
+            max_cost_usd: req.max_cost_usd,
+            max_tokens: req.max_tokens,
+        };
+        (req.expected_multi_project_scope.unwrap(), approval, limits)
+    }
+
+    #[test]
+    fn a_malformed_review_cannot_downgrade_to_an_unguarded_request() {
+        let task = json!({"task_id": Uuid::from_u128(10), "project_id": Uuid::from_u128(1),
+            "status":"pending","depends_on":[]});
+        let body = json!({"cwd":"/repo","expected_plan":{"primary_project_id":Uuid::from_u128(1),
+            "multi_project":false, "tasks":[task]}});
+        let decoded: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded.expected_plan.unwrap()).unwrap(),
+            body["expected_plan"]
+        );
+        for field in [
+            "/expected_plan",
+            "/expected_plan/multi_project",
+            "/expected_plan/tasks/0/project_id",
+            "/expected_plan/tasks/0/status",
+            "/expected_plan/tasks/0/depends_on",
+        ] {
+            let mut invalid = body.clone();
+            *invalid.pointer_mut(field).unwrap() = serde_json::Value::Null;
+            assert!(
+                serde_json::from_value::<RunPlanRequest>(invalid).is_err(),
+                "{field}"
+            );
+        }
+        let mut invalid = body;
+        invalid["expected_plan"]["tasks"][0]["extra"] = json!(true);
+        assert!(serde_json::from_value::<RunPlanRequest>(invalid).is_err());
+    }
+
+    #[test]
+    fn existing_requests_need_no_scope_and_a_guard_needs_effective_targets() {
+        let mut body = json!({"cwd":".","triggered_by":"manual","max_cost_usd":8.0});
+        let old: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(old.expected_multi_project_scope.is_none() && old.expected_plan.is_none());
+        body["expected_multi_project_scope"] = json!({
+            "primary_project_id":Uuid::from_u128(1),
+            "tasks":[{"task_id":Uuid::from_u128(10),"project_id":Uuid::from_u128(2)}]
+        });
+        let guarded: RunPlanRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(guarded.expected_multi_project_scope.is_some());
+        assert_eq!(guarded.max_cost_usd, Some(8.0));
+        body["expected_multi_project_scope"]["tasks"][0]["project_id"] = json!(null);
+        assert!(serde_json::from_value::<RunPlanRequest>(body).is_err());
     }
 }

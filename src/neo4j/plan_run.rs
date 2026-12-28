@@ -346,6 +346,8 @@ impl Neo4jClient {
             // Only `state_json` carries the cwd; a node rebuilt from its flat
             // fields predates it, so the run cannot be resumed in a known directory.
             cwd: None,
+            repositories: None,
+            limits: None,
         })
     }
 }

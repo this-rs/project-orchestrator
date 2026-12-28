@@ -7,7 +7,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::tasks::{AddStepRequest, TaskWhole};
+use crate::tasks::{AddStepRequest, TaskStatus, TaskWhole};
 
 /// Status of a plan
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,6 +111,15 @@ pub struct PlanSeen {
     pub project_id: Option<Uuid>,
 }
 
+/// One of the projects linked to a plan. PlanSeen.project_id is the default
+/// execution project, not the membership set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanProject {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+}
+
 /// What its tasks must respect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConstraintSeen {
@@ -129,6 +138,26 @@ pub struct PlanWhole {
     pub constraints: Vec<ConstraintSeen>,
 }
 
+/// The approved execution scope reviewed before an explicit plan start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedPlan {
+    pub primary_project_id: Uuid,
+    pub multi_project: bool,
+    pub tasks: Vec<ExpectedPlanTask>,
+}
+
+/// Include every task, even one the runner will skip. Its project is the
+/// effective target, including an inherited primary project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedPlanTask {
+    pub task_id: Uuid,
+    pub project_id: Uuid,
+    pub status: TaskStatus,
+    pub depends_on: Vec<Uuid>,
+}
+
 /// How many tasks something has, and how many of them are done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TasksDone {
@@ -142,6 +171,7 @@ pub struct TasksDone {
 
 /// Request to add a constraint to a plan
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddConstraintRequest {
     pub constraint_type: ConstraintType,
     pub description: String,

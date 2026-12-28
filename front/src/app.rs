@@ -56,6 +56,7 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/rfcs") view=Proposals />
                     <Route path=path!("/rfcs/:id") view=Proposal />
                     <Route path=path!("/documents") view=Documents />
+                    <Route path=path!("/manage") view=WorkspaceSettings />
                     <Route path=path!("/plans") view=Plans />
                     <Route path=path!("/plans/:id/runner") view=Runner />
                     <Route path=path!("/plans/:id") view=Plan />
@@ -74,17 +75,24 @@ fn Screens() -> impl IntoView {
                     <Route path=path!("/chat") view=Activity />
                     <Route path=path!("/chat/:id") view=Conversation />
                     <Route path=path!("/chat/:id/timeline") view=Conversation />
+                    <Route path=path!("/skills/manage") view=ManageSkills />
+                    <Route path=path!("/skills/explore") view=ExploreSkills />
+                    <Route path=path!("/skills/explore/:id") view=ExploreSkill />
                     <Route path=path!("/skills") view=Skills />
                     <Route path=path!("/skills/:id") view=Skill />
+                    <Route path=path!("/personas/manage") view=ManagePersonas />
                     <Route path=path!("/personas") view=Personas />
                     <Route path=path!("/personas/:id") view=Persona />
+                    <Route path=path!("/protocols/manage") view=ManageProtocols />
                     <Route path=path!("/protocols") view=Protocols />
                     <Route path=path!("/protocols/:id") view=Protocol />
+                    <Route path=path!("/feature-graphs/manage") view=ManageFeatures />
                     <Route path=path!("/feature-graphs") view=FeatureGraphs />
                     <Route path=path!("/feature-graphs/:id") view=FeatureGraph />
                     <Route path=path!("/today") view=Today />
                     <Route path=path!("/trajectory") view=Trajectory />
                     <Route path=path!("/pipelines") view=Automation />
+                    <Route path=path!("/triggers/manage") view=ManageTriggers />
                     <Route path=path!("/triggers") view=Triggers />
                     <Route path=path!("/code") view=Code />
                     <Route path=path!("/architecture") view=Architecture />

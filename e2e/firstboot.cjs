@@ -6,11 +6,12 @@ const { once } = require('node:events')
 const fs = require('node:fs/promises')
 const { createServer } = require('node:net')
 const { tmpdir } = require('node:os')
-const { join, resolve } = require('node:path')
+const { dirname, join, resolve } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { chromium } = require('playwright')
 
 const binary = resolve(process.argv[2] || 'target/debug/orchestrator')
+const launcher = join(dirname(binary), 'serve-leptos')
 const next = resolve(process.argv[3] || 'dist/next')
 const host = '127.0.0.1'
 
@@ -20,7 +21,9 @@ async function start(work, mode, check) {
   const { port } = local.address()
   await new Promise(resolve => local.close(resolve))
   const baseURL = 'http://' + host + ':' + port
-  const args = ['serve', '--port', String(port)]
+  const packaged = mode === 'packaged'
+  const args = ['--port', String(port)]
+  if (!packaged) args.unshift('serve')
   // Dispatch the same old and new paths through four fresh processes. Make
   // the CLI choices disagree with the defaults to catch lost overrides.
   const fresh = mode === 'automatic'
@@ -29,14 +32,15 @@ async function start(work, mode, check) {
   if (mode === 'disabled') args.push('--no-frontend')
   const config = [
     'setup_completed: false', 'server:', '  bind_addr: "127.0.0.1"',
-    '  serve_frontend: ' + !forced,
+    '  serve_frontend: ' + !(forced || packaged),
     '  frontend_path: ' + (forced ? './unused' : './web'), ''
   ].join('\n')
   const yaml = join(work, 'config.yaml')
   if (!fresh) await fs.writeFile(yaml, config)
-  const server = spawn(binary, args, {
+  const server = spawn(packaged ? launcher : binary, args, {
     cwd: work, stdio: ['ignore', 'pipe', 'pipe'],
     env: { PATH: process.env.PATH, HOME: work, TMPDIR: work, SERVER_BIND_ADDR: host,
+      ...(packaged ? { FRONTEND_PATH: './web' } : {}),
       STORAGE_BACKEND: 'obrain', STORAGE_OBRAIN_PATH: join(work, 'base'),
       STORAGE_OBRAIN_CREATE: '0', EMBEDDING_PROVIDER: 'disabled', PO_UPDATE_CHECK: 'off' }
   })
@@ -129,8 +133,24 @@ async function main() {
         assert.equal((await fetch(url + path)).status, 404, path)
       }
     })
-    console.log(JSON.stringify({ setup: false, browser: browser.version(),
-      checked: ['automatic', 'forced', 'mixed', 'disabled'] }))
+    const checked = ['automatic', 'forced', 'mixed', 'disabled']
+    if ((await fs.readdir(dirname(binary))).includes('serve-leptos')) {
+      // The service still runs from the old working directory. Both its YAML
+      // and environment reference a complete, stale distribution.
+      await fs.unlink(join(web, 'next'))
+      await fs.mkdir(join(web, 'next'))
+      await fs.writeFile(join(web, 'next/index.html'), 'old Leptos shell')
+      await fs.mkdir(join(web, 'assets'))
+      await fs.writeFile(join(web, 'assets/index-old.js'), 'old SPA')
+      await start(work, 'packaged', async url => {
+        await screen(browser, url, '/setup')
+        assert.equal((await fetch(url + '/assets/index-old.js')).status, 404)
+        assert.equal(await (await fetch(url + '/next/')).text(), await fs.readFile(join(next, 'index.html'), 'utf8'))
+      })
+      assert.equal(await fs.readFile(join(web, 'index.html'), 'utf8'), 'legacy shell')
+      checked.push('packaged')
+    }
+    console.log(JSON.stringify({ setup: false, browser: browser.version(), checked }))
   } finally {
     await browser.close()
     await fs.rm(work, { recursive: true, force: true })

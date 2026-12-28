@@ -82,11 +82,11 @@ calme() {
 
 banc() { python3 "$BANC/parite_rest.py" "$@"; }
 
+DEPOT="$(python3 "$BANC/depot.py" "$RACINE" "$DOSSIER" "${3:-}")"
 if [ "${3:-}" = retour ]; then
   # La base copiée reçoit un second monde, écrit sur Obrain seul ; puis tout revient.
-  git clone -q "$RACINE" "$DOSSIER/depot-bis"
   lancer "$PORT_COPIE" avant STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant "$URL_COPIE"
-  banc peupler "$URL_COPIE" "$DOSSIER/depot-bis" "$DOSSIER/monde-bis.json" -bis
+  banc peupler "$URL_COPIE" "$DEPOT" "$DOSSIER/monde-bis.json" -bis
   arreter "$PORT_COPIE"
   # Un démarrage de plus : ce qu'il range ou recalcule est fait avant que tout revienne, et non deux fois après.
   lancer "$PORT_COPIE" avant-rangee STORAGE_BACKEND=obrain STORAGE_OBRAIN_PATH="$DOSSIER/base"; calme avant-rangee "$URL_COPIE"
@@ -112,7 +112,7 @@ if [ "${3:-}" = retour ]; then
 fi
 
 lancer "$PORT" source; calme source "$URL"
-banc peupler "$URL" "$RACINE" "$DOSSIER/monde.json"
+banc peupler "$URL" "$DEPOT" "$DOSSIER/monde.json"
 arreter "$PORT"
 # Un démarrage de plus, pour que la copie parte d'une base rangée comme la source le sera.
 lancer "$PORT" source-rangee; calme source-rangee "$URL"

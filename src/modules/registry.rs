@@ -173,6 +173,9 @@ struct ImportFromRegistryBody {
     /// When the project has a skill of this name: `skip`, which refuses and is what is done when nothing is told,
     /// `merge` or `replace`.
     conflict_strategy: Option<String>,
+    /// A locally reviewed package must never fall back to a remote lookup.
+    #[serde(default)]
+    local_only: bool,
 }
 
 impl Create for Import {
@@ -184,7 +187,12 @@ impl Create for Import {
         let store = self.0.orchestrator.neo4j();
         let here = store.get_published_skill(id).await?;
         let is_here = here.is_some();
-        let published = match (here, &self.0.registry_remote_url) {
+        let remote = self
+            .0
+            .registry_remote_url
+            .as_ref()
+            .filter(|_| !req.local_only);
+        let published = match (here, remote) {
             (Some(published), _) => published,
             (None, Some(there)) => get_remote_published_skill(there, id)
                 .await

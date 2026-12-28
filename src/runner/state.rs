@@ -86,6 +86,12 @@ pub struct RunnerState {
     /// this field existed: those cannot be resumed safely.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Frozen task routes and local branches. Older single-project runs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repositories: Option<super::repositories::RepositoryRun>,
+    /// Ceilings in effect for this execution. Absent on pre-upgrade runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RunLimits>,
 }
 
 /// What one attempt cost, as the provider reported it on the turn's `Result`
@@ -113,12 +119,20 @@ impl AttemptCost {
 
 /// The limits of a run: a USD ceiling on the marginal counter and, for a
 /// provider without a price, a ceiling on the tokens of every attempt.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RunBudget {
     /// USD limit on the marginal counter; `<= 0` disables it.
     pub max_cost_usd: f64,
     /// Token limit on the run; `None` disables it.
     pub max_tokens: Option<u64>,
+}
+
+/// Cumulative limits and a per-session token cap have different lifetimes.
+/// Only the cumulative limits are compared with the persisted counters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RunLimits {
+    pub budget: RunBudget,
+    pub session_max_tokens: Option<u64>,
 }
 
 /// The limit a run went past.
@@ -164,6 +178,8 @@ impl RunnerState {
             project_id: None,
             lifecycle_run_id: None,
             cwd: None,
+            repositories: None,
+            limits: None,
         }
     }
 

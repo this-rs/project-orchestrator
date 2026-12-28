@@ -1523,6 +1523,8 @@ pub struct HostPlaces {
     pub first: Option<PathBuf>,
     /// The vault store.
     pub vault: Option<PathBuf>,
+    /// On Windows the account vault and grants live outside its main application directory.
+    pub account_vault_dir: Option<PathBuf>,
     /// The configuration file the server actually loaded (`--config`, the app directory or the
     /// working directory), made absolute.
     pub config: Option<PathBuf>,
@@ -1546,6 +1548,7 @@ impl HostPlaces {
             app: crate::app_dir::find(),
             first: crate::app_dir::of_the_account().filter(|_| crate::app_dir::is_beside()),
             vault: Some(crate::vault::Vault::default_path()),
+            account_vault_dir: cfg!(target_os = "windows").then(|| crate::app_dir::vault_dir(None)),
             config: config.and_then(absolute),
             claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
@@ -1593,7 +1596,12 @@ pub fn deny_paths_for(places: &HostPlaces) -> Vec<PathBuf> {
             denied.push(dir.join(".env"));
         }
     }
-    for app in places.app.iter().chain(&places.first) {
+    for app in places
+        .app
+        .iter()
+        .chain(&places.first)
+        .chain(&places.account_vault_dir)
+    {
         for name in [
             "config.yaml",
             "vault.json",
@@ -3475,6 +3483,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let app = tempfile::tempdir().unwrap();
         let first = tempfile::tempdir().unwrap();
+        let account_vault = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let neutral = app.path().join(crate::chat::neutral_place::DIR_NAME);
         std::fs::create_dir_all(&neutral).unwrap();
@@ -3486,6 +3495,7 @@ mod tests {
             app: Some(app.path().to_path_buf()),
             first: Some(first.path().to_path_buf()),
             vault: Some(app.path().join("vault.json")),
+            account_vault_dir: Some(account_vault.path().to_path_buf()),
             config: Some(config.clone()),
             claude_config_dir: Some(claude_dir.clone()),
         };
@@ -3506,6 +3516,10 @@ mod tests {
             app.path().join("some-future-store.db"),
             // The PO of the account, when this one runs beside it.
             first.path().join("vault.json"),
+            account_vault.path().join("vault.json"),
+            account_vault.path().join("vault-grants.json"),
+            account_vault.path().join("vault-grants.json.lock"),
+            account_vault.path().join("vault-grants.json.tools.lock"),
             first.path().join("identity.key"),
             first.path().join("config.yaml"),
         ]);

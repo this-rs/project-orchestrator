@@ -1,10 +1,11 @@
 %% name: po-ecrans
-%% covers: backend:crates/po-contract/src/** backend:src/api/{screens,embedded_frontend}.rs
-%% verified: 1c6fadab
+%% covers: backend:crates/po-contract/src/** backend:src/api/{screens,embedded_frontend}.rs backend:src/api/front_contract_tests/{providers,settings}.rs
+%% verified: 4733cb734
 %% ---
 %% PROUVE : comment les écrans Leptos arrivent dans un navigateur, et comment ce qu'ils montrent reste vrai.
 %%   Ils ne connaissent du serveur que les types de crates/po-contract, que ses routes parlent aussi.
 %%   Une page n'écoute que ce qu'elle montre ; une interruption du flux relit tout ce qui est à l'écran.
+%%   Les tests distinguent les réglages qui survivent à la réouverture et ceux du processus courant.
 %% ---
 %% SOURCES LUES :
 %%   src/api/screens.rs (Mode::{Mixed,Leptos}, legacy, serve, how_long, attach et leurs essais),
@@ -13,8 +14,14 @@
 %%   front/src/{app,shell,session,live,reading,api,nav}.rs, front/src/pages/** ;
 %%   src/modules/live/changes.rs (le flux numéroté), src/modules/notes.rs (la révision d'une liste),
 %%   src/chat/event_stream.rs (catch_up : ce qui est gardé, puis ce qui se dit), front/src/talk/**
+%%   src/api/front_contract_tests/providers.rs (provider_forms_obrain_process_restart, verify)
+%%   src/api/front_contract_tests/settings.rs (open, sharing_policy_consent_and_retraction_survive_two_reopens,
+%%     neural_routing_config_is_runtime_only_across_reopen, search_engine_registration_and_removal_survive_reopen,
+%%     sync_and_watch_obrain_process_restart, registry_publication_and_import_survive_two_reopens,
+%%     a_disappearing_local_package_never_triggers_a_remote_import)
 %% ---
 %% NON ETABLI :
+%%   Ces essais passent par le routeur sur base temporaire. Ils ne sollicitent aucun fournisseur distant.
 %%   les écrans ne sont pas encore au détail de ceux de React : docs/migration/LEPTOS-ROUTES.md dit lesquels,
 %%   et ce qui manque à chacun. Le mode par défaut d'une livraison reste Mixed : React sur ses adresses,
 %%   Leptos sous /next/ ;
@@ -51,3 +58,15 @@ flowchart TD
     PAGE -- "une conversation" --> PAROLE["front/src/talk/ : ce qui est gardé se lit par la fin, la suite vient par /ws/chat/{id}<br/>transcript.rs dit quels tours changent, et la page ne redessine qu'eux<br/>test: who_joins_a_turn_is_not_told_twice_what_is_kept_of_it"]
     PAROLE --> CONTRAT
     ESSAI2["src/modules/chats/tests/screens.rs : chaque événement est lu comme l'écran le lit,<br/>chaque demande de l'écran est comprise"] -.-> CONTRAT
+
+    subgraph REOUVERTURE["Contrats des écrans sur Obrain temporaire"]
+        FOURN["✅ providers.rs · cinq processus<br/>création, modification, effacement, héritage et valeurs par défaut"]
+        PARAM["✅ settings.rs · fermeture et réouverture<br/>partage et retrait du consentement, moteurs de recherche, surveillance et registre"]
+        RELIRE["✅ Comparer les réponses du routeur avec les valeurs attendues<br/>Le routage neuronal revient à sa configuration initiale"]
+        LOCAL["✅ Import local sans paquet · routeur de test<br/>HTTP 404 et aucune connexion au témoin TCP sur la boucle locale"]
+        FOURN --> RELIRE
+        PARAM --> RELIRE
+    end
+    ESSAI -.-> FOURN
+    ESSAI -.-> PARAM
+    ESSAI -.-> LOCAL

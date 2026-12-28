@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Linux standalone package. Preserve the service's cwd for its config and data.
+set -euo pipefail
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+root=${self%/*}
+dist=$root/dist
+for path in "$dist" "$dist/next" "$dist/next/index.html"; do
+  if [[ -L $path || ! -e $path ]]; then
+    echo "Missing or linked standalone resource: $path" >&2
+    exit 1
+  fi
+done
+# Extracting a new archive over the old one leaves its root SPA in place.
+# Refuse a mixed installation without removing any of its files.
+shopt -s dotglob nullglob
+for path in "$dist"/*; do
+  if [[ $path != "$dist/next" ]]; then
+    echo "Unexpected entry in $dist. Extract the package into a new directory." >&2
+    exit 1
+  fi
+done
+for arg in "$@"; do
+  case $arg in
+    --frontend-path|--frontend-path=*|--leptos-only|--no-frontend)
+      echo "Use orchestrator serve for custom frontend or API-only mode." >&2
+      exit 2 ;;
+  esac
+done
+exec "$root/orchestrator" serve --leptos-only --frontend-path "$dist" "$@"

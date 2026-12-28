@@ -14,6 +14,9 @@ on:
       - src/main.rs
       - src/api/screens.rs
       - e2e/**
+      - front/examples/w063.rs
+      - front/examples/w089.rs
+      - tests/vault_w089.rs
       - scripts/build-obrain-leptos.sh
   workflow_dispatch:
 
@@ -28,7 +31,7 @@ concurrency:
 jobs:
   round-trip:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 160
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -37,7 +40,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Test the migration assertions
-        run: python3 tests/parite/upgrade_test.py
+        run: |
+          python3 tests/parite/upgrade_test.py
+          python3 e2e/write_scenarios.py
+          python3 -m unittest discover -s e2e -p test_write_scenarios.py -v
       - uses: dtolnay/rust-toolchain@1.95.0
       - uses: ./.github/actions/test-profile
       - uses: ./.github/actions/pinned-toolchain-only
@@ -54,7 +60,7 @@ jobs:
         with:
           node-version: 24
       - name: Check that the loss oracle rejects stale responses
-        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs
+        run: node --test e2e/ws-gate.test.cjs e2e/projects-upgrade.test.cjs e2e/vault-upgrade.test.cjs e2e/chat-transcript.test.cjs
       - name: Install Chromium for test code only
         run: |
           npm install --prefix "$RUNNER_TEMP/browser" --no-save playwright@1.62.1
@@ -107,12 +113,36 @@ jobs:
           name: upgrade-v20-results
           path: ${{ runner.temp }}/upgrade-v20.jsonl
           if-no-files-found: warn
+      - name: Reconcile release manifests with raw indexes and reject damaged reports
+        run: python3 e2e/verify_roundtrip.py "$RUNNER_TEMP" | tee "$RUNNER_TEMP/leptos-migrations.jsonl"
+        shell: bash
       - name: Check an unconfigured server in automatic, forced, mixed and API-only modes
         if: success() || failure()
         run: |
           set -o pipefail
+          test -x "$RUNNER_TEMP/candidate/serve-leptos"
           node e2e/firstboot.cjs "$RUNNER_TEMP/candidate/orchestrator" "$RUNNER_TEMP/candidate/dist/next" \
             | tee "$RUNNER_TEMP/leptos-firstboot.json"
+      - name: Compare the standalone archive and the HTTP responses before and after restart
+        if: success() || failure()
+        run: |
+          python3 -B scripts/check_standalone_test.py
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" python3 -B scripts/check_standalone.py \
+            "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate.tar.gz" --pack --served > "$RUNNER_TEMP/leptos-archive.json"
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["archive_sha256"])' "$RUNNER_TEMP/leptos-archive.json"
+      - name: Check the same package in a local read-only image, including a restart
+        if: success() || failure()
+        run: |
+          bash scripts/check-obrain-image.sh "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/leptos-image.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, sys
+          from pathlib import Path
+          folder = Path(sys.argv[1])
+          archive, image = [json.loads((folder / f"leptos-{name}.json").read_text()) for name in ("archive", "image")]
+          assert image["archive_sha256"] == archive["archive_sha256"] and image["assets_checked_twice"]
+          print(image["image"])
+          PY
       - name: Sign in, write, reopen and read through old bookmarks
         if: success() || failure()
         run: |
@@ -125,7 +155,7 @@ jobs:
           PO_TEST_DIAGNOSTICS: 1
           PO_TEST_SEMANTIC: 1
         run: |
-          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+          python3 e2e/launch.py --without-checkout --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/leptos-loss.json"
           python3 - "$RUNNER_TEMP/leptos-loss.json" <<'PY'
           import json, sys
@@ -140,6 +170,13 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/operations.cjs > "$RUNNER_TEMP/leptos-operations.json"
           cat "$RUNNER_TEMP/leptos-operations.json"
+      - name: Confirm one completed plan in Leptos and reopen its history without agent executions
+        if: success() || failure()
+        run: |
+          node --test e2e/plan-run-upgrade.test.cjs
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/plan-run-upgrade.cjs > "$RUNNER_TEMP/leptos-plan-run-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-plan-run-upgrade.json"
       - name: Reopen project writes and membership across two restarts
         if: success() || failure()
         run: |
@@ -152,6 +189,157 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/relations.cjs > "$RUNNER_TEMP/leptos-relations.json"
           cat "$RUNNER_TEMP/leptos-relations.json"
+      - name: Sync the isolated source and observe changes with a real watcher
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/watch-upgrade.cjs > "$RUNNER_TEMP/leptos-watch-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-watch-upgrade.json"
+      - name: Reopen scoped proposals and check the backing notes before reading the RFCs
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/rfc-upgrade.cjs > "$RUNNER_TEMP/leptos-rfc-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-rfc-upgrade.json"
+      - name: Compare two paged objective lists after reordering and deletion
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/objectives-loss.cjs > "$RUNNER_TEMP/leptos-objectives-loss.json"
+          cat "$RUNNER_TEMP/leptos-objectives-loss.json"
+      - name: Create and edit scoped triggers across restarts
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/triggers-upgrade.cjs > "$RUNNER_TEMP/leptos-triggers-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-triggers-upgrade.json"
+      - name: Write environment metadata and deployment history without running commands
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/environment-records.cjs > "$RUNNER_TEMP/leptos-environment-records.json"
+          cat "$RUNNER_TEMP/leptos-environment-records.json"
+      - name: Build and import project personas and verify individual unlink operations
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/personas-upgrade.cjs > "$RUNNER_TEMP/leptos-personas-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-personas-upgrade.json"
+      - name: Reopen the state graph and check both protocol activation outcomes
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/protocols-upgrade.cjs > "$RUNNER_TEMP/leptos-protocols-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-protocols-upgrade.json"
+      - name: Check project scope and entity roles after feature graph generation
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/features-upgrade.cjs > "$RUNNER_TEMP/leptos-features-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-features-upgrade.json"
+      - name: Inspect note energy and synapses after archive and reactivation
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/neural-upgrade.cjs > "$RUNNER_TEMP/leptos-neural-upgrade.json"
+          cat "$RUNNER_TEMP/leptos-neural-upgrade.json"
+      - name: Reopen the local registry and confirm that a second import is refused
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-registry-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/registry-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Test model policy edits and preserve an unrelated project
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-policy-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/policy-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Check global and project routing after removal of an override
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-routing-upgrade.json"
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/routing-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Verify note consent and the local retraction receipt with sharing disabled
+        if: success() || failure()
+        run: |
+          report="$RUNNER_TEMP/leptos-sharing-upgrade.json"
+          python3 e2e/launch.py --leptos-only --control-project --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/sharing-upgrade.cjs > "$report"
+          python3 - "$report" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert report["client"] == "leptos" and report["restarts"] == 2 and report["writes"]
+          print(len(report["writes"]), "browser writes")
+          PY
+      - name: Rebuild vectors and synapses from an earlier provider-free database
+        if: success() || failure()
+        env:
+          PO_TEST_SEMANTIC: 1
+          PO_TEST_DELAY_EMBEDDINGS: 1
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/backfill-upgrade.cjs > "$RUNNER_TEMP/leptos-backfill-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-backfill-upgrade.json" >/dev/null
+      - name: Check project maintenance and its global scope with isolated data
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/upkeep-upgrade.cjs > "$RUNNER_TEMP/leptos-upkeep-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-upkeep-upgrade.json" >/dev/null
+      - name: Verify code analysis and the generated plan in a synthetic repository
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/code-analysis-upgrade.cjs > "$RUNNER_TEMP/leptos-code-analysis-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-code-analysis-upgrade.json" >/dev/null
+      - name: Check local routing and an isolated search engine registration
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/search-settings-upgrade.cjs > "$RUNNER_TEMP/leptos-search-settings-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-search-settings-upgrade.json" >/dev/null
+      - name: Preview capabilities and probe the loopback test provider
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/provider-checks-upgrade.cjs > "$RUNNER_TEMP/leptos-provider-checks-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-provider-checks-upgrade.json" >/dev/null
+      - name: Change chat permissions and defaults and check two process restarts
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/chat-policy-upgrade.cjs > "$RUNNER_TEMP/leptos-chat-policy-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-chat-policy-upgrade.json" >/dev/null
+      - name: Register a loopback MCP server without tools and verify its persistence
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/federation-upgrade.cjs > "$RUNNER_TEMP/leptos-federation-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-federation-upgrade.json" >/dev/null
+      - name: Confirm the retired hook installer remains inactive and preserves local files
+        if: success() || failure()
+        run: |
+          python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" node e2e/hooks-upgrade.cjs > "$RUNNER_TEMP/leptos-hooks-upgrade.json"
+          python3 -m json.tool "$RUNNER_TEMP/leptos-hooks-upgrade.json" >/dev/null
+      - name: Reopen a disposable local vault and verify metadata and locking
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          python3 e2e/launch.py --private-log --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/vault-upgrade.cjs | tee "$RUNNER_TEMP/leptos-vault-upgrade.json"
       - name: Exercise scoped catalog editors and reload their records
         if: success() || failure()
         run: |
@@ -166,6 +354,20 @@ jobs:
           python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
             --next "$RUNNER_TEMP/candidate/dist/next" node e2e/activity.cjs > "$RUNNER_TEMP/leptos-activity.json"
           cat "$RUNNER_TEMP/leptos-activity.json"
+      - name: Verify an in-place transfer of a disposable thread between two local providers
+        if: success() || failure()
+        env:
+          PO_TEST_CHAT: "1"
+        run: |
+          # Race the initial snapshot against durable history on three fresh profiles.
+          # Every transfer, listener and restart must succeed. Stop on the first failure.
+          set -euo pipefail
+          for sample in 1 2 3; do
+            report="$RUNNER_TEMP/leptos-session-upgrade-$sample.json"
+            python3 e2e/launch.py --leptos-only --binary "$RUNNER_TEMP/candidate/orchestrator" \
+              --next "$RUNNER_TEMP/candidate/dist/next" node e2e/session-upgrade.cjs > "$report"
+            cat "$report"
+          done
       - name: Reopen personal defaults and loopback provider without grants
         if: success() || failure()
         run: |
@@ -179,11 +381,248 @@ jobs:
           cargo fmt --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Check the W063 Leptos form offline and preserve the provider catalogue
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          node --test e2e/w063.test.cjs
+          (
+            cd front
+            cargo test --locked --example w063
+            cargo build --locked --release --example w063 --target wasm32-unknown-unknown
+            wasm-bindgen --target no-modules --out-name w063 --out-dir "$RUNNER_TEMP/w063" \
+              "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/examples/w063.wasm"
+          )
+          node e2e/w063.cjs "$RUNNER_TEMP/w063" | tee "$RUNNER_TEMP/leptos-w063.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: upgrade-v21-results
           path: |
             ${{ runner.temp }}/upgrade.jsonl
+            ${{ runner.temp }}/leptos-migrations.jsonl
             ${{ runner.temp }}/leptos*.json
           if-no-files-found: warn
+      - name: Check comparison reports and temporary UI mounts
+        if: success() || failure()
+        run: python3 -m unittest discover -s e2e -p 'test_*.py'
+      - name: Pin the external React witness
+        if: success() || failure()
+        run: echo "EXPECTED_REACT_SHA=b7c2480c1afe05d9cb0bca062e839d302386b9b9" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        id: witness
+        if: success() || failure()
+        with:
+          repository: this-rs/project-orchestrator-frontend
+          ref: ${{ env.EXPECTED_REACT_SHA }}
+          path: react-witness
+          persist-credentials: false
+      - name: Build the external witness separately
+        id: witness-build
+        if: ${{ !cancelled() && steps.witness.outcome == 'success' }}
+        working-directory: react-witness
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REACT_SHA"
+          npm ci
+          npm run build
+      - name: Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+        if: ${{ !cancelled() && steps.witness-build.outcome == 'success' }}
+        run: |
+          bash e2e/compare-writes.sh "$RUNNER_TEMP/candidate" "$GITHUB_WORKSPACE/react-witness" "$RUNNER_TEMP/verified-writes"
+      # The historical form client and the continuity client diverged. Keep each
+      # comparator on its reviewed revision, outside the distribution under test.
+      - uses: actions/checkout@v7
+        id: continuity
+        if: success() || failure()
+        with:
+          repository: this-rs/project-orchestrator-frontend
+          ref: b971bbb124e5dbf96ac4453e94afaa2111bcd581
+          path: react-continuity
+          persist-credentials: false
+      - name: Compare one legacy tab with Leptos under the same loss schedule
+        id: comparison
+        if: ${{ !cancelled() && steps.continuity.outcome == 'success' }}
+        env:
+          PO_TEST_DIAGNOSTICS: 1
+          PO_TEST_SEMANTIC: 1
+        run: |
+          test "$(git -C react-continuity rev-parse HEAD)" = b971bbb124e5dbf96ac4453e94afaa2111bcd581
+          (cd react-continuity && npm ci && npm run build)
+          python3 e2e/launch.py --without-checkout --react react-continuity/dist --binary "$RUNNER_TEMP/candidate/orchestrator" \
+            --next "$RUNNER_TEMP/candidate/dist/next" node e2e/convergence.cjs > "$RUNNER_TEMP/mixed-loss.json"
+          python3 - "$RUNNER_TEMP/mixed-loss.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          assert len(report["passed"]) >= 15 and not report["skipped"]
+          assert any(p.get("clients") == ["leptos", "react"] for p in report["passed"])
+          assert any(p.get("dropped") == [1500, 1500] for p in report["passed"])
+          PY
+          test ! -e "$RUNNER_TEMP/candidate/dist/index.html"
+          test ! -e "$RUNNER_TEMP/candidate/dist/assets"
+          mkdir -p "$RUNNER_TEMP/verified-writes"
+          mv "$RUNNER_TEMP/mixed-loss.json" "$RUNNER_TEMP/verified-writes/"
+      - name: Retire the loaded React client on the same origin and reopen in Leptos twice
+        if: "!cancelled() && steps.comparison.outcome == 'success'"
+        run: |
+          report="$RUNNER_TEMP/retire-react.json"
+          python3 e2e/launch.py --retire-react --react react-continuity/dist \
+            --binary "$RUNNER_TEMP/candidate/orchestrator" --next "$RUNNER_TEMP/candidate/dist/next" \
+            node e2e/retire-react.cjs > "$report"
+          cat "$report"
+          mv "$report" "$RUNNER_TEMP/verified-writes/"
+      - name: Retain verified comparisons only
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-writes
+          path: ${{ runner.temp }}/verified-writes/*.json
+          if-no-files-found: warn
+
+  persistence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Exercise the persisted task routes and form writes
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            routing_forms_obrain_process_restart modules::backfills::tests:: runner::repositories:: modules::plan_runs::scope_tests:: api::front_contract_tests:: api::links_tests:: \
+            runner::runner::tests::run_limits_ runner::runner::tests::recovery_ignores_stale_snapshots_of_live_and_finished_runs \
+            chat::event_stream::tests::a_native_join_only_replays_the_unfinished_part_as_a_draft \
+            --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'stale_cancel_does_not_stop_the_next_batch ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'a_disappearing_local_package_never_triggers_a_remote_import ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'routing_forms_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'every_link_that_is_set_by_hand_can_be_taken_away ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'a_link_goes_the_way_it_came_on_obrain ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -F 'obrain_recovers_four_git_targets_after_process_exit ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_follow_the_checkpoint_and_keep_session_tokens_separate ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_failed_checkpoint_does_not_change_live_budget ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::run_limits_stop_before_the_first_agent_after_recovery ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test runner::runner::tests::recovery_ignores_stale_snapshots_of_live_and_finished_runs ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test api::front_contract_tests::settings::sync_and_watch_obrain_process_restart ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test api::front_contract_tests::settings::registry_publication_and_import_survive_two_reopens ... ok' "$RUNNER_TEMP/forms-tests.log"
+          grep -Fx 'test chat::event_stream::tests::a_native_join_only_replays_the_unfinished_part_as_a_draft ... ok' "$RUNNER_TEMP/forms-tests.log"
+      - name: Check disposable vault answers and grant lifetime in the Rust backend
+        shell: bash
+        run: |
+          cases=(
+            modules::vault::tests::answering_a_card_does_not_block_the_worker_while_waiting_for_a_grant_writer
+            modules::vault::tests::locking_while_a_grant_waits_invalidates_direct_and_card_approvals
+            modules::vault::tests::no_management_response_ever_carries_a_value
+            modules::vault::tests::two_answers_to_one_request_cannot_both_succeed
+            vault::grants::tests::a_session_grant_covers_that_session_only
+            vault::grants::tests::an_expired_grant_covers_nothing
+            vault::grants::tests::grant_duration_is_bounded
+            vault::grants::tests::grants_survive_a_reload
+            vault::grants::tests::revocation_is_immediate
+            vault::service::tests::requests_expire
+          )
+          # No raw handler responses in the public report, even on failure.
+          report="$(mktemp "$RUNNER_TEMP/vault-tests.XXXXXXXX")"
+          trap 'rm -f "$report"' EXIT
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            --exact --test-threads=1 --format pretty --color never "${cases[@]}" > "$report"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$report"
+          done
+      - name: Separate a durable reopen from a lifecycle promotion
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features obrain-backend --test obrain_memoire -- \
+            --exact snapshot_revision_distinguishes_reopen_from_promotion 2>&1 | tee "$RUNNER_TEMP/note-promotion.log"
+          grep -Fx 'test snapshot_revision_distinguishes_reopen_from_promotion ... ok' "$RUNNER_TEMP/note-promotion.log"
+      - uses: ./.github/actions/trunk
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Build the Leptos client and install test-only Chromium
+        run: |
+          (cd front && trunk build --locked --release --dist "$RUNNER_TEMP/lag-dist/next")
+          npm install --prefix "$RUNNER_TEMP/lag-browser" --no-save playwright@1.62.1
+          echo "NODE_PATH=$RUNNER_TEMP/lag-browser/node_modules" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/lag-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Saturate native receivers and verify both Chromium tabs without a relay
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          export PO_LAG_DIST="$RUNNER_TEMP/lag-dist"
+          export PO_LAG_REPORT="$RUNNER_TEMP/receiver-lag.json"
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            --ignored chromium_recovers_after_real_receiver_lag --nocapture --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/receiver-lag.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/receiver-lag.log"
+          test -s "$PO_LAG_REPORT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-receiver-lag
+          path: ${{ runner.temp }}/receiver-lag.json
+          if-no-files-found: error
+      - name: Distinguish invalid requests from missing targets on both stores
+        if: success() || failure()
+        run: |
+          set -o pipefail
+          cargo test --locked --no-default-features --features obrain-backend --test api_contract -- \
+            what_is_not_there_is_never_said_to_be_done what_obrain_does_not_have_is_never_said_to_be_done \
+            2>&1 | tee "$RUNNER_TEMP/forms-requests.log"
+          grep -F 'test result: ok. 2 passed' "$RUNNER_TEMP/forms-requests.log"
+
+      - name: Check HTTP contracts separately from persistence (isolated fixtures)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --no-default-features --features obrain-backend --lib -- \
+            modules::routing::tests::a_human_http_preview_ --test-threads=1 \
+            2>&1 | tee "$RUNNER_TEMP/forms-preview.log"
+          grep -F 'a_human_http_preview_uses_the_cached_current_non_default_model ... ok' "$RUNNER_TEMP/forms-preview.log"
+          cases=(
+            a_plan_runs
+            plan_run_http_survives_obrain_restart
+            the_code_of_a_project_is_read
+            the_code_that_is_watched
+            what_is_computed_behind_the_answer
+            the_scores_of_a_project_are_computed_again
+            what_a_project_was_never_told_of
+            the_skills_of_a_project_are_kept_up
+            a_server_that_runs_no_conversation
+            how_the_chat_is_set
+            the_processes_that_go_through_the_code
+            the_communities_of_a_project
+            a_change_is_planned
+            the_tools_of_other_servers
+            the_engines_that_somebody_plugs_in
+            a_skill_goes_to_another_project
+            the_secrets_that_somebody_keeps
+          )
+          cargo test --locked --no-default-features --features obrain-backend --test api_contract -- \
+            --exact "${cases[@]}" --test-threads=1 2>&1 | tee "$RUNNER_TEMP/forms-contracts.log"
+          for name in "${cases[@]}"; do
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/forms-contracts.log"
+          done
+
+      - name: Confirm the four native vault commands from an isolated Leptos test page
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never copy this example into dist, never run it on a user vault.
+          export PO_W089_UI="$(mktemp -d "$RUNNER_TEMP/w089.XXXXXXXX")"
+          trap 'rm -rf "$PO_W089_UI"' EXIT
+          (cd front && cargo build --locked --example w089 --target wasm32-unknown-unknown --release --target-dir target)
+          wasm-bindgen --target no-modules --out-dir "$PO_W089_UI" \
+            front/target/wasm32-unknown-unknown/release/examples/w089.wasm
+          for name in native_vault_four_writes_survive_two_reopens leptos_vault_fixture_drives_the_four_native_writes; do
+            cargo test --locked --no-default-features --features obrain-backend --test vault_w089 -- \
+              --include-ignored --exact "$name" --test-threads=1 --format pretty --color never > "$PO_W089_UI/result"
+            grep -Fx "test $name ... ok" "$PO_W089_UI/result"
+          done

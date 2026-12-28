@@ -256,6 +256,7 @@ fn Whole(id: Uuid, it: Memo<Option<NoteSeen>>, note: Reading<NoteSeen>) -> impl 
             <Around id=id it=it />
             <History it=it />
             <Conversations of="note" id=id />
+            <super::sharing::Consent id=id it=it note=note />
             <Section title=tr!("siteKnowledge.note.details")>
                 {move || it.get().map(|it| view! { <Facts items=details(it) /> })}
             </Section>

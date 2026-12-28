@@ -4,7 +4,7 @@ use gloo_net::http::Method;
 use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use po_contract::conversations::{ConversationSeen, SpawnedBySeen, Subject};
+use po_contract::conversations::{ActivitySeen, ConversationSeen, SpawnedBySeen, Subject};
 use po_contract::settings::ProvidersSeen;
 use uuid::Uuid;
 
@@ -13,6 +13,7 @@ use super::rename::Renames;
 use super::{Chat, at, bare, title};
 use crate::api;
 use crate::nav::{Concept, in_workspace};
+use crate::pages::SessionActions;
 use crate::reading::{Answer, Paged, Reading, reading};
 use crate::shell::Here;
 use crate::ui::{Action, RelativeTime, RowMenu, icon, use_notices};
@@ -78,6 +79,15 @@ pub fn short_path(path: &str) -> String {
     }
 }
 
+// The list seeded Now, then a later activity poll can remove a finished
+// turn. Falling back to the original row would keep routing hidden forever.
+fn can_route(it: &ConversationSeen, workspace: &str, activity: Option<&ActivitySeen>) -> bool {
+    !workspace.is_empty()
+        && it.workspace_slug.as_deref() == Some(workspace)
+        && it.mirror_of.is_none()
+        && !activity.is_some_and(|a| a.streaming)
+}
+
 #[component]
 pub fn Row(id: Uuid, list: Paged<ConversationSeen>, now: Now) -> impl IntoView {
     let (chat, notices) = (Chat::using(), use_notices());
@@ -95,6 +105,14 @@ pub fn Row(id: Uuid, list: Paged<ConversationSeen>, now: Now) -> impl IntoView {
     // A link, for whoever wants it in a tab of its own. Pressed, it opens here (`opens_what_is_pressed`).
     let here = Here::using();
     let href = move || in_workspace(true, &here.slug.read(), &format!("chat/{id}"));
+    // A project filter can also return another workspace's sessions. Keep the
+    // editor mounted through unrelated list updates, but close it on a turn.
+    let editable = Memo::new(move |_| {
+        let it = it.read();
+        let it = it.as_ref()?;
+        let slug = here.slug.get();
+        can_route(it, &slug, now.read().get(&id)).then_some(slug)
+    });
     let keys = move |event: web_sys::KeyboardEvent| {
         if event.key() == "F2" {
             event.prevent_default();
@@ -173,6 +191,9 @@ pub fn Row(id: Uuid, list: Paged<ConversationSeen>, now: Now) -> impl IntoView {
                 </p>
                 {second}
                 {move || it.get().map(|it| view! { <Facts it=it /> })}
+                {move || editable.get().map(|workspace| view! {
+                    <SessionActions id=id workspace=workspace done=Callback::new(move |()| list.again()) />
+                })}
                 <Children id=id many=Memo::new(move |_| it.read().as_ref().map_or(0, |it| it.children)) now=now />
             </div>
             <RowMenu of=named actions=actions />
@@ -325,6 +346,22 @@ fn Children(id: Uuid, many: Memo<usize>, now: Now) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_follows_live_activity_after_a_missed_turn_end() {
+        let mut it: ConversationSeen = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001", "workspace_slug": "here",
+            "model": "local", "updated_at": "2026-01-01T12:00:00Z",
+            "activity": {"streaming": true}
+        }))
+        .unwrap();
+        assert!(!can_route(&it, "here", it.session.activity.as_ref()));
+        assert!(can_route(&it, "here", None));
+        assert!(can_route(&it, "here", Some(&ActivitySeen::default())));
+        assert!(!can_route(&it, "elsewhere", None));
+        it.mirror_of = Some("original".into());
+        assert!(!can_route(&it, "here", None));
+    }
 
     #[test]
     fn a_model_and_a_folder_are_said_short() {

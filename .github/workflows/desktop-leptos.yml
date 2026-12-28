@@ -5,6 +5,7 @@ on:
     branches: ["consolidation/**"]
     paths:
       - desktop/leptos/**
+      - vendor/tauri-plugin-*/**
       - .github/workflows/desktop-leptos.yml
 
 permissions:
@@ -196,4 +197,33 @@ jobs:
                       driver.wait(timeout=10)
               assert config.read_bytes() == original, "desktop changed the test profile"
               print("Packaged Leptos signed in, preserved preferences, created a workspace and connected via IPC.")
+          PY
+
+      - name: Check single-instance forwarding and lock release on a private session bus
+        timeout-minutes: 30
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          # Excluded package. Give its upstream test dependencies a private
+          # lockfile seeded from the application without editing the checkout.
+          tmp=$(mktemp -d "$RUNNER_TEMP/instance.XXXXXXXX")
+          cp -R vendor/tauri-plugin-single-instance "$tmp/plugin"
+          cp Cargo.lock "$tmp/plugin/Cargo.lock"
+          cd "$tmp/plugin"
+          dbus-run-session -- cargo test --test dbus_errors --test instance_lock -- \
+            --ignored --skip second_instance --test-threads=1 --format pretty --color never | tee "$tmp/results"
+          for name in dbus_setup_errors destroy_releases_the_lock cleanup_before_exit_releases_the_lock; do
+            grep -Fx "test $name ... ok" "$tmp/results"
+          done
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          def versions(lock):
+              packages = tomllib.loads(Path(lock).read_text())["package"]
+              return [p["version"] for p in packages if p["name"] == "zbus"]
+          expected = versions(Path(os.environ["GITHUB_WORKSPACE"]) / "Cargo.lock")
+          assert len(expected) == 1 and versions("Cargo.lock") == expected
           PY

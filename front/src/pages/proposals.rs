@@ -8,6 +8,9 @@ use po_contract::notes::NoteImportance;
 use po_contract::rfcs::{RfcContent, RfcGoes, RfcSection, RfcSeen, RfcStatus, RfcWay};
 use uuid::Uuid;
 
+mod form;
+pub(super) use form::ProposalForm;
+
 use super::notes::{Tags, page, with_all};
 use crate::address::{keep, settle};
 use crate::api::{self, with_query};
@@ -18,8 +21,8 @@ use crate::shell::Here;
 use crate::texts;
 use crate::ui::{
     Action, Choice, Confirm, Each, Empty, Explained, Fact, FilterBar, ListGroup, More, Notices,
-    Page, RelativeTime, Row, RowMenu, RowsToCome, Select, Status, TryAgain, shown, use_notices,
-    words,
+    Page, RelativeTime, Row, RowMenu, RowsToCome, Select, Status, TryAgain, icon, shown,
+    use_notices, words,
 };
 use crate::{tr, trn};
 
@@ -294,7 +297,6 @@ pub fn Proposals() -> impl IntoView {
                 }) />
         }
         .into_any(),
-        // Assistants write them while they work: there is no form to open from here.
         Shape::Nothing => view! {
             <Empty title=tr!("front.rfcs.emptyTitle") says=tr!("front.rfcs.emptyDescription") />
         }
@@ -308,8 +310,14 @@ pub fn Proposals() -> impl IntoView {
     };
     let count = Signal::derive(move || rfcs.total());
     let statuses = StoredValue::new(statuses);
+    let writes = RwSignal::new(false);
     view! {
         <Page title=Concept::Proposals.name() says=tr!("nomenclature.proposals.description") count=count
+            action=ViewFnOnce::from(move || view! {
+                <button type="button" class="vw-bouton vw-bouton--primaire" on:click=move |_| writes.set(true)>
+                    {icon(lu::LuPlus)}{tr!("front.rfcForm.new")}
+                </button>
+            })
             under=ViewFnOnce::from(move || view! {
                 <Explained key="proposals" what=tr!("nomenclature.proposals.what") why=tr!("nomenclature.proposals.why")
                     different=tr!("nomenclature.proposals.different") />
@@ -320,6 +328,9 @@ pub fn Proposals() -> impl IntoView {
             })>
             {list}
         </Page>
+        <Show when=move || writes.get()>
+            <ProposalForm open=writes project=project.get_untracked() on_saved=Callback::new(move |()| rfcs.again()) />
+        </Show>
     }
 }
 

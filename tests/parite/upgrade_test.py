@@ -7,7 +7,115 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
-from upgrade import check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+from upgrade import check_account, expected_account, indexed_notes
+from upgrade import add, loss_rounds, verify_recovery, check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class AccountContinuity(unittest.TestCase):
+    def test_same_permissions_and_identity(self):
+        email = "fixture@example.test"
+        account = expected_account(email)
+        check_account(dict(account, picture_url=None), email)
+        for change in ({"id": expected_account("second@example.test")["id"]},
+                       {"email": "second@example.test"}, {"is_root": False}, {"is_root": 1}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                check_account({**account, **change}, email)
+
+
+class RawIndex(unittest.TestCase):
+    def setUp(self):
+        self.one = dict(id="a", project_id="p", content="changed", tags=["tag"], status="active", note_type="tip")
+        self.two = dict(self.one, id="b", status="needs_review")
+        self.state = {"notes": {"a": self.one, "b": self.two}, "deleted": ["c"]}
+
+    def check(self, *rows, total=2):
+        return indexed_notes({"results": rows, "total": total}, self.state)
+
+    def test_digest_ignores_response_order_and_unused_fields(self):
+        self.assertEqual(self.check(self.one, self.two), self.check(dict(self.two, score=1), self.one))
+
+    def test_rejects_stale_text_and_status_hidden_by_a_graph_join(self):
+        for stale in (dict(self.two, content="previous"), dict(self.two, status="active")):
+            with self.assertRaisesRegex(AssertionError, "fields differ"):
+                self.check(self.one, stale)
+
+    def test_rejects_duplicate_and_deleted_documents_at_equal_count(self):
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            self.check(self.one, self.one)
+        with self.assertRaisesRegex(AssertionError, "deleted"):
+            self.check(self.one, dict(self.two, id="c"))
+
+    def test_rejects_a_truncated_response(self):
+        with self.assertRaisesRegex(AssertionError, "size"):
+            self.check(self.one, self.two, total=3)
+
+
+class InitialLinks(unittest.TestCase):
+    def test_seed_and_change_keep_exactly_the_submitted_links(self):
+        # The old sweep can create the project edge before POST merges it.
+        # Keep a separate copy of the server side so a second project in
+        # the expected ledger cannot pass by aliasing the list sent to POST.
+        from uuid import uuid4
+        from upgrade import NOTES, seed, change
+
+        stored = {}
+
+        def request(path, method="GET", body=None):
+            if method == "POST":
+                uid = str(uuid4())
+                if path == NOTES:
+                    stored[uid] = [dict(a) for a in body["anchors"]]
+                return {"id": uid}
+            if path.startswith("/api/tasks/") and method == "GET":
+                return {"steps": [{"id": str(uuid4())}]}
+            self.assertTrue(path.startswith(NOTES + "/"))
+            uid = path.rsplit("/", 1)[1]
+            if method == "DELETE":
+                del stored[uid]
+            elif method == "GET":
+                return {"id": uid, "anchors": stored[uid]}
+            else:
+                self.assertEqual(method, "PATCH")
+                self.assertIn(uid, stored)
+
+        state = seed(request, Path("fixture"), "v0.0.21")
+        for stage in ("historical", "obrain"):
+            if stage == "obrain":
+                change(request, state)
+            with self.subTest(stage=stage):
+                self.assertEqual(len(stored), 27)
+                self.assertEqual(stored.keys(), state["anchors"].keys())
+                for uid, links in stored.items():
+                    check_anchors(dict(id=uid, anchors=links), state["anchors"][uid])
+                for uid in state["search"].values():
+                    expected = [dict(entity_type=k, entity_id=state[k]) for k in ("project", "task", "plan")]
+                    check_anchors(dict(id=uid, anchors=state["anchors"][uid]), expected)
+
+    def test_project_link_is_deterministic_with_or_without_the_legacy_sweep(self):
+        for number, kinds in [(0, ["project", "plan"]), (1, ["project", "task"]),
+                              (27, ["project", "task", "plan"]), (29, ["project", "task", "plan"])]:
+            for sweep in (False, True):
+                with self.subTest(number=number, sweep=sweep):
+                    state = dict(project="p", plan="a", task="b", notes={}, anchors={})
+                    project = dict(entity_type="project", entity_id="p")
+                    actual = [project] if sweep else []
+
+                    def write(path, method, data):
+                        self.assertEqual((method, path), ("POST", "/api/notes"))
+                        self.assertEqual([a["entity_type"] for a in data["anchors"]], kinds)
+                        for anchor in data["anchors"]:
+                            if anchor not in actual:
+                                actual.append(anchor)
+                        return {"id": "00000000-0000-4000-8000-000000000001"}
+
+                    note_id = add(write, state, number, "fixture")
+                    wanted = [dict(entity_type=k, entity_id=state[k]) for k in kinds]
+                    self.assertEqual(state["anchors"][note_id], wanted)
+                    check_anchors(dict(id=note_id, anchors=actual), wanted)
+                    for wrong in (actual[1:], actual + [project],
+                                  [dict(project, entity_id="elsewhere")] + actual[1:]):
+                        with self.assertRaises(AssertionError):
+                            check_anchors(dict(id=note_id, anchors=wrong), wanted)
 
 
 class Interruption(unittest.TestCase):
@@ -113,6 +221,35 @@ class Return(unittest.TestCase):
             file.write_text(json.dumps(data))
             with self.assertRaisesRegex(AssertionError, "notes index"):
                 marker(file.parent, False)
+
+
+class MigratedLoss(unittest.TestCase):
+    def setUp(self):
+        state = {"search": {"orchiddepot": "a", "orchidretour": "b"},
+                 "notes": {"a": {"content": "old"}, "b": {"content": "new"}}}
+        self.rounds = loss_rounds(state)
+        self.report = {"rounds": [dict(ids=["a", "b"], dropped=2, sequence=str(i),
+                                       checkpoint=str(i)) for i in [8, 10, 12]]}
+
+    def test_rounds_need_both_distinct_writes(self):
+        verify_recovery(self.report, self.rounds)
+        for previous, current in zip(self.rounds, self.rounds[1:]):
+            for first, second in zip(previous, current):
+                self.assertEqual(second["previous"], first["content"])
+                self.assertNotEqual(second["content"], second["previous"])
+        self.report["rounds"][1]["ids"] = ["a", "a"]
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
+
+    def test_reused_checkpoint_is_rejected(self):
+        self.report["rounds"][1].update(sequence="8", checkpoint="8")
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
+
+    def test_missing_round_is_rejected(self):
+        self.report["rounds"].pop()
+        with self.assertRaises(AssertionError):
+            verify_recovery(self.report, self.rounds)
 
 
 if __name__ == "__main__":

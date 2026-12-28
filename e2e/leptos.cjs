@@ -60,7 +60,7 @@ async function qualify(browser) {
   const old = await (await api.get('/api/workspaces/reprise', {headers})).json()
   assert(old.id && old.slug === 'reprise')
   await page.locator('.po-page-head button').click()
-  await form.locator('input').fill('Équipe après')
+  await form.locator('input').nth(0).fill('Équipe après')
   await form.locator('button[type=submit]').click()
   await page.getByRole('heading', { name: 'Équipe après', exact: true }).waitFor(visible)
   await page.goto('/workspace/convergence')

@@ -11,7 +11,7 @@ pub type Door = (&'static str, &'static str);
 /// One sort of link that is set by hand.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkKind {
-    /// Its type in the graph; two when it is said which.
+    /// Graph edge types. Empty for a reference stored as a property.
     pub edges: &'static [&'static str],
     /// The label where it starts; `*` for several.
     pub from: &'static str,
@@ -37,7 +37,14 @@ const fn kind(
 
 /// Every sort of link that people and agents set by hand. What makes a date is not here: a note that replaces another,
 /// a decision that supersedes one.
-pub const LINKS: [LinkKind; 28] = [
+pub const LINKS: [LinkKind; 29] = [
+    // Both stores keep the optional override on Task.execution_project_id.
+    kind(
+        &[],
+        ("Task", "Project"),
+        ("PUT", "/api/tasks/{task_id}/execution-project"),
+        ("DELETE", "/api/tasks/{task_id}/execution-project"),
+    ),
     kind(
         &["HAS_PLAN"],
         ("Project", "Plan"),

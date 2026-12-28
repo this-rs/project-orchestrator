@@ -2,13 +2,17 @@
 // A fresh authenticated PO + Obrain, with only the language model supplied
 // by tests/parite. No intercepted HTTP request or synthetic browser event.
 const assert = require('node:assert/strict')
+const { existsSync, writeFileSync } = require('node:fs')
+const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { chromium } = require('playwright')
+const { waitForTranscript } = require('./chat-transcript.cjs')
 
 const baseURL = process.env.PO_TEST_URL
 const workspace = process.env.PO_TEST_WORKSPACE
 const origin = process.env.PO_TEST_CHAT_ORIGIN
 const answer = process.env.PO_TEST_CHAT_ANSWER
+const held = process.env.PO_TEST_CHAT_HOLD, late = process.env.PO_TEST_CHAT_LATE
 for (const name of ['PO_TEST_CHAT', 'PO_ISOLATED_OBRAIN', 'PO_LEPTOS_ONLY']) {
   assert.equal(process.env[name], '1', name)
 }
@@ -18,11 +22,91 @@ for (const address of [baseURL, origin]) {
   assert.equal(local.protocol, 'http:')
   assert(local.port && local.origin === address)
 }
-assert(answer && workspace)
+assert(answer && workspace && held && late && process.env.TMPDIR)
 const sessions = '/api/chat/sessions'
 const prefix = '/workspace/' + encodeURIComponent(workspace)
 const activity = prefix + '/activity'
 const local = '/next' + activity
+
+async function checkAnchors(page, api, id, one, title) {
+  const link = page.locator('a[href="' + local + '/' + id + '"]')
+  // A task without prior links. Check both indexes after each editor action,
+  // including the two ordered PATCHes needed to keep at least one role.
+  const plan = await api('POST', '/api/plans', { title: 'Anchor plan', project_id: process.env.PO_TEST_PROJECT, description: 'fixture' })
+  const task = await api('POST', '/api/plans/' + plan.id + '/tasks', { title: 'Anchor task', description: 'fixture' })
+  const anchors = one + '/anchors'
+  const inverse = '/api/chat/anchored-sessions?target_type=task&target_id=' + task.id
+  const before = await api('GET', anchors)
+  const button = name => page.getByRole('button', { name, exact: true })
+  const empty = page.getByText('No conversation is anchored here yet.', { exact: true })
+  const row = page.locator('.po-row').filter({ has: link })
+  const writes = []
+  page.on('request', r => {
+    const path = new URL(r.url()).pathname
+    if (path.startsWith(anchors) && r.method() !== 'GET')
+      writes.push([r.method(), path, r.headers()['if-match'], r.postDataJSON()])
+  })
+  async function checkRole(role) {
+    await row.getByText(role, { exact: true }).waitFor()
+    await link.getByText(title, { exact: true }).waitFor()
+    const forward = await api('GET', anchors)
+    const matching = forward.anchors.filter(a => a.target_type === 'task' && a.target_id === task.id)
+    assert.equal(matching.length, 1)
+    const [anchor] = matching
+    assert.equal(anchor.session_id, id)
+    assert.deepEqual(anchor.roles, [role.toLowerCase()])
+    const reverse = await api('GET', inverse)
+    assert.deepEqual(reverse.items.map(it => [it.session.id, it.anchor]), [[id, anchor]])
+    return anchors + '/' + anchor.id
+  }
+  await page.goto('/next' + prefix + '/tasks/' + task.id)
+  await empty.waitFor()
+  await button('Link conversation').click()
+  await page.locator('.po-row').filter({ hasText: title }).getByRole('button', { name: 'Choose' }).click()
+  await button('Link as focus').click()
+  const anchorPath = await checkRole('Focus')
+  await button('Manage link').click()
+  await button('Change to mention').click()
+  assert.equal(await checkRole('Mention'), anchorPath)
+  await button('Manage link').click()
+  await button('Unlink').click()
+  await page.locator('button.vw-bouton--danger').filter({ hasText: 'Unlink' }).click()
+  await empty.waitFor()
+  assert.equal(await link.count(), 0)
+  const after = await api('GET', anchors)
+  assert.deepEqual(after.anchors, before.anchors)
+  assert.deepEqual((await api('GET', inverse)).items, [])
+  const etag = n => '"' + (before.version + n) + '"'
+  assert.equal(after.version, before.version + 4)
+  assert.deepEqual(writes, [
+    ['POST', anchors, etag(0), { target_type: 'task', target_id: task.id, roles: ['focus'] }],
+    ['PATCH', anchorPath, etag(1), { action: 'promote', role: 'mention' }],
+    ['PATCH', anchorPath, etag(2), { action: 'demote', role: 'focus' }],
+    ['DELETE', anchorPath, etag(3), null],
+  ])
+  return writes
+}
+
+function interrupted({ messages, total_count }, ranks) {
+  assert.equal(messages.length, total_count)
+  assert(!JSON.stringify(messages).includes(late), 'late response persisted')
+  const ends = messages.filter(e => e.type === 'result' && !e.parent_tool_use_id)
+  if (ends.length < 3) return null
+  assert.equal(ends.length, 3)
+  const last = ends[2]
+  assert.equal(last.stop_reason, 'interrupted')
+  assert.equal(last.subtype, 'interrupted')
+  assert.equal(last.is_error, false)
+  const spoken = messages.filter(e => e.type === 'user_message' ||
+    (e.type === 'assistant_text' && e.parent_tool_use_id == null))
+  const user = spoken.pop()
+  assert.equal(user.type, 'user_message')
+  assert(user.content.includes(held))
+  assert(ends[1].seq < user.seq && user.seq < last.seq)
+  assert.deepEqual(spoken.map(e => e.seq), ranks, 'earlier transcript changed')
+  assert(user.id && last.id)
+  return { message: user.id, result: last.id, seq: last.seq, reason: last.stop_reason }
+}
 
 async function qualify(browser) {
   const context = await browser.newContext({ baseURL, locale: 'en-US' })
@@ -97,7 +181,10 @@ async function qualify(browser) {
 
   const prompts = ['Activity first turn', 'Activity second turn']
   await page.locator('.po-chat-toggle').click()
-  const opened = await submit('new', prompts[0], sessions, { workspace_slug: workspace, message: prompts[0] })
+  await page.locator('.po-scope select').waitFor()
+  const opened = await submit('new', prompts[0], sessions, {
+    workspace_slug: workspace, cwd: join(process.env.TMPDIR, 'project'), message: prompts[0]
+  })
   const id = opened.session_id
   assert.match(id, /^[0-9a-f-]{36}$/)
   const one = sessions + '/' + id, path = one + '/messages'
@@ -137,11 +224,10 @@ async function qualify(browser) {
   // The turns on the screen come from the stream or from the history: both must
   // say what is stored, once, and end when the turn does.
   async function compare(turns) {
-    await page.waitForFunction(expected => {
-      const said = voice => document.querySelectorAll('[data-chat-voice="' + voice + '"]').length
-      return said('person') === expected && said('assistant') === expected &&
-        !document.querySelector('.po-works, .po-talk-state')
-    }, turns, { timeout: 90000 })
+    const expected = prompts.slice(0, turns).flatMap(text => [
+      { voice: 'person', text }, { voice: 'assistant', text: answer }
+    ])
+    await waitForTranscript(page, expected)
     const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
     for (const prompt of prompts.slice(0, turns)) assert.equal(text.split(prompt).length - 1, 1)
     // Markdown can add a paragraph break between two provider chunks.
@@ -178,6 +264,12 @@ async function qualify(browser) {
   await page.locator('.po-top .po-line--open').waitFor()
   const title = 'Conversation visible after rename'
   await api('PATCH', one, { title })
+  await link.filter({ hasText: title }).waitFor()
+  // Keep the renamed conversation open on its original page. Task anchors
+  // have their own editor and must not interrupt a live transcript.
+  const taskPage = await context.newPage()
+  const writes = await checkAnchors(taskPage, api, id, one, title)
+  await taskPage.close()
   await link.filter({ hasText: title }).click()
   await byHeading(page, title).waitFor()
   await compare(2)
@@ -185,6 +277,64 @@ async function qualify(browser) {
   await byHeading(page, title).waitFor()
   await compare(2)
   await page.locator('.po-top .po-line--open').waitFor()
+  await page.locator('.po-chat-one .po-line--open').waitFor()
+
+  // W017. The provider has opened the stream but cannot answer until
+  // after a real Stop click has ended this specific turn in storage.
+  const marker = name => join(process.env.TMPDIR, 'chat-' + name)
+  async function waitForMarker(name) {
+    const deadline = Date.now() + 30000
+    while (!existsSync(marker(name))) {
+      assert(Date.now() < deadline, 'provider did not signal ' + name)
+      await delay(50)
+    }
+  }
+  const interrupts = []
+  page.on('request', r => {
+    const pathname = new URL(r.url()).pathname
+    if (pathname.endsWith('/interrupt')) interrupts.push([r.method(), pathname, r.postDataJSON()])
+  })
+  await submit('reply', held, path, { content: held })
+  await waitForMarker('held')
+  const form = page.locator('[data-chat-compose="reply"]')
+  const stop = form.getByRole('button', { name: 'Stop generating', exact: true })
+  const delivery = response('POST', one + '/interrupt')
+  await stop.click()
+  const res = await delivery
+  assert.equal(res.status(), 200)
+  const outcome = await res.json()
+  assert.equal(outcome.delivered, true)
+  assert.equal(outcome.routed, 'local')
+  const history = () => api('GET', path + '?offset=0&limit=1000')
+  const deadline = Date.now() + 30000
+  let interruption
+  while (!(interruption = interrupted(await history(), ranks))) {
+    assert(Date.now() < deadline, 'missing interrupted result while model held')
+    await delay(100)
+  }
+  assert(!existsSync(marker('released')))
+  writeFileSync(marker('release'), '', { flag: 'wx' })
+  await waitForMarker('released')
+  async function checkStopped() {
+    await form.locator('button[type=submit]').waitFor()
+    await page.locator('.po-works, .po-talk-state').waitFor({ state: 'detached' })
+    await page.locator('[data-chat-voice="person"] .po-prose').filter({ hasText: held }).waitFor()
+    assert.equal(await stop.count(), 0)
+    assert.equal(await page.locator('[data-chat-voice="person"]').count(), 3)
+    const text = (await page.locator('[data-chat-voice] .po-prose').allTextContents()).join('')
+    for (const prompt of [...prompts, held]) assert.equal(text.split(prompt).length - 1, 1)
+    const compact = s => s.replace(/\s+/gu, '')
+    assert.equal(compact(text).split(compact(answer)).length - 1, 2)
+    assert(!compact(text).includes(late), 'late response displayed')
+    assert.deepEqual(interrupted(await history(), ranks), interruption)
+  }
+  await checkStopped()
+  await page.reload()
+  await byHeading(page, title).waitFor()
+  await page.locator('.po-top .po-line--open').waitFor()
+  await page.locator('.po-chat-one .po-line--open').waitFor()
+  await checkStopped()
+  assert.deepEqual(interrupts, [['POST', one + '/interrupt', {}]])
   assert.equal((await api('DELETE', one)).deleted, true)
   await byHeading(page, 'Conversation not found').waitFor()
   assert.equal(await page.locator('[data-chat-compose], [data-chat-voice]').count(), 0)
@@ -192,7 +342,7 @@ async function qualify(browser) {
   assert.deepEqual(errors, [])
   assert(scripts.size > 0 && [...scripts].every(p => p.startsWith('/next/') && !p.includes('/assets/')))
   console.log(JSON.stringify({ client: 'leptos', workspace, id, provider: 'local deterministic',
-    turns: 2, ranks, foreignHistoryReads: reads.length, renamed: true, deleted: true, scripts: [...scripts] }))
+    turns: 2, ranks, interruption, foreignHistoryReads: reads.length, renamed: true, anchorWrites: writes.length, deleted: true, scripts: [...scripts] }))
 }
 
 ;(async () => {

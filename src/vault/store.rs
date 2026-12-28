@@ -123,9 +123,9 @@ impl Vault {
         })
     }
 
-    /// Default location, beside the instance identity key.
+    /// Keep the account vault in its historical directory or use the second PO's own directory.
     pub fn default_path() -> PathBuf {
-        crate::app_dir::get().join("vault.json")
+        crate::app_dir::vault_dir(crate::app_dir::told()).join("vault.json")
     }
 
     pub fn status(&mut self, now: DateTime<Utc>) -> VaultStatus {

@@ -1,0 +1,96 @@
+id	operation	contract	scenario	round_trip_step
+W001	syncDirectory	POST /api/sync	e2e/watch-upgrade.cjs	Sync the isolated source and observe changes with a real watcher
+W002	startWatch	POST /api/watch	e2e/watch-upgrade.cjs	Sync the isolated source and observe changes with a real watcher
+W003	startBackfillEmbeddings	POST /api/admin/backfill-embeddings	e2e/backfill-upgrade.cjs	Rebuild vectors and synapses from an earlier provider-free database
+W004	startBackfillSynapses	POST /api/admin/backfill-synapses	e2e/backfill-upgrade.cjs	Rebuild vectors and synapses from an earlier provider-free database
+W005	updateFabricScores	POST /api/admin/update-fabric-scores	e2e/upkeep-upgrade.cjs	Check project maintenance and its global scope with isolated data
+W006	bootstrapKnowledgeFabric	POST /api/admin/bootstrap-knowledge-fabric	e2e/upkeep-upgrade.cjs	Check project maintenance and its global scope with isolated data
+W007	skillMaintenance	POST /api/admin/skill-maintenance	e2e/upkeep-upgrade.cjs	Check project maintenance and its global scope with isolated data
+W008	installHooks	POST /api/admin/install-hooks	e2e/hooks-upgrade.cjs	Confirm the retired hook installer remains inactive and preserves local files
+W009	updateEnergy	POST /api/notes/update-energy	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W010	reinforceNeurons	POST /api/notes/neurons/reinforce	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W011	decayNeurons	POST /api/notes/neurons/decay	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W012	add / setRole / remove	POST /api/chat/sessions/{id}/anchors | PATCH /api/chat/sessions/{id}/anchors/{anchor_id} | DELETE /api/chat/sessions/{id}/anchors/{anchor_id}	e2e/activity.cjs	Exercise conversations with the loopback test provider
+W013	previewEffectiveCapabilities	POST /api/chat/effective-capabilities/preview	e2e/provider-checks-upgrade.cjs	Preview capabilities and probe the loopback test provider
+W014	createSession	POST /api/chat/sessions	e2e/activity.cjs	Exercise conversations with the loopback test provider
+W015	updatePermissionConfig	PUT /api/chat/config/permissions	e2e/chat-policy-upgrade.cjs	Change chat permissions and defaults and check two process restarts
+W016	updateChatConfig	PATCH /api/chat/config	e2e/chat-policy-upgrade.cjs	Change chat permissions and defaults and check two process restarts
+W017	interruptSession	POST /api/chat/sessions/{id}/interrupt	e2e/activity.cjs	Exercise conversations with the loopback test provider
+W018	changeConversationRouting	PUT /api/chat/sessions/{id}/routing	e2e/session-upgrade.cjs	Verify an in-place transfer of a disposable thread between two local providers
+W019	switchConversationProvider	POST /api/chat/sessions/{id}/switch-provider	e2e/session-upgrade.cjs	Verify an in-place transfer of a disposable thread between two local providers
+W020	detectProcesses	POST /api/code/processes/detect	e2e/code-analysis-upgrade.cjs	Verify code analysis and the generated plan in a synthetic repository
+W021	enrichCommunities	POST /api/code/communities/enrich	e2e/code-analysis-upgrade.cjs	Verify code analysis and the generated plan in a synthetic repository
+W022	planImplementation	POST /api/code/plan-implementation	e2e/code-analysis-upgrade.cjs	Verify code analysis and the generated plan in a synthetic repository
+W023	create	POST /api/commits	e2e/relations.cjs	Attach and detach tasks and plans through repeated socket loss
+W024	update	PATCH /api/decisions/{decision_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W025	addAffects	POST /api/decisions/{decision_id}/affects	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W026	remove	DELETE /api/documents/{document_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W027	create	POST /api/projects/{project_id}/environments	e2e/environment-records.cjs	Write environment metadata and deployment history without running commands
+W028	update	PATCH /api/environments/{id}	e2e/environment-records.cjs	Write environment metadata and deployment history without running commands
+W029	deploy	POST /api/environments/{id}/deployments	e2e/environment-records.cjs	Write environment metadata and deployment history without running commands
+W030	updateDeployment	PATCH /api/deployments/{id}	e2e/environment-records.cjs	Write environment metadata and deployment history without running commands
+W031	create	POST /api/feature-graphs	e2e/catalog.cjs	Exercise scoped catalog editors and reload their records
+W032	autoBuild	POST /api/feature-graphs/auto-build	e2e/features-upgrade.cjs	Check project scope and entity roles after feature graph generation
+W033	addEntity	POST /api/feature-graphs/{id}/entities	e2e/catalog.cjs	Exercise scoped catalog editors and reload their records
+W034	submit	POST /api/feedback	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W035	composeProtocol	POST /api/protocols/compose	e2e/protocols-upgrade.cjs	Reopen the state graph and check both protocol activation outcomes
+W036	simulateProtocol	POST /api/protocols/simulate	e2e/protocols-upgrade.cjs	Reopen the state graph and check both protocol activation outcomes
+W037	connectServer	POST /api/mcp-federation/servers	e2e/federation-upgrade.cjs	Register a loopback MCP server without tools and verify its persistence
+W038	createSearchEngine	POST /api/chat/search-engines	e2e/search-settings-upgrade.cjs	Check local routing and an isolated search engine registration
+W039	updateConfig	PUT /api/neural-routing/config	e2e/search-settings-upgrade.cjs	Check local routing and an isolated search engine registration
+W040	create	POST /api/notes	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W041	update	PATCH /api/notes/{note_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W042	supersede	POST /api/notes/{note_id}/supersede	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W043	reinforceNeurons	POST /api/notes/neurons/reinforce	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W044	decaySynapses	POST /api/notes/neurons/decay	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W045	updateEnergy	POST /api/notes/update-energy	e2e/neural-upgrade.cjs	Inspect note energy and synapses after archive and reactivation
+W046	create	POST /api/personas	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W047	update	PUT /api/personas/{persona_id}	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W048	removeFile	DELETE /api/personas/{persona_id}/files	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W049	removeFunction	DELETE /api/personas/{persona_id}/functions	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W050	importPersona	POST /api/personas/import	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W051	autoBuild	POST /api/personas/auto-build	e2e/personas-upgrade.cjs	Build and import project personas and verify individual unlink operations
+W052	create	POST /api/plans	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W053	update	PATCH /api/plans/{plan_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W054	createTask	POST /api/plans/{plan_id}/tasks	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W055	addConstraint	POST /api/plans/{plan_id}/constraints	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W056	create	POST /api/projects	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W057	update	PATCH /api/projects/{slug}	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W058	createMilestone	POST /api/projects/{project_id}/milestones	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W059	updateMilestone	PATCH /api/milestones/{milestone_id}	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W060	createRelease	POST /api/projects/{project_id}/releases	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W061	updateRelease	PATCH /api/releases/{release_id}	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W062	test	POST /api/chat/providers/test	e2e/provider-checks-upgrade.cjs	Preview capabilities and probe the loopback test provider
+W063	sshHostKey	POST /api/chat/providers/ssh-host-key	e2e/w063.cjs	Check the W063 Leptos form offline and preserve the provider catalogue
+W064	create	POST /api/chat/providers	e2e/settings.cjs	Reopen personal defaults and loopback provider without grants
+W065	update	PUT /api/chat/providers/{id}	e2e/settings.cjs	Reopen personal defaults and loopback provider without grants
+W066	setRoles	PUT /api/chat/roles	e2e/settings.cjs	Reopen personal defaults and loopback provider without grants
+W067	setProjectRoles	PUT /api/projects/{slug}/llm-roles	e2e/policy-upgrade.cjs	Test model policy edits and preserve an unrelated project
+W068	setAliases	PUT /api/chat/model-aliases	e2e/policy-upgrade.cjs	Test model policy edits and preserve an unrelated project
+W069	setPolicy	PUT /api/chat/model-policy	e2e/policy-upgrade.cjs	Test model policy edits and preserve an unrelated project
+W070	publish	POST /api/registry/publish	e2e/registry-upgrade.cjs	Reopen the local registry and confirm that a second import is refused
+W071	import	POST /api/registry/{id}/import	e2e/registry-upgrade.cjs	Reopen the local registry and confirm that a second import is refused
+W072	create	POST /api/rfcs	e2e/rfc-upgrade.cjs	Reopen scoped proposals and check the backing notes before reading the RFCs
+W073	update	PATCH /api/rfcs/{rfc_id}	e2e/rfc-upgrade.cjs	Reopen scoped proposals and check the backing notes before reading the RFCs
+W074	put	PUT /api/chat/routing	e2e/routing-upgrade.cjs	Check global and project routing after removal of an override
+W075	putProject	PUT /api/projects/{slug}/routing	e2e/routing-upgrade.cjs	Check global and project routing after removal of an override
+W076	startRun	POST /api/plans/{plan_id}/run	e2e/plan-run-upgrade.cjs	Confirm one completed plan in Leptos and reopen its history without agent executions
+W077	setPolicy	PUT /api/projects/{slug}/sharing/policy	e2e/sharing-upgrade.cjs	Verify note consent and the local retraction receipt with sharing disabled
+W078	setConsent	PUT /api/notes/{note_id}/sharing/consent	e2e/sharing-upgrade.cjs	Verify note consent and the local retraction receipt with sharing disabled
+W079	retract	POST /api/projects/{slug}/sharing/retract	e2e/sharing-upgrade.cjs	Verify note consent and the local retraction receipt with sharing disabled
+W080	create	POST /api/skills	e2e/skills.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W081	update	PUT /api/skills/{skill_id}	e2e/skills.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W082	importSkill	POST /api/skills/import	e2e/skills.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W083	update	PATCH /api/tasks/{task_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W084	addStep	POST /api/tasks/{task_id}/steps	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W085	updateStep	PATCH /api/steps/{step_id}	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W086	addDecision	POST /api/tasks/{task_id}/decisions	e2e/forms.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W087	create	POST /api/event-triggers	e2e/triggers-upgrade.cjs	Create and edit scoped triggers across restarts
+W088	update	PUT /api/event-triggers/{id}	e2e/triggers-upgrade.cjs	Create and edit scoped triggers across restarts
+W089	putSecret / deleteSecret / createGrant / answer	PUT /api/vault/secrets/{name} | DELETE /api/vault/secrets/{name} | POST /api/vault/grants | POST /api/vault/requests/{id}/answer	e2e/vault-upgrade.cjs	Reopen a disposable local vault and verify metadata and locking
+W090	create	POST /api/workspaces	e2e/spaces.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W091	update	PATCH /api/workspaces/{slug}	e2e/spaces.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W092	createMilestone	POST /api/workspaces/{slug}/milestones	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W093	updateMilestone	PATCH /api/workspace-milestones/{id}	e2e/projects-upgrade.cjs	Reopen project writes and membership across two restarts
+W094	createResource	POST /api/workspaces/{slug}/resources	e2e/spaces.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL
+W095	createComponent	POST /api/workspaces/{slug}/components	e2e/spaces.cjs	Compare React and Leptos forms, workspace assets and signed skill imports after SIGTERM and SIGKILL

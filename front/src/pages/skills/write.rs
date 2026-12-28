@@ -14,7 +14,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::at;
 use crate::api::{self, with_query};
-use crate::nav::{self, Concept};
+use crate::nav;
 use crate::pages::notes::tags_in;
 use crate::pages::parts::{filled, sends};
 use crate::reading::reading;
@@ -263,7 +263,7 @@ pub fn Bring(project: String, open: RwSignal<bool>) -> impl IntoView {
             match api::write::<SkillBrought>(Method::POST, "/api/skills/import", &with).await {
                 Ok(it) => {
                     notices.done(brought(&it));
-                    let page = Concept::Skills.one_at(&slug, &it.skill_id.to_string());
+                    let page = nav::explore_skill(&slug, it.skill_id);
                     go.try_with_value(|go| go(nav::within(&page), Default::default()));
                     open.try_set(false);
                 }

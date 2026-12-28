@@ -263,6 +263,12 @@ impl Concept {
         in_workspace(self.is_here(), workspace, self.segment())
     }
 
+    /// Management screens belong to Leptos in both distributions, even
+    /// when the default list for this concept still belongs to React.
+    pub fn manage_at(self, workspace: &str) -> String {
+        in_workspace(true, workspace, &format!("{}/manage", self.segment()))
+    }
+
     /// One of them.
     pub fn one_at(self, workspace: &str, id: &str) -> String {
         let id = crate::api::encoded(id);
@@ -284,6 +290,14 @@ pub fn in_workspace(here: bool, workspace: &str, rest: &str) -> String {
     format!("{base}/workspace/{}/{rest}", crate::api::encoded(workspace))
 }
 
+pub fn explore_skills(workspace: &str) -> String {
+    in_workspace(true, workspace, "skills/explore")
+}
+
+pub fn explore_skill(workspace: &str, id: uuid::Uuid) -> String {
+    format!("{}/{id}", explore_skills(workspace))
+}
+
 /// What a menu shows of a group: the screens about code only where a project has some. A list of projects that could not be
 /// read hides nothing.
 pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept> {
@@ -300,6 +314,7 @@ pub const OF_A_PROJECT: &str = "project-milestones";
 
 /// What an address of a workspace shows, and whether it shows one of them. A workspace opens on its decisions.
 pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
     let (_, rest) = path.split_once("/workspace/").unwrap_or_default();
     let mut parts = rest.split('/').filter(|part| !part.is_empty()).skip(1);
     let list = match parts.next() {
@@ -310,7 +325,11 @@ pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
     };
     let mut all = GROUPS.iter().flat_map(|group| group.items);
     let concept = all.find(|it| it.segment() == list);
-    (concept.copied(), parts.next().is_some())
+    let detail = match (concept, parts.next()) {
+        (Some(&Skills), Some("explore" | "manage")) => parts.next().is_some(),
+        (_, name) => name.is_some(),
+    };
+    (concept.copied(), detail)
 }
 
 /// What an address shows, by its kind and its name on the wire: the other way round of [`of_entity`]. A project and a
@@ -323,6 +342,8 @@ pub fn entity_at(path: &str) -> Option<(&'static str, String)> {
         [slug, list] if list == Overview.segment() => {
             return Some(("workspace", crate::api::decoded(slug)));
         }
+        [_, "skills", "manage" | "explore"] => return None,
+        [_, "skills", "explore", id] => ("skills", id),
         [_, list, id] => (list, id),
         _ => return None,
     };
@@ -484,6 +505,65 @@ mod tests {
         assert_eq!(landing_for(Some("//example.org"), true), Overview);
         assert_eq!(landing_for(None, false), Decisions);
         assert_eq!(landing_for(None, true), Overview);
+    }
+
+    #[test]
+    fn management_links_stay_in_leptos_with_or_without_the_legacy_client() {
+        let before = STANDALONE.get();
+        for standalone in [false, true] {
+            STANDALONE.set(standalone);
+            for (concept, segment) in [
+                (Skills, "skills"),
+                (Personas, "personas"),
+                (Protocols, "protocols"),
+                (FeatureGraphs, "feature-graphs"),
+                (Triggers, "triggers"),
+            ] {
+                assert_eq!(
+                    concept.manage_at("one/two"),
+                    format!("/next/workspace/one%2Ftwo/{segment}/manage")
+                );
+                let base = if standalone || concept == Skills {
+                    "/next"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    concept.at("one/two"),
+                    format!("{base}/workspace/one%2Ftwo/{segment}")
+                );
+            }
+        }
+        STANDALONE.set(before);
+    }
+
+    #[test]
+    fn skill_lists_are_not_entities_and_both_details_name_the_same_skill() {
+        let before = STANDALONE.get();
+        let id = uuid::Uuid::from_u128(17);
+        for alone in [false, true] {
+            STANDALONE.set(alone);
+            let scope = "one/two";
+            let root = "/next/workspace/one%2Ftwo/skills";
+            assert_eq!(explore_skills(scope), format!("{root}/explore"));
+            assert_eq!(explore_skill(scope, id), format!("{root}/explore/{id}"));
+            for url in [
+                Skills.at(scope),
+                Skills.manage_at(scope),
+                format!("{}?view=shared", explore_skills(scope)),
+            ] {
+                assert_eq!(shown_at(&url), (Some(Skills), false));
+                assert_eq!(entity_at(&url), None);
+            }
+            for url in [
+                Skills.one_at(scope, &id.to_string()),
+                explore_skill(scope, id),
+            ] {
+                assert_eq!(shown_at(&url), (Some(Skills), true));
+                assert_eq!(entity_at(&url), Some(("skill", id.to_string())));
+            }
+        }
+        STANDALONE.set(before);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! configuration of Claude Code, which names the first, as it is ([`is_beside`]).
 //!
 //! The desktop application does not read this variable: it is the first.
+//! The account vault retains its historical hyphenated directory even on Windows.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -60,9 +61,41 @@ pub fn get() -> PathBuf {
     find().unwrap_or_else(|| Path::new(IN_THE_HOME).to_path_buf())
 }
 
+/// v0.0.20 and v0.0.21 kept the vault, grants and lock files together under
+/// `project-orchestrator` on every platform, including Windows. Keep that
+/// spelling for an existing account even before the first vault is created.
+pub(crate) fn vault_dir(told: Option<PathBuf>) -> PathBuf {
+    vault_in(told, dirs::config_dir(), dirs::home_dir())
+}
+
+fn vault_in(told: Option<PathBuf>, config: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    told.or_else(|| config.map(|dir| dir.join("project-orchestrator")))
+        .unwrap_or_else(|| home.unwrap_or_default().join(IN_THE_HOME))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vault_keeps_its_historical_directory_unless_running_beside_it() {
+        let config = PathBuf::from("AppData/Roaming");
+        let home = PathBuf::from("home");
+        let beside = PathBuf::from("other");
+        assert_eq!(
+            vault_in(None, Some(config.clone()), Some(home.clone())),
+            config.join("project-orchestrator")
+        );
+        assert_eq!(
+            vault_in(Some(beside.clone()), Some(config), Some(home.clone())),
+            beside
+        );
+        assert_eq!(
+            vault_in(None, None, Some(home.clone())),
+            home.join(IN_THE_HOME)
+        );
+        assert_eq!(vault_in(None, None, None), PathBuf::from(IN_THE_HOME));
+    }
 
     #[test]
     fn a_directory_told_is_taken_whole_and_an_empty_one_is_none() {

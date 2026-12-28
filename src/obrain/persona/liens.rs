@@ -92,13 +92,32 @@ pub(super) fn poids(db: &ObrainDB, arete: EdgeId) -> Option<f64> {
     poids.as_float64().or_else(entier)
 }
 
+/// Imported stores can hold project-relative paths. Include the literal file
+/// as well as paths ending at a slash boundary. Both lookups reject quarantine.
+pub(super) fn fichiers_nommes(
+    db: &ObrainDB,
+    etat: &Etat,
+    id: &str,
+) -> Result<Vec<(NodeId, String)>> {
+    let mut fichiers = noeuds_de(db, etat, &EntityType::File, id, &[])?;
+    if !id.starts_with('/') {
+        if let Some(noeud) = noeud_de(db, etat, &EntityType::File, id)? {
+            fichiers.push((noeud, id.to_string()));
+        }
+    }
+    Ok(fichiers)
+}
+
 /// The nodes that a link names, for a persona of this project.
 fn designes(db: &ObrainDB, etat: &Etat, projet: Option<Uuid>, lien: &Lien) -> Result<Vec<NodeId>> {
     let id = &lien.id;
     if lien.genre == EntityType::File {
         let projets: Vec<Uuid> = projet.into_iter().collect();
-        let fichiers = noeuds_de(db, etat, &lien.genre, id, &projets)?.into_iter();
-        let du_plus_haut = fichiers.min_by_key(|(_, chemin)| (chemin.len(), chemin.clone()));
+        let fichiers = fichiers_nommes(db, etat, id)?.into_iter();
+        let du_plus_haut = fichiers.min_by_key(|(_, chemin)| {
+            let local = etat.code.est_d_un_de(&projets, chemin);
+            (!local, chemin.len(), chemin.clone())
+        });
         return Ok(du_plus_haut.map(|(noeud, _)| noeud).into_iter().collect());
     }
     if let Some(noeud) = noeud_de(db, etat, &lien.genre, id)? {

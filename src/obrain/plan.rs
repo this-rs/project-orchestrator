@@ -929,6 +929,18 @@ impl PlanStore for ObrainGraphStore {
         self.tache_projet(task_id).await
     }
 
+    async fn get_task_execution_project(&self, task_id: Uuid) -> Result<Option<Uuid>> {
+        self.tache_cible(task_id).await
+    }
+
+    async fn set_task_execution_project(
+        &self,
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<()> {
+        self.tache_cible_fixer(task_id, project_id).await
+    }
+
     async fn get_plan_id_for_task(&self, task_id: Uuid) -> Result<Option<Uuid>> {
         self.tache_plan(task_id).await
     }

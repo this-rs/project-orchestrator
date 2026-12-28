@@ -1,6 +1,7 @@
 //! The skills of a workspace: what is known together, and comes up by itself. Those that other projects show are beside.
 
 mod catalogue;
+mod manage;
 mod write;
 
 use gloo_net::http::Method;
@@ -18,16 +19,17 @@ use super::plans::{ALL, InProject};
 use super::proposals::OfProject;
 use crate::address::{keep, settle};
 use crate::api;
-use crate::nav::Concept;
-use crate::reading::Paged;
+use crate::nav::{self, Concept};
+use crate::reading::{Answer, Paged};
 use crate::shell::{Here, listed};
 use crate::ui::{
     Action, Choice, Empty, Explained, Fact, FilterBar, Listing, Notices, Page, RelativeTime,
-    RemoveAll, Row, RowMenu, Select, Selection, Status, StatusChoice, Tick, Tone, icon, percent,
-    use_notices,
+    RemoveAll, Row, RowMenu, RowsToCome, Select, Selection, Status, StatusChoice, Tick, Tone,
+    TryAgain, icon, percent, use_notices,
 };
 use crate::{tr, trn};
 
+pub use self::manage::Skills as ManageSkills;
 pub use self::write::{Rewrite, Template};
 
 /// How many are read at once.
@@ -153,8 +155,55 @@ enum Doing {
     Bringing,
 }
 
+// Do not mount editors or issue a project-specific request before the workspace is known.
+// A project leaving the workspace also retires any of its open forms.
+pub(super) fn with_projects<V: IntoView + 'static>(
+    show: impl Fn(Vec<Uuid>) -> V + Send + 'static,
+) -> impl IntoView {
+    let here = Here::using();
+    let scope = Memo::new(move |_| match here.projects.get() {
+        Answer::Ready(all) => Answer::Ready(all.into_iter().map(|p| p.id).collect::<Vec<_>>()),
+        Answer::Waiting => Answer::Waiting,
+        Answer::Failed(why) => Answer::Failed(why),
+    });
+    let retry = Callback::new(move |()| here.projects.again());
+    move || match scope.get() {
+        Answer::Waiting => view! { <RowsToCome rows=3 /> }.into_any(),
+        Answer::Failed(why) => {
+            let title = tr!("projects.common.failedTitle");
+            view! { <TryAgain title=title why=why again=retry /> }.into_any()
+        }
+        Answer::Ready(projects) => show(projects).into_any(),
+    }
+}
+
+fn known_project(chosen: &str, projects: &[Uuid]) -> bool {
+    chosen.is_empty() || projects.iter().any(|id| id.to_string() == chosen)
+}
+
 #[component]
 pub fn Skills() -> impl IntoView {
+    let here = Here::using();
+    let query = use_query_map();
+    with_projects(move |projects| {
+        // GET /api/skills gives project_id precedence over workspace_slug.
+        let valid = Memo::new(move |_| {
+            let chosen = query.read().get("project").unwrap_or_default();
+            known_project(&chosen, &projects)
+        });
+        let unavailable = move || {
+            view! {
+                <Empty title=tr!("forms.noProject") action=ViewFnOnce::from(move || view! {
+                    <a class="vw-bouton" href=move || nav::explore_skills(&here.slug.read())>{tr!("siteSkills.common.clear")}</a>
+                }) />
+            }
+        };
+        view! { <Show when=move || valid.get() fallback=unavailable><Explorer /></Show> }
+    })
+}
+
+#[component]
+fn Explorer() -> impl IntoView {
     let here = Here::using();
     let asked = use_query_map().get_untracked();
     let kept = |name: &str| RwSignal::new(asked.get(name).unwrap_or_default());
@@ -267,7 +316,11 @@ pub fn Skills() -> impl IntoView {
     };
     view! {
         <Page title=Concept::Skills.name() says=tr!("siteSkills.skills.description") count=count
-            action=ViewFnOnce::from(move || view! { {actions} })
+            action=ViewFnOnce::from(move || view! {
+                <a class="vw-bouton" href=move || Concept::Skills.at(&here.slug.read())>{tr!("siteSkills.skillDetail.parent.allSkills")}</a>
+                <a class="vw-bouton" href=move || Concept::Skills.manage_at(&here.slug.read())>{tr!("front.catalog.manage")}</a>
+                {actions}
+            })
             under=ViewFnOnce::from(move || view! {
                 <Explained key="skills" what=tr!("nomenclature.skills.what") why=tr!("nomenclature.skills.why")
                     different=tr!("nomenclature.skills.different") />
@@ -338,7 +391,7 @@ fn SkillRow(skill: SkillSeen, skills: Paged<SkillSeen>, ticked: Selection) -> im
     let (name, description) = (skill.heading.name, skill.heading.description);
     let (menu_of, tick_of) = (name.clone(), name.clone());
     view! {
-        <Row title=name href=here.one(Concept::Skills, id) says=description.unwrap_or_default()
+        <Row title=name href=Signal::derive(move || nav::explore_skill(&here.slug.read(), id)) says=description.unwrap_or_default()
             tone=Signal::stored(status.tone()) over=Signal::stored(status == SkillStatus::Archived)
             leading=ViewFnOnce::from(move || view! {
                 <Tick id=id of=tick_of selection=ticked shown=Callback::new(move |()| skills.ids()) />
@@ -346,5 +399,21 @@ fn SkillRow(skill: SkillSeen, skills: Paged<SkillSeen>, ticked: Selection) -> im
             trailing=ViewFnOnce::from(move || view! { <RelativeTime ms=ms /> })
             facts=ViewFnOnce::from(facts)
             menu=ViewFnOnce::from(move || view! { <RowMenu of=menu_of actions=actions /> }) />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_workspace_project_or_the_unfiltered_list_can_be_explored() {
+        let own = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        assert!(known_project("", &[]));
+        assert!(known_project(&own.to_string(), &[own]));
+        assert!(!known_project(&other.to_string(), &[own]));
+        assert!(!known_project(&own.to_string(), &[]));
+        assert!(!known_project("absent", &[own]));
     }
 }

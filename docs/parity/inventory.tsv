@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=515 module_routes=515 operations=664 mcp_tools=34 mcp_actions=454 naive_route_occurrences=515
+# counts routes=516 module_routes=516 operations=668 mcp_tools=34 mcp_actions=454 naive_route_occurrences=516
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:868	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:859	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:860	internal=audit_gaps
@@ -844,25 +844,26 @@ R	/api/plans/{plan_id}/commits	POST	src/modules/commits.rs:65	tier=protected	h=a
 R	/api/plans/{plan_id}/commits/{commit_sha}	DELETE	src/modules/commits.rs:69	tier=protected	h=delete::<OfPlan>
 R	/api/plans/{plan_id}/constraints	GET	src/modules/constraints.rs:35	tier=protected	h=list::<Constraints>
 R	/api/plans/{plan_id}/constraints	POST	src/modules/constraints.rs:35	tier=protected	h=create::<Constraints>
-R	/api/plans/{plan_id}/critical-path	GET	src/modules/plans.rs:66	tier=protected	h=read::<CriticalPath>
-R	/api/plans/{plan_id}/dependency-graph	GET	src/modules/plans.rs:75	tier=protected	h=read::<Dependencies>
+R	/api/plans/{plan_id}/critical-path	GET	src/modules/plans.rs:68	tier=protected	h=read::<CriticalPath>
+R	/api/plans/{plan_id}/dependency-graph	GET	src/modules/plans.rs:77	tier=protected	h=read::<Dependencies>
 R	/api/plans/{plan_id}/enrich	POST	src/modules/briefs.rs:43	tier=protected	h=prepare_all
-R	/api/plans/{plan_id}/next-task	GET	src/modules/plans.rs:63	tier=protected	h=read::<NextTask>
+R	/api/plans/{plan_id}/next-task	GET	src/modules/plans.rs:65	tier=protected	h=read::<NextTask>
 R	/api/plans/{plan_id}/objectives	GET	src/modules/objectives.rs:43	tier=protected	h=list::<OfPlan>
 R	/api/plans/{plan_id}/project	DELETE	src/modules/plans.rs:57	tier=protected	h=delete::<ItsProject>
+R	/api/plans/{plan_id}/project	GET	src/modules/plans.rs:57	tier=protected	h=read::<ItsProject>
 R	/api/plans/{plan_id}/project	PUT	src/modules/plans.rs:57	tier=protected	h=add::<ItsProject>
-R	/api/plans/{plan_id}/run	POST	src/modules/plan_runs.rs:68	tier=protected	h=sign::<UnderWay>
-R	/api/plans/{plan_id}/run/auto-pr	POST	src/modules/plan_runs.rs:87	tier=protected	h=act::<Done>
-R	/api/plans/{plan_id}/run/budget	PATCH	src/modules/plan_runs.rs:70	tier=protected	h=update::<UnderWay>
-R	/api/plans/{plan_id}/run/cancel	POST	src/modules/plan_runs.rs:81	tier=protected	h=act::<Stop>
-R	/api/plans/{plan_id}/run/force-cancel	POST	src/modules/plan_runs.rs:84	tier=protected	h=act::<Stop>
-R	/api/plans/{plan_id}/run/status	GET	src/modules/plan_runs.rs:69	tier=protected	h=read::<UnderWay>
-R	/api/plans/{plan_id}/run/tasks/{task_id}/retry	POST	src/modules/plan_runs.rs:71	tier=protected	h=again
-R	/api/plans/{plan_id}/runs	GET	src/modules/plan_runs.rs:90	tier=protected	h=list::<OfPlan>
-R	/api/plans/{plan_id}/runs/compare	POST	src/modules/plan_runs.rs:91	tier=protected	h=create::<OfPlan>
-R	/api/plans/{plan_id}/runs/predict	POST	src/modules/plan_runs.rs:92	tier=protected	h=act::<OfPlan>
+R	/api/plans/{plan_id}/run	POST	src/modules/plan_runs.rs:70	tier=protected	h=sign::<UnderWay>
+R	/api/plans/{plan_id}/run/auto-pr	POST	src/modules/plan_runs.rs:89	tier=protected	h=act::<Done>
+R	/api/plans/{plan_id}/run/budget	PATCH	src/modules/plan_runs.rs:72	tier=protected	h=update::<UnderWay>
+R	/api/plans/{plan_id}/run/cancel	POST	src/modules/plan_runs.rs:83	tier=protected	h=act::<Stop>
+R	/api/plans/{plan_id}/run/force-cancel	POST	src/modules/plan_runs.rs:86	tier=protected	h=act::<Stop>
+R	/api/plans/{plan_id}/run/status	GET	src/modules/plan_runs.rs:71	tier=protected	h=read::<UnderWay>
+R	/api/plans/{plan_id}/run/tasks/{task_id}/retry	POST	src/modules/plan_runs.rs:73	tier=protected	h=again
+R	/api/plans/{plan_id}/runs	GET	src/modules/plan_runs.rs:92	tier=protected	h=list::<OfPlan>
+R	/api/plans/{plan_id}/runs/compare	POST	src/modules/plan_runs.rs:93	tier=protected	h=create::<OfPlan>
+R	/api/plans/{plan_id}/runs/predict	POST	src/modules/plan_runs.rs:94	tier=protected	h=act::<OfPlan>
 R	/api/plans/{plan_id}/sessions	GET	src/modules/chats.rs:79	tier=protected	h=sessions::of_a_plan
-R	/api/plans/{plan_id}/tasks	POST	src/modules/tasks.rs:61	tier=protected	h=create::<OfPlan>
+R	/api/plans/{plan_id}/tasks	POST	src/modules/tasks.rs:65	tier=protected	h=create::<OfPlan>
 R	/api/plans/{plan_id}/tasks/{task_id}/build_prompt	POST	src/modules/briefs.rs:38	tier=protected	h=sections
 R	/api/plans/{plan_id}/tasks/{task_id}/context	GET	src/modules/briefs.rs:36	tier=protected	h=context
 R	/api/plans/{plan_id}/tasks/{task_id}/delegate	POST	src/modules/delegations.rs:38	tier=protected	h=delegate
@@ -870,7 +871,7 @@ R	/api/plans/{plan_id}/tasks/{task_id}/enrich	POST	src/modules/briefs.rs:42	tier
 R	/api/plans/{plan_id}/tasks/{task_id}/prompt	GET	src/modules/briefs.rs:37	tier=protected	h=prompt
 R	/api/plans/{plan_id}/triggers	GET	src/modules/triggers.rs:51	tier=protected	h=list::<OfPlan>
 R	/api/plans/{plan_id}/triggers	POST	src/modules/triggers.rs:51	tier=protected	h=sign::<OfPlan>
-R	/api/plans/{plan_id}/waves	GET	src/modules/plans.rs:72	tier=protected	h=read::<Waves>
+R	/api/plans/{plan_id}/waves	GET	src/modules/plans.rs:74	tier=protected	h=read::<Waves>
 R	/api/progress	GET	src/modules/roadmap.rs:38	tier=protected	h=read::<Progress>
 R	/api/projects	GET	src/modules/projects.rs:52	tier=protected	h=list::<Projects>
 R	/api/projects	POST	src/modules/projects.rs:52	tier=protected	h=create::<Projects>
@@ -984,12 +985,12 @@ R	/api/rfcs/{rfc_id}	DELETE	src/modules/rfcs.rs:50	tier=protected	h=forget
 R	/api/rfcs/{rfc_id}	GET	src/modules/rfcs.rs:50	tier=protected	h=read::<Rfcs>
 R	/api/rfcs/{rfc_id}	PATCH	src/modules/rfcs.rs:50	tier=protected	h=update::<Rfcs>
 R	/api/rfcs/{rfc_id}/transition	POST	src/modules/rfcs.rs:60	tier=protected	h=create::<Onwards>
-R	/api/runner/cost-breakdown	GET	src/modules/plan_runs.rs:108	tier=protected	h=read::<Costs>
-R	/api/runs	GET	src/modules/plan_runs.rs:95	tier=protected	h=list::<Runs>
-R	/api/runs/{run_id}	GET	src/modules/plan_runs.rs:96	tier=protected	h=read::<Runs>
-R	/api/runs/{run_id}/agent-executions	GET	src/modules/plan_runs.rs:99	tier=protected	h=list::<Agents>
-R	/api/runs/{run_id}/gates	GET	src/modules/plan_runs.rs:102	tier=protected	h=read::<Gates>
-R	/api/runs/{run_id}/progress	GET	src/modules/plan_runs.rs:105	tier=protected	h=read::<Score>
+R	/api/runner/cost-breakdown	GET	src/modules/plan_runs.rs:110	tier=protected	h=read::<Costs>
+R	/api/runs	GET	src/modules/plan_runs.rs:97	tier=protected	h=list::<Runs>
+R	/api/runs/{run_id}	GET	src/modules/plan_runs.rs:98	tier=protected	h=read::<Runs>
+R	/api/runs/{run_id}/agent-executions	GET	src/modules/plan_runs.rs:101	tier=protected	h=list::<Agents>
+R	/api/runs/{run_id}/gates	GET	src/modules/plan_runs.rs:104	tier=protected	h=read::<Gates>
+R	/api/runs/{run_id}/progress	GET	src/modules/plan_runs.rs:107	tier=protected	h=read::<Score>
 R	/api/scenes/picture	POST	src/modules/scenes.rs:31	tier=protected	h=look
 R	/api/setup-status	GET	src/modules/server.rs:48	tier=public	h=set_up
 R	/api/skills	GET	src/modules/skills.rs:64	tier=protected	h=list::<Skills>
@@ -1007,29 +1008,32 @@ R	/api/skills/{skill_id}/members	GET	src/modules/skills.rs:76	tier=protected	h=l
 R	/api/skills/{skill_id}/members	POST	src/modules/skills.rs:76	tier=protected	h=add::<Members>
 R	/api/skills/{skill_id}/members/{entity_type}/{entity_id}	DELETE	src/modules/skills.rs:80	tier=protected	h=delete::<Members>
 R	/api/skills/{skill_id}/split	POST	src/modules/skills.rs:95	tier=protected	h=create::<Split>
-R	/api/steps/{step_id}	DELETE	src/modules/tasks.rs:101	tier=protected	h=delete::<Steps>
-R	/api/steps/{step_id}	GET	src/modules/tasks.rs:101	tier=protected	h=read::<Steps>
-R	/api/steps/{step_id}	PATCH	src/modules/tasks.rs:101	tier=protected	h=change::<Steps>
+R	/api/steps/{step_id}	DELETE	src/modules/tasks.rs:114	tier=protected	h=delete::<Steps>
+R	/api/steps/{step_id}	GET	src/modules/tasks.rs:114	tier=protected	h=read::<Steps>
+R	/api/steps/{step_id}	PATCH	src/modules/tasks.rs:114	tier=protected	h=change::<Steps>
 R	/api/sync	POST	src/modules/indexing.rs:44	tier=protected	h=read_directory
-R	/api/tasks	GET	src/modules/tasks.rs:58	tier=protected	h=list::<Tasks>
-R	/api/tasks/{task_id}	DELETE	src/modules/tasks.rs:64	tier=protected	h=act::<Task>
-R	/api/tasks/{task_id}	GET	src/modules/tasks.rs:64	tier=protected	h=read::<Task>
-R	/api/tasks/{task_id}	PATCH	src/modules/tasks.rs:64	tier=protected	h=amend::<Task>
-R	/api/tasks/{task_id}/blockers	GET	src/modules/tasks.rs:83	tier=protected	h=list::<Blockers>
-R	/api/tasks/{task_id}/blocking	GET	src/modules/tasks.rs:86	tier=protected	h=list::<Blocking>
+R	/api/tasks	GET	src/modules/tasks.rs:62	tier=protected	h=list::<Tasks>
+R	/api/tasks/{task_id}	DELETE	src/modules/tasks.rs:68	tier=protected	h=act::<Task>
+R	/api/tasks/{task_id}	GET	src/modules/tasks.rs:68	tier=protected	h=read::<Task>
+R	/api/tasks/{task_id}	PATCH	src/modules/tasks.rs:68	tier=protected	h=amend::<Task>
+R	/api/tasks/{task_id}/blockers	GET	src/modules/tasks.rs:95	tier=protected	h=list::<Blockers>
+R	/api/tasks/{task_id}/blocking	GET	src/modules/tasks.rs:98	tier=protected	h=list::<Blocking>
 R	/api/tasks/{task_id}/commits	GET	src/modules/commits.rs:55	tier=protected	h=list::<OfTask>
 R	/api/tasks/{task_id}/commits	POST	src/modules/commits.rs:55	tier=protected	h=add::<OfTask>
 R	/api/tasks/{task_id}/commits/{commit_sha}	DELETE	src/modules/commits.rs:59	tier=protected	h=delete::<OfTask>
 R	/api/tasks/{task_id}/decisions	POST	src/modules/decisions.rs:54	tier=protected	h=sign::<OfTask>
-R	/api/tasks/{task_id}/dependencies	POST	src/modules/tasks.rs:73	tier=protected	h=add::<Dependencies>
-R	/api/tasks/{task_id}/dependencies/{dep_id}	DELETE	src/modules/tasks.rs:77	tier=protected	h=delete::<Dependencies>
+R	/api/tasks/{task_id}/dependencies	POST	src/modules/tasks.rs:85	tier=protected	h=add::<Dependencies>
+R	/api/tasks/{task_id}/dependencies/{dep_id}	DELETE	src/modules/tasks.rs:89	tier=protected	h=delete::<Dependencies>
 R	/api/tasks/{task_id}/execution-places	GET	src/modules/delegations.rs:51	tier=protected	h=history
+R	/api/tasks/{task_id}/execution-project	DELETE	src/modules/tasks.rs:77	tier=protected	h=delete::<ExecutionProject>
+R	/api/tasks/{task_id}/execution-project	GET	src/modules/tasks.rs:77	tier=protected	h=read::<ExecutionProject>
+R	/api/tasks/{task_id}/execution-project	PUT	src/modules/tasks.rs:77	tier=protected	h=add::<ExecutionProject>
 R	/api/tasks/{task_id}/objectives	GET	src/modules/objectives.rs:46	tier=protected	h=list::<OfTask>
-R	/api/tasks/{task_id}/plan	GET	src/modules/tasks.rs:70	tier=protected	h=read::<ItsPlan>
+R	/api/tasks/{task_id}/plan	GET	src/modules/tasks.rs:74	tier=protected	h=read::<ItsPlan>
 R	/api/tasks/{task_id}/sessions	GET	src/modules/chats.rs:80	tier=protected	h=sessions::of_a_task
-R	/api/tasks/{task_id}/steps	GET	src/modules/tasks.rs:97	tier=protected	h=list::<Steps>
-R	/api/tasks/{task_id}/steps	POST	src/modules/tasks.rs:97	tier=protected	h=create::<Steps>
-R	/api/tasks/{task_id}/steps/progress	GET	src/modules/tasks.rs:109	tier=protected	h=read::<Progress>
+R	/api/tasks/{task_id}/steps	GET	src/modules/tasks.rs:110	tier=protected	h=list::<Steps>
+R	/api/tasks/{task_id}/steps	POST	src/modules/tasks.rs:110	tier=protected	h=create::<Steps>
+R	/api/tasks/{task_id}/steps/progress	GET	src/modules/tasks.rs:122	tier=protected	h=read::<Progress>
 R	/api/trajectories	GET	src/modules/trajectories.rs:29	tier=protected	h=followed
 R	/api/trajectories/similar	POST	src/modules/trajectories.rs:31	tier=protected	h=alike
 R	/api/trajectories/stats	GET	src/modules/trajectories.rs:30	tier=protected	h=measured
