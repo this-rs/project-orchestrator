@@ -47,6 +47,14 @@ pub struct RunnerState {
     /// Per-task retry counts (task_id → retries used)
     #[serde(default)]
     pub retry_counts: std::collections::HashMap<Uuid, u32>,
+    /// Why each task failed the last time it was tried (task_id → reason). A task
+    /// that could not even start has no `AgentExecution`: this is all that says it.
+    /// A task done since is not there.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub failures: std::collections::HashMap<Uuid, String>,
+    /// Why the run itself could not go on, when it is no task's doing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_because: Option<String>,
     /// Git branch created for this run
     pub git_branch: String,
     /// When the run started
@@ -152,6 +160,8 @@ impl RunnerState {
             completed_tasks: Vec::new(),
             failed_tasks: Vec::new(),
             retry_counts: std::collections::HashMap::new(),
+            failures: std::collections::HashMap::new(),
+            stopped_because: None,
             git_branch: String::new(),
             started_at: Utc::now(),
             completed_at: None,
@@ -260,6 +270,7 @@ impl RunnerState {
     /// outcome wins (e.g. a successful retry of a failed task moves it here).
     pub fn mark_task_completed(&mut self, task_id: Uuid) {
         self.failed_tasks.retain(|t| *t != task_id);
+        self.failures.remove(&task_id);
         if !self.completed_tasks.contains(&task_id) {
             self.completed_tasks.push(task_id);
         }
@@ -278,6 +289,14 @@ impl RunnerState {
         }
         self.remove_agent(&task_id);
         self.sync_current_task_compat();
+    }
+
+    /// Keeps why a task failed, for whoever looks at the run later. The start of
+    /// it is enough: the whole output of a tool is in the conversation.
+    pub fn failed_because(&mut self, task_id: Uuid, reason: &str) {
+        const MOST: usize = 2_000;
+        self.failures
+            .insert(task_id, reason.chars().take(MOST).collect());
     }
 
     /// Drop a task from `completed_tasks` without recording it as failed.
@@ -684,6 +703,25 @@ mod tests {
         assert_eq!(state.retry_counts.get(&task_id).copied().unwrap_or(0), 0);
         *state.retry_counts.entry(task_id).or_insert(0) += 1;
         assert_eq!(state.retry_counts[&task_id], 1);
+    }
+
+    #[test]
+    fn why_a_task_failed_is_kept_until_it_is_done() {
+        let mut state = RunnerState::new(Uuid::new_v4(), Uuid::new_v4(), 2, TriggerSource::Manual);
+        let task = Uuid::new_v4();
+        let bare = serde_json::to_value(&state).unwrap();
+        assert!(bare.get("failures").is_none() && bare.get("stopped_because").is_none());
+
+        state.failed_because(task, "no such model");
+        state.mark_task_failed(task);
+        state.failed_because(task, &"é".repeat(5_000));
+        assert_eq!(state.failures[&task].chars().count(), 2_000);
+        let read: RunnerState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(read.failures, state.failures);
+
+        state.mark_task_completed(task);
+        assert!(state.failures.is_empty() && state.failed_tasks.is_empty());
     }
 
     #[test]

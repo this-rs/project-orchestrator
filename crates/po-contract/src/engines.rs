@@ -43,6 +43,9 @@ pub struct Engine {
     pub capabilities: Option<Capabilities>,
     #[serde(default)]
     pub remote: Option<Remote>,
+    /// `reported`, `priced`, `free`, `subscription`, `unknown`: where the price of what it does comes from.
+    #[serde(default)]
+    pub cost_source: Option<String>,
 }
 
 /// Why an engine did not do what it was asked: the body of a refusal, and what a turn that failed says of itself.

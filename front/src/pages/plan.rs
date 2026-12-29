@@ -1,7 +1,7 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_query_map;
+use leptos_router::hooks::{use_navigate, use_query_map};
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::objectives::{AddPlanRequest, ObjectiveSeen};
@@ -20,6 +20,7 @@ use super::parts::{AddButton, Commits, LinkCommit, Nothing, filled, sends, takes
 use super::plans::{Done, Write, at, delete, stands};
 use super::projects::page_of;
 use super::relations::{Linked, unlink};
+use super::run::Start;
 use super::tasks::{Edit, TaskBoard, TaskRow, from_one_to_ten, title_of};
 use crate::address::keep;
 use crate::api::{self, encoded};
@@ -78,6 +79,7 @@ enum Doing {
     TheConstraint(ConstraintSeen),
     ACommit,
     AnObjective,
+    ARun,
 }
 
 #[component]
@@ -164,18 +166,25 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
         });
         (project, toward.collect_view())
     };
-    // The standalone runner opens the persisted history. It never starts a run by navigation.
+    let itself = here.one(Concept::Plans, id);
+    let its_runs = Signal::derive(move || format!("{}/runner", itself.get()));
+    let go = StoredValue::new_local(use_navigate());
+    // One that is on its way is followed.
+    let follows = Callback::new(move |()| {
+        let to = nav::within(&its_runs.get_untracked()).to_string();
+        go.try_with_value(|go| go(&to, Default::default()));
+    });
+    // An address never starts anything: what will be started, by whom and for how much is said first.
     let runs = move || {
-        let (says, at) = match status.get() {
-            PlanStatus::Approved if !nav::standalone() => (tr!("planDetail.header.run"), "#runner"),
-            _ => (tr!("planDetail.header.openRunner"), "/runner"),
-        };
-        let at = in_workspace(
-            nav::standalone(),
-            &here.slug.read(),
-            &format!("plans/{id}{at}"),
-        );
-        view! { <a class="vw-bouton vw-bouton--petit" href=at rel="external">{icon(lu::LuPlay)}{says}</a> }
+        let starts = (status.get() == PlanStatus::Approved).then(|| view! {
+            <button type="button" class="vw-bouton vw-bouton--primaire vw-bouton--petit" on:click=move |_| doing.set(Some(Doing::ARun))>
+                {icon(lu::LuPlay)}{tr!("planDetail.header.run")}
+            </button>
+        });
+        view! {
+            {starts}
+            <a class="vw-bouton vw-bouton--petit" href=its_runs>{icon(lu::LuRoute)}{tr!("front.run.runs")}</a>
+        }
     };
     let done = Signal::derive(move || {
         let tasks = tasks.read();
@@ -273,6 +282,10 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>, plan: Reading<PlanWhole>) -> imp
                         (format!("{}/plans", super::objectives::at(it)), AddPlanRequest { plan_id })
                     };
                     view! { <LinkObjective linked=linked asks=asks open=open on_done=look_again /> }.into_any()
+                }
+                Doing::ARun => {
+                    let project = project.get_untracked().map(|it| it.slug);
+                    view! { <Start plan=id title=title.get_untracked() project=project open=open on_done=follows /> }.into_any()
                 }
                 Doing::ACommit => {
                     let done = Callback::new(move |()| commits.again());

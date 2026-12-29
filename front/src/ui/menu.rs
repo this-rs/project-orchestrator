@@ -300,24 +300,34 @@ pub fn RowMenu(
                 view! { <MenuItem on_choice=choose danger=danger>{icon(drawing)}<span>{label}</span></MenuItem> }
             }).collect_view()}
         </Menu>
-        {move || asked.get().and_then(|action| {
-            let Confirm { title, what_happens } = action.confirm.clone()?;
-            let close = Callback::new(move |()| asked.set(None));
-            let sure = move |_| {
-                asked.set(None);
-                action.run.run(());
-            };
-            let label = action.label.clone();
-            Some(view! {
-                <Sheet title=title on_close=close actions=move || view! {
-                    <button type="button" class="vw-bouton vw-bouton--fantome" on:click=move |_| close.run(())>
-                        {tr!("ui.cancel")}
-                    </button>
-                    <button type="button" class="vw-bouton vw-bouton--danger" on:click=sure>{label}</button>
-                }>
-                    <p class="po-sheet-text">{what_happens}</p>
-                </Sheet>
-            })
-        })}
+        <OnceSure asked=asked />
+    }
+}
+
+/// What will happen is said before it does, for an action that has something to say: a button only sets it as asked.
+#[component]
+pub fn OnceSure(asked: RwSignal<Option<Action>>) -> impl IntoView {
+    move || {
+        let action = asked.get()?;
+        let Confirm {
+            title,
+            what_happens,
+        } = action.confirm.clone()?;
+        let close = Callback::new(move |()| asked.set(None));
+        let sure = move |_| {
+            asked.set(None);
+            action.run.run(());
+        };
+        let label = action.label.clone();
+        Some(view! {
+            <Sheet title=title on_close=close actions=move || view! {
+                <button type="button" class="vw-bouton vw-bouton--fantome" on:click=move |_| close.run(())>
+                    {tr!("ui.cancel")}
+                </button>
+                <button type="button" class="vw-bouton vw-bouton--danger" on:click=sure>{label}</button>
+            }>
+                <p class="po-sheet-text">{what_happens}</p>
+            </Sheet>
+        })
     }
 }

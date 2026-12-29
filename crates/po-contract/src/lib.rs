@@ -27,6 +27,7 @@ pub mod notes;
 pub mod objectives;
 pub mod operations;
 pub mod personas;
+pub mod plan_runs;
 pub mod plans;
 pub mod projects;
 pub mod protocols;

@@ -6,7 +6,7 @@ use leptos_router::hooks::use_query_map;
 use po_contract::{
     events::EntityType,
     operations as op,
-    plans::{PlanSeen, PlanWhole},
+    plans::PlanSeen,
     workspaces::{ProjectProfile, ProjectSeen},
 };
 use serde::de::DeserializeOwned;
@@ -478,45 +478,4 @@ fn run_rows(here: Here, runs: Vec<op::Run>) -> AnyView {
             facts=ViewFnOnce::from(move ||view!{<span>{progress}</span>}) />
         }
     })
-}
-
-#[component]
-pub fn Runner() -> impl IntoView {
-    let here = Here::using();
-    let id = super::one::named_here();
-    let live = live::using();
-    let read = reading(move || {
-        live.follow(EntityType::Plan);
-        live.follow(EntityType::Runner);
-        let wanted = id.get();
-        async move {
-            let plan =
-                match api::get::<PlanWhole>(&format!("/api/plans/{}", encoded(&wanted))).await {
-                    Ok(whole) => whole.plan,
-                    Err(why) if why.is_not_there() => return Ok(None),
-                    Err(why) => return Err(why),
-                };
-            let at = format!("/api/plans/{}/runs?limit=200", plan.id);
-            let mut runs = api::get::<Vec<op::Run>>(&at).await?;
-            if runs.iter().any(|it| it.plan_id != plan.id) {
-                return Err(api::Failure::Inconsistent);
-            }
-            for run in &mut runs {
-                run.plan_title.clone_from(&plan.title);
-            }
-            Ok(Some((wanted, plan, runs)))
-        }
-    });
-    let body = show(read, move |answer| {
-        let Some((wanted, plan, runs)) = answer else {
-            return view! {<Empty title=tr!("planDetail.loadFailed") />}.into_any();
-        };
-        if id.get() != wanted {
-            return view! {<RowsToCome rows=2 />}.into_any();
-        }
-        let href = Concept::Plans.one_at(&here.slug.read(), &wanted);
-        let history = run_rows(here, runs);
-        view! { <a class="po-parent" href=href>{plan.title}</a>{history} }.into_any()
-    });
-    view! { <Page title=Concept::Automation.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
 }
