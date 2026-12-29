@@ -17,6 +17,7 @@ pub mod consent;
 pub mod conversations;
 pub mod dates;
 pub mod decisions;
+pub mod deployments;
 pub mod documents;
 pub mod engines;
 pub mod events;

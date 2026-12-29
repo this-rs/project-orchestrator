@@ -91,7 +91,7 @@ pub fn Trajectory() -> impl IntoView {
             })
         }
     };
-    view! {<Page title=Concept::Trajectory.name()>{show}<More list=plans /></Page>}
+    view! {<Page title=Concept::Trajectory.name()>{show}<Show when=move || plans.ids().len() < plans.total().unwrap_or_default()><More list=plans /></Show></Page>}
 }
 
 /// For a bookmarked project, neither an unknown slug nor an empty workspace
@@ -140,29 +140,6 @@ fn project_page(page: Concept, render: fn(ProjectSeen) -> AnyView) -> impl IntoV
         .into_any()
     });
     view! { <Page title=page.name()>{body}</Page> }
-}
-
-#[component]
-pub fn Deployments() -> impl IntoView {
-    project_page(Concept::Deployments, |p| {
-        let at = format!("/api/projects/{}/deployment-matrix", p.id);
-        let read =
-            load::<Vec<op::MatrixEntry>>(at, &[EntityType::Environment, EntityType::Deployment]);
-        let body = show(read, |entries| {
-            rows(entries, |entry| {
-                let env = entry.environment;
-                let name = format!("{} · {}", env.name, env.kind);
-                let latest=entry.latest_deployment.map(|d|{
-                let what=d.version.or(d.commit_sha).unwrap_or_default();
-                view!{ <span>{d.status}" "{what}</span><RelativeTime ms=d.started_at.timestamp_millis() /> }
-            });
-                view! {<Row title=name says=env.description.unwrap_or_default() facts=ViewFnOnce::from(move ||view!{
-                    {latest} <span>{entry.recent_statuses.join(" · ")}</span>
-                }) />}
-            })
-        });
-        view! { {refresh(read)} {body} }.into_any()
-    })
 }
 
 fn on(enabled: bool) -> String {

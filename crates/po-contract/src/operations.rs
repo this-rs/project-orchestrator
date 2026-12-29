@@ -1,30 +1,7 @@
 //! Small, typed projections of existing This domains. Omit configuration,
 //! provider credentials, raw tool arguments and user data that is not shown.
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct MatrixEntry {
-    pub environment: Environment,
-    pub latest_deployment: Option<Deployment>,
-    pub recent_statuses: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Environment {
-    pub name: String,
-    pub kind: String,
-    pub description: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Deployment {
-    pub version: Option<String>,
-    pub status: String,
-    pub started_at: DateTime<Utc>,
-    pub commit_sha: Option<String>,
-}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Sharing {
