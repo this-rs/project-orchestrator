@@ -233,7 +233,7 @@ fn Whole(
                 scroll: false,
                 ..Default::default()
             };
-            go.with_value(|go| go(&nav::within(&page_of(&id.get_untracked())), options));
+            go.with_value(|go| go(nav::within(&page_of(&id.get_untracked())), options));
             tries.run(None);
         }
     });
