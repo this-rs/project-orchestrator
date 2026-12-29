@@ -1162,13 +1162,15 @@ impl PlanRunner {
     async fn give_up(&self, run_id: Uuid, plan_id: Uuid, error: String) {
         self.emit_event(RunnerEvent::RunnerError {
             run_id,
-            message: error,
+            message: error.clone(),
         });
         let ended = {
             let mut global = RUNNER_STATE.write().await;
             let Some(state) = global.as_mut().filter(|state| state.run_id == run_id) else {
                 return;
             };
+            // Whoever looks at it later was not there to hear the event.
+            state.stopped_because = Some(error);
             state.finalize(PlanRunStatus::Failed);
             if let Err(error) = self.graph.update_plan_run(state).await {
                 warn!(%run_id, %error, "a run that failed could not be kept as such");
@@ -3527,6 +3529,7 @@ impl PlanRunner {
         let git_branch = git::current_branch(cwd).await.unwrap_or_default();
         // HEAD of the working directory when this attempt starts (A22 record).
         let base_sha = git::head_sha(cwd).await.ok();
+        let attempt_base = base_sha.clone();
         let task_tags = task_node
             .as_ref()
             .map(|t| t.tags.clone())
@@ -3840,6 +3843,18 @@ impl PlanRunner {
                 if let Err(e) = self.graph.update_plan_run(s).await {
                     warn!("Failed to persist agent running status to Neo4j: {}", e);
                 }
+            }
+        }
+
+        // Its conversation is called as its task: what it is opened with begins the
+        // same way for all of them.
+        if let Some(session) = session_uuid.filter(|_| !task_title.trim().is_empty()) {
+            let title = Some(task_title.trim().to_string());
+            let named = self
+                .graph
+                .update_chat_session(session, None, title, None, None, None, None);
+            if let Err(e) = named.await {
+                warn!(%session, "the conversation of a task keeps the name of its prompt: {e:#}");
             }
         }
 
@@ -4320,38 +4335,7 @@ impl PlanRunner {
         // checks when multiple tasks run in parallel within the same wave.
 
         // Build TaskExecutionReport from event metrics + git data
-        let git_files = {
-            let output = tokio::process::Command::new("git")
-                .args(["diff", "--name-only", "HEAD~1..HEAD"])
-                .current_dir(cwd)
-                .output()
-                .await;
-            output
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .filter(|l| !l.is_empty())
-                        .map(|l| l.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        let git_commits = {
-            let output = tokio::process::Command::new("git")
-                .args(["log", "--oneline", "--format=%H", "-5"])
-                .current_dir(cwd)
-                .output()
-                .await;
-            output
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .lines()
-                        .filter(|l| !l.is_empty())
-                        .map(|l| l.to_string())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
+        let (git_commits, git_files) = git::made_since(cwd, attempt_base.as_deref()).await;
 
         let mut report = TaskExecutionReport {
             tool_use_count: event_metrics.tool_use_count,
@@ -4569,6 +4553,7 @@ impl PlanRunner {
                     // failed: verification can fail work that was already
                     // counted as completed.
                     s.unmark_task_completed(task_id);
+                    s.failed_because(task_id, reason);
                     *s.retry_counts.entry(task_id).or_insert(0) += 1;
                     if let Err(e) = self.graph.update_plan_run(s).await {
                         warn!("Failed to persist retry cleanup to Neo4j: {}", e);
@@ -4651,6 +4636,7 @@ impl PlanRunner {
             let mut global = RUNNER_STATE.write().await;
             if let Some(ref mut s) = *global {
                 s.mark_task_failed(task_id);
+                s.failed_because(task_id, reason);
                 self.graph.update_plan_run(s).await?;
             }
         }
@@ -6558,6 +6544,7 @@ mod tests {
             let global = RUNNER_STATE.read().await;
             let s = global.as_ref().unwrap();
             assert_eq!(s.retry_counts.get(&task_id).copied(), Some(1));
+            assert_eq!(s.failures[&task_id], "test error");
         }
         reset_globals().await;
     }
@@ -6586,6 +6573,11 @@ mod tests {
             .unwrap();
 
         assert!(!result, "Should return false when retries exhausted");
+        {
+            let global = RUNNER_STATE.read().await;
+            let s = global.as_ref().unwrap();
+            assert_eq!(s.failures[&task_id], "final failure");
+        }
         reset_globals().await;
     }
 

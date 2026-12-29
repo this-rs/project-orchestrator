@@ -94,6 +94,8 @@ pub async fn check_the_runs_of_a_plan(store: &dyn GraphStore) {
     ended.completed_tasks = vec![Uuid::new_v4(), Uuid::new_v4()];
     ended.failed_tasks = vec![Uuid::new_v4()];
     ended.retry_counts = [(Uuid::new_v4(), 2)].into();
+    ended.failures = [(ended.failed_tasks[0], "no such model".to_string())].into();
+    ended.stopped_because = Some("the machine went away".to_string());
     (ended.cost_usd, ended.notional_usd) = (1.0, 0.25);
     (ended.tokens_used, ended.unknown_cost_attempts) = (12_345_678_901, 1);
     ended.cwd = Some("/work".to_string());

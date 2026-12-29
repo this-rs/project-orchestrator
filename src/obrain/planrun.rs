@@ -241,6 +241,8 @@ fn lire_run(get: Lecteur) -> Result<RunnerState> {
             quoi,
         )?,
         retry_counts: HashMap::new(),
+        failures: HashMap::new(),
+        stopped_because: None,
         git_branch: chaine(get, "git_branch", quoi)?.unwrap_or_default(),
         started_at: date_requise(get, "started_at", quoi)?,
         completed_at: date_facultative(get, "completed_at", quoi)?,
