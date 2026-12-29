@@ -44,6 +44,7 @@ async fn status(State(state): Server) -> Json<Value> {
     Json(json!({
         "enabled": config.enabled,
         "mode": config.mode,
+        "policy_ready": router.policy_ready(),
         "cpu_guard_paused": router.cpu_guard().is_paused(),
         "collecting": collector(&state).is_some_and(|it| it.is_enabled()),
         "metrics": router.nn_router().metrics().snapshot(),

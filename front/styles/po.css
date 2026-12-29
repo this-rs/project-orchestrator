@@ -995,3 +995,9 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
 .po-way-tasks li > a:hover { color: var(--po-ink); }
 .po-way-tasks bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .po-way-task--over > a { color: var(--po-ink-3); }
+
+/* What is on or off: its name and what it changes, then the switch. */
+.po-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 12px 16px; }
+.po-switch-row + .po-switch-row { border-top: 1px solid var(--po-line); }
+.po-switch-row strong { font-weight: 500; }
+.po-switch-row p { max-width: 65ch; margin: 2px 0 0; color: var(--po-ink-3); font-size: 13px; line-height: 20px; }

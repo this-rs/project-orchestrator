@@ -1,6 +1,5 @@
 //! Workspace operations. Project-bound reads start only after membership
 //! is known. A different project owns a different reading and its retries.
-use gloo_net::http::Method;
 use leptos::prelude::*;
 use leptos_router::hooks::use_query_map;
 use po_contract::{
@@ -17,9 +16,7 @@ use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::tr;
-use crate::ui::{
-    Choice, Empty, Page, Row, Rows, RowsToCome, Section, Select, TryAgain, use_notices,
-};
+use crate::ui::{Choice, Empty, Page, Row, Rows, RowsToCome, Section, Select, TryAgain};
 
 fn load<T>(at: String, events: &'static [EntityType]) -> Reading<T>
 where
@@ -119,41 +116,6 @@ fn on(enabled: bool) -> String {
     }
 }
 
-/// Re-read the server after a command. Do not infer success from the click.
-fn switch<T: Clone + Send + Sync + 'static>(
-    read: Reading<T>,
-    base: String,
-    enabled: bool,
-) -> impl IntoView {
-    let busy = RwSignal::new(false);
-    let notices = use_notices();
-    let action = if enabled { "disable" } else { "enable" };
-    let label = if enabled {
-        tr!("front.ops.disable")
-    } else {
-        tr!("front.ops.enable")
-    };
-    let clicked = move |_| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let at = format!("{base}/{action}");
-        leptos::task::spawn_local(async move {
-            let result = api::change(Method::POST, &at, None::<&()>).await;
-            if busy.is_disposed() {
-                return;
-            }
-            busy.set(false);
-            if let Err(why) = result {
-                notices.failed(why.said());
-            }
-            read.again();
-        });
-    };
-    view! { <button class="vw-bouton" type="button" disabled=busy on:click=clicked>{label}</button> }
-}
-
 #[component]
 pub fn Sharing() -> impl IntoView {
     project_page(Concept::Sharing, |p| {
@@ -166,24 +128,6 @@ pub fn Sharing() -> impl IntoView {
         });
         view! {{refresh(read)} {body}}.into_any()
     })
-}
-
-#[component]
-pub fn NeuralRouting() -> impl IntoView {
-    let read = load::<op::Routing>("/api/neural-routing/status".into(), &[EntityType::Project]);
-    let body = show(read, move |config| {
-        let enabled = config.enabled;
-        let status = format!("{} · {}", config.mode, on(enabled));
-        view! {<Rows>
-            <Row title=status says=tr!("front.ops.global") facts=ViewFnOnce::from(move ||view!{
-                {config.cpu_guard_paused.then(||tr!("front.ops.paused"))}
-                {switch(read,"/api/neural-routing".into(),enabled)}
-            }) />
-            <Row title=tr!("front.ops.collecting") says=on(config.collecting) />
-        </Rows>}
-        .into_any()
-    });
-    view! { <Page title=Concept::NeuralRouting.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
 }
 
 fn job(name: String, kind: &str) -> impl IntoView {

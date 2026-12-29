@@ -13296,6 +13296,12 @@ async fn somebody_thinks_something_of_a_result() {
     let count = async |api: &Api, query: &str| {
         let (status, counted) = api.get(&format!("/api/feedback/stats?{query}")).await;
         assert_eq!(status, 200, "{counted}");
+        // The screen reads it.
+        let read = serde_json::from_value::<po_contract::feedback::Judged>(counted.clone());
+        assert_eq!(
+            counted["total_feedback_count"],
+            read.unwrap().total_feedback_count
+        );
         counted
     };
     assert_eq!(count(&api, &of_task).await["total_feedback_count"], 2);
@@ -13722,6 +13728,7 @@ async fn what_follows_from_a_question() {
 #[tokio::test]
 async fn what_the_conversations_did_and_the_router_that_learns_from_it() {
     use neural_routing_runtime::{Trajectory, TOTAL_DIM};
+    use po_contract::routing::{Mode, Routing, RoutingFollows, SetRouting};
     let state = mock_app_state_with_graph(Arc::new(MockGraphStore::new()));
     let towards = |axis: usize| {
         let mut towards = vec![0.0f32; TOTAL_DIM];
@@ -13784,8 +13791,11 @@ async fn what_the_conversations_did_and_the_router_that_learns_from_it() {
     // It starts off here. It collects what the conversations do when it is on, unless it is told not to.
     let now = async || {
         let (status, now) = api.get("/api/neural-routing/status").await;
-        assert_eq!((status, &now["cpu_guard_paused"]), (200, &json!(false)));
-        assert_eq!(now["metrics"]["total_queries"], 0);
+        // Read as the screen reads it. No model is trained here.
+        let read: Routing = serde_json::from_value(now.clone()).unwrap();
+        let paused_or_trained = (read.cpu_guard_paused, read.policy_ready);
+        assert_eq!((status, paused_or_trained), (200, (false, false)));
+        assert_eq!(read.metrics.total_queries, 0);
         of(&now, ["enabled", "mode", "collecting"])
     };
     let turn = async |method: &str, what: &str, to: Value| {
@@ -13867,7 +13877,20 @@ async fn what_the_conversations_did_and_the_router_that_learns_from_it() {
         assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
     }
     let (_, still) = api.get("/api/neural-routing/config").await;
-    assert_eq!(still["config"]["nn"]["top_k"], 3);
+    let still: RoutingFollows = serde_json::from_value(still).unwrap();
+    assert_eq!(still.config.nn.top_k, 3);
+    // What the screen says changes that alone.
+    let change = SetRouting {
+        nn_min_similarity: Some(0.75),
+        mode: Some(Mode::Full),
+        ..Default::default()
+    };
+    turn("PUT", "config", json!(change)).await;
+    let (_, now) = api.get("/api/neural-routing/config").await;
+    let now: RoutingFollows = serde_json::from_value(now).unwrap();
+    let mut expected = still.config;
+    (expected.nn.min_similarity, expected.mode) = (0.75, Mode::Full);
+    assert_eq!(now.config, expected);
 }
 
 // ============================================================================

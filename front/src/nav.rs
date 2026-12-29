@@ -171,6 +171,7 @@ impl Concept {
                 | Architecture
                 | Deployments
                 | McpFederation
+                | NeuralRouting
         )
     }
 

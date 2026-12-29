@@ -10,14 +10,6 @@ pub struct Sharing {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Routing {
-    pub enabled: bool,
-    pub mode: String,
-    pub collecting: bool,
-    pub cpu_guard_paused: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Job {
     pub status: String,
     pub progress: Option<Progress>,

@@ -227,6 +227,12 @@ impl DualTrackRouter {
         &self.nn_router
     }
 
+    /// Whether a trained model is there to ask. Without one, `full` does what `nn` does.
+    pub fn policy_ready(&self) -> bool {
+        let engine = self.inference_engine.as_ref();
+        engine.is_some_and(InferenceEngine::is_ready)
+    }
+
     /// Get the CPU guard state.
     pub fn cpu_guard(&self) -> &CpuGuard {
         &self.cpu_guard

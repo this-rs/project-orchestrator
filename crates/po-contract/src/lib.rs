@@ -35,6 +35,7 @@ pub mod projects;
 pub mod protocols;
 pub mod providers;
 pub mod rfcs;
+pub mod routing;
 pub mod scenes;
 pub mod server;
 pub mod settings;

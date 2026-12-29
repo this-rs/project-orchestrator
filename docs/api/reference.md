@@ -3500,7 +3500,7 @@ What the conversations did, step by step, and the router that learns from it.
 | `GET /api/trajectories/stats` | How many, and what they were worth |
 | `GET /api/trajectories/{id}` | One, with its steps |
 | `POST /api/trajectories/similar` | `{"embedding": [256 numbers], "top_k" (10, at most 100), "min_similarity" (0.7)}` |
-| `GET /api/neural-routing/status` | `enabled`, `mode`, `collecting`, `cpu_guard_paused`, `metrics` |
+| `GET /api/neural-routing/status` | `enabled`, `mode`, `policy_ready` (a trained model is there: without one, `full` does what `nn` does), `collecting`, `cpu_guard_paused`, `metrics` |
 | `GET /api/neural-routing/config` | Everything that it follows |
 | `PUT /api/neural-routing/config` | `enabled`, `mode`, `inference_timeout_ms`, `nn_fallback`, `collection_enabled`, `collection_buffer_size`, `nn_top_k`, `nn_min_similarity`, `nn_max_route_age_days`: what is not said does not change |
 | `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them |
