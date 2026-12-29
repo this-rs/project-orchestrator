@@ -14,7 +14,9 @@
 //!   (Claude Code keys its transcripts on the cwd) and simply recreates the
 //!   directory when it is gone;
 //! - is removed when the session is closed, and the ones a crash left behind are
-//!   swept at start-up once they are older than [`ORPHAN_MAX_AGE`].
+//!   swept at start-up once they are older than [`ORPHAN_MAX_AGE`] — while EMPTY: what
+//!   an agent left there (a clone, a worktree, a report) can be the only copy of its
+//!   work, and stays until a person takes it away.
 //!
 //! It says WHERE the session runs. This directory alone grants and withholds nothing:
 //! the read-only default needs a session that names neither a project nor a workspace
@@ -88,22 +90,29 @@ fn create_private(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes the neutral directory of `session_id` (best effort; absent is fine).
+/// Removes the neutral directory of `session_id` when nothing is left in it (best effort; absent is fine).
 pub fn remove_for(session_id: &str) {
     if let Ok(id) = Uuid::parse_str(session_id) {
         remove_dir(&dir_for(id));
     }
 }
 
-fn remove_dir(dir: &Path) {
-    if let Err(e) = std::fs::remove_dir_all(dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+/// Whether it was removed. Never what it holds: the system itself refuses a directory that is not empty.
+fn remove_dir(dir: &Path) -> bool {
+    match std::fs::remove_dir(dir) {
+        Ok(()) => return true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+            tracing::info!(dir = %dir.display(), "a neutral chat directory is kept: something was left in it");
+        }
+        Err(e) => {
             tracing::warn!(dir = %dir.display(), error = %e, "could not remove a neutral chat directory");
         }
     }
+    false
 }
 
-/// Removes the directories of [`root`] untouched for `max_age`. Returns how many.
+/// Removes the empty directories of [`root`] untouched for `max_age`. Returns how many.
 pub fn sweep_orphans(max_age: Duration) -> usize {
     sweep_under(&root(), max_age)
 }
@@ -130,8 +139,7 @@ fn sweep_under(root: &Path, max_age: Duration) -> usize {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age >= max_age);
-        if old {
-            remove_dir(&path);
+        if old && remove_dir(&path) {
             removed += 1;
         }
     }
@@ -206,6 +214,24 @@ mod tests {
         assert_eq!(sweep_under(&root, Duration::ZERO), 1);
         assert!(!mine.exists());
         assert!(foreign.exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn what_an_agent_left_is_never_removed() {
+        let root = scratch("left");
+        let dir = dir_under(&root, Uuid::new_v4());
+        let work = dir.join("clone/src/lib.rs");
+        std::fs::create_dir_all(work.parent().unwrap()).unwrap();
+        std::fs::write(&work, "not pushed").unwrap();
+        // Neither when its session is closed, nor at the next start-up.
+        assert!(!remove_dir(&dir));
+        assert_eq!(sweep_under(&root, Duration::ZERO), 0);
+        assert_eq!(std::fs::read_to_string(&work).unwrap(), "not pushed");
+        // Once it was taken away, the directory goes as before.
+        std::fs::remove_dir_all(dir.join("clone")).unwrap();
+        assert_eq!(sweep_under(&root, Duration::ZERO), 1);
+        assert!(!dir.exists());
         std::fs::remove_dir_all(root).ok();
     }
 }
