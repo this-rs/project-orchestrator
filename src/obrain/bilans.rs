@@ -9,7 +9,8 @@
 //! - What opening could not read (the report of the opening names it) is not counted: a figure stands for
 //!   a whole, that one note more or less does not change. The lists of the other domains refuse.
 //! - What reads the synapses waits for the write under way, and holds the next one: a synapse that is
-//!   being written has no weight yet.
+//!   being written has no weight yet. The balance, which every message asks for, reads them by sections,
+//!   and the others write in between.
 //!
 //! # Differences with the Neo4j adapter
 //!
@@ -92,30 +93,6 @@ fn poids_des_synapses(
         }
     }
     Ok(synapses)
-}
-
-fn equilibre(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<Balance> {
-    let (fichiers, notes) = (etat.code.fichiers_de(projet), notes_du(etat, projet));
-    let taches: HashSet<Uuid> = taches_du(etat, projet).into_iter().map(|t| t.id).collect();
-    let decisions = etat.decisions.comptees(&taches);
-    let affecte = |n: &NodeId| degre(db, *n, Direction::Incoming, AFFECTE) > 0;
-    let changeants = fichiers.iter().map(|(_, n)| *n);
-    let changeants = changeants.filter(|n| nombre(db, *n, "churn_score") > Some(0.5));
-    let changeants: Vec<NodeId> = changeants.collect();
-    let couvert = |n: &&NodeId| etat.notes.lisibles(**n).any(est_active);
-    let synapses = poids_des_synapses(db, etat, notes.iter().map(|(_, n)| *n))?;
-    let cicatrices = notes.iter().map(|(n, _)| n.scar_intensity);
-    let cicatrices = cicatrices.chain(decisions.iter().map(|d| d.scar_intensity));
-    Ok(Balance {
-        files: fichiers.len() as i64,
-        notes: notes.iter().filter(|(n, _)| est_active(n)).count() as i64,
-        files_with_decisions: fichiers.iter().filter(|(_, n)| affecte(n)).count() as i64,
-        decisions: decisions.len() as i64,
-        synapses: synapses.iter().filter(|(_, poids)| *poids > 0.1).count() as i64,
-        hotspots: changeants.len() as i64,
-        covered_hotspots: changeants.iter().filter(couvert).count() as i64,
-        scarred: cicatrices.filter(|c| *c > 0.0).count() as i64,
-    })
 }
 
 fn reseau(db: &ObrainDB, etat: &Etat, projet: Uuid) -> Result<NeuralMetrics> {
@@ -265,14 +242,56 @@ impl ObrainGraphStore {
         .await
     }
 
+    /// The balance of a project, by sections: every message of a conversation asks for it, and all the
+    /// synapses of a project take seconds to read when they are not in memory.
+    async fn equilibre(&self, projet: Uuid) -> Result<Balance> {
+        let (fichiers, notes, mut equilibre) = self.lire(|_, etat| {
+            let (fichiers, notes) = (etat.code.fichiers_de(projet), notes_du(etat, projet));
+            let taches = taches_du(etat, projet).into_iter().map(|t| t.id).collect();
+            let decisions = etat.decisions.comptees(&taches);
+            let cicatrices = notes.iter().map(|(n, _)| n.scar_intensity);
+            let cicatrices = cicatrices.chain(decisions.iter().map(|d| d.scar_intensity));
+            let equilibre = Balance {
+                files: fichiers.len() as i64,
+                notes: notes.iter().filter(|(n, _)| est_active(n)).count() as i64,
+                files_with_decisions: 0,
+                decisions: decisions.len() as i64,
+                synapses: 0,
+                hotspots: 0,
+                covered_hotspots: 0,
+                scarred: cicatrices.filter(|c| *c > 0.0).count() as i64,
+            };
+            let fichiers: Vec<NodeId> = fichiers.into_iter().map(|(_, n)| n).collect();
+            let notes: Vec<NodeId> = notes.into_iter().map(|(_, n)| n).collect();
+            Ok((fichiers, notes, equilibre))
+        })?;
+        let fichiers = self.lire_par_sections(fichiers, |db, etat, fichier| {
+            let affecte = degre(db, *fichier, Direction::Incoming, AFFECTE) > 0;
+            let changeant = nombre(db, *fichier, "churn_score") > Some(0.5);
+            let couvert = changeant && etat.notes.lisibles(*fichier).any(est_active);
+            Ok(vec![(affecte, changeant, couvert)])
+        });
+        for (affecte, changeant, couvert) in fichiers.await? {
+            equilibre.files_with_decisions += i64::from(affecte);
+            equilibre.hotspots += i64::from(changeant);
+            equilibre.covered_hotspots += i64::from(couvert);
+        }
+        let synapses = self.lire_par_sections(notes, |db, etat, note| {
+            let synapses = poids_des_synapses(db, etat, [*note])?;
+            Ok(vec![
+                synapses.iter().filter(|(_, poids)| *poids > 0.1).count() as i64,
+            ])
+        });
+        equilibre.synapses = synapses.await?.into_iter().sum();
+        Ok(equilibre)
+    }
+
     pub(super) async fn equilibre_du_projet(
         &self,
         projet: Uuid,
         bornes: Option<&[(String, f64, f64)]>,
     ) -> Result<HomeostasisReport> {
-        let equilibre = self
-            .compter(move |db, etat| equilibre(db, etat, projet))
-            .await?;
+        let equilibre = self.equilibre(projet).await?;
         Ok(health::homeostasis(&equilibre, bornes))
     }
 
@@ -447,27 +466,24 @@ impl ObrainGraphStore {
         projet: Uuid,
         force: Option<u8>,
     ) -> Result<ScaffoldingLevel> {
-        let experience = self
-            .compter(move |db, etat| {
-                let finie =
-                    |t: &&TaskNode| matches!(t.status, TaskStatus::Completed | TaskStatus::Failed);
-                let mut finies: Vec<_> =
-                    taches_du(etat, projet).into_iter().filter(finie).collect();
-                finies.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
-                finies.truncate(DERNIERES_TACHES);
-                let reussies = finies.iter().filter(|t| t.status == TaskStatus::Completed);
-                let notes = notes_du(etat, projet).into_iter();
-                let actives = notes.filter(|(n, _)| est_active(n));
-                let equilibre = health::homeostasis(&equilibre(db, etat, projet)?, None);
-                Ok(Experience {
-                    ended: finies.len() as i64,
-                    completed: reussies.count() as i64,
-                    frustration: moyenne(finies.iter().map(|t| t.frustration_score)).unwrap_or(0.0),
-                    scars: moyenne(actives.map(|(n, _)| n.scar_intensity)).unwrap_or(0.0),
-                    pain: equilibre.pain_score,
-                })
+        let equilibre = self.equilibre(projet).await?;
+        let experience = self.lire(|_, etat| {
+            let finie =
+                |t: &&TaskNode| matches!(t.status, TaskStatus::Completed | TaskStatus::Failed);
+            let mut finies: Vec<_> = taches_du(etat, projet).into_iter().filter(finie).collect();
+            finies.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
+            finies.truncate(DERNIERES_TACHES);
+            let reussies = finies.iter().filter(|t| t.status == TaskStatus::Completed);
+            let notes = notes_du(etat, projet).into_iter();
+            let actives = notes.filter(|(n, _)| est_active(n));
+            Ok(Experience {
+                ended: finies.len() as i64,
+                completed: reussies.count() as i64,
+                frustration: moyenne(finies.iter().map(|t| t.frustration_score)).unwrap_or(0.0),
+                scars: moyenne(actives.map(|(n, _)| n.scar_intensity)).unwrap_or(0.0),
+                pain: health::homeostasis(&equilibre, None).pain_score,
             })
-            .await?;
+        })?;
         Ok(health::scaffolding(&experience, force))
     }
 

@@ -379,11 +379,29 @@ impl Resource for History {
 
 /// Query parameters for the history of a file
 #[derive(Deserialize)]
+#[serde(try_from = "FileHistorySaid")]
 struct FileHistoryQuery {
-    /// The first interface asks with `file_path`, and was refused.
-    #[serde(alias = "file_path")]
     path: String,
     limit: Option<i64>,
+}
+
+/// The first interface asks with `file_path`, and was refused. Both can be said, as before: `path` is the one that is read,
+/// where an alias would refuse them as the same field twice.
+#[derive(Deserialize)]
+struct FileHistorySaid {
+    path: Option<String>,
+    file_path: Option<String>,
+    limit: Option<i64>,
+}
+
+impl TryFrom<FileHistorySaid> for FileHistoryQuery {
+    type Error = &'static str;
+
+    fn try_from(said: FileHistorySaid) -> std::result::Result<Self, Self::Error> {
+        let path = said.path.or(said.file_path).ok_or("missing field `path`")?;
+        let limit = said.limit;
+        Ok(Self { path, limit })
+    }
 }
 
 impl List for History {
