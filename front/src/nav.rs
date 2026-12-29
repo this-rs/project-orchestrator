@@ -167,6 +167,7 @@ impl Concept {
                 | Automation
                 | Triggers
                 | Code
+                | Architecture
         )
     }
 
