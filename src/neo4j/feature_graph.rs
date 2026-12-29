@@ -3,7 +3,7 @@ use super::unsigned::unsigned_opt;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use super::models::*;
 use crate::graph::features::{self, Border};
 use anyhow::Result;
@@ -281,9 +281,11 @@ impl Neo4jClient {
         let mut graphs = Vec::new();
         for row in &rows {
             let node: neo4rs::Node = row.get("fg")?;
-            let mut fg = self.node_to_feature_graph(&node)?;
-            fg.entity_count = row.get::<i64>("entity_count").ok();
-            graphs.push(fg);
+            if still_there(&node) {
+                let mut fg = self.node_to_feature_graph(&node)?;
+                fg.entity_count = row.get::<i64>("entity_count").ok();
+                graphs.push(fg);
+            }
         }
         Ok(graphs)
     }
@@ -334,12 +336,16 @@ impl Neo4jClient {
             .param("offset", most(offset))
             .param("limit", most(limit));
         let rows = self.execute_with_params(page).await?;
-        let graphs = rows.iter().map(|row| {
-            let mut graph = self.node_to_feature_graph(&row.get("fg")?)?;
-            graph.entity_count = Some(row.get("entity_count")?);
-            Ok(graph)
-        });
-        Ok((graphs.collect::<Result<_>>()?, total as usize))
+        let mut graphs = Vec::new();
+        for row in &rows {
+            let node: neo4rs::Node = row.get("fg")?;
+            if still_there(&node) {
+                let mut graph = self.node_to_feature_graph(&node)?;
+                graph.entity_count = Some(row.get("entity_count")?);
+                graphs.push(graph);
+            }
+        }
+        Ok((graphs, total as usize))
     }
 
     pub async fn delete_feature_graph(&self, id: Uuid) -> Result<bool> {
