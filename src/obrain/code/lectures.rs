@@ -66,6 +66,9 @@ fn dans(fichiers: &Option<Fichiers>, chemin: &str) -> bool {
 // Decoding
 // ============================================================================
 
+/// What is said of an `impl` block, from the traits it implements.
+type DecrireUnBloc<T> = fn(&ObrainDB, &Lu, &[NodeId], &mut Fonctions) -> Result<Vec<T>>;
+
 /// The properties of a node, read once.
 pub(in crate::obrain) struct Lu {
     noeud: NodeId,
@@ -803,7 +806,7 @@ impl ObrainGraphStore {
     async fn blocs_du_type<T: Send + 'static>(
         &self,
         nom: &str,
-        decrire: fn(&ObrainDB, &Lu, &[NodeId], &mut Fonctions) -> Result<Vec<T>>,
+        decrire: DecrireUnBloc<T>,
     ) -> Result<Vec<T>> {
         let nom = nom.to_string();
         self.lire_le_graphe(

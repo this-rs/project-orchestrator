@@ -115,6 +115,7 @@
 //! edges are deleted AFTER the live edges exist: a cut keeps the archive.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -142,6 +143,8 @@ const BORNE_PROVENANCE: usize = 4096;
 const PLANCHER_REVIVAL: f64 = 0.02;
 /// The property of a `Project` node that holds when its deep maintenance last ran.
 const PROJET_DEEP: &str = "last_deep_maintenance_at";
+/// How many notes one call of the writer decays the energy of.
+const ENERGIE_PAR_LOT: usize = 1024;
 
 // ============================================================================
 // The ends of an edge, and the edges themselves
@@ -717,6 +720,70 @@ pub(super) fn statut_brut_actif(db: &ObrainDB, noeud: NodeId) -> Result<bool> {
 // ============================================================================
 // The methods
 // ============================================================================
+
+/// `update_energy_scores` for these notes: what each holds now, decayed since its own stamp. Answers how
+/// many changed.
+fn energies(
+    w: &mut Ecriture<'_>,
+    lot: &[Uuid],
+    endormis: &HashSet<Uuid>,
+    demi_vie: f64,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut a_faire: Vec<(Uuid, f64, f64)> = Vec::new();
+    {
+        let etat = w.index()?;
+        for id in lot {
+            let Some((n, noeud)) = etat.notes.avec_noeud(*id) else {
+                continue;
+            };
+            // `n.status = 'active' AND n.energy > 0.0` on the raw properties.
+            if !statut_brut_actif(w.db, noeud)? {
+                continue;
+            }
+            let Some(energie) = nombre_du_noeud(w.db, noeud, "energy")? else {
+                continue;
+            };
+            if energie.is_nan() || energie <= 0.0 {
+                continue;
+            }
+            let get = |cle: &str| {
+                super::vues::valeur(w.db, noeud, cle).filter(|v| !matches!(v, Value::Null))
+            };
+            let stampe = super::date_propriete(&get, "energy_updated_at")?;
+            let dort = n.project_id.is_some_and(|p| endormis.contains(&p));
+            let jours = match stampe {
+                Some(s) if !dort => (now - s).num_milliseconds() as f64 / 86_400_000.0,
+                _ => 0.0,
+            };
+            let nouvelle = energie * (-jours / demi_vie).exp();
+            let ramenee = if nouvelle < 0.05 { 0.0 } else { nouvelle };
+            a_faire.push((n.id, energie, ramenee));
+        }
+    }
+    let mut publiees = Vec::new();
+    let mut mises_a_jour = 0;
+    ecritures(w, |w| {
+        for (id, avant, apres) in &a_faire {
+            // The stamp first, the energy last (the one rule, see the header): a cut between the two
+            // loses this decay, the next pass takes it from the new stamp; it can never decay the same
+            // days twice.
+            let mut p = vec![("energy_updated_at", Value::from(now.to_rfc3339()))];
+            if (avant - apres).abs() > 0.001 {
+                p.push(("energy", Value::from(*apres)));
+                mises_a_jour += 1;
+            }
+            publiees.extend(note::poser_proprietes_de_note(w, *id, p)?);
+        }
+        Ok(())
+    })?;
+    w.rendre_durable()?;
+    let mut etat = w.index_mut()?;
+    for e in publiees {
+        etat.notes.publier_entree(e);
+    }
+    Ok(mises_a_jour)
+}
 
 impl ObrainGraphStore {
     // ---- synapses ----------------------------------------------------------
@@ -1359,72 +1426,26 @@ impl ObrainGraphStore {
                  (reçu {demi_vie})"
             );
         }
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let now = Utc::now();
-                // What is read, from the indexes and the engine, before the first write.
-                let mut a_faire: Vec<(Uuid, f64, f64)> = Vec::new();
-                {
-                    let etat = w.index()?;
-                    refus_si_notes_en_quarantaine(&etat, "update_energy_scores")?;
-                    let endormis = projets_endormis(&etat, now)?;
-                    for (n, noeud) in etat.notes.toutes_avec_noeud() {
-                        // `n.status = 'active' AND n.energy > 0.0` on the raw properties.
-                        if !statut_brut_actif(w.db, noeud)? {
-                            continue;
-                        }
-                        let Some(energie) = nombre_du_noeud(w.db, noeud, "energy")? else {
-                            continue;
-                        };
-                        if energie.is_nan() || energie <= 0.0 {
-                            continue;
-                        }
-                        let get = |cle: &str| {
-                            w.db.get_node(noeud).and_then(|x| {
-                                x.get_property(cle)
-                                    .filter(|v| !matches!(v, Value::Null))
-                                    .cloned()
-                            })
-                        };
-                        let stampe = super::date_propriete(&get, "energy_updated_at")?;
-                        let dort = n.project_id.is_some_and(|p| endormis.contains(&p));
-                        let jours = match stampe {
-                            Some(s) if !dort => (now - s).num_milliseconds() as f64 / 86_400_000.0,
-                            _ => 0.0,
-                        };
-                        let nouvelle = energie * (-jours / demi_vie).exp();
-                        let ramenee = if nouvelle < 0.05 { 0.0 } else { nouvelle };
-                        a_faire.push((n.id, energie, ramenee));
-                    }
-                }
-                let mut publiees = Vec::new();
-                let mut mises_a_jour = 0usize;
-                ecritures(w, |w| {
-                    for (id, avant, apres) in &a_faire {
-                        // The stamp first, the energy last (the one rule, see the header): a
-                        // cut between the two loses this decay, the next pass takes it from
-                        // the new stamp; it can never decay the same days twice.
-                        let mut p = vec![("energy_updated_at", Value::from(now.to_rfc3339()))];
-                        if (avant - apres).abs() > 0.001 {
-                            p.push(("energy", Value::from(*apres)));
-                            mises_a_jour += 1;
-                        }
-                        if let Some(e) = note::poser_proprietes_de_note(w, *id, p)? {
-                            publiees.push(e);
-                        }
-                    }
-                    Ok(())
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                for e in publiees {
-                    etat.notes.publier_entree(e);
-                }
-                Ok(mises_a_jour)
-            },
-        )
-        .await
+        let now = Utc::now();
+        let (notes, endormis) = self.lire(|_, etat| {
+            refus_si_notes_en_quarantaine(etat, "update_energy_scores")?;
+            let notes: Vec<Uuid> = etat.notes.toutes_avec_noeud().map(|(n, _)| n.id).collect();
+            Ok((notes, projets_endormis(etat, now)?))
+        })?;
+        let endormis = Arc::new(endormis);
+        let mut mises_a_jour = 0;
+        // Every note of the base: by batches, so that nobody waits for the whole.
+        for lot in notes.chunks(ENERGIE_PAR_LOT) {
+            let (lot, endormis) = (lot.to_vec(), endormis.clone());
+            let lot = self.un_lot(move |s| {
+                s.ecrire(
+                    || (),
+                    move |(), w: &mut Ecriture<'_>| energies(w, &lot, &endormis, demi_vie, now),
+                )
+            });
+            mises_a_jour += lot.await?;
+        }
+        Ok(mises_a_jour)
     }
 
     pub(super) async fn energie_renforcer(&self, id: Uuid, quantite: f64) -> Result<()> {

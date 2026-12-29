@@ -1796,7 +1796,7 @@ async fn a_forgetting_pass_cut_at_every_write_never_loses_an_edge() {
         let base = dir.path().join("base");
         let n = un_anneau(&base).await;
         let store = open(&base).await;
-        store.interrompre_au_prochain(Interruption::AvantEtape(k));
+        store.interrompre_au_prochain(Interruption::AvantEcriture(k));
         if store
             .decay_synapses(&politique(10.0, 5.0, 1, 0.25))
             .await

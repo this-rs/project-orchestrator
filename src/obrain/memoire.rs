@@ -32,6 +32,17 @@
 //! A project pass of a dormant project does nothing (not even step 4). The global pass leaves the
 //! edges leaving a note of a dormant project alone.
 //!
+//! ## A pass is made of short writes
+//!
+//! A base in production has 700,000 synapses, and PO forgets by itself every two hours. As one write,
+//! the pass held the base for half a minute, and everybody who wrote waited. It reads the nodes by
+//! batches of [`PORTEURS_PAR_LOT`], writes the edges by batches of [`OUBLI_PAR_LOT`], and leaves the
+//! others as long as each batch took ([`REPIT`] at most). A batch is durable on its own, and reads
+//! again what it changes: an edge that went meanwhile is left, one that was reinforced is judged on
+//! what it holds then. A pass that is cut has done its first batches. The next one takes the rest up:
+//! the weight of an edge is valid as of its own `decayed_at`, so nothing is charged twice, nor lost.
+//! The archives (steps 2 and 3) go before the weights of the others (step 1).
+//!
 //! ## One archive per direction, never poorer
 //!
 //! A direction that already has `FORGOTTEN` edges when it is archived again (archived, recreated by
@@ -118,18 +129,19 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use obrain_common::types::{EdgeId, NodeId, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
 use super::synapse::{
-    aretes_de, fini, genre_de, id_du_noeud, instant, nombre_du_noeud, projet_du_noeud,
+    aretes_de, fini, genre_de, id_du_noeud, instant, lire_arete, nombre_du_noeud, projet_du_noeud,
     projets_endormis, propriete, refus_si_notes_en_quarantaine, statut_brut_actif, supprimer_arete,
-    synapses_autour, Arete, Genre, OUBLIE, SYNAPSE,
+    synapses_autour, synapses_de, Arete, Genre, OUBLIE, SYNAPSE,
 };
 use super::task::ecritures;
 use super::{decision, note, Ecriture, Etat, ObrainGraphStore};
@@ -148,22 +160,285 @@ const CICATRISATION_PAR_PASSE: f64 = 0.02 * 0.05;
 // The forgetting passes
 // ============================================================================
 
-/// A node that carries `SYNAPSE` edges: a note or a decision.
-struct Source {
-    noeud: NodeId,
-    id: Uuid,
-    /// The raw `project_id` (`None` when absent).
-    projet: Option<String>,
-    aretes: Vec<Arete>,
+/// How many nodes are read at a time, and how many edges are written: the longest that anybody else
+/// waits for a pass.
+const PORTEURS_PAR_LOT: usize = 256;
+const OUBLI_PAR_LOT: usize = 256;
+/// The longest that a pass leaves to the others between two batches.
+const REPIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The policy of a pass and its instant, the same for all its batches.
+#[derive(Clone)]
+struct Passe {
+    p: DecayPolicy,
+    now: DateTime<Utc>,
+    methode: &'static str,
 }
 
-/// One edge of step 1, with what the pass computed.
-struct Ligne {
-    de: usize,
-    arete: Arete,
+/// A node that carries `SYNAPSE` edges: a note or a decision.
+#[derive(Clone)]
+struct Porteur {
+    noeud: NodeId,
+    id: Uuid,
+    /// Whether the pass decays the synapses that leave it.
+    dedans: bool,
+}
+
+/// What a pass says of one edge, from what the edge holds now.
+struct Jugement {
     nouveau: f64,
-    /// An end no longer keeps its links: the edge is frozen, then archived by step 2.
-    morte: bool,
+    /// Why it may be archived.
+    raison: Option<&'static str>,
+    protegee: bool,
+    /// False when what it holds already says all that the pass would write.
+    a_ecrire: bool,
+}
+
+impl Passe {
+    fn juger(&self, a: &Arete, morte: bool) -> Result<Jugement> {
+        let (p, id) = (&self.p, a.id);
+        let date = |cle: &str| {
+            let Some(v) = a.get(cle) else { return Ok(None) };
+            super::date_valeur(v, cle).map_err(|e| anyhow!("{} : arête {id:?} : {e}", self.methode))
+        };
+        let poids = a.poids()?;
+        let renforts = a.nombre("reinforcement_count")?.unwrap_or(0.0);
+        // The weight is valid AS OF its own `decayed_at`; none: stamped now.
+        let depuis = date("decayed_at")?;
+        let ecoule = depuis.map_or(0, |d| (self.now - d).num_seconds().max(0));
+        let source = a.texte("source").unwrap_or("");
+        // `as` saturates, and drops the fraction no counter has.
+        let nouveau = p.decayed_in_pass(poids, ecoule as f64, source, renforts as u32, !morte);
+        let raison = if morte {
+            Some(FORGOTTEN_ENDPOINT_INACTIVE)
+        } else if nouveau < p.forget_threshold && renforts < f64::from(p.protected_after) {
+            // `coalesce(last_reinforced_at, created_at) < now - forget_after_days`: no date at all is
+            // NULL, so the edge is left alone.
+            let touchee = match a.get("last_reinforced_at") {
+                Some(_) => date("last_reinforced_at")?,
+                None => date("created_at")?,
+            };
+            let limite = self.now - Duration::days(p.forget_after_days);
+            (touchee.is_some_and(|t| t < limite)).then_some(FORGOTTEN_BY_DECAY)
+        } else {
+            None
+        };
+        Ok(Jugement {
+            nouveau,
+            raison,
+            protegee: renforts as u32 >= p.protected_after,
+            a_ecrire: depuis.is_none() || ecoule > 0 || nouveau != poids,
+        })
+    }
+
+    /// Steps 2 and 3 for these edges, in this order and at most `reste` of them: those that went, or
+    /// that changed since they were chosen, are left. Answers which are archived.
+    fn archiver_un_lot(
+        &self,
+        w: &mut Ecriture<'_>,
+        lot: &[EdgeId],
+        raison: &'static str,
+        reste: usize,
+    ) -> Result<Vec<EdgeId>> {
+        let maintenant = instant(self.now);
+        let mut bouts = BoutsMorts::default();
+        // The outgoing degrees, as this batch leaves them.
+        let mut degre: HashMap<NodeId, usize> = HashMap::new();
+        let mut a_archiver = AArchiver::default();
+        let mut prises = Vec::new();
+        for id in lot {
+            if prises.len() >= reste {
+                break;
+            }
+            let Some(mut synapse) = synapse_si_la(w.db, *id)? else {
+                continue;
+            };
+            let morte = bouts.touche(w.db, &synapse)?;
+            let j = self.juger(&synapse, morte)?;
+            if j.raison != Some(raison) {
+                continue;
+            }
+            for noeud in [synapse.de, synapse.vers] {
+                if let Entry::Vacant(a_lire) = degre.entry(noeud) {
+                    a_lire.insert(synapses_de(w.db, noeud, Direction::Outgoing)?.len());
+                }
+            }
+            // The live floor of step 3: this edge leaves its source.
+            let au_plancher = |noeud| degre[&noeud] <= self.p.min_degree;
+            if raison == FORGOTTEN_BY_DECAY
+                && (au_plancher(synapse.de) || au_plancher(synapse.vers))
+            {
+                continue;
+            }
+            *degre.entry(synapse.de).or_insert(1) -= 1;
+            // An edge goes with the weight and the stamp of step 1.
+            synapse.p.insert("weight".into(), Value::from(j.nouveau));
+            synapse.p.insert("decayed_at".into(), maintenant.clone());
+            a_archiver.ajouter(synapse, raison);
+            prises.push(*id);
+        }
+        let archives = a_archiver.preparer(w.db, &maintenant, self.methode)?;
+        ecritures(w, |w| {
+            for a in archives {
+                archiver(w, a, self.methode)?;
+            }
+            Ok(())
+        })?;
+        w.rendre_durable()?;
+        Ok(prises)
+    }
+
+    /// Step 1 for these edges, from what each holds now.
+    fn affaiblir_un_lot(&self, w: &mut Ecriture<'_>, lot: &[EdgeId]) -> Result<()> {
+        let maintenant = instant(self.now);
+        let mut bouts = BoutsMorts::default();
+        let mut poids = Vec::with_capacity(lot.len());
+        for id in lot {
+            let Some(synapse) = synapse_si_la(w.db, *id)? else {
+                continue;
+            };
+            let j = self.juger(&synapse, bouts.touche(w.db, &synapse)?)?;
+            if j.a_ecrire {
+                poids.push((*id, j.nouveau));
+            }
+        }
+        ecritures(w, |w| {
+            for (id, nouveau) in poids {
+                // `decayed_at` first: a cut then loses an interval of decay, never charges it twice.
+                w.etape()?;
+                w.poser_arete(id, "decayed_at", maintenant.clone());
+                w.etape()?;
+                w.poser_arete(id, "weight", Value::from(nouveau));
+            }
+            Ok(())
+        })?;
+        w.rendre_durable()
+    }
+}
+
+/// Step 4 for these notes and decisions.
+fn cicatriser_un_lot(w: &mut Ecriture<'_>, lot: &[Uuid], methode: &str) -> Result<()> {
+    let mut notes = Vec::new();
+    let mut decisions = Vec::new();
+    for id in lot {
+        let (note, decision) = {
+            let etat = w.index()?;
+            (etat.notes.noeud_de(*id), etat.decisions.noeud_de(*id))
+        };
+        for (noeud, cible) in [(note, &mut notes), (decision, &mut decisions)] {
+            let Some(noeud) = noeud else { continue };
+            let s = nombre_du_noeud(w.db, noeud, "scar_intensity")?.unwrap_or(0.0);
+            if s > 0.0 {
+                let n = s - CICATRISATION_PAR_PASSE;
+                cible.push((*id, if n < 0.001 { 0.0 } else { n }));
+            }
+        }
+    }
+    let mut pub_notes = Vec::new();
+    let mut pub_decisions = Vec::new();
+    ecritures(w, |w| {
+        for (id, n) in notes {
+            let cicatrice = vec![("scar_intensity", Value::from(n))];
+            pub_notes.extend(note::poser_proprietes_de_note(w, id, cicatrice)?);
+        }
+        for (id, n) in decisions {
+            let cicatrice = vec![("scar_intensity", Value::from(n))];
+            pub_decisions.extend(decision::poser_proprietes_de_decision(w, id, cicatrice)?);
+        }
+        Ok(())
+    })
+    .map_err(|e| e.context(methode.to_string()))?;
+    w.rendre_durable()?;
+    let mut etat = w.index_mut()?;
+    for e in pub_notes {
+        etat.notes.publier_entree(e);
+    }
+    for e in pub_decisions {
+        etat.decisions.publier_entree(e);
+    }
+    Ok(())
+}
+
+/// One edge that the pass found: a project has a hundred thousand of them, so only what chooses.
+struct Ligne {
+    arete: EdgeId,
+    a_ecrire: bool,
+    candidate: Option<Box<Candidate>>,
+}
+
+/// An edge that may be archived.
+struct Candidate {
+    raison: &'static str,
+    nouveau: f64,
+    de: Uuid,
+    vers: Uuid,
+}
+
+impl Ligne {
+    /// The total order of the archives, named in the module doc: weakest first, then the ids. Without
+    /// its sign a number is in the order of its bits.
+    fn rang(&self) -> (i64, String, String, EdgeId) {
+        let Some(c) = &self.candidate else {
+            return (0, String::new(), String::new(), self.arete);
+        };
+        let bits = c.nouveau.to_bits() as i64;
+        let ordre = bits ^ (((bits >> 63) as u64) >> 1) as i64;
+        (ordre, c.de.to_string(), c.vers.to_string(), self.arete)
+    }
+}
+
+/// What the pass found in one batch of nodes.
+#[derive(Default)]
+struct Lu {
+    lignes: Vec<Ligne>,
+    endormies: usize,
+    protegees: usize,
+    cicatrises: Vec<Uuid>,
+}
+
+impl Lu {
+    fn lire(
+        &mut self,
+        db: &ObrainDB,
+        porteur: &Porteur,
+        passe: &Passe,
+        bouts: &mut BoutsMorts,
+    ) -> Result<()> {
+        if nombre_du_noeud(db, porteur.noeud, "scar_intensity")?.is_some_and(|s| s > 0.0) {
+            self.cicatrises.push(porteur.id);
+        }
+        if !porteur.dedans {
+            return Ok(());
+        }
+        for a in aretes_de(db, porteur.noeud, Direction::Outgoing, SYNAPSE)? {
+            let j = passe.juger(&a, bouts.touche(db, &a)?)?;
+            self.endormies += usize::from(j.nouveau < passe.p.dormancy_threshold);
+            self.protegees += usize::from(j.protegee);
+            let candidate = match j.raison {
+                None => None,
+                Some(raison) => Some(Box::new(Candidate {
+                    raison,
+                    nouveau: j.nouveau,
+                    de: porteur.id,
+                    vers: id_du_noeud(db, a.vers)?,
+                })),
+            };
+            self.lignes.push(Ligne {
+                arete: a.id,
+                a_ecrire: j.a_ecrire,
+                candidate,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The synapse `id`, or nothing if it went since somebody found it.
+fn synapse_si_la(db: &ObrainDB, id: EdgeId) -> Result<Option<Arete>> {
+    match db.store().edge_type(id) {
+        Some(t) if &*t == SYNAPSE => lire_arete(db, id).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Which nodes are dead ends, each judged once.
@@ -421,269 +696,147 @@ impl ObrainGraphStore {
         portee: Option<Uuid>,
     ) -> Result<PassReport> {
         politique_finie(politique)?;
-        let p = politique.clone();
-        let methode = if portee.is_some() {
-            "decay_project_synapses"
-        } else {
-            "decay_synapses"
+        let methode = match portee {
+            Some(_) => "decay_project_synapses",
+            None => "decay_synapses",
         };
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let now = Utc::now();
-                let portee_s = portee.map(|u| u.to_string());
-                let mut sources: Vec<Source> = Vec::new();
-                let mut notes_a_cicatriser: Vec<(Uuid, NodeId)> = Vec::new();
-                let mut decisions_a_cicatriser: Vec<(Uuid, NodeId)> = Vec::new();
-                let endormis: HashSet<String>;
-                {
-                    let etat = w.index()?;
-                    refus_si_quarantaine(&etat, methode)?;
-                    endormis = projets_endormis(&etat, now)?
-                        .into_iter()
-                        .map(|u| u.to_string())
-                        .collect();
-                    if let Some(p) = &portee_s {
-                        if endormis.contains(p) {
-                            // A dormant project is frozen: its knowledge does not decay.
-                            return Ok(PassReport::default());
-                        }
-                    }
-                    let mut noeuds: Vec<(Uuid, NodeId)> = etat
-                        .notes
-                        .toutes_avec_noeud()
-                        .map(|(n, x)| (n.id, x))
-                        .collect();
-                    notes_a_cicatriser.extend(noeuds.iter().copied());
-                    let decisions: Vec<(Uuid, NodeId)> = etat
-                        .decisions
-                        .toutes_avec_noeud()
-                        .map(|(d, x)| (d.id, x))
-                        .collect();
-                    decisions_a_cicatriser.extend(decisions.iter().copied());
-                    noeuds.extend(decisions);
-                    for (id, noeud) in noeuds {
-                        let projet = match propriete(w.db, noeud, "project_id")? {
-                            None => None,
-                            Some(v) => Some(v.as_str().map(str::to_string).ok_or_else(|| {
-                                anyhow!("nœud {noeud:?} : `project_id` n'est pas une chaîne")
-                            })?),
-                        };
-                        sources.push(Source {
-                            noeud,
-                            id,
-                            projet,
-                            aretes: aretes_de(w.db, noeud, Direction::Outgoing, SYNAPSE)?,
-                        });
-                    }
-                }
-                // The outgoing degree of every node, before the pass (the floor's start).
-                let mut degre: HashMap<NodeId, usize> =
-                    sources.iter().map(|s| (s.noeud, s.aretes.len())).collect();
+        let passe = Passe {
+            p: politique.clone(),
+            now: Utc::now(),
+            methode,
+        };
+        let mut rapport = PassReport::default();
+        let Some(porteurs) = self.porteurs_de_la_passe(&passe, portee).await? else {
+            // A dormant project is frozen: its knowledge does not decay.
+            return Ok(rapport);
+        };
 
-                // ---- 1. proportional decay ---------------------------------------------
-                let mut lignes: Vec<Ligne> = Vec::new();
-                let mut rapport = PassReport::default();
-                let mut bouts = BoutsMorts::default();
-                for (i, s) in sources.iter().enumerate() {
-                    let dans_la_portee = match &portee_s {
-                        Some(cible) => s.projet.as_deref() == Some(cible.as_str()),
-                        None => s.projet.as_ref().is_none_or(|pid| !endormis.contains(pid)),
-                    };
-                    if !dans_la_portee {
-                        continue;
+        // ---- What the pass finds. The weights of step 1 are only counted here. ------------------
+        let mut lignes: Vec<Ligne> = Vec::new();
+        let mut cicatrises: Vec<Uuid> = Vec::new();
+        for lot in porteurs.chunks(PORTEURS_PAR_LOT) {
+            let (lot, passe) = (lot.to_vec(), passe.clone());
+            let lu = self.un_lot(move |s| {
+                s.lire_instantane(move |db, _| {
+                    let mut bouts = BoutsMorts::default();
+                    let mut vu = Lu::default();
+                    for porteur in lot {
+                        vu.lire(db, &porteur, &passe, &mut bouts)?;
                     }
-                    for a in &s.aretes {
-                        let poids = a.poids()?;
-                        // `as` saturates, and drops the fraction no counter has.
-                        let rc = a.nombre("reinforcement_count")?.unwrap_or(0.0) as u32;
-                        let morte = bouts.touche(w.db, a)?;
-                        // The weight is valid AS OF its own `decayed_at`; none: stamped now.
-                        let ecoule = match a.get("decayed_at") {
-                            None => 0,
-                            Some(v) => {
-                                let d = super::date_valeur(v, "decayed_at")
-                                    .map_err(|e| anyhow!("{methode} : arête {:?} : {e}", a.id))?;
-                                d.map_or(0, |d| (now - d).num_seconds().max(0))
-                            }
-                        };
-                        let source = a.texte("source").unwrap_or("");
-                        let w1 = p.decayed_in_pass(poids, ecoule as f64, source, rc, !morte);
-                        rapport.decayed += 1;
-                        if w1 < p.dormancy_threshold {
-                            rapport.dormant += 1;
-                        }
-                        if rc >= p.protected_after {
-                            rapport.protected += 1;
-                        }
-                        lignes.push(Ligne {
-                            de: i,
-                            arete: a.clone(),
-                            nouveau: w1,
-                            morte,
-                        });
-                    }
-                }
+                    Ok(vu)
+                })
+            });
+            let vu = lu.await?;
+            rapport.decayed += vu.lignes.len();
+            rapport.dormant += vu.endormies;
+            rapport.protected += vu.protegees;
+            lignes.extend(vu.lignes);
+            cicatrises.extend(vu.cicatrises);
+        }
 
-                // The total order of the archives, named in the module doc: weakest first, then
-                // the ids.
-                let ranger = |v: &mut Vec<(usize, Uuid, Uuid)>| {
-                    v.sort_by(|x, y| {
-                        lignes[x.0]
-                            .nouveau
-                            .total_cmp(&lignes[y.0].nouveau)
-                            .then_with(|| x.1.to_string().cmp(&y.1.to_string()))
-                            .then_with(|| x.2.to_string().cmp(&y.2.to_string()))
-                            .then_with(|| {
-                                format!("{:?}", lignes[x.0].arete.id)
-                                    .cmp(&format!("{:?}", lignes[y.0].arete.id))
-                            })
-                    });
+        // ---- 2 and 3. What is archived: one cap for the whole pass, the dead ends first. --------
+        let cap = passe.p.archive_cap(rapport.decayed);
+        let mut archivees: HashSet<EdgeId> = HashSet::new();
+        for raison in [FORGOTTEN_ENDPOINT_INACTIVE, FORGOTTEN_BY_DECAY] {
+            let mut candidates: Vec<&Ligne> = lignes
+                .iter()
+                .filter(|l| l.candidate.as_ref().is_some_and(|c| c.raison == raison))
+                .collect();
+            candidates.sort_by_cached_key(|l| l.rang());
+            for lot in candidates.chunks(OUBLI_PAR_LOT) {
+                let reste = cap.saturating_sub(archivees.len());
+                if reste == 0 {
+                    break;
+                }
+                let lot: Vec<EdgeId> = lot.iter().map(|l| l.arete).collect();
+                let passe = passe.clone();
+                let lot = self.un_lot(move |s| {
+                    s.ecrire(
+                        || (),
+                        move |(), w: &mut Ecriture<'_>| {
+                            passe.archiver_un_lot(w, &lot, raison, reste)
+                        },
+                    )
+                });
+                archivees.extend(lot.await?);
+            }
+            if raison == FORGOTTEN_ENDPOINT_INACTIVE {
+                rapport.archived_inactive = archivees.len();
+            }
+        }
+        rapport.archived = archivees.len();
+        rapport.capped = rapport.archived >= cap && rapport.archived > 0;
+
+        // ---- 1. The weights of the others. ------------------------------------------------------
+        let restent: Vec<EdgeId> = lignes
+            .iter()
+            .filter(|l| l.a_ecrire && !archivees.contains(&l.arete))
+            .map(|l| l.arete)
+            .collect();
+        drop(lignes);
+        for lot in restent.chunks(OUBLI_PAR_LOT) {
+            let (lot, passe) = (lot.to_vec(), passe.clone());
+            let lot = self.un_lot(move |s| {
+                s.ecrire(
+                    || (),
+                    move |(), w: &mut Ecriture<'_>| passe.affaiblir_un_lot(w, &lot),
+                )
+            });
+            lot.await?;
+        }
+
+        // ---- 4. The scars heal, every note and decision. ----------------------------------------
+        for lot in cicatrises.chunks(OUBLI_PAR_LOT) {
+            let lot = lot.to_vec();
+            let lot = self.un_lot(move |s| {
+                s.ecrire(
+                    || (),
+                    move |(), w: &mut Ecriture<'_>| cicatriser_un_lot(w, &lot, methode),
+                )
+            });
+            lot.await?;
+        }
+        Ok(rapport)
+    }
+
+    /// Whose synapses the pass reads, and whose scars. None when `portee` is a dormant project.
+    async fn porteurs_de_la_passe(
+        &self,
+        passe: &Passe,
+        portee: Option<Uuid>,
+    ) -> Result<Option<Vec<Porteur>>> {
+        let (now, methode) = (passe.now, passe.methode);
+        self.lire_instantane(move |db, etat| {
+            let endormis = projets_endormis(etat, now)?;
+            if portee.is_some_and(|p| endormis.contains(&p)) {
+                return Ok(None);
+            }
+            let endormis: HashSet<String> = endormis.iter().map(Uuid::to_string).collect();
+            let portee = portee.map(|p| p.to_string());
+            let porteurs = porteurs(etat, methode)?.into_iter();
+            let porteur = |(id, noeud)| {
+                let projet = projet_du_noeud(db, noeud)?;
+                let dedans = match &portee {
+                    Some(_) => projet == portee,
+                    None => projet.is_none_or(|p| !endormis.contains(&p)),
                 };
-                // One cap for the whole pass, shared by the two archive steps.
-                let cap = p.archive_cap(rapport.decayed);
-                let mut archives: Vec<(usize, &'static str)> = Vec::new();
-
-                // ---- 2. the edges that lead nowhere: no condition but the dead end -------
-                let mut mortes: Vec<(usize, Uuid, Uuid)> = Vec::new();
-                for (k, l) in lignes.iter().enumerate() {
-                    if l.morte {
-                        mortes.push((k, sources[l.de].id, id_du_noeud(w.db, l.arete.vers)?));
-                    }
-                }
-                ranger(&mut mortes);
-                for (k, _, _) in mortes.into_iter().take(cap) {
-                    // It counts in the degrees step 3 reads.
-                    *degre.entry(lignes[k].arete.de).or_insert(0) -= 1;
-                    archives.push((k, FORGOTTEN_ENDPOINT_INACTIVE));
-                }
-                rapport.archived_inactive = archives.len();
-
-                // ---- 3. archive, never destroy ----------------------------------------
-                let limite = now - Duration::days(p.forget_after_days);
-                let mut candidats: Vec<(usize, Uuid, Uuid)> = Vec::new();
-                for (k, l) in lignes.iter().enumerate() {
-                    let a = &l.arete;
-                    let rc = a.nombre("reinforcement_count")?.unwrap_or(0.0);
-                    if l.morte
-                        || !(l.nouveau < p.forget_threshold && rc < f64::from(p.protected_after))
-                    {
-                        continue;
-                    }
-                    // `coalesce(last_reinforced_at, created_at) < now - forget_after_days`:
-                    // no date at all is NULL, so the edge is left alone.
-                    let (cle, v) = match (a.get("last_reinforced_at"), a.get("created_at")) {
-                        (Some(v), _) => ("last_reinforced_at", v),
-                        (None, Some(v)) => ("created_at", v),
-                        (None, None) => continue,
-                    };
-                    let touche = super::date_valeur(v, cle)
-                        .map_err(|e| anyhow!("{methode} : arête {:?} : {e}", a.id))?;
-                    if touche.is_none_or(|t| t >= limite) {
-                        continue;
-                    }
-                    candidats.push((k, sources[l.de].id, id_du_noeud(w.db, a.vers)?));
-                }
-                ranger(&mut candidats);
-                for (k, _, _) in &candidats {
-                    // What step 2 took is deducted from the cap.
-                    if archives.len() >= cap {
-                        break;
-                    }
-                    let a = &lignes[*k].arete;
-                    let (da, db_) = (
-                        degre.get(&a.de).copied().unwrap_or(0),
-                        degre.get(&a.vers).copied().unwrap_or(0),
-                    );
-                    if da > p.min_degree && db_ > p.min_degree {
-                        // The live floor: this edge leaves its source.
-                        *degre.entry(a.de).or_insert(0) -= 1;
-                        archives.push((*k, FORGOTTEN_BY_DECAY));
-                    }
-                }
-                rapport.archived = archives.len();
-                rapport.capped = rapport.archived >= cap && rapport.archived > 0;
-                // An edge goes with the weight and the stamp of step 1.
-                let maintenant = instant(now);
-                let mut a_archiver = AArchiver::default();
-                for (k, raison) in &archives {
-                    let mut synapse = lignes[*k].arete.clone();
-                    let poids = Value::from(lignes[*k].nouveau);
-                    synapse.p.insert("weight".into(), poids);
-                    synapse.p.insert("decayed_at".into(), maintenant.clone());
-                    a_archiver.ajouter(synapse, raison);
-                }
-                let a_archiver = a_archiver.preparer(w.db, &maintenant, methode)?;
-
-                // ---- 4. the scars heal, every note and decision --------------------------
-                let mut cicatrises_notes: Vec<(Uuid, f64)> = Vec::new();
-                let mut cicatrises_decisions: Vec<(Uuid, f64)> = Vec::new();
-                for (cible, ids) in [
-                    (&mut cicatrises_notes, &notes_a_cicatriser),
-                    (&mut cicatrises_decisions, &decisions_a_cicatriser),
-                ] {
-                    for (id, noeud) in ids {
-                        let Some(s) = nombre_du_noeud(w.db, *noeud, "scar_intensity")? else {
-                            continue;
-                        };
-                        if s > 0.0 {
-                            let n = if s - CICATRISATION_PAR_PASSE < 0.001 {
-                                0.0
-                            } else {
-                                s - CICATRISATION_PAR_PASSE
-                            };
-                            cible.push((*id, n));
-                        }
-                    }
-                }
-
-                // ---- the writes ----------------------------------------------------------
-                let mut pub_notes = Vec::new();
-                let mut pub_decisions = Vec::new();
-                ecritures(w, |w| {
-                    let archive_set: HashSet<usize> = archives.iter().map(|(k, _)| *k).collect();
-                    for (k, l) in lignes.iter().enumerate() {
-                        if archive_set.contains(&k) {
-                            continue;
-                        }
-                        // `decayed_at` first: a cut then loses an interval of decay, never
-                        // charges it twice.
-                        w.etape()?;
-                        w.poser_arete(l.arete.id, "decayed_at", maintenant.clone());
-                        w.etape()?;
-                        w.poser_arete(l.arete.id, "weight", Value::from(l.nouveau));
-                    }
-                    for a in a_archiver {
-                        archiver(w, a, methode)?;
-                    }
-                    for (id, n) in &cicatrises_notes {
-                        pub_notes.extend(note::poser_proprietes_de_note(
-                            w,
-                            *id,
-                            vec![("scar_intensity", Value::from(*n))],
-                        )?);
-                    }
-                    for (id, n) in &cicatrises_decisions {
-                        pub_decisions.extend(decision::poser_proprietes_de_decision(
-                            w,
-                            *id,
-                            vec![("scar_intensity", Value::from(*n))],
-                        )?);
-                    }
-                    Ok(())
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                for e in pub_notes {
-                    etat.notes.publier_entree(e);
-                }
-                for e in pub_decisions {
-                    etat.decisions.publier_entree(e);
-                }
-                Ok(rapport)
-            },
-        )
+                Ok(Porteur { noeud, id, dedans })
+            };
+            porteurs.map(porteur).collect::<Result<_>>().map(Some)
+        })
         .await
+    }
+
+    /// One batch of a long work, and then as long left to the others: they wait for a batch, never for
+    /// the whole.
+    pub(super) async fn un_lot<'a, R, F: std::future::Future<Output = Result<R>> + 'a>(
+        &'a self,
+        lot: impl FnOnce(&'a Self) -> F,
+    ) -> Result<R> {
+        let debut = Instant::now();
+        let rendu = lot(self).await?;
+        tokio::time::sleep(debut.elapsed().min(REPIT)).await;
+        Ok(rendu)
     }
 
     /// `count_inactive_synapses`: the edges with a dead end, and of those the ones reinforced

@@ -484,8 +484,7 @@ impl IndexNotes {
     }
 
     /// The note this backend holds under `id`, and its node (none for an unknown id).
-    #[cfg(test)]
-    pub(super) fn note_et_noeud(&self, id: Uuid) -> Option<(&Note, NodeId)> {
+    pub(super) fn avec_noeud(&self, id: Uuid) -> Option<(&Note, NodeId)> {
         self.par_id.get(&id).map(|e| (&e.note, e.noeud))
     }
 

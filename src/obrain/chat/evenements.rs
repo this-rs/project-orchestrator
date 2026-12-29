@@ -202,9 +202,7 @@ impl ObrainGraphStore {
                 choisir(etat.chat.places_de(session))
             } else {
                 drop(etat);
-                let ecrivain = interne.ecrivain.lock();
-                let _ecrivain =
-                    ecrivain.map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+                let _ecrivain = interne.a_son_tour()?;
                 ferme_ou_indetermine(&interne)?;
                 choisir(places(&interne, session)?.chat.places_de(session))
             };

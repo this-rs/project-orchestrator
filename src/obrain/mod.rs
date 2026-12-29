@@ -97,7 +97,8 @@
 //! # Locks
 //!
 //! Two levels, so that nobody reads behind an fsync:
-//! - `ecrivain` serializes WRITERS from validation to fsync;
+//! - `ecrivain` serializes WRITERS from validation to fsync, in the order they
+//!   asked for it ([`Tours`]);
 //! - `etat` (the indexes, which hold the decoded projects) is write-locked only
 //!   to publish a write — AFTER its fsync — never around disk or fsync. A reader
 //!   waits, at worst, for a handful of in-memory operations, and is served the
@@ -173,7 +174,10 @@ pub use mesure::{Durabilite, Interruption, ValeurBrute};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard,
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -333,8 +337,10 @@ pub fn defauts_conserves() -> &'static [&'static str] {
 }
 
 /// A full flush (`commit_wal`) every this many writes, on top of the per-write
-/// WAL fsync: it bounds how much WAL a restart has to replay.
-pub const FLUSH_COMPLET_TOUS_LES: u64 = 256;
+/// WAL fsync: it bounds how much WAL a restart has to replay. Everybody waits for
+/// it, half a second on the base in production, and a base that is written without
+/// a pause met one every six seconds at 256.
+pub const FLUSH_COMPLET_TOUS_LES: u64 = 1024;
 
 /// A full flush as well once this many bytes of property values have been
 /// written since the last one: [`FLUSH_COMPLET_TOUS_LES`] counts writes, and 256
@@ -560,11 +566,59 @@ fn lire_l_etat(interne: &Interne) -> Result<std::sync::RwLockReadGuard<'_, Etat>
     etat.map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))
 }
 
+/// Who writes next: the first who asked. The lock of a system lets the thread that has just let it go
+/// take it again. While a repository was read, which writes without a pause, the others waited for half
+/// a minute, and with them the reads that wait for a write of the code to end.
+#[derive(Default)]
+struct Tours {
+    pris: AtomicU64,
+    appele: Mutex<u64>,
+    suivant: Condvar,
+}
+
+struct Tour<'a>(&'a Tours);
+
+impl Tours {
+    fn attendre(&self) -> Tour<'_> {
+        let mien = self.pris.fetch_add(1, Ordering::Relaxed);
+        let appele = self.appele.lock().unwrap_or_else(PoisonError::into_inner);
+        let pas_encore = |appele: &mut u64| *appele != mien;
+        drop((self.suivant.wait_while(appele, pas_encore)).unwrap_or_else(PoisonError::into_inner));
+        Tour(self)
+    }
+}
+
+impl Drop for Tour<'_> {
+    fn drop(&mut self) {
+        *(self.0.appele.lock()).unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.suivant.notify_all();
+    }
+}
+
+/// The writer: nobody else changes the base while it is held. The next one is called once the lock is free.
+struct Ecrivain<'a> {
+    _verrou: MutexGuard<'a, ()>,
+    _tour: Tour<'a>,
+}
+
+impl Interne {
+    fn a_son_tour(&self) -> Result<Ecrivain<'_>> {
+        let tour = self.tours.attendre();
+        let verrou = self.ecrivain.lock();
+        Ok(Ecrivain {
+            _verrou: verrou.map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?,
+            _tour: tour,
+        })
+    }
+}
+
 struct Interne {
     db: ObrainDB,
     chemin: PathBuf,
-    /// Serializes the writers, from validation to the end of the fsync.
+    /// Serializes the writers, from validation to the end of the fsync. Taken by
+    /// [`Interne::a_son_tour`] alone.
     ecrivain: Mutex<()>,
+    tours: Tours,
     /// The `Uuid → NodeId` indexes. Never held across disk or fsync.
     etat: RwLock<Etat>,
     ferme: AtomicBool,
@@ -1046,6 +1100,68 @@ impl Ecriture<'_> {
     }
 }
 
+/// Longer than this, a lock that somebody holds is told in the journal: everybody else waited.
+const TROP_LONGTEMPS: Duration = Duration::from_millis(500);
+
+/// The method that wrote a closure, from the name of the type: `create_note` for
+/// `…::<impl NoteStore for ObrainGraphStore>::create_note<'_>::{{closure}}::{{closure}}`.
+fn methode_de(nom: &'static str) -> &'static str {
+    let methode = nom.split("::{{closure}}").next().unwrap_or(nom);
+    let mut profondeur = 0_i32;
+    let mut fin = methode.len();
+    for (i, c) in methode.char_indices().rev() {
+        match c {
+            '>' => profondeur += 1,
+            '<' => {
+                profondeur -= 1;
+                // Its own generics, and not those of what it is a method of.
+                if profondeur == 0 && !methode[..i].ends_with("::") {
+                    fin = i;
+                }
+            }
+            ':' if profondeur == 0 => return &methode[i + 1..fin],
+            _ => {}
+        }
+    }
+    &methode[..fin]
+}
+
+/// A lock that is held, by whom, and since when.
+struct Tenu {
+    verrou: &'static str,
+    par: &'static str,
+    attendu: Duration,
+    depuis: Instant,
+}
+
+impl Tenu {
+    /// `F` is the closure that runs under the lock: its name tells the method that wrote it.
+    fn par<F>(verrou: &'static str, attendu: Duration) -> Self {
+        Self {
+            verrou,
+            par: methode_de(std::any::type_name::<F>()),
+            attendu,
+            depuis: Instant::now(),
+        }
+    }
+}
+
+impl Drop for Tenu {
+    fn drop(&mut self) {
+        let tenu = self.depuis.elapsed();
+        if tenu >= TROP_LONGTEMPS {
+            let (verrou, par, attendu) = (self.verrou, self.par, self.attendu);
+            tracing::warn!(
+                verrou,
+                par,
+                ?tenu,
+                ?attendu,
+                "the obrain base was held for long"
+            );
+        }
+    }
+}
+
 /// How long each part of the opening took: the journal says it.
 struct Durees {
     dernier: Instant,
@@ -1380,6 +1496,7 @@ impl ObrainGraphStore {
                 db,
                 chemin,
                 ecrivain: Mutex::new(()),
+                tours: Tours::default(),
                 noms: etat.code.noms.clone(),
                 etat: RwLock::new(etat),
                 ferme: AtomicBool::new(false),
@@ -1461,10 +1578,7 @@ impl ObrainGraphStore {
         tokio::task::spawn_blocking(move || {
             let _lectures = interne.recherche.arreter();
             // The writers drain first: nothing is half-way when we flush.
-            let _ecrivain = interne
-                .ecrivain
-                .lock()
-                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            let _ecrivain = interne.a_son_tour()?;
             if interne.ferme.swap(true, Ordering::AcqRel) {
                 return Ok(());
             }
@@ -1483,13 +1597,14 @@ impl ObrainGraphStore {
     }
 
     /// Run a read, inline, under the read lock of the indexes.
-    fn lire<R>(&self, f: impl FnOnce(&ObrainDB, &Etat) -> Result<R>) -> Result<R> {
+    fn lire<R, F: FnOnce(&ObrainDB, &Etat) -> Result<R>>(&self, f: F) -> Result<R> {
         self.garde()?;
         let etat = self
             .interne
             .etat
             .read()
             .map_err(|_| anyhow!("verrou de l'état obrain empoisonné"))?;
+        let _tenu = Tenu::par::<F>("indexes", Duration::ZERO);
         f(&self.interne.db, &etat)
     }
 
@@ -1529,11 +1644,9 @@ impl ObrainGraphStore {
                     let _ = tx.send(());
                 }
             }
-            let _ecrivain = interne
-                .ecrivain
-                .lock()
-                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            let _ecrivain = interne.a_son_tour()?;
             ferme_ou_indetermine(&interne)?;
+            let _tenu = Tenu::par::<F>("writer", Duration::ZERO);
             let etat = interne
                 .etat
                 .read()
@@ -1599,11 +1712,9 @@ impl ObrainGraphStore {
                     return lu;
                 }
             }
-            let _ecrivain = interne
-                .ecrivain
-                .lock()
-                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            let _ecrivain = interne.a_son_tour()?;
             ferme_ou_indetermine(&interne)?;
+            let _tenu = Tenu::par::<F>("writer", Duration::ZERO);
             essayer()
         })
         .await
@@ -1650,10 +1761,9 @@ impl ObrainGraphStore {
         let interne = self.interne.clone();
         tokio::task::spawn_blocking(move || {
             let prepare = preparer();
-            let _ecrivain = interne
-                .ecrivain
-                .lock()
-                .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+            let demande = Instant::now();
+            let _ecrivain = interne.a_son_tour()?;
+            let _tenu = Tenu::par::<F>("writer", demande.elapsed());
             // Checked under the writer lock: `close` takes it too.
             ferme_ou_indetermine(&interne)?;
             interne.disque.de_la_place(&interne.chemin)?;
@@ -1849,6 +1959,56 @@ mod tests {
         );
         // Nothing was rewritten: the header is still the v3 one.
         assert_eq!(std::fs::read(&meta_path).unwrap(), meta);
+    }
+
+    /// One that writes without a pause leaves its turn to who waits: it writes once in between.
+    #[test]
+    fn who_writes_without_a_pause_lets_the_others_in() {
+        let tours = Tours::default();
+        let (ordre, fini) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !fini.load(Ordering::Acquire) {
+                    let _tour = tours.attendre();
+                    ordre.lock().unwrap().push('a');
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            while ordre.lock().unwrap().is_empty() {
+                std::thread::yield_now();
+            }
+            for _ in 0..50 {
+                let _tour = tours.attendre();
+                ordre.lock().unwrap().push('b');
+            }
+            fini.store(true, Ordering::Release);
+        });
+        let ordre: String = ordre.into_inner().unwrap().into_iter().collect();
+        let entre_deux = ordre.trim_end_matches('a').split('b').skip(1);
+        let attente = entre_deux.map(str::len).max().unwrap();
+        assert!(
+            attente <= 3,
+            "{attente} writes of the other between two: {ordre}"
+        );
+    }
+
+    #[test]
+    fn a_lock_held_for_long_is_told_by_the_method_that_holds_it() {
+        fn nom<F>(_: F) -> &'static str {
+            methode_de(std::any::type_name::<F>())
+        }
+        fn generique<T: Copy>(t: T) -> &'static str {
+            nom(move || t)
+        }
+        assert_eq!(generique("un"), "generique");
+        assert_eq!(
+            methode_de(
+                "a::<impl a::B for a::C<'_>>::create_note<'_, '_>::{{closure}}::{{closure}}"
+            ),
+            "create_note"
+        );
+        assert_eq!(methode_de("a::b::ecrire::{{closure}}"), "ecrire");
+        assert_eq!(methode_de("seul"), "seul");
     }
 
     #[test]

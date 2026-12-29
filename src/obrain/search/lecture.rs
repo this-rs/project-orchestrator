@@ -186,10 +186,7 @@ fn lire<D: Document>(interne: &Interne) -> Result<Lu> {
         }
     }
     if !(brouillons.is_empty() && textes.is_empty()) {
-        let _ecrivain = interne
-            .ecrivain
-            .lock()
-            .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+        let _ecrivain = interne.a_son_tour()?;
         ferme_ou_indetermine(interne)?;
         interne.disque.de_la_place(&interne.chemin)?;
         for noeud in brouillons {
