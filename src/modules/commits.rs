@@ -380,6 +380,8 @@ impl Resource for History {
 /// Query parameters for the history of a file
 #[derive(Deserialize)]
 struct FileHistoryQuery {
+    /// The first interface asks with `file_path`, and was refused.
+    #[serde(alias = "file_path")]
     path: String,
     limit: Option<i64>,
 }

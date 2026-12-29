@@ -166,6 +166,7 @@ impl Concept {
                 | Activity
                 | Automation
                 | Triggers
+                | Code
         )
     }
 
@@ -301,6 +302,16 @@ pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept>
 /// The objectives of the projects have an address of their own, as in React.
 pub const OF_A_PROJECT: &str = "project-milestones";
 
+/// The page of a file of the code. `project`: whose it is, when one knows it, for a path that is said from its directory.
+pub fn file_of(workspace: &str, project: &str, path: &str) -> String {
+    let project = match project {
+        "" => String::new(),
+        slug => format!("project={}&", crate::api::encoded(slug)),
+    };
+    let file = format!("code?{project}file={}", crate::api::encoded(path));
+    in_workspace(Code.is_here(), workspace, &file)
+}
+
 /// What an address of a workspace shows, and whether it shows one of them. A workspace opens on the day.
 pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
     let (_, rest) = path.split_once("/workspace/").unwrap_or_default();
@@ -367,11 +378,7 @@ pub fn of_entity(workspace: &str, kind: &str, id: &str) -> Option<String> {
         "persona" if standalone() => Some(Personas.one_at(workspace, id)),
         // A project has its name in its address, and not its number.
         "project" if uuid::Uuid::parse_str(id).is_err() => Some(Projects.one_at(workspace, id)),
-        // The screen of the code opens the history of the file.
-        "file" => {
-            let file = format!("code?file={}", crate::api::encoded(id));
-            Some(in_workspace(Code.is_here(), workspace, &file))
-        }
+        "file" => Some(file_of(workspace, "", id)),
         "skill" => Some(Skills.one_at(workspace, id)),
         "protocol" => Some(Protocols.one_at(workspace, id)),
         "feature_graph" => Some(FeatureGraphs.one_at(workspace, id)),
@@ -433,7 +440,7 @@ mod tests {
         );
         assert_eq!(
             of("File", "src/a.rs").as_deref(),
-            Some("/workspace/w/code?file=src%2Fa.rs")
+            Some("/next/workspace/w/code?file=src%2Fa.rs")
         );
         assert_eq!(
             of("Task", "t").as_deref(),

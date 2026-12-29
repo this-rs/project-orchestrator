@@ -3,6 +3,7 @@
 mod activity;
 mod agenda;
 mod automation;
+mod code;
 pub mod conversations;
 mod decision;
 mod decisions;
@@ -44,6 +45,7 @@ mod workspaces;
 pub use activity::{Activity, Conversation};
 pub use agenda::Today;
 pub use automation::Automation;
+pub use code::Code;
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -56,7 +58,7 @@ pub use notes::Notes;
 pub use objective::{ObjectiveOfProject, ObjectiveOfWorkspace};
 pub use objectives::Objectives;
 pub use operations::{
-    Admin, Architecture, Code, Deployments, McpFederation, NeuralRouting, Sharing, Trajectory,
+    Admin, Architecture, Deployments, McpFederation, NeuralRouting, Sharing, Trajectory,
 };
 pub use persona::Persona;
 pub use personas::Personas;

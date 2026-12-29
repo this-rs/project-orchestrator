@@ -12,16 +12,16 @@ use po_contract::{
 use serde::de::DeserializeOwned;
 
 use super::plans::{Done, how_far, of_it};
-use crate::address::{keep, settle};
-use crate::api::{self, encoded, with_query};
+use crate::address::keep;
+use crate::api::{self, encoded};
 use crate::live;
 use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::{Here, listed};
 use crate::tr;
 use crate::ui::{
-    Choice, Empty, More, Page, RelativeTime, Row, Rows, RowsToCome, Search, Section, Select,
-    Status, TryAgain, use_notices,
+    Choice, Empty, More, Page, RelativeTime, Row, Rows, RowsToCome, Section, Select, Status,
+    TryAgain, use_notices,
 };
 
 fn load<T>(at: String, events: &'static [EntityType]) -> Reading<T>
@@ -94,65 +94,6 @@ pub fn Trajectory() -> impl IntoView {
     view! {<Page title=Concept::Trajectory.name()>{show}<More list=plans /></Page>}
 }
 
-#[component]
-pub fn Code() -> impl IntoView {
-    let here = Here::using();
-    let query = use_query_map().get_untracked();
-    let terms = query
-        .get("q")
-        .or_else(|| query.get("file"))
-        .unwrap_or_default();
-    let typed = RwSignal::new(terms.clone());
-    let q = RwSignal::new(terms);
-    settle(typed, q);
-    keep([("q", q)]);
-    let live = live::using();
-    let matches = reading(move || {
-        live.follow(EntityType::Project);
-        let words = q.get();
-        let at = with_query(
-            "/api/code/search",
-            &[
-                ("workspace_slug", Some(&here.slug.read())),
-                ("q", Some(words.trim())),
-                ("limit", Some("100")),
-            ],
-        );
-        async move {
-            if words.trim().is_empty() {
-                return Ok(None);
-            }
-            Ok(Some((words, api::get::<op::CodeMatches>(&at).await?)))
-        }
-    });
-    let results = show(matches, move |found| {
-        let Some((words, result)) = found else {
-            return ().into_any();
-        };
-        // A failed new search can leave the last successful reading available.
-        // Never label that previous answer as a match for the new query.
-        if words != q.get() {
-            return view! {<RowsToCome rows=3 />}.into_any();
-        }
-        rows(result.hits, move |hit| {
-            let file = hit.document;
-            let info = format!("{} · {}", file.project_slug, file.language);
-            let symbols = if file.signatures.is_empty() {
-                file.symbols
-            } else {
-                file.signatures
-            };
-            view! {<Row title=file.path says=info facts=ViewFnOnce::from(move ||view!{
-                <code>{symbols.join(" · ")}</code>
-            }) />}
-        })
-    });
-    view! {<Page title=Concept::Code.name()>
-        <Search words=typed hint=tr!("front.catalog.entity") />
-        {results}
-    </Page>}
-}
-
 fn counts(files: usize, functions: usize) -> String {
     format!(
         "{} {} · {} {}",
@@ -173,7 +114,7 @@ pub fn Architecture() -> impl IntoView {
             "/api/code/architecture?workspace_slug={}",
             encoded(&here.slug.read())
         );
-        async move { api::get::<op::Architecture>(&at).await }
+        async move { api::get::<po_contract::code::Architecture>(&at).await }
     });
     let body = show(read, move |result| {
         let languages = rows(

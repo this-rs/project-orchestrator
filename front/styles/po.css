@@ -819,3 +819,70 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
 .po-key .po-link, .po-facts .po-link { padding: 0; min-height: 0; }
 @media (pointer: coarse) { .po-key .po-link, .po-every > .po-link { min-height: 40px; } }
+
+/* The code: seen from above, what a file holds, and what is linked to it. */
+.po-code-above { margin-top: 16px; }
+.po-code-above > .po-figure, .po-code-above > * { margin-block: 0; }
+.po-code-place { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 2px 0 0; color: var(--po-ink-3); font-size: 13px; }
+.po-code-place > code { min-width: 0; overflow-wrap: anywhere; }
+.po-code-stands { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 14px 0 0; color: var(--po-ink-3); font-size: 13px; }
+.po-code-says { flex-basis: 100%; margin: 0; color: var(--po-ink-2); font-size: 13px; line-height: 19px; }
+.po-code-names { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 4px 6px; margin: 0; padding: 0; list-style: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 18px; }
+.po-code-names > li { min-width: 0; max-width: 100%; padding: 0 6px; overflow: hidden; border-radius: 5px; background: var(--po-line); color: var(--po-ink-2); text-overflow: ellipsis; }
+.po-code-names > .po-code-more { background: none; color: var(--po-ink-3); }
+.po-code-names--lead > li { padding: 0; }
+.po-code-names--lead button { max-width: 100%; min-height: 26px; padding: 2px 8px; overflow: hidden; border: 0; border-radius: 5px; background: none; color: var(--po-accent-ink); font: inherit; text-overflow: ellipsis; cursor: pointer; }
+.po-code-names--lead button:hover { background: var(--po-accent-soft); }
+.po-code-lines { flex-basis: 100%; max-height: 220px; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 8px; background: var(--po-line); color: var(--po-ink-2); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 18px; }
+.po-code-languages { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.po-code-languages > li { display: grid; grid-template-columns: minmax(88px, 140px) minmax(0, 1fr) auto; align-items: center; gap: 12px; font-size: 13px; }
+.po-code-languages .po-level { grid-column: auto; width: 100%; margin: 0; color: var(--po-accent-ink); }
+.po-code-languages small { color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-levels { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 4px 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.po-code-heat { flex: none; width: 56px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--po-line-strong); color: var(--po-warning); }
+.po-code-heat > span { display: block; height: 100%; border-radius: 2px; background: currentColor; }
+.po-code-diff { display: inline-flex; gap: 7px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-flows, .po-code-steps, .po-code-functions { margin: 0; padding: 0; list-style: none; }
+.po-code-flows { overflow: hidden; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-code-flows > li + li { border-top: 1px solid var(--po-line); }
+.po-code-flows summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 14px; font-size: 13px; list-style: none; cursor: pointer; }
+.po-code-flows summary::-webkit-details-marker { display: none; }
+.po-code-flows summary:hover { background: var(--po-hover); }
+.po-code-flows summary > .po-icon { flex: none; width: 14px; height: 14px; color: var(--po-ink-3); transition: transform 140ms var(--po-ease); }
+.po-code-flows details[open] > summary > .po-icon { transform: rotate(90deg); }
+.po-code-flows summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.po-code-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.po-code-flow > .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); }
+.po-code-flow > small { color: var(--po-ink-3); font-size: 12px; font-weight: 400; }
+.po-code-groups { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.po-code-groups > * { margin: 0; }
+.po-rows > .po-code-more { padding: 10px 16px; color: var(--po-ink-3); font-size: 12px; }
+.po-code-flows summary > small { flex: none; color: var(--po-ink-3); font-size: 12px; }
+.po-code-flows .po-code-steps, .po-code-flows .po-hint { margin: 0; padding: 4px 14px 12px 36px; }
+.po-code-steps { counter-reset: step; }
+.po-code-steps > li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 4px 0; font-size: 13px; line-height: 20px; }
+ol.po-code-steps > li { counter-increment: step; }
+ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; content: counter(step); }
+.po-code-steps > li > code, .po-code-steps > li > a { min-width: 0; overflow-wrap: anywhere; }
+.po-code-functions { overflow: hidden; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-code-names + .po-code-functions, .po-code-names + .po-group { margin-top: 12px; }
+.po-code-function { display: flex; align-items: center; gap: 12px; padding-inline-end: 14px; }
+.po-code-function + .po-code-function { border-top: 1px solid var(--po-line); }
+.po-code-function:hover { background: var(--po-hover); }
+.po-code-function > button { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 0 12px; min-width: 0; min-height: 38px; padding: 8px 0 8px 14px; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; line-height: 20px; text-align: start; cursor: pointer; }
+.po-code-function > button > code { overflow-wrap: anywhere; }
+.po-code-function > button > span { flex: 1 1 200px; min-width: 0; overflow: hidden; color: var(--po-ink-3); text-overflow: ellipsis; white-space: nowrap; }
+.po-code-function--own > button > code { color: var(--po-ink-3); }
+.po-code-function > small { flex: none; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-closer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.po-code-closer h3 { margin: 6px 0 0; font-size: 13px; font-weight: 600; line-height: 20px; }
+.po-code-closer h3 > small { margin-inline-start: 7px; color: var(--po-ink-3); font-weight: 400; }
+.po-code-closer .po-section:first-child { margin-top: 0; }
+.po-code-closer .po-hint { margin: 0; }
+.po-code-numbers { margin-top: 16px; }
+.po-code-numbers > .po-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; background: var(--po-line); }
+.po-code-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-bg); }
+.po-code-numbers dd { order: -1; margin: 0; font-size: 20px; font-weight: 600; line-height: 26px; text-align: start; }
+.po-code-numbers p { margin: 0; overflow-wrap: anywhere; }
+.po-code-asked { margin-top: 16px; }
+.po-code-list--first > .po-rows > :nth-child(n + 9) { display: none; }
