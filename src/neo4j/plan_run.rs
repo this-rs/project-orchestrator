@@ -120,6 +120,7 @@ impl Neo4jClient {
                 r.notional_usd = $notional_usd,
                 r.tokens_used = $tokens_used,
                 r.total_tasks = $total_tasks,
+                r.git_branch = $git_branch,
                 r.completed_tasks = $completed_tasks,
                 r.failed_tasks = $failed_tasks,
                 r.state_json = $state_json
@@ -145,6 +146,7 @@ impl Neo4jClient {
             .param("notional_usd", state.notional_usd)
             .param("tokens_used", state.tokens_used as i64)
             .param("total_tasks", state.total_tasks as i64)
+            .param("git_branch", state.git_branch.clone())
             .param(
                 "completed_tasks",
                 state
