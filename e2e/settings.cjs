@@ -1,5 +1,6 @@
-// Fresh authenticated Obrain only. The registered model endpoint is loopback-only,
-// receives no chat content, and has no credential or grant.
+// Fresh authenticated Obrain only. The registered model endpoint is loopback-only and
+// receives no chat content: the trial that ends the form asks it for one call of a tool,
+// and nothing else ever starts a generation. Its key goes to the vault and to it alone.
 const assert = require('node:assert/strict')
 const { createServer } = require('node:http')
 const { once } = require('node:events')
@@ -34,9 +35,12 @@ async function open(browser) {
   return { page, context, get }
 }
 
+const KEY = 'sk-only-for-this-test'
+const PASSPHRASE = 'a long enough passphrase'
+
 async function submit(page, method, path) {
   const form = page.locator('dialog[open]')
-  const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/chat/' + path && r.request().method() === method)
+  const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/' + path && r.request().method() === method)
   await form.locator('button[type=submit]').click()
   const sent = await response
   assert(sent.ok(), method + ' ' + path + ' gave ' + sent.status())
@@ -44,46 +48,83 @@ async function submit(page, method, path) {
   return sent.request().postDataJSON()
 }
 
-async function qualify(browser, base_url) {
+async function qualify(browser, base_url, asked) {
   const { page, context, get } = await open(browser)
   const id = 'local-proof'
   const form = page.locator('dialog[open]')
-  const fields = form.locator('input')
+  const field = name => form.getByLabel(name, { exact: true })
   const section = name => page.locator('section.po-section').filter({ has: page.getByRole('heading', { name, exact: true }) })
-  const row = page.locator('li.po-row').filter({ hasText: id })
+
+  // The vault is made, and locked: the form that needs it opens it.
+  await page.goto('/next/vault')
+  await page.getByLabel('Passphrase', { exact: true }).fill(PASSPHRASE)
+  await page.getByLabel('Confirm passphrase', { exact: true }).fill(PASSPHRASE)
+  await page.getByRole('button', { name: 'Create vault' }).click()
+  await page.getByRole('button', { name: 'Lock now' }).click()
+  await page.locator('.po-door input[type=password]').waitFor(visible)
+
   await page.goto('/next/settings')
   await page.locator('a[href="/next/providers"]').click()
-  await section('Configured providers').getByRole('button', { name: 'Create' }).click()
-  await fields.nth(0).fill('Local test engine')
-  await fields.nth(1).fill(id)
-  await fields.nth(2).fill(base_url + '?test=1')
-  await fields.nth(3).fill('fixture')
+  await page.getByRole('button', { name: 'Add a provider' }).click()
+  await form.locator('.po-presets button').filter({ hasText: 'OpenAI-compatible' }).click()
+  await field('Display name').fill('Local test engine')
+  await field('Base URL').fill(base_url.replace('://', '://somebody:secret@'))
+  await field('API key').fill(KEY)
+  await form.locator('summary').click()
+  await field('Identifier').fill(id)
+  await field('Default model').fill('fixture')
   await form.locator('button[type=submit]').click()
-  await form.locator('[role=alert]').waitFor(visible)
-  await fields.nth(2).fill(base_url)
-  const created = await submit(page, 'POST', 'providers')
+  await form.locator('[role=alert]').first().waitFor(visible)
+  assert.equal(asked.length, 0, 'nothing is asked of an address that is refused')
+  await field('Base URL').fill(base_url)
+  await form.getByLabel('Vault passphrase', { exact: true }).fill(PASSPHRASE)
+  const created = await submit(page, 'POST', 'chat/providers')
   assert.deepEqual(created, {
     id, kind: 'openai_compatible', base_url, label: 'Local test engine', default_model: 'fixture',
+    cost_source: 'unknown', credential_ref: 'vault:' + id,
   })
-  await row.getByText('Consent required outside projects', { exact: true }).waitFor(visible)
-  await row.getByRole('button', { name: 'Edit', exact: true }).click()
-  assert.equal(await fields.count(), 2)
-  await fields.nth(0).fill('Local engine revised')
-  await fields.nth(1).fill('fixture-v2')
-  const patch = await submit(page, 'PATCH', 'providers/' + id)
-  assert.deepEqual(patch, { label: 'Local engine revised', default_model: 'fixture-v2' })
-  await row.getByText('Local engine revised', { exact: true }).waitFor(visible)
-  await section('Server defaults').getByRole('button', { name: 'Edit' }).click()
-  await form.locator('select').nth(1).selectOption(id)
-  const roles = await submit(page, 'PUT', 'roles')
-  assert.equal(roles.executor.provider, id)
-  assert.deepEqual(await get('roles'), roles)
+  await page.waitForURL('**/next/providers/' + id + '**')
+  await page.getByText('The connection works.', { exact: true }).waitFor(visible)
+  const trial = asked.length
+  assert(trial > 0 && asked.every(it => it.tools.length === 1), 'one tool is lent to try it')
+  assert.equal(new URL(page.url()).search, '', 'an address that one comes back to tries nothing again')
+
+  // Nobody lets their content go there before a person says so.
   assert.deepEqual(await get('llm-consents'), [])
-  await page.locator('a[href="/next/settings"]').click()
+  const permissions = section('Project permissions')
+  await permissions.getByText('No project may send content to Local test engine yet', { exact: false }).waitFor(visible)
+  await permissions.getByRole('button', { name: 'Choose projects' }).click()
+  await form.getByLabel('Conversations outside any project').check()
+  const given = await submit(page, 'PUT', 'chat/providers/' + id + '/consents')
+  assert.deepEqual(given, { origin: new URL(base_url).origin, outside: true })
+  await permissions.locator('li.po-row').waitFor(visible)
+  assert.equal((await get('llm-consents'))[0].valid, true)
+  await permissions.locator('li.po-row button[aria-haspopup=menu]').click()
+  await permissions.getByRole('menuitem', { name: 'Withdraw' }).click()
+  await permissions.locator('li.po-row').waitFor({ state: 'hidden' })
+  assert.deepEqual(await get('llm-consents'), [])
+
+  await page.getByRole('button', { name: 'Edit', exact: true }).first().click()
+  await field('Display name').fill('Local engine revised')
+  await field('Default model').selectOption('fixture-v2')
+  const patch = await submit(page, 'PATCH', 'chat/providers/' + id)
+  assert.deepEqual(patch, { label: 'Local engine revised', default_model: 'fixture-v2' })
+  await page.getByRole('heading', { name: 'Local engine revised', exact: true }).waitFor(visible)
+  const written = page.waitForResponse(r => r.url().endsWith('/api/chat/roles') && r.request().method() === 'PUT')
+  await page.getByLabel('Delegated tasks').click()
+  assert((await written).ok())
+  await page.getByLabel('Delegated tasks').and(page.locator(':checked')).waitFor(visible)
+  const roles = await get('roles')
+  assert.equal(roles.executor.provider, id)
+  await page.locator('a[href="/next/providers"]').first().click()
+  const row = page.locator('li.po-row').filter({ hasText: 'Local engine revised' })
+  await row.getByText('Connected', { exact: true }).waitFor(visible)
+  assert.equal(asked.length, trial, 'configuring an instance never starts a generation')
+  await page.goto('/next/settings')
   const automatic = section('My automatic model selection')
   await automatic.getByRole('button', { name: 'Edit' }).click()
   await form.getByRole('checkbox', { name: id + ' · fixture-v2' }).check()
-  const pool = await submit(page, 'PUT', 'auto-models')
+  const pool = await submit(page, 'PUT', 'chat/auto-models')
   assert.deepEqual(pool, { models: [{ provider: id, model: 'fixture-v2' }] })
   await automatic.getByText(id + ' · fixture-v2', { exact: true }).waitFor(visible)
   const previous = await get('delegation-limits')
@@ -91,8 +132,8 @@ async function qualify(browser, base_url) {
     ? previous.min_live_children + 1 : previous.min_live_children
   assert(max_live_children <= previous.max_live_children_ceiling)
   await section('Server defaults').getByRole('button', { name: 'Edit' }).click()
-  await fields.fill(String(max_live_children))
-  const limit = await submit(page, 'PUT', 'delegation-limits')
+  await form.locator('input').fill(String(max_live_children))
+  const limit = await submit(page, 'PUT', 'chat/delegation-limits')
   assert.deepEqual(limit, { max_live_children })
   await context.close()
 
@@ -115,19 +156,39 @@ async function qualify(browser, base_url) {
 }
 
 ;(async () => {
-  const writes = []
+  const asked = []
   const endpoint = createServer((req, res) => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') writes.push(req.method)
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ data: [] }))
+    let body = ''
+    req.on('data', part => { body += part })
+    req.on('end', () => {
+      const answers = (status, says) => {
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(says))
+      }
+      if (req.headers.authorization !== 'Bearer ' + KEY) return answers(401, { error: { message: 'no' } })
+      if (req.method === 'GET') return answers(200, { data: ['fixture', 'fixture-v2'].map(id => ({ id, object: 'model' })) })
+      const wanted = JSON.parse(body)
+      asked.push(wanted)
+      const call = { index: 0, id: 'call', type: 'function', function: { name: wanted.tools[0].function.name, arguments: '{}' } }
+      if (!wanted.stream) {
+        const message = { role: 'assistant', content: null, tool_calls: [call] }
+        return answers(200, { id: 'x', object: 'chat.completion', model: wanted.model, choices: [{ index: 0, message, finish_reason: 'tool_calls' }] })
+      }
+      const part = (delta, finish_reason = null) => 'data: ' + JSON.stringify({
+        id: 'x', object: 'chat.completion.chunk', model: wanted.model, choices: [{ index: 0, delta, finish_reason }],
+      }) + '\n\n'
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.end(part({ role: 'assistant', tool_calls: [call] }) + part({}, 'tool_calls') + 'data: [DONE]\n\n')
+    })
   })
   endpoint.listen(0, '127.0.0.1')
   await once(endpoint, 'listening')
+  let trial
   try {
     const browser = await chromium.launch({ headless: true })
-    try { await qualify(browser, 'http://127.0.0.1:' + endpoint.address().port + '/v1') }
+    try { await qualify(browser, 'http://127.0.0.1:' + endpoint.address().port + '/v1', asked) }
     finally { await browser.close() }
+    trial = asked.length
   } finally { endpoint.close() }
-  assert.deepEqual(writes, [], 'configuring an instance must never start a generation')
-  console.log(JSON.stringify({ test: 'provider, roles, personal models and delegation limits after restart', grants: 0, modelWrites: 0 }))
+  console.log(JSON.stringify({ test: 'vault, provider, permissions, roles, personal models and delegation limits after restart', trial }))
 })().catch(err => { console.error(err); process.exitCode = 1 })

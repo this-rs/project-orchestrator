@@ -3,6 +3,7 @@ use leptos_router::components::{ParentRoute, Route, Router, Routes};
 use leptos_router::path;
 
 use crate::pages::*;
+use crate::safe;
 use crate::session::{self, Session};
 use crate::shell::{Splash, Workspace};
 use crate::tr;
@@ -39,12 +40,15 @@ pub fn App() -> impl IntoView {
 
 #[component]
 fn Screens() -> impl IntoView {
+    // Kept from one page to the other: whoever said the passphrase does not say it again.
+    safe::provide();
     view! {
         <Router base=crate::nav::BASE>
             <Routes fallback=|| view! { <Elsewhere /> }>
                 <Route path=path!("/") view=Workspaces />
                 <Route path=path!("/settings") view=Settings />
                 <Route path=path!("/providers") view=Providers />
+                <Route path=path!("/providers/:id") view=Provider />
                 <Route path=path!("/vault") view=Vault />
                 <ParentRoute path=path!("/workspace/:slug") view=Workspace>
                     <Route path=path!("/") view=Decisions />

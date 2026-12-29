@@ -50,6 +50,9 @@ opened on the agent engine stay there. Downgrading the server to v0.0.17 needs
 
 ## First connection, step by step
 
+The new screens (`/next/providers`) do steps 1 to 4 in one form: the key typed there goes straight to the vault, is
+granted to the instance, and a trial follows. The page of the instance then says which projects may use it (step 5).
+
 1. **Open `/providers`** (or call `POST /api/chat/providers`). Body, references only:
    `{ "id": "deepseek", "kind": "openai_compatible", "preset": "deepseek", "label": "DeepSeek",
    "base_url": "https://api.deepseek.com/v1", "default_model": "deepseek-chat",
@@ -75,6 +78,10 @@ opened on the agent engine stay there. Downgrading the server to v0.0.17 needs
    with `{origin}` (same rules; list with `GET /api/chat/llm-consents`, withdraw with `DELETE`; any
    other person gets `403 root_required`, since it decides for every user's chats). The global pilot
    role (`PUT /api/chat/roles`) is root-only for the same reason.
+   Several projects at once, from the instance: `GET /api/chat/providers/{id}/consents` says for every
+   project (and for `outside` of any) what it gave and whether it still holds; `PUT` on the same path takes
+   `{origin, allow: [slug], withdraw: [slug], outside?: bool}`, writes nothing when one of them is refused, leaves
+   what it does not name as it is, and answers as the `GET`. `outside` is for the root account.
    A refused opening says which consent is missing (`403 endpoint_not_allowed`, `consent_scope`:
    `project` or `no_project`; none when the endpoint guard refused the URL).
 6. **Open a session** with `provider: "deepseek"`, or set a role (`/api/chat/roles`,

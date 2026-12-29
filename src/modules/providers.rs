@@ -3,8 +3,8 @@
 //! - instances (`instances`): `/api/chat/providers`, and what each says of itself (`status`, `models`, `limits`)
 //! - the same for an agent: `/api/agent/providers`, what the MCP tool `provider` calls
 //! - the quota of an account (`quotas`): `/api/chat/providers/{id}/quota`, `/api/chat/provider-quotas`
-//! - what may be sent where (`consents`): `/api/projects/{slug}/llm-consents`, `/api/chat/llm-consents`, the journal of
-//!   what was sent
+//! - what may be sent where (`consents`): `/api/projects/{slug}/llm-consents`, `/api/chat/llm-consents`, all that one
+//!   instance may be sent (`/api/chat/providers/{id}/consents`), the journal of what was sent
 //! - who is asked first (`roles`): the pilot and the executors, the names of the models, their policy
 //!
 //! All are documents of the settings (`chat::provider::settings`, `chat::provider::store`), and none holds a secret: an
@@ -90,6 +90,10 @@ fn protected_routes(state: &OrchestratorState) -> Vec<Entity> {
         .route(
             "/api/chat/llm-consents/{provider_id}",
             put(c::allow_one_outside_projects).delete(c::revoke_outside_projects),
+        )
+        .route(
+            "/api/chat/providers/{id}/consents",
+            get(c::to_one).put(c::change_to_one),
         )
         .route(
             "/api/projects/{slug}/llm-consent",

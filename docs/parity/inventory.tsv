@@ -3,7 +3,7 @@
 # source src/modules/ (the domains that this-rs serves, same rule)
 # source src/mcp/handlers.rs (MEGA_TOOL_ACTIONS)
 # columns kind<TAB>path_or_tool<TAB>action<TAB>file:line<TAB>extras
-# counts routes=516 module_routes=516 operations=665 mcp_tools=34 mcp_actions=454 naive_route_occurrences=516
+# counts routes=517 module_routes=517 operations=667 mcp_tools=34 mcp_actions=454 naive_route_occurrences=517
 M	admin	analyze_runner_feedback	src/mcp/handlers.rs:868	internal=analyze_runner_feedback
 M	admin	archive_inactive_synapses	src/mcp/handlers.rs:859	internal=archive_inactive_synapses
 M	admin	audit_gaps	src/mcp/handlers.rs:860	internal=audit_gaps
@@ -534,10 +534,10 @@ R	/api/chat/llm-consents	GET	src/modules/providers.rs:86	tier=protected	h=c::out
 R	/api/chat/llm-consents	PUT	src/modules/providers.rs:86	tier=protected	h=c::allow_outside_projects
 R	/api/chat/llm-consents/{provider_id}	DELETE	src/modules/providers.rs:90	tier=protected	h=c::revoke_outside_projects
 R	/api/chat/llm-consents/{provider_id}	PUT	src/modules/providers.rs:90	tier=protected	h=c::allow_one_outside_projects
-R	/api/chat/model-aliases	GET	src/modules/providers.rs:121	tier=protected	h=roles::aliases
-R	/api/chat/model-aliases	PUT	src/modules/providers.rs:121	tier=protected	h=roles::set_aliases
-R	/api/chat/model-policy	GET	src/modules/providers.rs:125	tier=protected	h=roles::policy
-R	/api/chat/model-policy	PUT	src/modules/providers.rs:125	tier=protected	h=roles::set_policy
+R	/api/chat/model-aliases	GET	src/modules/providers.rs:125	tier=protected	h=roles::aliases
+R	/api/chat/model-aliases	PUT	src/modules/providers.rs:125	tier=protected	h=roles::set_aliases
+R	/api/chat/model-policy	GET	src/modules/providers.rs:129	tier=protected	h=roles::policy
+R	/api/chat/model-policy	PUT	src/modules/providers.rs:129	tier=protected	h=roles::set_policy
 R	/api/chat/models	GET	src/modules/chats.rs:48	tier=public	h=setup::models
 R	/api/chat/permission-rules	GET	src/modules/chats.rs:144	tier=protected	h=setup::lasting_rules
 R	/api/chat/permission-rules/{id}	DELETE	src/modules/chats.rs:145	tier=protected	h=setup::revoke_rule
@@ -550,14 +550,16 @@ R	/api/chat/providers/{id}	DELETE	src/modules/providers.rs:48	tier=protected	h=i
 R	/api/chat/providers/{id}	GET	src/modules/providers.rs:48	tier=protected	h=i::one
 R	/api/chat/providers/{id}	PATCH	src/modules/providers.rs:48	tier=protected	h=i::change
 R	/api/chat/providers/{id}	PUT	src/modules/providers.rs:48	tier=protected	h=i::change
+R	/api/chat/providers/{id}/consents	GET	src/modules/providers.rs:94	tier=protected	h=c::to_one
+R	/api/chat/providers/{id}/consents	PUT	src/modules/providers.rs:94	tier=protected	h=c::change_to_one
 R	/api/chat/providers/{id}/limits	GET	src/modules/providers.rs:56	tier=protected	h=i::limits
 R	/api/chat/providers/{id}/models	GET	src/modules/providers.rs:57	tier=protected	h=i::models
 R	/api/chat/providers/{id}/quota	DELETE	src/modules/providers.rs:80	tier=protected	h=quotas::forget
 R	/api/chat/providers/{id}/quota	GET	src/modules/providers.rs:80	tier=protected	h=quotas::one
 R	/api/chat/providers/{id}/quota	PUT	src/modules/providers.rs:80	tier=protected	h=quotas::said
 R	/api/chat/providers/{id}/status	GET	src/modules/providers.rs:55	tier=protected	h=i::status
-R	/api/chat/roles	GET	src/modules/providers.rs:113	tier=protected	h=roles::of_all
-R	/api/chat/roles	PUT	src/modules/providers.rs:113	tier=protected	h=roles::set_for_all
+R	/api/chat/roles	GET	src/modules/providers.rs:117	tier=protected	h=roles::of_all
+R	/api/chat/roles	PUT	src/modules/providers.rs:117	tier=protected	h=roles::set_for_all
 R	/api/chat/routing	GET	src/modules/routing.rs:59	tier=protected	h=of_all
 R	/api/chat/routing	PUT	src/modules/routing.rs:59	tier=protected	h=set_for_all
 R	/api/chat/routing/decisions	GET	src/modules/routing.rs:66	tier=protected	h=decisions
@@ -569,7 +571,7 @@ R	/api/chat/search-engines	GET	src/modules/network_tools.rs:84	tier=protected	h=
 R	/api/chat/search-engines	POST	src/modules/network_tools.rs:84	tier=protected	h=create_search_engine
 R	/api/chat/search-engines	PUT	src/modules/network_tools.rs:84	tier=protected	h=put_search_engine_order
 R	/api/chat/search-engines/{id}	DELETE	src/modules/network_tools.rs:90	tier=protected	h=delete_search_engine
-R	/api/chat/send-journal	GET	src/modules/providers.rs:110	tier=protected	h=c::journal
+R	/api/chat/send-journal	GET	src/modules/providers.rs:114	tier=protected	h=c::journal
 R	/api/chat/sessions	GET	src/modules/chats.rs:55	tier=protected	h=sessions::list
 R	/api/chat/sessions	POST	src/modules/chats.rs:55	tier=protected	h=talk::open
 R	/api/chat/sessions/backfill-previews	POST	src/modules/chats.rs:88	tier=protected	h=sessions::backfill
@@ -895,16 +897,16 @@ R	/api/projects/{slug}/embeddings/projection	GET	src/modules/overviews.rs:61	tie
 R	/api/projects/{slug}/graph	GET	src/modules/graphs.rs:56	tier=protected	h=of_a_project
 R	/api/projects/{slug}/health-dashboard	GET	src/modules/overviews.rs:73	tier=protected	h=read::<Health>
 R	/api/projects/{slug}/intelligence/summary	GET	src/modules/overviews.rs:49	tier=protected	h=read::<Alone>
-R	/api/projects/{slug}/llm-consent	GET	src/modules/providers.rs:94	tier=protected	h=c::of_a_project
-R	/api/projects/{slug}/llm-consent	PUT	src/modules/providers.rs:94	tier=protected	h=c::allow
-R	/api/projects/{slug}/llm-consent/{provider_id}	DELETE	src/modules/providers.rs:102	tier=protected	h=c::revoke
-R	/api/projects/{slug}/llm-consent/{provider_id}	PUT	src/modules/providers.rs:102	tier=protected	h=c::allow_one
-R	/api/projects/{slug}/llm-consents	GET	src/modules/providers.rs:98	tier=protected	h=c::of_a_project
-R	/api/projects/{slug}/llm-consents	PUT	src/modules/providers.rs:98	tier=protected	h=c::allow
-R	/api/projects/{slug}/llm-consents/{provider_id}	DELETE	src/modules/providers.rs:106	tier=protected	h=c::revoke
-R	/api/projects/{slug}/llm-consents/{provider_id}	PUT	src/modules/providers.rs:106	tier=protected	h=c::allow_one
-R	/api/projects/{slug}/llm-roles	GET	src/modules/providers.rs:117	tier=protected	h=roles::of_a_project
-R	/api/projects/{slug}/llm-roles	PUT	src/modules/providers.rs:117	tier=protected	h=roles::set_for_a_project
+R	/api/projects/{slug}/llm-consent	GET	src/modules/providers.rs:98	tier=protected	h=c::of_a_project
+R	/api/projects/{slug}/llm-consent	PUT	src/modules/providers.rs:98	tier=protected	h=c::allow
+R	/api/projects/{slug}/llm-consent/{provider_id}	DELETE	src/modules/providers.rs:106	tier=protected	h=c::revoke
+R	/api/projects/{slug}/llm-consent/{provider_id}	PUT	src/modules/providers.rs:106	tier=protected	h=c::allow_one
+R	/api/projects/{slug}/llm-consents	GET	src/modules/providers.rs:102	tier=protected	h=c::of_a_project
+R	/api/projects/{slug}/llm-consents	PUT	src/modules/providers.rs:102	tier=protected	h=c::allow
+R	/api/projects/{slug}/llm-consents/{provider_id}	DELETE	src/modules/providers.rs:110	tier=protected	h=c::revoke
+R	/api/projects/{slug}/llm-consents/{provider_id}	PUT	src/modules/providers.rs:110	tier=protected	h=c::allow_one
+R	/api/projects/{slug}/llm-roles	GET	src/modules/providers.rs:121	tier=protected	h=roles::of_a_project
+R	/api/projects/{slug}/llm-roles	PUT	src/modules/providers.rs:121	tier=protected	h=roles::set_for_a_project
 R	/api/projects/{slug}/network-tools	GET	src/modules/network_tools.rs:73	tier=protected	h=get_network_tools
 R	/api/projects/{slug}/network-tools/browser	PUT	src/modules/network_tools.rs:78	tier=protected	h=put_browser
 R	/api/projects/{slug}/network-tools/origins	DELETE	src/modules/network_tools.rs:74	tier=protected	h=delete_origin

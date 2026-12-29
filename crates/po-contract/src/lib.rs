@@ -31,6 +31,7 @@ pub mod plan_runs;
 pub mod plans;
 pub mod projects;
 pub mod protocols;
+pub mod providers;
 pub mod rfcs;
 pub mod scenes;
 pub mod server;

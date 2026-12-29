@@ -352,6 +352,22 @@ pub async fn write_proven<T: DeserializeOwned>(
     read(ask(method, at, body).await?, at).await
 }
 
+/// The same, when nothing that is answered is looked at.
+pub async fn change_proven(
+    method: Method,
+    at: &str,
+    with: Option<&impl Serialize>,
+    proof: String,
+) -> Asked<()> {
+    let with = with.map(|it| serde_json::to_string(it).unwrap_or_default());
+    let body = Body::With {
+        with: with.unwrap_or_default(),
+        name: "x-vault-proof",
+        says: proof,
+    };
+    ask(method, at, body).await.map(|_| ())
+}
+
 /// Changes what one read, if it is still as one read it: the server refuses what would go over somebody else's change.
 pub async fn write_if<T: DeserializeOwned>(
     method: Method,

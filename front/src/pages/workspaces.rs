@@ -53,7 +53,7 @@ pub fn Workspaces() -> impl IntoView {
                     <nav class="po-thing-does" aria-label=tr!("front.settings.title")>
                         <a class="vw-bouton" href="/next/settings">{tr!("front.settings.title")}</a>
                         <a class="vw-bouton" href="/next/providers">{tr!("front.settings.providers")}</a>
-                        <a class="vw-bouton" href="/next/vault">{tr!("front.explore.vault")}</a>
+                        <a class="vw-bouton" href="/next/vault">{tr!("vault.title")}</a>
                     </nav>
                 })}
                 {list}

@@ -1,5 +1,6 @@
 //! What is around every screen of a workspace: the menu, where one is, and whether what is shown is live.
 
+use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use leptos_router::components::Outlet;
@@ -445,6 +446,12 @@ fn Person() -> impl IntoView {
             .flat_map(char::to_uppercase)
             .collect::<String>()
     };
+    // What is of the whole server is not in a workspace: one goes there from here.
+    let go = StoredValue::new_local(use_navigate());
+    let leads = move |to: &'static str, drawing: Icon, says: String| {
+        let goes = move || go.with_value(|go| go(to, Default::default()));
+        view! { <MenuItem on_choice=goes>{icon(drawing)}<span>{says}</span></MenuItem> }
+    };
     move || {
         who().map(|who| {
             let (label, name) = (tr!("auth.menu.accountFor", name = who.name), who.name.clone());
@@ -453,6 +460,9 @@ fn Person() -> impl IntoView {
                 <Menu label=Signal::stored(label) class="po-person"
                     face=move || view! { <span class="po-person-mark" aria-hidden="true">{letters}</span><span>{name}</span> }>
                     <p class="po-menu-says">{who.email}</p>
+                    {leads("/providers", lu::LuCpu, tr!("front.settings.providers"))}
+                    {leads("/vault", lu::LuKeyRound, tr!("vault.title"))}
+                    {leads("/settings", lu::LuSettings, tr!("front.settings.title"))}
                     <MenuItem on_choice=|| leptos::task::spawn_local(session::sign_out())>
                         {icon(lu::LuLogOut)}<span>{tr!("auth.menu.signOut")}</span>
                     </MenuItem>
