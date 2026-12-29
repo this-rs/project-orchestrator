@@ -18365,6 +18365,19 @@ impl AuthStore for MockGraphStore {
     }
 }
 
+/// Gives each what one calls it, and what is told besides.
+fn named(
+    relations: &mut [PersonaWeightedRelation],
+    of: impl Fn(Uuid) -> Option<(String, Option<String>)>,
+) {
+    for relation in relations {
+        let found = relation.entity_id.parse().ok().and_then(&of);
+        let (name, detail) = found.unzip();
+        relation.name = name.map(|name| name.chars().take(PERSONA_RELATION_NAME).collect());
+        relation.detail = detail.flatten();
+    }
+}
+
 #[async_trait]
 impl PersonaStore for MockGraphStore {
     async fn create_persona(&self, persona: &PersonaNode) -> Result<()> {
@@ -18401,36 +18414,49 @@ impl PersonaStore for MockGraphStore {
         }
         Ok(existed)
     }
-    async fn list_personas(
+    async fn list_personas_among(
         &self,
-        project_id: Uuid,
-        status: Option<PersonaStatus>,
+        wanted: &PersonasWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<PersonaNode>, usize)> {
         let store = self.personas.read().await;
-        let mut all: Vec<PersonaNode> = store
-            .values()
-            .filter(|p| p.project_id == Some(project_id))
-            .filter(|p| status.is_none_or(|s| p.status == s))
-            .cloned()
-            .collect();
-        all.sort_by(|a, b| {
-            b.energy
-                .partial_cmp(&a.energy)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let total = all.len();
-        let page = all.into_iter().skip(offset).take(limit).collect();
+        let mut kept: Vec<_> = store.values().filter(|p| wanted.holds(p)).collect();
+        kept.sort_by(|a, b| wanted.order(a, b));
+        let total = kept.len();
+        let page = kept.into_iter().skip(offset).take(limit).cloned().collect();
         Ok((page, total))
     }
-    async fn list_global_personas(&self) -> Result<Vec<PersonaNode>> {
+    async fn what_personas_know(&self, personas: &[Uuid]) -> Result<HashMap<Uuid, Knows>> {
         let store = self.personas.read().await;
-        Ok(store
-            .values()
-            .filter(|p| p.project_id.is_none())
-            .cloned()
-            .collect())
+        let there = personas.iter().filter(|id| store.contains_key(id));
+        let (files, skills) = (
+            self.persona_files.read().await,
+            self.persona_skills.read().await,
+        );
+        let knows = |id: &Uuid| {
+            let mut known: Vec<(&String, &f64)> = files.get(id).into_iter().flatten().collect();
+            known.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| b.0.cmp(a.0)));
+            let first = known.iter().take(3).map(|(path, _)| path.to_string());
+            let knows = Knows {
+                files: known.len(),
+                first_files: first.collect(),
+                skills: skills.get(id).map_or(0, |all| all.len()),
+            };
+            (*id, knows)
+        };
+        Ok(there.map(knows).collect())
+    }
+    async fn get_community_files(&self, project: Uuid, community: i64) -> Result<Vec<String>> {
+        let analytics = self.file_analytics.read().await;
+        let is_in = |path: &String| {
+            let of_it = analytics.get(path).map(|a| i64::from(a.community_id));
+            of_it == Some(community)
+        };
+        let mut paths = self.get_project_file_paths(project).await?;
+        paths.retain(is_in);
+        paths.sort();
+        Ok(paths)
     }
     async fn add_persona_skill(&self, persona_id: Uuid, skill_id: Uuid) -> Result<()> {
         self.persona_skills
@@ -18587,6 +18613,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "file".to_string(),
                         entity_id: path.clone(),
                         weight: w,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18603,6 +18630,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "function".to_string(),
                         entity_id: fid.clone(),
                         weight: w,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18619,6 +18647,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "note".to_string(),
                         entity_id: nid.to_string(),
                         weight: w,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18635,6 +18664,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "decision".to_string(),
                         entity_id: did.to_string(),
                         weight: w,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18651,6 +18681,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "skill".to_string(),
                         entity_id: sid.to_string(),
                         weight: 1.0,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18667,6 +18698,7 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "protocol".to_string(),
                         entity_id: pid.to_string(),
                         weight: 1.0,
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -18690,12 +18722,51 @@ impl PersonaStore for MockGraphStore {
                         entity_type: "persona".to_string(),
                         entity_id: pid.to_string(),
                         weight: 1.0,
+                        ..Default::default()
                     })
                     .collect()
             })
             .unwrap_or_default();
 
-        let children: Vec<PersonaWeightedRelation> = Vec::new(); // Mock doesn't track reverse extends
+        let extends = self.persona_extends.read().await;
+        let of_it = |(child, parents): (&Uuid, &Vec<Uuid>)| {
+            let is_it = parents.contains(&persona_id);
+            is_it.then(|| PersonaWeightedRelation {
+                entity_type: "persona".to_string(),
+                entity_id: child.to_string(),
+                weight: 1.0,
+                ..Default::default()
+            })
+        };
+        let children: Vec<PersonaWeightedRelation> = extends.iter().filter_map(of_it).collect();
+        let (mut notes, mut decisions) = (notes, decisions);
+        let (mut skills, mut protocols) = (skills, protocols);
+        let (mut parents, mut children) = (parents, children);
+        {
+            let held = self.notes.read().await;
+            named(&mut notes, |id| {
+                let note = held.get(&id)?;
+                Some((note.content.clone(), Some(note.note_type.to_string())))
+            });
+            let held = self.decisions.read().await;
+            named(&mut decisions, |id| {
+                let it = held.get(&id)?;
+                Some((it.description.clone(), it.chosen_option.clone()))
+            });
+            let held = self.skills.read().await;
+            named(&mut skills, |id| {
+                let it = held.values().find(|it| it.id == id)?;
+                Some((it.name.clone(), Some(it.status.to_string())))
+            });
+            let held = self.protocols.read().await;
+            named(&mut protocols, |id| {
+                Some((held.get(&id)?.name.clone(), None))
+            });
+            let held = self.personas.read().await;
+            for these in [&mut parents, &mut children] {
+                named(these, |id| Some((held.get(&id)?.name.clone(), None)));
+            }
+        }
 
         let total_entities = files.len()
             + functions.len()
@@ -19266,31 +19337,51 @@ impl ProtocolStore for MockGraphStore {
         Ok(self.protocols.read().await.get(&id).cloned())
     }
 
-    async fn list_protocols(
+    async fn list_protocols_among(
         &self,
-        project_id: Option<Uuid>,
-        category: Option<crate::protocol::ProtocolCategory>,
+        wanted: &crate::protocol::ProtocolsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<crate::protocol::Protocol>, usize)> {
         let store = self.protocols.read().await;
-        let mut filtered: Vec<_> = store
-            .values()
-            .filter(|p| {
-                // Same scope rule as skills: no project lists the transverse
-                // library alone, a project sees its own protocols and those.
-                let in_scope = match project_id {
-                    Some(pid) => p.project_id == Some(pid) || p.project_id.is_none(),
-                    None => p.project_id.is_none(),
-                };
-                in_scope && category.as_ref().is_none_or(|c| p.protocol_category == *c)
-            })
-            .cloned()
-            .collect();
-        filtered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        let total = filtered.len();
-        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        let mut kept: Vec<_> = store.values().filter(|p| wanted.holds(p)).collect();
+        kept.sort_by(|a, b| wanted.order(a, b));
+        let total = kept.len();
+        let page = kept.into_iter().skip(offset).take(limit).cloned().collect();
         Ok((page, total))
+    }
+
+    async fn what_protocols_hold(
+        &self,
+        protocols: &[Uuid],
+    ) -> anyhow::Result<HashMap<Uuid, crate::protocol::Holds>> {
+        let store = self.protocols.read().await;
+        let there = protocols.iter().filter(|id| store.contains_key(id));
+        let (states, transitions, runs) = (
+            self.protocol_states.read().await,
+            self.protocol_transitions.read().await,
+            self.protocol_runs.read().await,
+        );
+        let holds = |id: &Uuid| {
+            let its: Vec<_> = states.values().filter(|s| s.protocol_id == *id).collect();
+            let ways = transitions.values().filter(|t| t.protocol_id == *id);
+            let runs = runs.values().filter(|run| run.protocol_id == *id);
+            let last = runs.max_by_key(|run| (run.started_at, run.id));
+            let holds = crate::protocol::Holds {
+                states: its.len(),
+                transitions: ways.count(),
+                sub_protocols: its.iter().filter(|s| s.sub_protocol_id.is_some()).count(),
+                last_run: last.map(|run| run.in_short()),
+            };
+            (*id, holds)
+        };
+        Ok(there.map(holds).collect())
+    }
+
+    async fn protocol_names(&self, protocols: &[Uuid]) -> anyhow::Result<HashMap<Uuid, String>> {
+        let store = self.protocols.read().await;
+        let name = |id: &Uuid| Some((*id, store.get(id)?.name.clone()));
+        Ok(protocols.iter().filter_map(name).collect())
     }
 
     async fn delete_protocol(&self, id: Uuid) -> anyhow::Result<bool> {
@@ -19593,9 +19684,10 @@ impl ProtocolRunStore for MockGraphStore {
             .values()
             .filter(|r| status.as_ref().is_none_or(|s| r.status == *s))
             .filter(|r| match scope {
-                Some(ref s) => protocols
-                    .get(&r.protocol_id)
-                    .is_some_and(|p| p.project_id.is_some_and(|pid| s.contains(&pid))),
+                Some(ref s) => {
+                    let of = protocols.get(&r.protocol_id).and_then(|p| p.project_id);
+                    r.project_id.or(of).is_some_and(|pid| s.contains(&pid))
+                }
                 None => true,
             })
             .cloned()

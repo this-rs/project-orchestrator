@@ -55,6 +55,8 @@ use crate::test_helpers::{
     test_project_named, test_task, test_workspace,
 };
 
+mod personas;
+mod protocols;
 mod skills;
 
 /// What a screen sends.

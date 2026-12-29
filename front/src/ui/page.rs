@@ -75,6 +75,17 @@ pub fn Explained(
     }
 }
 
+/// How a thing works, for whoever asks: the page says first what it is for.
+#[component]
+pub fn HowItWorks(#[prop(into)] says: String) -> impl IntoView {
+    view! {
+        <details class="po-explained">
+            <summary>{tr!("front.howItWorks")}</summary>
+            <p>{says}</p>
+        </details>
+    }
+}
+
 /// A part of a list, under a name.
 #[component]
 pub fn ListGroup(

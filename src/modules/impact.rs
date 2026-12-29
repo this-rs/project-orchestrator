@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use axum::extract::{Query, State};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use super::analysis_profiles::profile;
@@ -34,6 +34,7 @@ use crate::neo4j::GraphStore;
 use crate::notes::coactivation::reinforce_around;
 use crate::orchestrator::planner::{ImplementationPlan, PlanRequest, PlanScope};
 use crate::orchestrator::Orchestrator;
+use crate::storage::migrate::ReadOnlyGate;
 
 pub(super) fn domain(state: &OrchestratorState) -> Domain {
     Domain {
@@ -323,7 +324,11 @@ struct Ends {
 
 const FOLLOWED: [&str; 5] = ["IMPORTS", "CALLS", "CO_CHANGED", "EXTENDS", "IMPLEMENTS"];
 
-async fn bridge(State(state): Server, Query(ends): Query<Ends>) -> Answer<BridgeSubgraph> {
+async fn bridge(
+    State(state): Server,
+    gate: Option<Extension<ReadOnlyGate>>,
+    Query(ends): Query<Ends>,
+) -> Answer<BridgeSubgraph> {
     let code = &state.orchestrator;
     let store = code.neo4j_arc();
     let project = project(&*store, &ends.project_slug).await?;
@@ -377,12 +382,15 @@ async fn bridge(State(state): Server, Query(ends): Query<Ends>) -> Answer<Bridge
         source,
         target,
     };
-    // What is known of the files that a bridge goes through belongs together. The answer does not wait for it.
-    tokio::spawn(async move {
-        if let Err(error) = reinforce_around(&*store, &paths, 0.05).await {
-            tracing::warn!(%error, "the notes along a bridge were not linked to each other");
-        }
-    });
+    // What is known of the files that a bridge goes through belongs together. The answer does not wait for it, and a server
+    // that only reads writes nothing.
+    if !gate.is_some_and(|Extension(gate)| gate.is_read_only()) {
+        tokio::spawn(async move {
+            if let Err(error) = reinforce_around(&*store, &paths, 0.05).await {
+                tracing::warn!(%error, "the notes along a bridge were not linked to each other");
+            }
+        });
+    }
     Ok(Json(bridge))
 }
 

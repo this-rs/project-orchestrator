@@ -27,7 +27,7 @@ use tower_http::trace::TraceLayer;
 /// any route that ever coexists with one refuse by name.
 async fn read_only_guard(
     axum::extract::State(gate): axum::extract::State<crate::storage::migrate::ReadOnlyGate>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -50,6 +50,8 @@ async fn read_only_guard(
         )
             .into_response();
     }
+    // A route that leaves a trace of what was read asks it first.
+    req.extensions_mut().insert(gate);
     next.run(req).await
 }
 

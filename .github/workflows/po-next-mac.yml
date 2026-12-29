@@ -42,10 +42,16 @@ jobs:
 
   # Un seul Mac pour tout : il en manque souvent, et trois travaux l'attendaient trois fois. Ce qui est compilé est gardé
   # aussitôt, avant tout le reste : un réseau qui tombe à la fin, ou un script corrigé, ne fait pas recommencer une heure.
+  # Demandé aux deux réserves de GitHub, qui ne sont pas à court en même temps : la première qui répond rend l'archive, et
+  # l'autre la confirme sur son système.
   archive:
-    name: L'archive, posée puis enlevée
+    name: L'archive, posée puis enlevée (${{ matrix.mac }})
     needs: ecrans
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 180
     steps:
       # Avec l'histoire : le dépôt sert de projet à l'essai, et ses commits sont lus.
@@ -153,6 +159,7 @@ jobs:
           name: po-next-mac
           path: ${{ runner.temp }}/po-next-mac.tar.gz
           retention-days: 30
+          overwrite: true
           if-no-files-found: error
       - if: steps.rendre.outcome == 'failure'
         run: sleep 90

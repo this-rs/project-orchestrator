@@ -18,7 +18,7 @@
 //! - **Nothing partial.** A persona linked to what opening could not read refuses to list its links.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use anyhow::{anyhow, bail, Result};
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
@@ -26,8 +26,11 @@ use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
+use super::recherche::fichiers_sus;
 use super::{EntreePersona, ETEND, MAITRISE, PORTEE, SAIT, SUIT, UTILISE};
-use crate::neo4j::models::{PersonaSubgraph, PersonaSubgraphStats, PersonaWeightedRelation};
+use crate::neo4j::models::{
+    Knows, PersonaSubgraph, PersonaSubgraphStats, PersonaWeightedRelation, PERSONA_RELATION_NAME,
+};
 use crate::neo4j::Missing;
 use crate::notes::EntityType;
 use crate::obrain::code::changements::changent_avec;
@@ -162,6 +165,35 @@ fn relation(genre: &str, id: String, poids: f64) -> PersonaWeightedRelation {
         entity_type: genre.to_string(),
         entity_id: id,
         weight: poids,
+        ..Default::default()
+    }
+}
+
+/// The same, with how one calls what it is linked to.
+fn nommee(
+    db: &ObrainDB,
+    genre: &EntityType,
+    noeud: NodeId,
+    id: String,
+    poids: f64,
+) -> PersonaWeightedRelation {
+    let (nom, precision) = match genre {
+        EntityType::Note => (Some("content"), Some("note_type")),
+        EntityType::Decision => (Some("description"), Some("chosen_option")),
+        EntityType::Skill => (Some("name"), Some("status")),
+        EntityType::Protocol => (Some("name"), None),
+        // Its identifier says it.
+        _ => (None, None),
+    };
+    let dit = |cle: Option<&str>| texte(db, noeud, cle?).filter(|dit| !dit.is_empty());
+    let nom = dit(nom).map(|nom| match nom.char_indices().nth(PERSONA_RELATION_NAME) {
+        Some((fin, _)) => nom[..fin].to_string(),
+        None => nom,
+    });
+    PersonaWeightedRelation {
+        name: nom,
+        detail: dit(precision),
+        ..relation(&genre.to_string(), id, poids)
     }
 }
 
@@ -230,8 +262,8 @@ fn sous_graphe(db: &ObrainDB, etat: &Etat, e: &EntreePersona) -> Result<PersonaS
     );
     let de_genre = |lies: &[(NodeId, EntityType, String, f64)], genre: EntityType| {
         let du_genre = lies.iter().filter(|(_, g, ..)| *g == genre);
-        let decrire = |(_, _, id, poids): &(_, _, String, f64)| {
-            relation(&genre.to_string(), id.clone(), *poids)
+        let decrire = |(noeud, _, id, poids): &(NodeId, _, String, f64)| {
+            nommee(db, &genre, *noeud, id.clone(), *poids)
         };
         du_genre.map(decrire).collect::<Vec<_>>()
     };
@@ -239,7 +271,7 @@ fn sous_graphe(db: &ObrainDB, etat: &Etat, e: &EntreePersona) -> Result<PersonaS
         let mut lies = lies(db, etat, e.noeud, par)?;
         lies.sort_by_cached_key(|(noeud, _, id, _)| (texte(db, *noeud, "name"), id.clone()));
         let decrire =
-            |(_, genre, id, _): (_, EntityType, _, _)| relation(&genre.to_string(), id, 1.0);
+            |(noeud, genre, id, _): (_, EntityType, _, _)| nommee(db, &genre, noeud, id, 1.0);
         Ok::<_, anyhow::Error>(lies.into_iter().map(decrire).collect::<Vec<_>>())
     };
     let (skills, protocols) = (par_nom(MAITRISE)?, par_nom(SUIT)?);
@@ -247,7 +279,16 @@ fn sous_graphe(db: &ObrainDB, etat: &Etat, e: &EntreePersona) -> Result<PersonaS
     let feature_graph_id = graphes.filter_map(|(_, _, id, _)| id.parse().ok()).min();
 
     let personas = |ids: Vec<Uuid>| {
-        let decrire = |id: Uuid| relation("persona", id.to_string(), 1.0);
+        let nom = |id| {
+            etat.personas
+                .par_id
+                .get(&id)
+                .map(|e| e.persona.name.clone())
+        };
+        let decrire = |id: Uuid| PersonaWeightedRelation {
+            name: nom(id),
+            ..relation("persona", id.to_string(), 1.0)
+        };
         ids.into_iter().map(decrire).collect::<Vec<_>>()
     };
     let enfants = voisins(db, e.noeud, Direction::Incoming, ETEND).into_iter();
@@ -395,6 +436,39 @@ impl ObrainGraphStore {
             let e = etat.personas.par_id.get(&id);
             let e = e.ok_or_else(|| Missing::new("Persona", id))?;
             sous_graphe(db, etat, e)
+        })
+        .await
+    }
+
+    pub(super) async fn ce_que_les_personas_savent(
+        &self,
+        personas: &[Uuid],
+    ) -> Result<HashMap<Uuid, Knows>> {
+        let personas = personas.to_vec();
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let celles = personas
+                .iter()
+                .filter_map(|id| etat.personas.par_id.get(id));
+            let savoir = |e: &EntreePersona| {
+                let sues = fichiers_sus(db, e.noeud).into_iter();
+                let sues = sues
+                    .filter_map(|(n, poids)| Some((poids.unwrap_or(1.0), texte(db, n, "path")?)));
+                let mut sues: Vec<(f64, String)> = sues.collect();
+                sues.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                let files = sues.len();
+                sues.truncate(3);
+                let skills = aretes_de_type(db, e.noeud, Direction::Outgoing, MAITRISE).len();
+                let first_files = sues.into_iter().map(|(_, chemin)| chemin).collect();
+                (
+                    e.persona.id,
+                    Knows {
+                        files,
+                        first_files,
+                        skills,
+                    },
+                )
+            };
+            Ok(celles.map(savoir).collect())
         })
         .await
     }

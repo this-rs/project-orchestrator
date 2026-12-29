@@ -21,85 +21,40 @@ use super::routing::RelevanceVector;
 // Enums
 // ============================================================================
 
-/// Category of a Protocol.
-///
-/// Protocols are classified by their origin and trigger behavior:
-/// - **System**: Auto-triggered by PO for self-maintenance (inference, health checks)
-/// - **Business**: Created and piloted by the agent for user-facing workflows
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum ProtocolCategory {
-    /// Auto-triggered by PO for self-maintenance (hidden from UI by default)
-    System,
-    /// Created/piloted by the agent for user-facing workflows
-    #[default]
-    Business,
+pub use po_contract::protocols::{
+    Holds, LastRun, ProtocolCategory, RunStatus, StateType, TriggerMode,
+};
+
+/// Which protocols a list holds, the last changed first. Those that are of no project are always among them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProtocolsWanted<'a> {
+    /// Those of these projects.
+    pub projects: &'a [Uuid],
+    pub category: Option<ProtocolCategory>,
+    /// Only those that start by themselves.
+    pub by_itself: bool,
+    /// What the name or the description has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
 }
 
-impl fmt::Display for ProtocolCategory {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::System => write!(f, "system"),
-            Self::Business => write!(f, "business"),
-        }
+impl ProtocolsWanted<'_> {
+    /// Whether this one is of the list.
+    pub fn holds(&self, protocol: &Protocol) -> bool {
+        let words = self.words.to_lowercase();
+        let said = |text: &str| text.to_lowercase().contains(&words);
+        let of_these = |id: Uuid| self.projects.contains(&id);
+        protocol.project_id.is_none_or(of_these)
+            && self
+                .category
+                .is_none_or(|it| protocol.protocol_category == it)
+            && !(self.by_itself && protocol.trigger_mode == TriggerMode::Manual)
+            && (words.is_empty() || said(&protocol.name) || said(&protocol.description))
     }
-}
 
-impl FromStr for ProtocolCategory {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "system" => Ok(Self::System),
-            "business" => Ok(Self::Business),
-            _ => Err(format!("Unknown protocol category: {}", s)),
-        }
-    }
-}
-
-/// Type of a state within a protocol FSM.
-///
-/// Determines the behavior and role of the state:
-/// - **Start**: The initial entry point (exactly one per protocol)
-/// - **Intermediate**: A processing step between start and terminal
-/// - **Terminal**: A final state where the protocol run ends
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum StateType {
-    /// Initial entry point of the protocol
-    Start,
-    /// Processing step between start and terminal
-    #[default]
-    Intermediate,
-    /// Final state where the protocol run ends
-    Terminal,
-    /// Generator state that dynamically creates RuntimeStates
-    #[serde(rename = "generator")]
-    Generator,
-}
-
-impl fmt::Display for StateType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start => write!(f, "start"),
-            Self::Intermediate => write!(f, "intermediate"),
-            Self::Terminal => write!(f, "terminal"),
-            Self::Generator => write!(f, "generator"),
-        }
-    }
-}
-
-impl FromStr for StateType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "start" => Ok(Self::Start),
-            "intermediate" => Ok(Self::Intermediate),
-            "terminal" => Ok(Self::Terminal),
-            "generator" => Ok(Self::Generator),
-            _ => Err(format!("Unknown state type: {}", s)),
-        }
+    /// Which of two comes first.
+    pub fn order(&self, a: &Protocol, b: &Protocol) -> std::cmp::Ordering {
+        let by_change = b.updated_at.cmp(&a.updated_at);
+        by_change.then_with(|| b.id.cmp(&a.id))
     }
 }
 
@@ -157,64 +112,6 @@ pub struct GeneratorConfig {
     /// How generated states are linked together
     #[serde(default)]
     pub linking: LinkingStrategy,
-}
-
-/// Trigger mode for automatic protocol execution.
-///
-/// Determines how a protocol can be started:
-/// - **Manual**: Only via explicit `protocol(start_run)` — the default
-/// - **Event**: Triggered automatically by system events (post_sync, post_import, etc.)
-/// - **Scheduled**: Triggered on a periodic schedule (hourly, daily, weekly)
-/// - **Auto**: Combines Event + Scheduled — triggered by both events and schedule
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum TriggerMode {
-    /// Only via explicit start_run
-    #[default]
-    Manual,
-    /// Triggered by system events
-    Event,
-    /// Triggered on a periodic schedule
-    Scheduled,
-    /// Event + Scheduled combined
-    Auto,
-}
-
-impl fmt::Display for TriggerMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Manual => write!(f, "manual"),
-            Self::Event => write!(f, "event"),
-            Self::Scheduled => write!(f, "scheduled"),
-            Self::Auto => write!(f, "auto"),
-        }
-    }
-}
-
-impl FromStr for TriggerMode {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "manual" => Ok(Self::Manual),
-            "event" => Ok(Self::Event),
-            "scheduled" => Ok(Self::Scheduled),
-            "auto" => Ok(Self::Auto),
-            _ => Err(format!("Unknown trigger mode: {}", s)),
-        }
-    }
-}
-
-impl TriggerMode {
-    /// Returns true if this mode responds to events.
-    pub fn listens_to_events(&self) -> bool {
-        matches!(self, Self::Event | Self::Auto)
-    }
-
-    /// Returns true if this mode responds to scheduling.
-    pub fn is_scheduled(&self) -> bool {
-        matches!(self, Self::Scheduled | Self::Auto)
-    }
 }
 
 /// Strategy for how a parent run handles child run completion in hierarchical FSMs.
@@ -635,46 +532,6 @@ impl ProtocolTransition {
 // ProtocolRun (FSM Runtime)
 // ============================================================================
 
-/// Status of a protocol execution run.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum RunStatus {
-    /// The run is actively progressing through states
-    #[default]
-    Running,
-    /// The run reached a terminal state successfully
-    Completed,
-    /// The run was aborted due to an error
-    Failed,
-    /// The run was manually cancelled
-    Cancelled,
-}
-
-impl fmt::Display for RunStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Running => write!(f, "running"),
-            Self::Completed => write!(f, "completed"),
-            Self::Failed => write!(f, "failed"),
-            Self::Cancelled => write!(f, "cancelled"),
-        }
-    }
-}
-
-impl FromStr for RunStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "running" => Ok(Self::Running),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            "cancelled" => Ok(Self::Cancelled),
-            _ => Err(format!("Unknown run status: {}", s)),
-        }
-    }
-}
-
 /// A state visit record in a protocol run's history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateVisit {
@@ -778,6 +635,16 @@ fn default_triggered_by() -> String {
 }
 
 impl ProtocolRun {
+    /// How it went, in a word.
+    pub fn in_short(&self) -> LastRun {
+        LastRun {
+            id: self.id,
+            status: self.status,
+            started_at: self.started_at,
+            completed_at: self.completed_at,
+        }
+    }
+
     /// Create a new running protocol execution.
     pub fn new(
         protocol_id: Uuid,

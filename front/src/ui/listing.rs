@@ -5,19 +5,20 @@ use super::{Each, More, Rows, RowsToCome, Selection, TickedBar, TryAgain};
 use crate::reading::{Answer, Known, Paged, Shape};
 use crate::tr;
 
-/// What a list has to show: how many there are, a row for each, and the next page when one comes near the end. Several can
-/// be ticked, to be removed together.
+/// What a list has to show: how many there are, a row for each, and the next page when one comes near the end. When it is
+/// given what is ticked, several can be, to be removed together.
 #[component]
 pub fn Listing<T, V>(
     list: Paged<T>,
-    ticked: Selection,
+    #[prop(optional)] ticked: Option<Selection>,
     #[prop(into)] label: String,
     /// How many are shown, among how many.
     how_many: fn(usize, usize) -> String,
     #[prop(into)] nothing: ViewFn,
     row: impl Fn(T) -> V + Copy + Send + Sync + 'static,
     /// Those that were ticked are to be removed.
-    on_delete: Callback<Vec<Uuid>>,
+    #[prop(optional)]
+    on_delete: Option<Callback<Vec<Uuid>>>,
 ) -> impl IntoView
 where
     T: Known + serde::Serialize + Clone + Send + Sync + 'static,
@@ -28,9 +29,16 @@ where
         _ => Vec::new(),
     });
     let counts = Memo::new(move |_| (items.read().len(), list.total().unwrap_or_default()));
-    let every = move || {
-        let ids = list.ids();
-        ticked.among(&ids).len() == ids.len()
+    let tick_all = move |ticked: Selection| {
+        let every = move || {
+            let ids = list.ids();
+            ticked.among(&ids).len() == ids.len()
+        };
+        view! {
+            <button type="button" class="po-link" on:click=move |_| ticked.all(&list.ids())>
+                {move || if every() { tr!("tasks.actions.deselectAll") } else { tr!("tasks.actions.selectAll") }}
+            </button>
+        }
     };
     let shape = Memo::new(move |_| {
         list.state
@@ -47,9 +55,7 @@ where
         Shape::Something => view! {
             <div class="po-list-head">
                 <span>{move || { let (shown, total) = counts.get(); how_many(shown, total) }}</span>
-                <button type="button" class="po-link" on:click=move |_| ticked.all(&list.ids())>
-                    {move || if every() { tr!("tasks.actions.deselectAll") } else { tr!("tasks.actions.selectAll") }}
-                </button>
+                {ticked.map(tick_all)}
             </div>
             <Rows label=label.clone()><Each of=items row=row /></Rows>
             <Show when=move || { let (shown, total) = counts.get(); shown < total }><More list=list /></Show>
@@ -57,9 +63,10 @@ where
         .into_any(),
     }
     };
-    let remove = Callback::new(move |()| on_delete.run(ticked.among(&list.ids())));
-    view! {
-        {body}
-        <TickedBar count=Signal::derive(move || ticked.among(&list.ids()).len()) selection=ticked on_delete=remove />
-    }
+    let bar = ticked.zip(on_delete).map(|(ticked, on_delete)| {
+        let count = Signal::derive(move || ticked.among(&list.ids()).len());
+        let remove = Callback::new(move |()| on_delete.run(ticked.among(&list.ids())));
+        view! { <TickedBar count=count selection=ticked on_delete=remove /> }
+    });
+    view! { {body}{bar} }
 }

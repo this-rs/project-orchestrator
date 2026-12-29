@@ -14930,7 +14930,7 @@ mod schema_drift_tests {
         // CreateNoteBody (create/supersede)
         ("note", "anchors"), ("note", "assertion_rule"), ("note", "run_id"), ("note", "scope"), ("note", "sharing_consent"),
         // CreatePersonaBody / ImportPersonaBody / AutoBuildPersonaBody
-        ("persona", "conflict_strategy"), ("persona", "depth"), ("persona", "entry_function"), ("persona", "file_pattern"), ("persona", "origin"), ("persona", "package"),
+        ("persona", "community_id"), ("persona", "conflict_strategy"), ("persona", "depth"), ("persona", "entry_function"), ("persona", "file_pattern"), ("persona", "origin"), ("persona", "package"),
         // CreatePlanRequest / DelegateTaskRequest (provider, model and task_class are the explicit choice of the delegating agent)
         ("plan", "constraints"), ("plan", "custom_sections"), ("plan", "model"), ("plan", "parent_session_id"), ("plan", "provider"), ("plan", "task_class"), ("plan", "execution_place"),
         // ReasonRequest

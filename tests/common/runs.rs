@@ -9,7 +9,8 @@ use project_orchestrator::neo4j::models::*;
 use project_orchestrator::neo4j::GraphStore;
 use project_orchestrator::notes::{NoteStatus, NoteType};
 use project_orchestrator::protocol::{
-    Protocol, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus, RuntimeState,
+    Holds, Protocol, ProtocolCategory, ProtocolRun, ProtocolState, ProtocolTransition,
+    ProtocolsWanted, RunStatus, RuntimeState, TriggerMode,
 };
 use project_orchestrator::runner::{PlanRunStatus, RunnerState, TriggerSource};
 use serde_json::json;
@@ -250,15 +251,16 @@ pub async fn check_the_runs_of_every_protocol(store: &dyn GraphStore) {
         let runs = runs.iter().filter_map(|r| place(r.id));
         (runs.collect::<Vec<_>>(), total)
     };
-    // By the project of the protocol.
-    assert_eq!(list(None, mine, None, 10, 0).await, (vec![5, 2, 1, 0], 4));
-    assert_eq!(list(None, mine, None, 2, 1).await, (vec![2, 1], 4));
+    // By the project of the run, or that of its protocol when it says none: one that is everyone's runs in each.
+    let of_mine = vec![7, 6, 4, 3, 2, 1, 0];
+    assert_eq!(list(None, mine, None, 10, 0).await, (of_mine, 7));
+    assert_eq!(list(None, mine, None, 2, 1).await, (vec![6, 4], 7));
     let done = Some(Completed);
-    assert_eq!(list(done, mine, None, 10, 0).await, (vec![5, 1, 0], 3));
+    assert_eq!(list(done, mine, None, 10, 0).await, (vec![7, 3, 1, 0], 4));
     let here = Some(workspace.slug.as_str());
-    assert_eq!(list(done, None, here, 10, 0).await, (vec![5, 1, 0], 3));
+    assert_eq!(list(done, None, here, 10, 0).await, (vec![7, 3, 1, 0], 4));
     let theirs = Some(other.id);
-    assert_eq!(list(None, theirs, here, 10, 0).await, (vec![7, 6], 2));
+    assert_eq!(list(None, theirs, here, 10, 0).await, (vec![5], 1));
     let nowhere = Some("no workspace");
     assert_eq!(list(None, None, nowhere, 10, 0).await, (vec![], 0));
     let (all, _) = list(None, None, None, 100_000, 0).await;
@@ -288,6 +290,110 @@ pub async fn check_the_runs_of_every_protocol(store: &dyn GraphStore) {
         deleted.await.unwrap();
     }
     store.delete_workspace(workspace.id).await.unwrap();
+}
+
+/// A list holds the protocols of some projects and those of none, the last changed first, by what they are, by whether they
+/// start by themselves and by what they say; each with what it is made of, and how it went last.
+pub async fn check_a_list_of_protocols_is_the_one_asked(store: &dyn GraphStore) {
+    let project = a_project(store, None).await;
+    let other = a_project(store, None).await;
+    let word = Uuid::new_v4().simple().to_string();
+    let make = |project: Option<Uuid>, name: &str, seconds: i64, how: TriggerMode| {
+        let mut it = Protocol::new(project, format!("{name} {word}"), Uuid::new_v4());
+        (it.trigger_mode, it.updated_at) = (how, at(seconds));
+        it.description = format!("What {name} DOES");
+        it
+    };
+    let review = make(Some(project.id), "review", 1, TriggerMode::Manual);
+    let mut nightly = make(Some(other.id), "nightly", 2, TriggerMode::Scheduled);
+    nightly.protocol_category = ProtocolCategory::System;
+    let everyones = make(None, "everyones", 3, TriggerMode::Event);
+    let all = [&review, &nightly, &everyones];
+    for protocol in all {
+        store.upsert_protocol(protocol).await.unwrap();
+    }
+    let word: &'static str = word.leak();
+    let both: &'static [Uuid] = vec![project.id, other.id].leak();
+    let list = |wanted: ProtocolsWanted<'static>, limit, offset| async move {
+        let listed = store.list_protocols_among(&wanted, limit, offset).await;
+        let (page, total) = listed.unwrap();
+        let first = |p: &Protocol| p.name.split(' ').next().unwrap().to_string();
+        (page.iter().map(first).collect::<Vec<_>>(), total)
+    };
+    let names = |all: &[&str]| all.iter().map(|it| it.to_string()).collect::<Vec<_>>();
+    // The other tests have some that are of no project: this word is of these alone.
+    let wanted = ProtocolsWanted {
+        projects: both,
+        words: word,
+        ..Default::default()
+    };
+    let last_changed = names(&["everyones", "nightly", "review"]);
+    assert_eq!(list(wanted, 10, 0).await, (last_changed, 3));
+    assert_eq!(list(wanted, 1, 1).await, (names(&["nightly"]), 3));
+    let of_one = ProtocolsWanted {
+        projects: &both[..1],
+        ..wanted
+    };
+    assert_eq!(
+        list(of_one, 10, 0).await,
+        (names(&["everyones", "review"]), 2)
+    );
+    let system = ProtocolsWanted {
+        category: Some(ProtocolCategory::System),
+        ..wanted
+    };
+    assert_eq!(list(system, 10, 0).await, (names(&["nightly"]), 1));
+    let by_itself = ProtocolsWanted {
+        by_itself: true,
+        ..wanted
+    };
+    assert_eq!(list(by_itself, 10, 0).await.0, ["everyones", "nightly"]);
+    let said = ProtocolsWanted {
+        words: "what REVIEW does",
+        ..of_one
+    };
+    assert_eq!(list(said, 10, 0).await, (names(&["review"]), 1));
+
+    let start = ProtocolState::start(review.id, "start");
+    let mut inside = ProtocolState::new(review.id, "inside");
+    inside.sub_protocol_id = Some(everyones.id);
+    for state in [&start, &inside] {
+        store.upsert_protocol_state(state).await.unwrap();
+    }
+    let goes = ProtocolTransition::new(review.id, start.id, inside.id, "goes");
+    store.upsert_protocol_transition(&goes).await.unwrap();
+    let run = |seconds: i64| {
+        let mut run = ProtocolRun::new(review.id, start.id, "start");
+        (run.started_at, run.status) = (at(seconds), RunStatus::Failed);
+        run.completed_at = Some(at(seconds + 1));
+        run
+    };
+    let (last, first) = (run(20), run(10));
+    for run in [&last, &first] {
+        store.create_protocol_run(run).await.unwrap();
+    }
+    let asked = [review.id, nightly.id, Uuid::new_v4()];
+    let held = store.what_protocols_hold(&asked).await.unwrap();
+    assert_eq!(held.len(), 2, "one that is not there is not told");
+    let holds = Holds {
+        states: 2,
+        transitions: 1,
+        sub_protocols: 1,
+        last_run: Some(last.in_short()),
+    };
+    assert_eq!(held[&review.id], holds);
+    assert_eq!(held[&nightly.id], Holds::default());
+    let called = store.protocol_names(&asked).await.unwrap();
+    assert_eq!(called.len(), 2);
+    assert_eq!(called[&review.id], review.name);
+
+    for protocol in all {
+        assert!(store.delete_protocol(protocol.id).await.unwrap());
+    }
+    for project in [&project, &other] {
+        let deleted = store.delete_project(project.id, &project.name);
+        deleted.await.unwrap();
+    }
 }
 
 /// The states that a generator made for a run, in their order.

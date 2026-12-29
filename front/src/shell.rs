@@ -3,7 +3,7 @@
 use icondata_lu as lu;
 use leptos::prelude::*;
 use leptos_router::components::Outlet;
-use leptos_router::hooks::{use_location, use_params_map};
+use leptos_router::hooks::{use_location, use_navigate, use_params_map};
 use po_contract::events::EntityType;
 use po_contract::workspaces::{ProjectSeen, WorkspaceNode};
 use serde::Deserialize;
@@ -28,7 +28,13 @@ pub struct Here {
     pub projects: Reading<Vec<ProjectSeen>>,
     /// What the thing that is shown is called, at the end of the path. The page says it.
     pub thing: RwSignal<Option<String>>,
+    /// The address of the page that is shown.
+    pub path: Memo<String>,
+    /// Goes to an address of these screens.
+    pub go: Goes,
 }
+
+pub type Goes = StoredValue<Box<dyn Fn(&str)>, LocalStorage>;
 
 impl Here {
     pub fn using() -> Self {
@@ -39,6 +45,17 @@ impl Here {
     pub fn one(&self, of: Concept, id: Uuid) -> Signal<String> {
         let slug = self.slug;
         Signal::derive(move || of.one_at(&slug.read(), &id.to_string()))
+    }
+
+    /// To the list, from the page of a thing that was deleted: `last` is how its address ends. Its page may be gone already:
+    /// that it was deleted is told to every screen, sometimes before the answer comes. Whoever went elsewhere stays there.
+    pub fn goes_back(&self, last: &str, list: Concept) {
+        let is_there = |path: String| path.trim_end_matches('/').rsplit('/').next() == Some(last);
+        if !self.path.try_get_untracked().is_some_and(is_there) {
+            return;
+        }
+        let list = list.at(&self.slug.get_untracked());
+        self.go.try_with_value(|go| go(nav::within(&list)));
     }
 
     /// Where a thing is, by its kind on the wire. None: it has no screen.
@@ -134,13 +151,13 @@ impl Known for po_contract::skills::SkillSeen {
     }
 }
 
-impl Known for po_contract::catalog::PersonaSeen {
+impl Known for po_contract::personas::PersonaSeen {
     fn id(&self) -> Uuid {
         self.heading.id
     }
 }
 
-impl Known for po_contract::catalog::ProtocolSeen {
+impl Known for po_contract::protocols::ProtocolSeen {
     fn id(&self) -> Uuid {
         self.heading.id
     }
@@ -228,6 +245,11 @@ fn WorkspaceContent(workspace: String) -> impl IntoView {
         all,
         projects,
         thing,
+        path: use_location().pathname,
+        go: {
+            let go = use_navigate();
+            StoredValue::new_local(Box::new(move |to: &str| go(to, Default::default())))
+        },
     });
 
     // On a phone, the menu is over the page until one goes somewhere.

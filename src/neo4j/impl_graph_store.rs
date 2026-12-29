@@ -5,6 +5,7 @@
 use crate::neo4j::traits::*;
 
 use async_trait::async_trait;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::client::Neo4jClient;
@@ -4218,17 +4219,23 @@ impl PersonaStore for Neo4jClient {
     async fn delete_persona(&self, id: Uuid) -> anyhow::Result<bool> {
         self.delete_persona(id).await
     }
-    async fn list_personas(
+    async fn list_personas_among(
         &self,
-        project_id: Uuid,
-        status: Option<PersonaStatus>,
+        wanted: &PersonasWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<PersonaNode>, usize)> {
-        self.list_personas(project_id, status, limit, offset).await
+        self.list_personas_among(wanted, limit, offset).await
     }
-    async fn list_global_personas(&self) -> anyhow::Result<Vec<PersonaNode>> {
-        self.list_global_personas().await
+    async fn what_personas_know(&self, personas: &[Uuid]) -> anyhow::Result<HashMap<Uuid, Knows>> {
+        self.what_personas_know(personas).await
+    }
+    async fn get_community_files(
+        &self,
+        project_id: Uuid,
+        community_id: i64,
+    ) -> anyhow::Result<Vec<String>> {
+        self.get_community_files(project_id, community_id).await
     }
     async fn add_persona_skill(&self, persona_id: Uuid, skill_id: Uuid) -> anyhow::Result<()> {
         self.add_persona_skill(persona_id, skill_id).await
@@ -4569,15 +4576,24 @@ impl ProtocolStore for Neo4jClient {
         self.get_protocol(id).await
     }
 
-    async fn list_protocols(
+    async fn list_protocols_among(
         &self,
-        project_id: Option<uuid::Uuid>,
-        category: Option<crate::protocol::ProtocolCategory>,
+        wanted: &crate::protocol::ProtocolsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> anyhow::Result<(Vec<crate::protocol::Protocol>, usize)> {
-        self.list_protocols(project_id, category, limit, offset)
-            .await
+        self.list_protocols_among(wanted, limit, offset).await
+    }
+
+    async fn what_protocols_hold(
+        &self,
+        protocols: &[Uuid],
+    ) -> anyhow::Result<HashMap<Uuid, crate::protocol::Holds>> {
+        self.what_protocols_hold(protocols).await
+    }
+
+    async fn protocol_names(&self, protocols: &[Uuid]) -> anyhow::Result<HashMap<Uuid, String>> {
+        self.protocol_names(protocols).await
     }
 
     async fn delete_protocol(&self, id: uuid::Uuid) -> anyhow::Result<bool> {

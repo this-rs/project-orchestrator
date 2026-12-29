@@ -482,6 +482,7 @@ diagrams:
     # ses fichiers sont cites dans les SOURCES LUES.
     covers:
       - "backend:crates/po-contract/src/**"
+      - "backend:src/api/front_contract_tests/**"
       - "backend:src/api/{screens,embedded_frontend}.rs"
   - name: po-this-mount
     owner: theotime

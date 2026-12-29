@@ -28,7 +28,7 @@ pub mod words;
 pub use board::{ListOrBoard, OnBoard, board, on_the_board};
 pub use copy::{copied, kept_as, saved};
 pub use dates::{RelativeTime, provide_time};
-pub use figure::{Figures, Wide as WideFigure};
+pub use figure::{Diagram, Figures, Wide as WideFigure};
 pub use filters::{Choice, FilterBar, Search, Select};
 pub use gauge::{Gauge, Gauges, percent};
 pub use icon::icon;
@@ -37,7 +37,8 @@ pub use menu::{Action, Confirm, Menu, MenuItem, Opens, RowMenu, WithAnything};
 pub use more::More;
 pub use notices::{NoticeHost, Notices, provide_notices, use_notices};
 pub use page::{
-    Empty, Explained, Fact, Facts, ListGroup, Page, RowsToCome, Section, TryAgain, named,
+    Empty, Explained, Fact, Facts, HowItWorks, ListGroup, Page, RowsToCome, Section, TryAgain,
+    named,
 };
 pub use prose::{Prose, Rewrites, Written};
 pub use row::{Each, Row, Rows};

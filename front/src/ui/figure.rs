@@ -167,6 +167,50 @@ pub fn html(text: &str, code: &str) -> String {
     }
 }
 
+/// The one that a text describes, on its own. While another one is drawn in its place, it stays.
+#[component]
+pub fn Diagram(
+    #[prop(into)] text: Signal<String>,
+    /// What it is a diagram of.
+    #[prop(into)]
+    title: Signal<String>,
+) -> impl IntoView {
+    let figures = expect_context::<Figures>();
+    let drawn = Memo::new(move |before: Option<&(String, Figure)>| {
+        let text = text.get();
+        match (figures.of(&text), before) {
+            (Figure::Comes, Some(before @ (_, Figure::Drawn(..)))) => before.clone(),
+            (now, _) => (text, now),
+        }
+    });
+    move || {
+        let (text, figure) = drawn.get();
+        match figure {
+            Figure::Comes => view! {
+                <p class="po-diagram-comes" role="status">{tr!("chatA-tools.viz.mermaid.loading")}</p>
+            }
+            .into_any(),
+            Figure::Refused(why) => view! {
+                <p class="po-hint po-tone--warning">{tr!("chatA-tools.viz.mermaid.refused")}" "<bdi>{why}</bdi></p>
+            }
+            .into_any(),
+            Figure::Drawn(at, (width, height)) => {
+                let wide = move |_| figures.wide.set(Some(text.clone()));
+                view! {
+                    <figure class="po-figure" dir="ltr">
+                        <figcaption>
+                            <span dir="auto">{title}</span>
+                            <button type="button" class="vw-markdown-copy" on:click=wide>{tr!("siteChat.viz.expand")}</button>
+                        </figcaption>
+                        <img src=at alt=title width=width.ceil() height=height.ceil() />
+                    </figure>
+                }
+                .into_any()
+            }
+        }
+    }
+}
+
 /// One of them, over the page: as large as it can be, or as large as it is.
 #[component]
 pub fn Wide(figures: Figures) -> impl IntoView {

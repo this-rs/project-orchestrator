@@ -241,6 +241,18 @@ async fn a_diagram_is_drawn_and_one_that_is_none_says_why() {
     assert!(status == 400 && why["error"].is_string(), "{why}");
 }
 
+/// The one of these tests listens to its network.
+#[tokio::test]
+async fn a_phone_is_told_where_the_server_is() {
+    let api = Api::new(Arc::new(MockGraphStore::new())).await;
+    let (status, said) = api.ask("GET", "/api/server/addresses", None).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(said["is_open"] == true && said.get("public_url").is_none());
+    let nearby = said["nearby"].as_array().unwrap();
+    let is_one = |it: &Value| it.as_str().is_some_and(|it| it.starts_with("http://"));
+    assert!(nearby.iter().all(is_one), "{said}");
+}
+
 /// An agent looks at what it wrote before a person does.
 #[tokio::test]
 async fn a_scene_is_seen_and_one_that_is_wrong_says_all_that_is() {
@@ -2513,8 +2525,16 @@ async fn the_personas() {
     assert_eq!((status, &whole["persona_name"]), (200, &json!("store")));
     assert_eq!(whole["files"], weighs("file", "src/obrain/a.rs", 1.0));
     assert_eq!(whole["functions"], weighs("function", "open", 1.0));
-    assert_eq!(whole["notes"], weighs("note", &note.id.to_string(), 0.5));
-    assert_eq!(whole["decisions"], weighs("decision", &decision, 0.5));
+    // The code says its name in its identifier; the rest is told how one calls it.
+    let called = |mut told: Value, name: &str, detail: &str| {
+        told[0]["name"] = json!(name);
+        told[0]["detail"] = json!(detail);
+        told
+    };
+    let its_note = weighs("note", &note.id.to_string(), 0.5);
+    assert_eq!(whole["notes"], called(its_note, "close the base", "gotcha"));
+    let its_decision = weighs("decision", &decision, 0.5);
+    assert_eq!(whole["decisions"], called(its_decision, "obrain", "it"));
     assert_eq!(whole["skills"][0]["entity_id"], json!(skill));
     assert_eq!(whole["protocols"][0]["entity_id"], json!(protocol));
     assert_eq!(whole["parents"][0]["entity_id"], global["id"]);
@@ -2666,7 +2686,7 @@ async fn the_personas() {
     assert_eq!(whole["files"].as_array().map(Vec::len), Some(2));
     assert_eq!(whole["functions"], weighs("function", "main", 1.0));
     let nothing = json!({"project_id": project.id, "name": "api"});
-    let why = "at least one of file_pattern or entry_function is required";
+    let why = "at least one of file_pattern, entry_function or community_id is required";
     let refused = api.ask("POST", &build, Some(nothing)).await;
     assert_eq!(refused, error(StatusCode::BAD_REQUEST, why));
     let here = format!("project_id={}", project.id);
@@ -4968,6 +4988,17 @@ async fn the_protocols() {
         (&json!("sync"), 3)
     );
 
+    // One asks for those of a project or of a workspace, and it says which.
+    let neither = error(
+        StatusCode::BAD_REQUEST,
+        "project_id or workspace_slug is required",
+    );
+    assert_eq!(api.get(all).await, neither);
+    assert_eq!(
+        api.get(&format!("{all}?workspace_slug=nowhere")).await.0,
+        404
+    );
+
     // What cannot be.
     let long = |n: usize| "x".repeat(n);
     for (said, why) in [
@@ -5788,7 +5819,15 @@ async fn a_protocol_runs() {
     assert_eq!(api.get(&of(&run, "children")).await, (200, json!([])));
     let mut tree = run.clone();
     tree["children"] = json!([]);
-    assert_eq!(api.get(&of(&run, "tree")).await, (200, tree));
+    let (_, its_protocol) = api
+        .get(&format!("{all}/{}", protocol.as_str().unwrap()))
+        .await;
+    tree["protocol_name"] = its_protocol["name"].clone();
+    assert!(tree["protocol_name"].is_string());
+    assert_eq!(api.get(&of(&run, "tree")).await, (200, tree.clone()));
+    // Among those of every protocol, each says which one it is of too.
+    let (_, every) = api.get(&format!("{all}/runs")).await;
+    assert_eq!(every["items"][0]["protocol_name"], tree["protocol_name"]);
 
     // From a state to the next: what does not apply is told, and it stays where it is.
     let fire = |trigger: &str| Some(json!({"trigger": trigger}));
@@ -11630,7 +11669,22 @@ async fn what_links_two_parts_of_the_code() {
         let api = &api;
         async move { api.get(&uri).await }
     };
-    let (status, found) = bridge("source=src/run.rs&target=src/lock.rs").await;
+    // A server that only reads leaves no trace of it.
+    let ends = "source=src/run.rs&target=src/lock.rs";
+    let gate = project_orchestrator::storage::migrate::ReadOnlyGate::new();
+    let state = mock_app_state_with_graph(graph.clone());
+    let auth = Some(test_helpers::test_auth_config());
+    let state = test_helpers::server_state_with(state, None, auth).await;
+    let app = api::routes::create_router_with_gate(state, gate.clone());
+    let read_only = gate.enter();
+    let uri = format!("/api/code/bridge?project_slug=test-project&{ends}");
+    let asked = test_helpers::asks(&test_bearer_token(), "GET", &uri, None);
+    assert_eq!(app.oneshot(asked).await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(graph.get_synapses(notes[0].id).await.unwrap().is_empty());
+    drop(read_only);
+
+    let (status, found) = bridge(ends).await;
     assert_eq!(
         (status, &found["source"], &found["target"]),
         (200, &json!(run), &json!(lock))

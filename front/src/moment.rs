@@ -19,6 +19,11 @@ pub struct Moment {
     pub minute: u32,
 }
 
+/// Now, in milliseconds since 1970.
+pub fn now_ms() -> i64 {
+    js_sys::Date::now() as i64
+}
+
 impl Moment {
     fn of(date: &js_sys::Date) -> Self {
         Self {

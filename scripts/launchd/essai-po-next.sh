@@ -93,6 +93,22 @@ if [ -n "$neo4j" ]; then
   [ -z "$(ls "$HOME/.po-next/tmp" | grep po-disposable || true)" ] || rater "la copie n'a pas été jetée"
 fi
 
+dire "Le téléphone : fermé, puis ouvert au réseau, puis refermé"
+montre /api/server/addresses '"is_open":false' || rater "il se dit ouvert au réseau sans qu'on l'ait demandé"
+"$PO" telephone < /dev/null || true
+montre /api/server/addresses '"is_open":false' || rater "il s'est ouvert au réseau sans un oui"
+"$PO" telephone --oui
+JETON="$(jeton)"
+lire /api/server/addresses
+echo
+# La dernière est une adresse, et non un nom.
+ailleurs="$(lire /api/server/addresses | sed -n 's/.*"\(http:[^"]*\)"\].*/\1/p')"
+curl -sf -m 5 -o /dev/null "$ailleurs/next/app.webmanifest" || rater "ouvert, il ne répond pas à l'adresse qu'il donne : $ailleurs"
+"$PO" telephone fermer
+! curl -s -m 5 -o /dev/null "$ailleurs/health" || rater "refermé, il répond encore au réseau"
+JETON="$(jeton)"
+montre '/api/projects?limit=5' "\"slug\":\"$slug\"" || rater "le projet n'est plus là"
+
 dire "Mettre à jour : les réglages et le projet restent"
 "$ici/po-next/installer" --projet "$depot" --sans-ouvrir | tee "$ici/dit"
 grep -q 'déjà là' "$ici/dit" || rater "la mise à jour a fait un deuxième projet"

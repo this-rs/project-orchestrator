@@ -6738,7 +6738,7 @@ mod with_the_feature {
             let served = methodes_qui_servent();
             served.iter().filter(|m| m.starts_with(of)).count()
         };
-        assert_eq!(served("PersonaStore::"), 37);
+        assert_eq!(served("PersonaStore::"), 40);
         assert_eq!(served("FeatureGraphStore::"), 13);
     }
 

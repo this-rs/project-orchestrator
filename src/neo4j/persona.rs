@@ -8,11 +8,13 @@ use crate::neo4j::traits::*;
 use super::client::{still_there, Neo4jClient};
 use crate::analytics::distribution::{adaptive_threshold, detect_outliers};
 use crate::neo4j::models::{
-    PersonaNode, PersonaStatus, PersonaSubgraph, PersonaSubgraphStats, PersonaWeightedRelation,
+    Knows, PersonaNode, PersonaStatus, PersonaSubgraph, PersonaSubgraphStats,
+    PersonaWeightedRelation, PersonasWanted, PERSONA_RELATION_NAME,
 };
 use anyhow::{Context, Result};
 use neo4rs::query;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Minimum KNOWS weight that counts as evidence for adjacency. Same value and
@@ -309,78 +311,60 @@ impl Neo4jClient {
         }
     }
 
-    /// List personas for a project with optional status filter and pagination.
-    pub async fn list_personas(
+    /// A page of the personas that are wanted, and how many there are in all.
+    pub async fn list_personas_among(
         &self,
-        project_id: Uuid,
-        status: Option<PersonaStatus>,
+        wanted: &PersonasWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<PersonaNode>, usize)> {
-        let pid = project_id.to_string();
-
-        // Build query depending on status filter
-        let (count_cypher, data_cypher) = if status.is_some() {
-            (
-                "MATCH (p:Persona) WHERE p.project_id = $project_id AND p.status = $status RETURN count(p) AS total",
-                "MATCH (p:Persona) WHERE p.project_id = $project_id AND p.status = $status RETURN p ORDER BY p.energy DESC, p.id DESC SKIP $offset LIMIT $limit",
-            )
-        } else {
-            (
-                "MATCH (p:Persona) WHERE p.project_id = $project_id RETURN count(p) AS total",
-                "MATCH (p:Persona) WHERE p.project_id = $project_id RETURN p ORDER BY p.energy DESC, p.id DESC SKIP $offset LIMIT $limit",
-            )
+        const WANTED: &str = r#"
+            MATCH (p:Persona)
+            WHERE (p.project_id IN $projects OR ($global AND p.project_id IS NULL))
+              AND ($status = '' OR p.status = $status)
+              AND ($words = ''
+                OR toLower(p.name) CONTAINS $words
+                OR toLower(coalesce(p.description, '')) CONTAINS $words)
+            "#;
+        let projects: Vec<String> = wanted.projects.iter().map(Uuid::to_string).collect();
+        let status = wanted.status.map(|status| status.to_string());
+        let asked = |rest: &str| {
+            query(&format!("{WANTED}{rest}"))
+                .param("projects", projects.clone())
+                .param("global", wanted.global)
+                .param("status", status.clone().unwrap_or_default())
+                .param("words", wanted.words.to_lowercase())
         };
-
-        // Count
-        let mut count_q = query(count_cypher).param("project_id", pid.clone());
-        if let Some(s) = &status {
-            count_q = count_q.param("status", s.to_string());
+        let counted = self.graph.execute(asked("RETURN count(p) AS total"));
+        let mut counted = counted.await.context("list_personas_among count")?;
+        let total: i64 = match counted.next().await? {
+            Some(row) => row.get("total")?,
+            None => 0,
+        };
+        if total == 0 {
+            return Ok((vec![], 0));
         }
-        let mut count_result = self
-            .graph
-            .execute(count_q)
-            .await
-            .context("list_personas count")?;
-        let total: usize = if let Some(row) = count_result.next().await? {
-            row.get::<i64>("total")? as usize
-        } else {
-            0
-        };
 
-        // Fetch
-        let mut data_q = query(data_cypher)
-            .param("project_id", pid)
+        // Not by status: they all stand at the same place.
+        let stands: Vec<String> = match wanted.by_status {
+            true => PersonaStatus::ALL.iter().map(ToString::to_string).collect(),
+            false => vec![],
+        };
+        let page = asked(
+            r#"
+            WITH p, [at IN range(0, size($stands) - 1) WHERE $stands[at] = p.status] AS stands
+            RETURN p
+            ORDER BY coalesce(head(stands), size($stands)), p.energy DESC, p.id DESC
+            SKIP $offset
+            LIMIT $limit
+            "#,
+        );
+        let page = page
+            .param("stands", stands)
             .param("offset", offset as i64)
             .param("limit", limit as i64);
-        if let Some(s) = &status {
-            data_q = data_q.param("status", s.to_string());
-        }
-        let mut result = self
-            .graph
-            .execute(data_q)
-            .await
-            .context("list_personas fetch")?;
-
-        let mut personas = Vec::new();
-        while let Some(row) = result.next().await? {
-            let node: neo4rs::Node = row.get("p")?;
-            personas.push(Self::node_to_persona(&node)?);
-        }
-
-        Ok((personas, total))
-    }
-
-    /// List global personas (project_id IS NULL).
-    pub async fn list_global_personas(&self) -> Result<Vec<PersonaNode>> {
-        let q =
-            query("MATCH (p:Persona) WHERE p.project_id IS NULL RETURN p ORDER BY p.energy DESC, p.id DESC");
-        let mut result = self
-            .graph
-            .execute(q)
-            .await
-            .context("list_global_personas")?;
-
+        let result = self.graph.execute(page).await;
+        let mut result = result.context("list_personas_among fetch")?;
         let mut personas = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("p")?;
@@ -388,7 +372,60 @@ impl Neo4jClient {
                 personas.push(Self::node_to_persona(&node)?);
             }
         }
-        Ok(personas)
+        Ok((personas, total as usize))
+    }
+
+    /// How much each of these knows.
+    pub async fn what_personas_know(&self, personas: &[Uuid]) -> Result<HashMap<Uuid, Knows>> {
+        let ids: Vec<String> = personas.iter().map(Uuid::to_string).collect();
+        let q = query(
+            r#"
+            MATCH (p:Persona) WHERE p.id IN $ids
+            OPTIONAL MATCH (p)-[r:KNOWS]->(f:File)
+            WITH p, f, r ORDER BY r.weight DESC, f.path DESC
+            WITH p, collect(f.path) AS files
+            OPTIONAL MATCH (p)-[:MASTERS]->(s:Skill)
+            RETURN p.id AS id, size(files) AS files, files[0..3] AS first_files, count(DISTINCT s) AS skills
+            "#,
+        );
+        let mut result = self.graph.execute(q.param("ids", ids)).await?;
+        let mut known = HashMap::new();
+        while let Some(row) = result.next().await? {
+            let id: String = row.get("id")?;
+            let count = |name| row.get::<i64>(name).map(|n| n as usize);
+            let knows = Knows {
+                files: count("files")?,
+                first_files: row.get("first_files")?,
+                skills: count("skills")?,
+            };
+            known.insert(id.parse()?, knows);
+        }
+        Ok(known)
+    }
+
+    /// The files of a project that its analysis put together, by path.
+    pub async fn get_community_files(
+        &self,
+        project_id: Uuid,
+        community_id: i64,
+    ) -> Result<Vec<String>> {
+        let q = query(
+            r#"
+            MATCH (:Project {id: $project_id})-[:CONTAINS]->(f:File)
+            WHERE coalesce(f.fabric_community_id, f.community_id) = $community_id
+            RETURN f.path AS path ORDER BY path
+            "#,
+        );
+        let q = q.param("project_id", project_id.to_string());
+        let mut result = self
+            .graph
+            .execute(q.param("community_id", community_id))
+            .await?;
+        let mut files = Vec::new();
+        while let Some(row) = result.next().await? {
+            files.push(row.get("path")?);
+        }
+        Ok(files)
     }
 
     // ========================================================================
@@ -897,7 +934,8 @@ impl Neo4jClient {
                 // notes keep their USES weight, and the hook injected them on
                 // every file access — old instructions kept coming back.
                 WHERE n.status IN ['active', 'needs_review'] AND n.superseded_by IS NULL
-                RETURN n.id AS entity_id, r.weight AS weight
+                RETURN n.id AS entity_id, r.weight AS weight,
+                       left(n.content, $name) AS name, n.note_type AS detail
                 ORDER BY r.weight DESC, entity_id DESC
                 "#,
             )
@@ -911,7 +949,8 @@ impl Neo4jClient {
                 r#"
                 MATCH (p:Persona {id: $pid})-[r:USES]->(d:Decision)
                 WHERE coalesce(d.status, 'accepted') IN ['proposed', 'accepted']
-                RETURN d.id AS entity_id, r.weight AS weight
+                RETURN d.id AS entity_id, r.weight AS weight,
+                       left(d.description, $name) AS name, d.chosen_option AS detail
                 ORDER BY r.weight DESC, entity_id DESC
                 "#,
             )
@@ -924,7 +963,7 @@ impl Neo4jClient {
             let q = query(
                 r#"
                 MATCH (p:Persona {id: $pid})-[:MASTERS]->(s:Skill)
-                RETURN s.id AS entity_id, 1.0 AS weight
+                RETURN s.id AS entity_id, 1.0 AS weight, s.name AS name, s.status AS detail
                 ORDER BY s.name ASC, s.id ASC
                 "#,
             )
@@ -937,7 +976,7 @@ impl Neo4jClient {
             let q = query(
                 r#"
                 MATCH (p:Persona {id: $pid})-[:FOLLOWS]->(pr:Protocol)
-                RETURN pr.id AS entity_id, 1.0 AS weight
+                RETURN pr.id AS entity_id, 1.0 AS weight, pr.name AS name
                 ORDER BY pr.name ASC, pr.id ASC
                 "#,
             )
@@ -970,7 +1009,7 @@ impl Neo4jClient {
                 MATCH path = (p:Persona {id: $pid})-[:EXTENDS*1..10]->(ancestor:Persona)
                 WITH ancestor, length(path) AS depth
                 ORDER BY depth ASC, ancestor.id ASC
-                RETURN DISTINCT ancestor.id AS entity_id, 1.0 AS weight
+                RETURN DISTINCT ancestor.id AS entity_id, 1.0 AS weight, ancestor.name AS name
                 "#,
             )
             .param("pid", pid.clone());
@@ -982,7 +1021,7 @@ impl Neo4jClient {
             let q = query(
                 r#"
                 MATCH (child:Persona)-[:EXTENDS]->(p:Persona {id: $pid})
-                RETURN child.id AS entity_id, 1.0 AS weight
+                RETURN child.id AS entity_id, 1.0 AS weight, child.name AS name
                 "#,
             )
             .param("pid", pid);
@@ -1023,15 +1062,19 @@ impl Neo4jClient {
         q: neo4rs::Query,
         entity_type: &str,
     ) -> Result<Vec<PersonaWeightedRelation>> {
+        let q = q.param("name", PERSONA_RELATION_NAME as i64);
         let mut result = self.graph.execute(q).await?;
         let mut rels = Vec::new();
         while let Some(row) = result.next().await? {
             let entity_id: String = row.get("entity_id")?;
+            let said = |of: &str| row.get::<String>(of).ok().filter(|it| !it.is_empty());
             let weight: f64 = row.get("weight").unwrap_or(1.0);
             rels.push(PersonaWeightedRelation {
                 entity_type: entity_type.to_string(),
                 entity_id,
                 weight,
+                name: said("name"),
+                detail: said("detail"),
             });
         }
         Ok(rels)

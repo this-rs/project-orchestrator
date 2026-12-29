@@ -55,6 +55,9 @@ pub fn Row(
     /// It is over: it is written lower.
     #[prop(optional, into)]
     over: Signal<bool>,
+    /// It is the one that is looked at.
+    #[prop(optional, into)]
+    chosen: Signal<bool>,
     /// The state and the facts, under the title.
     #[prop(optional, into)]
     facts: ViewFnOnce,
@@ -68,12 +71,15 @@ pub fn Row(
     };
     // It leads somewhere or it does not; where to can change.
     let titled = match href.get_untracked() {
-        Some(_) => view! { <a class="po-row-link" href=move || href.get()><bdi>{title}</bdi></a> }
-            .into_any(),
+        Some(_) => {
+            let current = move || chosen.get().then_some("true");
+            view! { <a class="po-row-link" href=move || href.get() aria-current=current><bdi>{title}</bdi></a> }
+                .into_any()
+        }
         None => view! { <bdi>{title}</bdi> }.into_any(),
     };
     view! {
-        <li class="po-row" class:po-row--over=over>
+        <li class="po-row" class:po-row--over=over class:po-row--chosen=chosen>
             {mark}
             <div class="po-row-leading">{leading.run()}</div>
             <div class="po-row-body">

@@ -577,6 +577,7 @@ event: error             → {"message": "..."}
 ### The Server Itself
 - `GET /health`, `/api/version`, `/api/setup-status` — Whether it is well, which build it is, whether it was set up (public)
 - `GET /api/diagnostics/resources` — The files and connections it holds open
+- `GET /api/server/addresses` — Where a phone finds it: its public address, and those of its network when it listens to it
 - `POST /api/update/check`, `/install`, `/restart` — The next release (a person only)
 
 ### Hooks of an Agent
