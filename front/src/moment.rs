@@ -19,6 +19,12 @@ pub struct Moment {
     pub minute: u32,
 }
 
+/// A date of the wire, in milliseconds since 1970.
+pub fn instant(said: &str) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(said).ok()?;
+    Some(at.timestamp_millis())
+}
+
 /// Now, in milliseconds since 1970.
 pub fn now_ms() -> i64 {
     js_sys::Date::now() as i64

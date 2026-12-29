@@ -34,6 +34,11 @@ use crate::neo4j::models::{ChatSessionNode, ProjectNode};
 use crate::neo4j::GraphStore;
 use crate::runner::RunnerState;
 
+pub use po_contract::activity::{
+    ActiveTaskActivity, ActivityCounts, ActivitySnapshot, ChatActivity, ChatSessionActivity,
+    PlanRunActivity, ProtocolRunActivity,
+};
+
 /// How many runs of each family the snapshot returns by default.
 const DEFAULT_LIMIT: usize = 50;
 /// Hard ceiling, so a `?limit=` typo cannot turn the page into a full scan.
@@ -72,126 +77,6 @@ impl Scope {
             }
         }
     }
-}
-
-/// Counts per family, so a client can render the tabs before reading the lists.
-#[derive(Debug, Default, Serialize)]
-pub struct ActivityCounts {
-    pub plan_runs: usize,
-    pub protocol_runs: usize,
-    pub chat_sessions: usize,
-    pub total: usize,
-}
-
-/// One task an agent is working on inside a plan run.
-#[derive(Debug, Serialize)]
-pub struct ActiveTaskActivity {
-    pub task_id: Uuid,
-    pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<Uuid>,
-    pub status: String,
-    pub elapsed_secs: i64,
-    pub cost_usd: f64,
-}
-
-/// A plan execution in flight.
-#[derive(Debug, Serialize)]
-pub struct PlanRunActivity {
-    pub run_id: Uuid,
-    pub plan_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan_title: Option<String>,
-    pub status: String,
-    pub current_wave: usize,
-    pub total_tasks: usize,
-    pub completed_tasks: usize,
-    pub failed_tasks: usize,
-    pub active_tasks: Vec<ActiveTaskActivity>,
-    pub git_branch: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    pub started_at: String,
-    pub elapsed_secs: i64,
-    pub cost_usd: f64,
-    pub tokens_used: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lifecycle_run_id: Option<Uuid>,
-}
-
-/// An FSM protocol execution in flight.
-#[derive(Debug, Serialize)]
-pub struct ProtocolRunActivity {
-    pub run_id: Uuid,
-    pub protocol_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub protocol_name: Option<String>,
-    pub current_state: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_state_name: Option<String>,
-    pub status: String,
-    pub states_visited: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<Uuid>,
-    pub triggered_by: String,
-    pub started_at: String,
-    pub elapsed_secs: i64,
-}
-
-/// What a conversation is doing right now (mirror of `SessionActivity`).
-#[derive(Debug, Serialize)]
-pub struct ChatActivity {
-    pub live: bool,
-    pub streaming: bool,
-    pub pending_permissions: usize,
-    pub monitors: usize,
-    pub bash_tasks: usize,
-}
-
-/// A conversation that is doing something.
-#[derive(Debug, Serialize)]
-pub struct ChatSessionActivity {
-    pub session_id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_slug: Option<String>,
-    pub message_count: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cost_usd: Option<f64>,
-    pub updated_at: String,
-    pub idle_secs: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preview: Option<String>,
-    pub activity: ChatActivity,
-}
-
-/// Body of `GET /api/activity/snapshot`.
-#[derive(Debug, Serialize)]
-pub struct ActivitySnapshot {
-    /// When the snapshot was taken, so a client can tell a fresh "nothing is
-    /// running" from a response it failed to refresh.
-    pub generated_at: String,
-    /// Sequence number the client must pass to `/ws/activity?last_seq=…` to
-    /// receive only what happened after this snapshot.
-    pub last_event_seq: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workspace_slug: Option<String>,
-    pub counts: ActivityCounts,
-    pub plan_runs: Vec<PlanRunActivity>,
-    pub protocol_runs: Vec<ProtocolRunActivity>,
-    pub chat_sessions: Vec<ChatSessionActivity>,
 }
 
 /// `snake_case` wire name of a serde-serializable enum, without a panic path.

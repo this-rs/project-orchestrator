@@ -22,3 +22,4 @@ pub mod shell;
 pub mod talk;
 pub mod texts;
 pub mod ui;
+pub mod wire;

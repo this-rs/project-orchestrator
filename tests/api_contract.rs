@@ -7131,6 +7131,62 @@ async fn test_plan_without_runs(graph: &MockGraphStore) -> Uuid {
     plan.id
 }
 
+/// Whoever starts a plan does not always know where its project is.
+#[tokio::test]
+async fn a_plan_runs_where_its_project_is() {
+    let _alone = alone_with_the_runner().await;
+    under_way(None).await;
+    let graph = Arc::new(MockGraphStore::new());
+    let (dir, _, plan, done) = a_plan_to_run(&graph, TaskStatus::Completed).await;
+    let mut nowhere = test_plan();
+    nowhere.project_id = None;
+    graph.create_plan(&nowhere).await.unwrap();
+    let mut failed = test_task();
+    failed.status = TaskStatus::Failed;
+    graph.create_task(nowhere.id, &failed).await.unwrap();
+    let api = Api::running(graph.clone()).await;
+    let here = || Some(json!({"cwd": "."}));
+
+    let (status, start) = api
+        .ask("POST", &format!("/api/plans/{plan}/run"), here())
+        .await;
+    assert_eq!(status, 202, "{start}");
+    let ended = until(&api, &format!("/api/plans/{plan}/runs"), |runs| {
+        runs[0]["status"] != "running"
+    })
+    .await;
+    let said = ["status", "completed_tasks", "cwd"];
+    assert_eq!(
+        json!(said.map(|f| ended[0][f].clone())),
+        json!(["completed", [done], dir.path()])
+    );
+    under_way(None).await;
+
+    // One that has no place is refused before anything starts: it was said to be on its way, and was cancelled at once.
+    let (nowhere, failed) = (nowhere.id, failed.id);
+    let why = format!("Plan {nowhere} has no project: a run needs one to know where to execute");
+    for (at, with) in [
+        (format!("/api/plans/{nowhere}/run"), here()),
+        (
+            format!("/api/plans/{nowhere}/run/tasks/{failed}/retry"),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            api.ask("POST", &at, with).await,
+            error(StatusCode::BAD_REQUEST, &why),
+            "{at}"
+        );
+    }
+    let runs = api.get(&format!("/api/plans/{nowhere}/runs")).await;
+    assert_eq!(runs, (200, json!([])));
+    let task = graph.get_task(failed).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Failed);
+    let plan = graph.get_plan(nowhere).await.unwrap().unwrap();
+    assert_eq!(plan.status, test_plan().status);
+    under_way(None).await;
+}
+
 #[tokio::test]
 async fn a_task_that_failed_is_tried_again() {
     let _alone = alone_with_the_runner().await;

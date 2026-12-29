@@ -8,6 +8,8 @@
 //! else moves.
 
 pub mod accounts;
+pub mod activity;
+pub mod attention;
 pub mod catalog;
 pub mod code;
 pub mod consent;
