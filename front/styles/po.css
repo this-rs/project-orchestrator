@@ -225,6 +225,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
   border-color: var(--po-line-strong); border-radius: 10px; background: var(--po-card); text-overflow: ellipsis; }
 .po-select > .po-icon { position: absolute; inset-inline-end: 11px; top: 50%; translate: 0 -50%; color: var(--po-ink-3); pointer-events: none; }
 .po-more { display: block; margin: 16px auto 0; }
+.po-more + .po-group { margin-top: 24px; }
 .po-mode { flex: none; }
 .vw-bouton.po-mode { min-height: 38px; }
 .po-phone { display: flex; flex-wrap: wrap; align-items: center; gap: 20px; }
@@ -298,6 +299,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-fact > .po-icon + bdi { color: var(--po-ink-2); }
 .po-fact > bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .po-fact > span { display: grid; }
+.po-fact--whole { max-width: 100%; }
+.po-fact--whole > bdi { white-space: normal; }
 .po-tag { padding: 1px 6px; border: 1px solid var(--po-line-strong); border-radius: 5px; color: var(--po-ink-2); font-size: 11px; }
 .po-status { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; white-space: nowrap; }
 .po-status > .po-icon { width: 14px; height: 14px; }

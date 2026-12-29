@@ -56,7 +56,16 @@ impl EventTrigger {
     /// 2. If `action_pattern` is set, the event's action (snake_case) must match exactly.
     /// 3. If `payload_conditions` is set, each key-value pair must be present in the event payload.
     /// 4. If `project_scope` is set, the event's `project_id` must match.
+    ///
+    /// Not every event says its project: whoever can read it asks [`answers_to`](Self::answers_to), then compares it.
     pub fn matches(&self, event: &CrudEvent) -> bool {
+        let its = event.project_id.as_deref();
+        let is_its = |scope: Uuid| its.is_some_and(|its| its == scope.to_string());
+        self.answers_to(event) && self.project_scope.is_none_or(is_its)
+    }
+
+    /// The same, whatever project the event is of.
+    pub fn answers_to(&self, event: &CrudEvent) -> bool {
         // 1. Check entity_type_pattern
         if let Some(ref pattern) = self.entity_type_pattern {
             let entity_type_str = serde_json::to_string(&event.entity_type)
@@ -79,19 +88,7 @@ impl EventTrigger {
             }
         }
 
-        // 3. Check project_scope
-        if let Some(scope) = self.project_scope {
-            match &event.project_id {
-                Some(pid) => {
-                    if pid != &scope.to_string() {
-                        return false;
-                    }
-                }
-                None => return false,
-            }
-        }
-
-        // 4. Check payload_conditions
+        // 3. Check payload_conditions
         if let Some(ref conditions) = self.payload_conditions {
             if let Some(cond_obj) = conditions.as_object() {
                 let payload = &event.payload;

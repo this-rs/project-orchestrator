@@ -1530,13 +1530,32 @@ impl AgentSessionHandle {
             self.question_open.store(true, Ordering::SeqCst);
         }
         match &event {
-            ChatEvent::StreamDelta { text, .. } => self.streaming_text.lock().await.push_str(text),
+            ChatEvent::StreamDelta {
+                text,
+                parent_tool_use_id: None,
+                ..
+            } => self.streaming_text.lock().await.push_str(text),
+            // What a sub-agent writes is not of the answer: it is told whole, with its call.
+            ChatEvent::StreamDelta { .. } => {}
             // `active_tasks_update` is a snapshot, never replayed (the client reads
             // `GET .../background-tasks` when it joins), as on the Claude Code engine.
             ChatEvent::StreamingStatus { .. }
             | ChatEvent::PendingQueue { .. }
             | ChatEvent::ActiveTasksUpdate { .. } => {}
-            other => self.streaming_events.lock().await.push(other.clone()),
+            other => {
+                // Whoever joins now reads both at once: what came word by word is in one or in the other.
+                let mut text = self.streaming_text.lock().await;
+                if matches!(
+                    other,
+                    ChatEvent::AssistantText {
+                        parent_tool_use_id: None,
+                        ..
+                    } | ChatEvent::Result { .. }
+                ) {
+                    text.clear();
+                }
+                self.streaming_events.lock().await.push(other.clone());
+            }
         }
         // The write of this event, when it is one the store keeps: started here, waited
         // for after the broadcast below.

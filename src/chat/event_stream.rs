@@ -179,6 +179,17 @@ pub(crate) struct Followed {
     pub programs: RuntimeWatch,
     /// What the picture of the turn under way gave already, and comes once more.
     pub given: HashSet<String>,
+    /// The turn that was under way ended while one looked at it, and was given with its end.
+    pub over: Option<Over>,
+}
+
+/// A turn that was given whole can still be told, from where one began to listen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Over {
+    /// It was under way when one looked: its beginning can be told too.
+    Seen,
+    /// It was over by then.
+    Before,
 }
 
 impl Followed {
@@ -227,12 +238,36 @@ impl Followed {
 
     /// Whether the picture of the turn gave it already. The picture is of no use once the turn is over.
     fn was_given(&mut self, event: &ChatEvent) -> bool {
-        if self.given.is_empty() {
+        if self.given.is_empty() && self.over.is_none() {
             return false;
         }
-        let given = event.fingerprint().is_some_and(|it| self.given.remove(&it));
-        if !given && matches!(event, ChatEvent::Result { .. }) {
-            self.given.clear();
+        let mark = event.fingerprint();
+        let is_new = mark.as_ref().is_some_and(|it| !self.given.contains(it));
+        let given = mark.is_some_and(|it| self.given.remove(&it));
+        let Some(over) = self.over else {
+            if matches!(event, ChatEvent::Result { .. }) {
+                self.given.clear();
+            }
+            return given;
+        };
+        match event {
+            // Its words were given as a text, and its end with it.
+            ChatEvent::StreamDelta { .. } => return true,
+            ChatEvent::StreamingStatus { is_streaming: true } if over == Over::Seen => return true,
+            ChatEvent::Result { .. } => {
+                self.given.clear();
+                self.over = None;
+                return true;
+            }
+            ChatEvent::StreamingStatus { is_streaming } => {
+                if !is_streaming {
+                    self.given.clear();
+                }
+                self.over = None;
+            }
+            // Something else is said: it is another turn.
+            _ if is_new => self.over = None,
+            _ => {}
         }
         given
     }
@@ -282,6 +317,91 @@ pub(crate) async fn follow(
         elsewhere: elsewhere(transport, session_id).await,
         programs,
         given: HashSet::new(),
+        over: None,
+    }
+}
+
+fn is_the_end(event: &ChatEvent) -> bool {
+    matches!(event, ChatEvent::Result { .. })
+}
+
+/// Whether only a turn says it: after the end of one, it is the next one.
+fn is_of_a_turn(event: &ChatEvent) -> bool {
+    matches!(
+        event,
+        ChatEvent::UserMessage { .. }
+            | ChatEvent::AssistantText { .. }
+            | ChatEvent::Thinking { .. }
+            | ChatEvent::ToolUse { .. }
+    )
+}
+
+/// What the client has of a conversation, as it is sent to it.
+#[derive(Default)]
+struct Kept {
+    /// The rank of the last event that it has.
+    known: i64,
+    /// The marks of what was sent, that a subscription can tell again.
+    given: HashSet<String>,
+    /// The marks of what was said since a turn last ended.
+    since: HashSet<String>,
+    /// A turn ended.
+    ended: bool,
+    /// Nothing of another turn was said after it.
+    over: bool,
+}
+
+impl Kept {
+    fn takes(&mut self, event: &ChatEvent) {
+        if is_the_end(event) {
+            self.since.clear();
+            (self.ended, self.over) = (true, true);
+            return;
+        }
+        if is_of_a_turn(event) {
+            self.over = false;
+        }
+        let mark = event.fingerprint();
+        self.since.extend(mark.clone());
+        self.given.extend(mark);
+    }
+
+    /// Whether the end of these events, that are of one turn, is among what it has.
+    fn has_the_end_of(&self, turn: &[ChatEvent]) -> bool {
+        let is_since = |it: &ChatEvent| it.fingerprint().is_some_and(|it| self.since.contains(&it));
+        self.ended && !turn.iter().any(is_since)
+    }
+}
+
+/// What a turn has said so far, by the program that runs it.
+#[derive(Default)]
+struct Picture {
+    is_streaming: bool,
+    text: String,
+    events: Vec<ChatEvent>,
+}
+
+/// What there is to send of a picture, now that one knows what is kept, and whether its turn is over. It is taken a moment
+/// before what is kept is read: a turn that ended meanwhile is in both, and is told once. `ends`: its end is in what was
+/// read since.
+fn trims(mut picture: Picture, kept: &Kept, ends: bool) -> (Picture, Option<Over>) {
+    if !picture.is_streaming {
+        return (Picture::default(), ends.then_some(Over::Before));
+    }
+    match picture.events.iter().rposition(is_the_end) {
+        // It was going on, and ended since: all of it is kept.
+        None if ends => (Picture::default(), Some(Over::Seen)),
+        None => (picture, None),
+        Some(end) => {
+            // Its program has not said yet that it waits: nothing goes on, unless another turn began.
+            let begins = picture.events[end + 1..].iter().any(is_of_a_turn);
+            let is_over = !begins && picture.text.is_empty();
+            picture.is_streaming = !is_over;
+            if kept.has_the_end_of(&picture.events[..end]) {
+                picture.events.drain(..=end);
+            }
+            (picture, is_over.then_some(Over::Seen))
+        }
     }
 }
 
@@ -313,24 +433,26 @@ pub(crate) async fn catch_up<S: FrameSink>(
     // history via REST and only needs the live streaming snapshot).
     const SKIP_REPLAY_THRESHOLD: i64 = 1_000_000_000_000;
 
-    // The last event that the client has.
-    let mut known = last_event;
-    let mut given = HashSet::new();
     let journal = transport.and_then(|transport| transport.as_journal());
     let replays = last_event < SKIP_REPLAY_THRESHOLD;
+    let mut kept = Kept {
+        known: last_event,
+        ..Default::default()
+    };
     if replays {
         // The journal has its own durable cursor space. A reconnect on that
         // transport never falls back to the graph's unrelated event sequence.
         if let Some(journal) = journal {
-            known = replay_journal(sink, journal, session_id, known, &mut given).await?;
+            replay_journal(sink, journal, session_id, &mut kept).await?;
         } else {
+            // From the last one that the client has, that is not sent again: it says whether a turn ended with it.
             let events = chat_manager
-                .get_events_since(session_id, last_event)
+                .get_events_since(session_id, (last_event - 1).max(0))
                 .await
                 .unwrap_or_default();
 
             if !events.is_empty() {
-                known = replay(sink, &events, known, &mut given).await?;
+                replay(sink, &events, &mut kept).await?;
             } else if last_event == 0 {
                 // Fallback: load from Nexus SDK for pre-migration sessions.
                 match chat_manager
@@ -338,8 +460,9 @@ pub(crate) async fn catch_up<S: FrameSink>(
                     .await
                 {
                     Ok(loaded) => {
+                        replay(sink, &loaded.events, &mut kept).await?;
                         // They are of the old program: what is kept from now on has ranks of its own.
-                        replay(sink, &loaded.events, known, &mut given).await?;
+                        kept.known = last_event;
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -352,7 +475,7 @@ pub(crate) async fn catch_up<S: FrameSink>(
             }
         }
         // What was said while it was read is told by the subscription, or by the second reading.
-        given.clear();
+        kept.given.clear();
     }
 
     // ====================================================================
@@ -373,15 +496,21 @@ pub(crate) async fn catch_up<S: FrameSink>(
     // ====================================================================
     // Phase 1.5b: streaming snapshot, taken AFTER subscribe.
     // ====================================================================
-    let (mut is_currently_streaming, mut partial_text, mut streaming_events) =
-        chat_manager.get_streaming_snapshot(session_id).await;
+    let (is_streaming, text, events) = chat_manager.get_streaming_snapshot(session_id).await;
+    let mut picture = Picture {
+        is_streaming,
+        text,
+        events,
+    };
 
-    if !is_currently_streaming {
+    if !picture.is_streaming {
         if let Some(transport) = transport {
             if let Some(snapshot) = transport.request_streaming_snapshot(session_id).await {
-                is_currently_streaming = snapshot.is_streaming;
-                partial_text = snapshot.partial_text;
-                streaming_events = snapshot.events;
+                picture = Picture {
+                    is_streaming: snapshot.is_streaming,
+                    text: snapshot.partial_text,
+                    events: snapshot.events,
+                };
             }
         }
     }
@@ -389,46 +518,52 @@ pub(crate) async fn catch_up<S: FrameSink>(
     // What was kept since the replay began, and that nobody heard here: the
     // subscription began after it was said. It is read after the snapshot: a turn
     // that was over by then is all kept, and one that was not is all in the snapshot.
+    let mut ends = false;
     if replays {
+        // Whether a turn ends in what is read now, and not in what was there before.
+        kept.over = false;
         if let Some(journal) = journal {
-            replay_journal(sink, journal, session_id, known, &mut given).await?;
+            replay_journal(sink, journal, session_id, &mut kept).await?;
         } else {
-            let late = chat_manager.get_events_since(session_id, known).await;
-            replay(sink, &late.unwrap_or_default(), known, &mut given).await?;
+            let late = chat_manager.get_events_since(session_id, kept.known).await;
+            replay(sink, &late.unwrap_or_default(), &mut kept).await?;
+        }
+        ends = kept.over;
+    }
+    // One that ended while it was read is in both: it is told once.
+    let (picture, over) = trims(picture, &kept, ends);
+
+    // Accumulated structured events (tool_use, tool_result, assistant_text…)
+    // that occurred during the current stream.
+    for event in &picture.events {
+        // A ChatEvent is plain data (strings, uuids, numbers, bools): its
+        // serialization cannot fail, so this documents the invariant rather
+        // than carrying an untestable error branch.
+        let mut val =
+            serde_json::to_value(event).expect("a ChatEvent is always serializable to JSON");
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("seq".to_string(), serde_json::json!(0));
+            obj.insert("replaying".to_string(), serde_json::json!(true));
+        }
+        if !sink.send_frame(val).await {
+            return Err(Disconnected);
         }
     }
 
-    if is_currently_streaming {
-        // Accumulated structured events (tool_use, tool_result, assistant_text…)
-        // that occurred during the current stream.
-        for event in &streaming_events {
-            // A ChatEvent is plain data (strings, uuids, numbers, bools): its
-            // serialization cannot fail, so this documents the invariant rather
-            // than carrying an untestable error branch.
-            let mut val =
-                serde_json::to_value(event).expect("a ChatEvent is always serializable to JSON");
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("seq".to_string(), serde_json::json!(0));
-                obj.insert("replaying".to_string(), serde_json::json!(true));
-            }
-            if !sink.send_frame(val).await {
-                return Err(Disconnected);
-            }
+    // Accumulated stream_delta text as a single partial_text snapshot.
+    if !picture.text.is_empty() {
+        let partial_msg = serde_json::json!({
+            "type": "partial_text",
+            "content": picture.text,
+            "seq": 0,
+            "replaying": true,
+        });
+        if !sink.send_frame(partial_msg).await {
+            return Err(Disconnected);
         }
+    }
 
-        // Accumulated stream_delta text as a single partial_text snapshot.
-        if !partial_text.is_empty() {
-            let partial_msg = serde_json::json!({
-                "type": "partial_text",
-                "content": partial_text,
-                "seq": 0,
-                "replaying": true,
-            });
-            if !sink.send_frame(partial_msg).await {
-                return Err(Disconnected);
-            }
-        }
-
+    if picture.is_streaming {
         let status_msg = serde_json::json!({
             "type": "streaming_status",
             "is_streaming": true,
@@ -460,9 +595,8 @@ pub(crate) async fn catch_up<S: FrameSink>(
 
     // Fingerprint dedup for the subscribe→snapshot micro-window: what the second
     // reading and the snapshot gave can still come by the subscription.
-    if is_currently_streaming {
-        given.extend(streaming_events.iter().filter_map(ChatEvent::fingerprint));
-    }
+    let mut given = kept.given;
+    given.extend(picture.events.iter().filter_map(ChatEvent::fingerprint));
 
     let replay_complete = serde_json::json!({ "type": "replay_complete" });
     if !sink.send_frame(replay_complete).await {
@@ -474,27 +608,33 @@ pub(crate) async fn catch_up<S: FrameSink>(
         elsewhere,
         programs,
         given,
+        over,
     })
 }
 
-/// Sends what is kept, in order, and answers the rank of the last one. `given` gets the marks of what was sent.
+/// Sends what is kept, in order. What the client has already is only looked at.
 async fn replay<S: FrameSink>(
     sink: &mut S,
     events: &[ChatEventRecord],
-    known: i64,
-    given: &mut HashSet<String>,
-) -> Result<i64, Disconnected> {
+    kept: &mut Kept,
+) -> Result<(), Disconnected> {
+    let before = kept.known;
     for event in events {
-        let Some(frame) = replayed_frame(event) else {
-            continue;
-        };
-        if !sink.send_frame(frame).await {
-            return Err(Disconnected);
+        let is_known = event.seq > 0 && event.seq <= before;
+        if !is_known {
+            let Some(frame) = replayed_frame(event) else {
+                continue;
+            };
+            if !sink.send_frame(frame).await {
+                return Err(Disconnected);
+            }
         }
-        let said = serde_json::from_str::<ChatEvent>(&event.data).ok();
-        given.extend(said.and_then(|said| said.fingerprint()));
+        if let Ok(said) = serde_json::from_str(&event.data) {
+            kept.takes(&said);
+        }
+        kept.known = kept.known.max(event.seq);
     }
-    Ok(events.iter().map(|event| event.seq).fold(known, i64::max))
+    Ok(())
 }
 
 /// Replay only this session from the journal's shared cursor space. Report
@@ -503,10 +643,9 @@ async fn replay_journal<S: FrameSink>(
     sink: &mut S,
     journal: &JournalTransport,
     session_id: &str,
-    since: i64,
-    given: &mut HashSet<String>,
-) -> Result<i64, Disconnected> {
-    let mut known = since;
+    kept: &mut Kept,
+) -> Result<(), Disconnected> {
+    let since = kept.known;
     match journal.replay(since.max(0) as u64) {
         Ok(events) => {
             for entry in events
@@ -523,8 +662,8 @@ async fn replay_journal<S: FrameSink>(
                 if !sink.send_frame(frame).await {
                     return Err(Disconnected);
                 }
-                given.extend(entry.event.fingerprint());
-                known = known.max(entry.cursor as i64);
+                kept.takes(&entry.event);
+                kept.known = kept.known.max(entry.cursor as i64);
             }
         }
         Err(ReplayError::CursorTooOld { oldest, requested }) => {
@@ -544,10 +683,10 @@ async fn replay_journal<S: FrameSink>(
             // It is said once: from here, only what comes is told.
             let retained = journal.replay(oldest.saturating_sub(1)).unwrap_or_default();
             let last = retained.last().map_or(oldest, |entry| entry.cursor);
-            known = known.max(last as i64);
+            kept.known = kept.known.max(last as i64);
         }
     }
-    Ok(known)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -607,6 +746,7 @@ mod tests {
             elsewhere: None,
             programs: programs.watch("it"),
             given,
+            over: None,
         };
         (it, programs)
     }
@@ -824,6 +964,196 @@ mod tests {
         assert!(followed.was_given(&text("Done.")));
         assert!(!followed.was_given(&text("Done.")));
         assert!(!followed.was_given(&text("I look.")));
+    }
+
+    fn text(content: &str) -> ChatEvent {
+        ChatEvent::AssistantText {
+            content: content.to_string(),
+            parent_tool_use_id: None,
+        }
+    }
+
+    fn word(text: &str) -> ChatEvent {
+        ChatEvent::StreamDelta {
+            text: text.to_string(),
+            parent_tool_use_id: None,
+            turn_id: None,
+            offset: None,
+        }
+    }
+
+    fn end() -> ChatEvent {
+        let end = serde_json::json!({"type": "result", "session_id": "it", "duration_ms": 1, "subtype": "success"});
+        serde_json::from_value(end).unwrap()
+    }
+
+    fn status(is_streaming: bool) -> ChatEvent {
+        ChatEvent::StreamingStatus { is_streaming }
+    }
+
+    /// A turn that ends between the picture that is taken of it and the reading of what is kept was in both: its answer was
+    /// shown twice, the second time as one that is still being written, until one came back to the conversation.
+    #[tokio::test]
+    async fn a_turn_that_ends_while_one_joins_it_is_told_once() {
+        let state = mock_app_state();
+        let store = state.neo4j.clone();
+        let manager =
+            ChatManager::new_without_memory(state.neo4j, state.meili, test_support::chat_config());
+        let session = crate::test_helpers::test_chat_session(None);
+        store.create_chat_session(&session).await.unwrap();
+        let record = |seq: i64, event: ChatEvent| ChatEventRecord {
+            id: Uuid::new_v4(),
+            session_id: session.id,
+            seq,
+            event_type: event.event_type().to_string(),
+            data: serde_json::to_string(&event).unwrap(),
+            created_at: Utc::now(),
+        };
+        let begins = vec![record(1, says("go"))];
+        store.store_chat_events(session.id, begins).await.unwrap();
+        let sid = session.id.to_string();
+        test_support::insert_mock_cli_session(&manager, &sid).await;
+        set_streaming(&manager, &sid, "I look.", false).await;
+
+        let mut sink = EndsMeanwhile {
+            sent: Vec::new(),
+            store,
+            late: vec![record(2, text("I look.")), record(3, end())],
+        };
+        let mut followed = catch_up(&manager, None, &sid, 0, &mut sink).await.unwrap();
+        let kinds = |sent: &[Value]| -> Vec<String> {
+            let kinds = sent.iter().filter_map(|it| it["type"].as_str());
+            kinds
+                .filter(|it| *it != "pending_queue")
+                .map(str::to_string)
+                .collect()
+        };
+        let whole = ["user_message", "assistant_text", "result"];
+        let all: Vec<&str> = whole.into_iter().chain(["replay_complete"]).collect();
+        assert_eq!(kinds(&sink.sent), all);
+        // What the subscription has of it is not said again, and the next turn is.
+        for told in [word("I "), word("look."), text("I look."), end()] {
+            assert!(followed.was_given(&told), "{told:?}");
+        }
+        for new in [status(false), says("go"), status(true), word("I "), end()] {
+            assert!(!followed.was_given(&new), "{new:?}");
+        }
+
+        // Whoever comes back with all of it, before its program says that it waits, is told nothing.
+        {
+            let sessions = manager.active_sessions.read().await;
+            let events = &sessions[&sid].streaming_events;
+            *events.lock().await = vec![text("I look."), end()];
+            sessions[&sid].streaming_text.lock().await.clear();
+        }
+        let mut sink = VecSink(Vec::new());
+        catch_up(&manager, None, &sid, 3, &mut sink).await.unwrap();
+        assert_eq!(kinds(&sink.0), ["replay_complete"]);
+        // One that has not its end is told it, and not its words again.
+        let mut sink = VecSink(Vec::new());
+        catch_up(&manager, None, &sid, 2, &mut sink).await.unwrap();
+        assert_eq!(kinds(&sink.0), ["result", "replay_complete"]);
+    }
+
+    #[test]
+    fn a_picture_says_what_is_not_kept_yet() {
+        let kept = |events: &[ChatEvent]| {
+            let mut kept = Kept::default();
+            events.iter().for_each(|it| kept.takes(it));
+            kept
+        };
+        let picture = |text: &str, events: &[ChatEvent]| Picture {
+            is_streaming: true,
+            text: text.to_string(),
+            events: events.to_vec(),
+        };
+        let marks = |events: &[ChatEvent]| -> Vec<String> {
+            events
+                .iter()
+                .map(|it| it.event_type().to_string())
+                .collect()
+        };
+        let before = [says("one"), text("First."), end()];
+        let now = [
+            says("one"),
+            text("First."),
+            end(),
+            says("two"),
+            text("Second."),
+        ];
+        let done = [text("Second."), end()];
+        for (it, kept, ends, is_streaming, events, over) in [
+            // It goes on.
+            (
+                picture("Thi", &[text("Second.")]),
+                kept(&now),
+                false,
+                true,
+                vec!["assistant_text"],
+                None,
+            ),
+            (
+                picture("Thi", &[]),
+                kept(&before),
+                false,
+                true,
+                vec![],
+                None,
+            ),
+            // Its end is not kept yet: the picture says it.
+            (
+                picture("", &done),
+                kept(&now),
+                false,
+                false,
+                vec!["assistant_text", "result"],
+                Some(Over::Seen),
+            ),
+            // It is.
+            (
+                picture("", &[text("First."), end()]),
+                kept(&before),
+                true,
+                false,
+                vec![],
+                Some(Over::Seen),
+            ),
+            // The next one began already.
+            (
+                picture("", &[text("First."), end(), says("two")]),
+                kept(&now[..4]),
+                false,
+                true,
+                vec!["user_message"],
+                None,
+            ),
+            // It ended after the picture.
+            (
+                picture("Seco", &[]),
+                kept(&before),
+                true,
+                false,
+                vec![],
+                Some(Over::Seen),
+            ),
+        ] {
+            let (left, was) = trims(it, &kept, ends);
+            assert_eq!(
+                (left.is_streaming, marks(&left.events), was),
+                (
+                    is_streaming,
+                    events.iter().map(|it: &&str| it.to_string()).collect(),
+                    over
+                )
+            );
+        }
+        let idle = Picture {
+            is_streaming: false,
+            ..picture("left", &done)
+        };
+        let (left, was) = trims(idle, &kept(&before), true);
+        assert!(left.events.is_empty() && left.text.is_empty());
+        assert_eq!(was, Some(Over::Before));
     }
 
     #[tokio::test]

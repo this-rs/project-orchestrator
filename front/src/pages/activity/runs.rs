@@ -80,9 +80,20 @@ pub fn Marks(waves: Vec<WaveSummaryDto>) -> impl IntoView {
     })
 }
 
-/// How a run of a plan stands, by its word on the wire.
-pub fn run_stands(status: &str) -> AnyView {
-    let (tone, says) = match status {
+/// All that a run of a plan can be, by its word on the wire.
+pub const RUN_IS: [&str; 7] = [
+    "running",
+    "completed",
+    "completed_with_errors",
+    "failed",
+    "cancelled",
+    "budget_exceeded",
+    "interrupted",
+];
+
+/// What a run of a plan is, by its word on the wire.
+pub fn run_is(status: &str) -> (Tone, String) {
+    match status {
         "running" => (Tone::Progress, tr!("siteRest.runner.runState.running")),
         "completed" => (Tone::Success, tr!("siteRest.runner.runState.completed")),
         "completed_with_errors" => (Tone::Warning, tr!("front.now.withErrors")),
@@ -94,7 +105,12 @@ pub fn run_stands(status: &str) -> AnyView {
         ),
         "interrupted" => (Tone::Warning, tr!("siteRest.runner.runState.interrupted")),
         other => (Tone::Neutral, words::spelled(other)),
-    };
+    }
+}
+
+/// How a run of a plan stands.
+pub fn run_stands(status: &str) -> AnyView {
+    let (tone, says) = run_is(status);
     view! { <span class=format!("po-status {}", tone.class())>{icon(tone.icon())}{says}</span> }
         .into_any()
 }

@@ -2,6 +2,7 @@
 
 mod activity;
 mod agenda;
+mod automation;
 pub mod conversations;
 mod decision;
 mod decisions;
@@ -35,11 +36,13 @@ mod skill;
 mod skills;
 mod task;
 mod tasks;
+mod triggers;
 mod vault;
 mod workspaces;
 
 pub use activity::{Activity, Conversation};
 pub use agenda::Today;
+pub use automation::Automation;
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
@@ -52,8 +55,7 @@ pub use notes::Notes;
 pub use objective::{ObjectiveOfProject, ObjectiveOfWorkspace};
 pub use objectives::Objectives;
 pub use operations::{
-    Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Sharing,
-    Trajectory, Triggers,
+    Admin, Architecture, Code, Deployments, McpFederation, NeuralRouting, Sharing, Trajectory,
 };
 pub use persona::Persona;
 pub use personas::Personas;
@@ -72,5 +74,6 @@ pub use skill::Skill;
 pub use skills::Skills;
 pub use task::Task;
 pub use tasks::Tasks;
+pub use triggers::Triggers;
 pub use vault::Vault;
 pub use workspaces::{Overview, Workspaces};

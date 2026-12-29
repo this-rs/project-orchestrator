@@ -164,6 +164,8 @@ impl Concept {
                 | Protocols
                 | FeatureGraphs
                 | Activity
+                | Automation
+                | Triggers
         )
     }
 
@@ -391,7 +393,7 @@ mod tests {
     #[test]
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
-        assert_eq!(Triggers.at("atelier"), "/workspace/atelier/triggers");
+        assert_eq!(Deployments.at("atelier"), "/workspace/atelier/deployments");
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"

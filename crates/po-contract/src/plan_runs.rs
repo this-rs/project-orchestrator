@@ -14,6 +14,9 @@ use crate::tasks::TaskStatus;
 pub struct PlanRunSeen {
     pub run_id: Uuid,
     pub plan_id: Uuid,
+    /// What its plan is called, in the list of every run: `GET /api/runs`. Empty: that plan is gone.
+    #[serde(default)]
+    pub plan_title: String,
     pub total_tasks: usize,
     /// From 1; 0: no wave has begun.
     pub current_wave: usize,

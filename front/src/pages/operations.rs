@@ -94,36 +94,6 @@ pub fn Trajectory() -> impl IntoView {
     view! {<Page title=Concept::Trajectory.name()>{show}<More list=plans /></Page>}
 }
 
-const RUNS: usize = 50;
-#[component]
-pub fn Automation() -> impl IntoView {
-    let here = Here::using();
-    let offset = RwSignal::new(0usize);
-    let live = live::using();
-    let read = reading(move || {
-        live.follow(EntityType::Plan);
-        live.follow(EntityType::Runner);
-        let start = offset.get();
-        let at = format!(
-            "/api/runs?workspace_slug={}&limit={}&offset={start}",
-            encoded(&here.slug.read()),
-            RUNS + 1
-        );
-        async move { Ok((start, api::get::<Vec<op::Run>>(&at).await?)) }
-    });
-    let results = show(read, move |(start, mut runs)| {
-        let more = runs.len() > RUNS;
-        runs.truncate(RUNS);
-        let list = run_rows(here, runs);
-        view!{
-            {list}
-            <button type="button" class="vw-bouton" disabled=start==0 on:click=move |_| offset.set(start.saturating_sub(RUNS))>{tr!("front.ops.previous")}</button>
-            <button type="button" class="vw-bouton" disabled=!more on:click=move |_| offset.set(start+RUNS)>{tr!("front.ops.next")}</button>
-        }.into_any()
-    });
-    view! { <Page title=Concept::Automation.name() action=ViewFnOnce::from(move ||refresh(read))>{results}</Page> }
-}
-
 #[component]
 pub fn Code() -> impl IntoView {
     let here = Here::using();
@@ -346,29 +316,6 @@ fn switch<T: Clone + Send + Sync + 'static>(
 }
 
 #[component]
-pub fn Triggers() -> impl IntoView {
-    project_page(Concept::Triggers, |p| {
-        let at = format!("/api/event-triggers?project_id={}", p.id);
-        let read = load::<Vec<op::Trigger>>(at, &[EntityType::Trigger]);
-        let body = show(read, move |mut items| {
-            items.retain(|t| t.project_scope.is_none_or(|id| id == p.id));
-            rows(items, move |t| {
-                let global = t.project_scope.is_none();
-                let who = t.entity_type_pattern.as_deref().unwrap_or("*");
-                let when = t.action_pattern.as_deref().unwrap_or("*");
-                let info = format!("{} · {who} / {when} · {} s", on(t.enabled), t.cooldown_secs);
-                let action = (!global)
-                    .then(|| switch(read, format!("/api/event-triggers/{}", t.id), t.enabled));
-                view! { <Row title=t.name says=info facts=ViewFnOnce::from(move ||view!{
-                    {global.then(||tr!("front.ops.global"))} {action}
-                }) /> }
-            })
-        });
-        view! {{refresh(read)} {body}}.into_any()
-    })
-}
-
-#[component]
 pub fn Sharing() -> impl IntoView {
     project_page(Concept::Sharing, |p| {
         let at = format!("/api/projects/{}/sharing", encoded(&p.slug));
@@ -459,23 +406,4 @@ pub fn Admin() -> impl IntoView {
         {job("Embeddings".into(),"embeddings")}
         {job(tr!("intelDashboard.stats.synapses"),"synapses")}
     </Page> }
-}
-
-fn run_rows(here: Here, runs: Vec<op::Run>) -> AnyView {
-    rows(runs, move |run| {
-        let progress = format!(
-            "{} · {}/{} · {} {}",
-            run.status,
-            run.completed_tasks.len(),
-            run.total_tasks,
-            run.failed_tasks.len(),
-            tr!("ui.status.failed")
-        );
-        let when = run.started_at.timestamp_millis();
-        view! {
-            <Row title=run.plan_title href=here.one(Concept::Plans,run.plan_id) says=run.current_task_title.unwrap_or_default()
-            trailing=ViewFnOnce::from(move ||view!{ <RelativeTime ms=when /> })
-            facts=ViewFnOnce::from(move ||view!{<span>{progress}</span>}) />
-        }
-    })
 }
