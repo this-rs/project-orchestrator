@@ -125,8 +125,8 @@ impl PlanManager {
 
         // Several at a time: on Obrain, each waits for the write of the code that is under way, and
         // together they wait for one.
-        let tasks = self.neo4j.get_plan_tasks(plan_id).await?;
-        let details = tasks.iter().map(|task| self.get_task_details(task.id));
+        let tasks = self.neo4j.get_plan_tasks(plan_id).await?.into_iter();
+        let details = tasks.map(|task| self.get_task_details(task.id));
         let details = stream::iter(details).buffered(TASKS_AT_A_TIME);
         let task_details = details.try_collect::<Vec<_>>().await?;
         let task_details = task_details.into_iter().flatten().collect();
