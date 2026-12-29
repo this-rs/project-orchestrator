@@ -2,6 +2,7 @@ use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
+use po_contract::deployments::DeploymentStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
 use po_contract::objectives::MilestoneStatus;
 use po_contract::personas::PersonaStatus;
@@ -290,6 +291,32 @@ impl Status for ReleaseStatus {
     }
 }
 
+impl Status for DeploymentStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Pending => Tone::Neutral,
+            Self::Running => Tone::Progress,
+            Self::Succeeded => Tone::Success,
+            Self::Failed => Tone::Danger,
+            Self::RolledBack => Tone::Warning,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Pending => tr!("deployments.status.pending"),
+            Self::Running => tr!("deployments.status.running"),
+            Self::Succeeded => tr!("deployments.status.succeeded"),
+            Self::Failed => tr!("deployments.status.failed"),
+            Self::RolledBack => tr!("deployments.status.rolled_back"),
+        }
+    }
+}
+
 impl Status for PersonaStatus {
     fn all() -> Vec<Self> {
         Self::ALL.to_vec()
@@ -435,6 +462,7 @@ pub fn stands(kind: &str, status: &str) -> AnyView {
         "decision" => of::<DecisionStatus>(status),
         "milestone" | "workspace_milestone" => of::<MilestoneStatus>(status),
         "release" => of::<ReleaseStatus>(status),
+        "deployment" => of::<DeploymentStatus>(status),
         "rfc" => of::<RfcStatus>(status),
         "protocol_run" => of::<RunStatus>(status),
         _ => None,

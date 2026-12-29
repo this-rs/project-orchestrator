@@ -2,6 +2,7 @@
 
 use gloo_net::http::Method;
 use leptos::prelude::*;
+use po_contract::deployments::DeploymentStatus;
 use po_contract::events::EntityType;
 use po_contract::objectives::MilestoneStatus;
 use po_contract::plans::PlanStatus;
@@ -65,6 +66,7 @@ fn states(kind: &str) -> Vec<Choice> {
         "plan" => all::<PlanStatus>(),
         "milestone" => all::<MilestoneStatus>(),
         "release" => all::<ReleaseStatus>(),
+        "deployment" => all::<DeploymentStatus>(),
         "skill" => all::<SkillStatus>(),
         _ => Vec::new(),
     }

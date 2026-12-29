@@ -57,6 +57,7 @@ use crate::test_helpers::{
 
 mod code;
 mod components;
+mod deployments;
 mod features;
 mod personas;
 mod plan_runs;

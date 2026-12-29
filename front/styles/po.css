@@ -183,7 +183,7 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .po-page-head > div { min-width: 0; }
 .po-page-head > .vw-bouton, .po-page-does { flex: none; white-space: nowrap; }
-.po-page-does { display: flex; flex-wrap: wrap; gap: 8px; }
+.po-page-does { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .po-empty .po-page-does { justify-content: center; margin-top: 12px; }
 .po-page-head h1 { font-size: 24px; line-height: 32px; letter-spacing: -.018em; }
 .po-page-count { margin-inline-start: 10px; color: var(--po-ink-3); font-size: 14px; font-weight: 400;
@@ -529,8 +529,9 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 /* These pages have no menu beside them: what one can do goes under the title where there is little room. */
 @media (max-width: 640px) {
   .po-alone .po-page-head { flex-wrap: wrap; }
-  /* Several things to do do not fit beside a title. */
-  .po-page-head:has(> .po-page-does) { flex-wrap: wrap; }
+  /* What one does first goes under a title that leaves it no room. Several things to do never have any. */
+  .po-page-head { flex-wrap: wrap; }
+  .po-page-head > div:first-child { flex: 1 1 50%; min-width: min-content; }
   .po-page-head:has(> .po-page-does) > div { flex: 1 1 100%; }
   .po-alone .po-page-head > div:first-child { flex: 1 1 100%; }
   .po-alone .po-page-head > .vw-bouton { order: -1; }
@@ -946,3 +947,10 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
   .po-system-one > header > h2 { flex: 1; }
   .po-system-one > header > :is(span:not(.po-system-does), .po-link) { order: 1; }
 }
+
+/* Where a project runs. */
+.po-place { display: inline-flex; align-items: center; gap: 5px; min-height: 0; max-width: 100%; }
+.po-place > bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-place > .po-icon { flex: none; width: 12px; height: 12px; }
+.po-place-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 10px 0 0; }
+.po-config { margin: 0; padding: 12px 14px; overflow: auto; border: 1px solid var(--po-line); border-radius: 10px; background: var(--po-card); color: var(--po-ink-2); font: 12px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
