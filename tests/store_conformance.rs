@@ -10988,6 +10988,8 @@ pub mod conformance {
                 ..Default::default()
             };
             store.update_task(t.id, &assigned).await.unwrap();
+            // The clock of a Mac counts microseconds, and the store in memory makes two updates in one.
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
 
         #[derive(Clone, Copy, Default)]
