@@ -462,16 +462,21 @@ impl Introduction {
         } = config;
         info!(server_id = %server_id, transport = client.transport_name(), "Connecting to MCP server");
 
+        // What it said meanwhile tells what it waits for.
+        let too_long = |what: &str| match client.last_words() {
+            Some(said) => anyhow!("{what}: {said}"),
+            None => anyhow!("{what}"),
+        };
         let itself = tokio::time::timeout(TO_INTRODUCE_ITSELF, client.initialize())
             .await
-            .map_err(|_| anyhow!("Initialize handshake timed out (30s)"))?
+            .map_err(|_| too_long("Initialize handshake timed out (30s)"))?
             .map_err(|e| anyhow!("Initialize handshake failed: {}", e))?;
         if let Err(e) = client.initialized_notification().await {
             debug!(error = %e, "Failed to send initialized notification (non-fatal)");
         }
         let tools = tokio::time::timeout(TO_LIST_ITS_TOOLS, client.tools_list())
             .await
-            .map_err(|_| anyhow!("tools/list timed out (15s)"))?
+            .map_err(|_| too_long("tools/list timed out (15s)"))?
             .map_err(|e| anyhow!("tools/list failed: {}", e))?;
 
         // Classified, compared with those of PO, and tried when they only read.
