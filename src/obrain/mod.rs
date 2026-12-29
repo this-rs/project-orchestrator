@@ -1684,6 +1684,39 @@ impl ObrainGraphStore {
         .context("tâche bloquante obrain interrompue")?
     }
 
+    /// What `lire` tells of each of these, by sections ([`Allure`]) between which the others write: for
+    /// a measure over much of the base, which no single state has to answer for. Each section is one
+    /// snapshot ([`Self::lire_instantane`]), so nothing is read half written; what has gone since the
+    /// list was made is for `lire` to pass over.
+    async fn lire_par_sections<T, R, F>(&self, choses: Vec<T>, lire: F) -> Result<Vec<R>>
+    where
+        T: Send + Sync + 'static,
+        R: Send + 'static,
+        F: Fn(&ObrainDB, &Etat, &T) -> Result<Vec<R>> + Send + Sync + 'static,
+    {
+        const AU_PLUS: usize = 1000;
+        let commun = Arc::new((choses, lire));
+        let (mut lus, mut debut, mut allure) = (Vec::new(), 0, Allure::au_plus(AU_PLUS));
+        while debut < commun.0.len() {
+            let fin = commun.0.len().min(debut + allure.section);
+            let section = commun.clone();
+            let lue = self.lire_instantane(move |db, etat| {
+                let depuis = Instant::now();
+                let (choses, lire) = &*section;
+                let mut siens = Vec::new();
+                for chose in &choses[debut..fin] {
+                    siens.extend(lire(db, etat, chose)?);
+                }
+                Ok((siens, depuis.elapsed()))
+            });
+            let (siens, tenu) = lue.await?;
+            lus.extend(siens);
+            allure.apres(fin - debut, tenu);
+            debut = fin;
+        }
+        Ok(lus)
+    }
+
     /// Run a read of the code graph as ONE snapshot, on the blocking pool, holding nobody.
     ///
     /// `choisir` takes from the indexes what the walk needs, under their lock; `lire` then walks the

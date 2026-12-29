@@ -30,7 +30,7 @@
 //!
 //! - The date of each pass is not written on each node: nobody reads it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
@@ -419,42 +419,41 @@ impl ObrainGraphStore {
         &self,
         projet: Uuid,
     ) -> Result<Vec<(String, String, f64)>> {
-        let (synapses, liens) = self
-            .lire_un_etat_du_graphe(0, move |interne| {
-                let etat = crate::obrain::lire_l_etat(interne)?;
-                let (db, contenus) = (&interne.db, etat.code.contenus_de(projet));
-                let mut notes: BTreeMap<NodeId, Uuid> = BTreeMap::new();
-                for (_, fichier) in etat.code.fichiers_de(projet) {
-                    let liees = etat.notes.lisibles(fichier).map(|n| n.id);
-                    notes.extend(liees.filter_map(|id| Some((etat.notes.noeud_de(id)?, id))));
-                }
-                let mut synapses = Vec::new();
-                let mut liens: HashMap<String, Vec<(String, bool)>> = HashMap::new();
-                for (noeud, note) in notes {
-                    for synapse in synapses_de(db, noeud, Direction::Outgoing)? {
-                        let autre = etat.notes.du_noeud(synapse.vers);
-                        let (Some(autre), poids) = (autre, synapse.poids()?) else {
-                            continue;
-                        };
-                        if poids < SYNAPSE_FORTE {
-                            continue;
-                        }
-                        for id in [note, autre] {
-                            let siens = || {
-                                let chemins = etat.notes.fichiers_de(db, id).into_iter();
-                                chemins
-                                    .map(|c| (contenus.contains(&c), c))
-                                    .map(|(d, c)| (c, d))
-                                    .collect()
-                            };
-                            liens.entry(id.to_string()).or_insert_with(siens);
-                        }
-                        synapses.push((note.to_string(), autre.to_string(), poids));
-                    }
-                }
-                Ok((synapses, liens))
-            })
-            .await?;
+        // One reading held the base for nine seconds, with everybody who wrote behind it.
+        let notes = self.lire(|_, etat| {
+            let mut notes: BTreeMap<NodeId, Uuid> = BTreeMap::new();
+            for (_, fichier) in etat.code.fichiers_de(projet) {
+                let liees = etat.notes.lisibles(fichier).map(|n| n.id);
+                notes.extend(liees.filter_map(|id| Some((etat.notes.noeud_de(id)?, id))));
+            }
+            Ok(notes.into_iter().collect::<Vec<_>>())
+        })?;
+        let synapses = self.lire_par_sections(notes, |db, etat, (noeud, note)| {
+            let mut fortes = Vec::new();
+            if etat.notes.du_noeud(*noeud) != Some(*note) {
+                return Ok(fortes);
+            }
+            for synapse in synapses_de(db, *noeud, Direction::Outgoing)? {
+                let (autre, poids) = (etat.notes.du_noeud(synapse.vers), synapse.poids()?);
+                let autre = autre.filter(|_| poids >= SYNAPSE_FORTE);
+                fortes.extend(autre.map(|autre| (*note, autre, poids)));
+            }
+            Ok(fortes)
+        });
+        let synapses: Vec<(Uuid, Uuid, f64)> = synapses.await?;
+        let liees: BTreeSet<Uuid> = synapses.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        let contenus = self.lire(|_, etat| Ok(etat.code.contenus_de(projet)))?;
+        let liens = self.lire_par_sections(liees.into_iter().collect(), move |db, etat, note| {
+            let chemins = etat.notes.fichiers_de(db, *note).into_iter();
+            let siens: Vec<_> = chemins.map(|c| (contenus.contains(&c), c)).collect();
+            let siens = siens.into_iter().map(|(dedans, c)| (c, dedans)).collect();
+            Ok(vec![(note.to_string(), siens)])
+        });
+        let liens: HashMap<String, Vec<(String, bool)>> = liens.await?.into_iter().collect();
+        let synapses: Vec<(String, String, f64)> = synapses
+            .into_iter()
+            .map(|(a, b, poids)| (a.to_string(), b.to_string(), poids))
+            .collect();
         let par_fichier = synapse_top_k_from_env();
         crate::graph::cpu::run_cpu(move || bridge_synapses(&synapses, &liens, par_fichier)).await
     }

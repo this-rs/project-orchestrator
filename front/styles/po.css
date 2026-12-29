@@ -885,7 +885,7 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
 .po-code-closer .po-hint { margin: 0; }
 .po-code-numbers { margin-top: 16px; }
 .po-code-numbers > .po-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; background: var(--po-line); }
-.po-code-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-bg); }
+.po-code-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-card); }
 .po-code-numbers dd { order: -1; margin: 0; font-size: 20px; font-weight: 600; line-height: 26px; text-align: start; }
 .po-code-numbers p { margin: 0; overflow-wrap: anywhere; }
 .po-code-asked { margin-top: 16px; }
