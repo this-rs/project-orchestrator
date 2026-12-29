@@ -64,6 +64,12 @@ pub fn name(tool: &str, input: &Value) -> String {
     }
 }
 
+/// What a tool is called where nothing else is known of the call. This server lends the tools of the engine under its own name.
+pub fn tool_named(tool: &str) -> String {
+    let bare = tool.strip_prefix("mcp__nexus__").unwrap_or(tool);
+    name(bare, &Value::Null)
+}
+
 /// What tells this call from another of the same tool.
 pub fn gist(input: &Value) -> String {
     let said = |name: &str| {

@@ -34,6 +34,7 @@ pub fn kind_of(wire: &str) -> String {
         "step" => tr!("intelPage.graph.legend.step"),
         "release" => tr!("deployments.deployDialog.version"),
         "commit" => tr!("graph.types.commit"),
+        "alert" => tr!("front.now.alert"),
         "chat_session" | "conversation" => tr!("graph.types.chat_session"),
         _ => wire.replace('_', " "),
     }

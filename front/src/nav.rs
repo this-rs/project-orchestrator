@@ -163,6 +163,7 @@ impl Concept {
                 | Skills
                 | Protocols
                 | FeatureGraphs
+                | Activity
         )
     }
 

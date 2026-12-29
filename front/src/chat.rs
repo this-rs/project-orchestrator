@@ -49,16 +49,19 @@ use uuid::Uuid;
 
 use crate::talk::naming;
 use crate::tr;
-use crate::ui::things;
+use crate::ui::{things, words};
 use po_contract::conversations::{ConversationSeen, SessionSeen};
 
 pub use address::{asked, with};
 pub use beside::ticks;
+pub use call::tool_named;
+pub use doing::doing;
 pub use draft::forget_all as forget_drafts;
 pub use from_here::AskHere;
 pub use list::List;
 pub use panel::{Panel, Toggle, opens_what_is_pressed};
 pub use piece::lasts;
+pub use row::short_model;
 
 const SESSIONS: &str = "/api/chat/sessions";
 
@@ -83,6 +86,12 @@ pub fn title_of(it: &SessionSeen) -> Option<String> {
 /// A line that was made of a message, without the numbers of what it names.
 fn bare(text: &str) -> String {
     naming::without_numbers(text, things::kind_of)
+}
+
+/// What a conversation is called in a line, whatever was made of its first message: one that nobody named can begin with
+/// marks that are not its words.
+pub fn called(text: &str) -> Option<String> {
+    words::title(text).map(|it| bare(&it))
 }
 
 /// How the chat is seen.

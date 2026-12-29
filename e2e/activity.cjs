@@ -43,23 +43,20 @@ async function qualify(browser) {
   await page.locator('input[type=email]').fill(process.env.PO_TEST_EMAIL)
   await page.locator('input[type=password]').fill(process.env.PO_TEST_PASSWORD)
   const login = response('POST', '/auth/login')
-  // The list, and not what its filters are made of.
-  const listing = page.waitForResponse(r => {
-    const url = new URL(r.url())
-    return r.request().method() === 'GET' && url.pathname === sessions && url.searchParams.get('offset') === '0'
-  }, { timeout: 90000 })
+  const now = response('GET', '/api/activity/snapshot')
+  const waits = response('GET', '/api/attention')
   await page.locator('button[type=submit]').click()
   const auth = await login
   assert(auth.ok(), 'password login failed')
   const headers = { Authorization: 'Bearer ' + (await auth.json()).token }
-  const first = await listing
-  assert(first.ok())
-  const query = new URL(first.url()).searchParams
-  assert.equal(query.get('workspace_slug'), workspace)
-  assert.equal(query.get('offset'), '0')
-  assert.equal(query.get('limit'), '30')
-  assert.equal((await first.json()).total, 0)
-  await page.getByText('No conversations in this workspace', { exact: true }).waitFor()
+  for (const asked of [await now, await waits]) {
+    assert(asked.ok())
+    assert.equal(new URL(asked.url()).searchParams.get('workspace_slug'), workspace)
+  }
+  assert.equal((await (await now).json()).counts.total, 0)
+  const nothing = tab => tab.locator('#running').getByText('Nothing is running', { exact: true })
+  await nothing(page).waitFor()
+  await page.locator('.po-live--open').waitFor()
 
   async function api(method, path, data) {
     const res = await context.request.fetch(path, { method, headers, data, timeout: 90000 })
@@ -166,19 +163,22 @@ async function qualify(browser) {
   assert.equal(await other.locator('[data-chat-compose], [data-chat-voice]').count(), 0)
   assert.deepEqual(reads, [])
   await other.goto('/workspace/elsewhere/activity')
-  await other.getByText('No conversations in this workspace', { exact: true }).waitFor()
-  assert.equal(await other.locator('[data-chat-session]').count(), 0)
+  await nothing(other).waitFor()
+  assert.equal(await other.locator('#running .po-row, .po-told').count(), 0)
   await other.close()
 
+  // What works is there with its name, the journal says it, and it opens over the page.
   await page.goto(activity)
-  const link = page.locator('[data-chat-session="' + id + '"] a.po-chats-name')
+  const link = page.locator('#running .po-row a.po-row-link')
   await link.waitFor()
-  assert.equal(await link.getAttribute('href'), '/next' + prefix + '/chat/' + id)
-  assert.equal(await page.locator('[data-chat-session]').count(), 1)
+  assert.equal(await link.getAttribute('href'), local + '/' + id)
+  assert.equal(await link.count(), 1)
+  await page.locator('.po-told a[href="' + local + '/' + id + '"]').first().waitFor()
   await page.locator('.po-top .po-line--open').waitFor()
   const title = 'Conversation visible after rename'
   await api('PATCH', one, { title })
   await link.filter({ hasText: title }).click()
+  await page.waitForURL(url => url.pathname === local && url.searchParams.get('chat') === id)
   await byHeading(page, title).waitFor()
   await compare(2)
   await page.goto(prefix + '/chat/' + id + '/timeline')
