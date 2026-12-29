@@ -60,6 +60,7 @@ mod personas;
 mod plan_runs;
 mod protocols;
 mod skills;
+mod triggers;
 
 /// What a screen sends.
 fn sent(with: &impl serde::Serialize) -> Option<Value> {

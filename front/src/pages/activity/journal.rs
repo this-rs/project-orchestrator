@@ -105,20 +105,6 @@ fn kind_of(it: &ActivityEvent) -> (&'static str, String) {
     }
 }
 
-/// What was done, in a word.
-fn did(action: &str) -> String {
-    match action {
-        "created" => tr!("front.now.did.created"),
-        "updated" => tr!("front.now.did.updated"),
-        "deleted" => tr!("front.now.did.deleted"),
-        "linked" => tr!("front.now.did.linked"),
-        "unlinked" => tr!("front.now.did.unlinked"),
-        "progress" => tr!("activity.lifecycle.progress"),
-        "synced" => tr!("front.now.did.synced"),
-        other => words::spelled(other),
-    }
-}
-
 /// What the things of the journal are called, by what they are known by: an event does not always say it.
 pub type Names = HashMap<String, String>;
 
@@ -199,7 +185,7 @@ fn OneLine(told: Told, names: Memo<Names>) -> impl IntoView {
     let went = match &it.status {
         Some(status) if class == "plan_run" => run_stands(status),
         Some(status) => stands(&it.entity_type, status),
-        None => view! { <span>{did(&it.action)}</span> }.into_any(),
+        None => view! { <span>{things::did(&it.action)}</span> }.into_any(),
     };
     view! {
         <li class=format!("po-told po-told--{class}")>

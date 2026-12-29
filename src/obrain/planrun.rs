@@ -112,6 +112,7 @@ use crate::neo4j::agent_execution::{
     breakdown, in_breakdown_window, AgentExecutionNode, AgentExecutionStatus, CostBreakdownRow,
     CostGroupBy, ExecutionType,
 };
+use crate::neo4j::models::RunsWanted;
 use crate::neo4j::traits::PlanRunStore;
 use crate::neo4j::Missing;
 use crate::runner::{
@@ -990,21 +991,23 @@ impl PlanRunStore for ObrainGraphStore {
 
     async fn list_all_plan_runs(
         &self,
+        wanted: &RunsWanted<'_>,
         limit: i64,
         offset: i64,
-        status: Option<&str>,
-        workspace_slug: Option<&str>,
     ) -> Result<Vec<RunnerState>> {
         let (limit, offset) = (compte(limit, "limit")?, compte(offset, "offset")?);
         self.lire(|_, etat| {
-            let projets: Option<HashSet<Uuid>> =
-                workspace_slug.map(|slug| etat.espaces.projets_du_slug(slug));
+            let projets: Option<HashSet<Uuid>> = wanted
+                .workspace
+                .map(|slug| etat.espaces.projets_du_slug(slug));
+            let mots = wanted.words.to_lowercase();
+            let dit = |texte: &str| texte.to_lowercase().contains(&mots);
             let mut runs: Vec<&RunnerState> = etat
                 .executions
                 .runs
                 .values()
                 .map(|f| &f.valeur)
-                .filter(|r| status.is_none_or(|s| r.status.to_string() == s))
+                .filter(|r| wanted.status.is_none_or(|s| r.status.to_string() == s))
                 .filter(|r| {
                     projets.as_ref().is_none_or(|ps| {
                         etat.plans
@@ -1013,6 +1016,10 @@ impl PlanRunStore for ObrainGraphStore {
                             .and_then(|p| p.plan.project_id)
                             .is_some_and(|p| ps.contains(&p))
                     })
+                })
+                .filter(|r| {
+                    let plan = etat.plans.par_id.get(&r.plan_id);
+                    dit(&r.git_branch) || plan.is_some_and(|p| dit(&p.plan.title))
                 })
                 .collect();
             runs.sort_by(|a, b| ordre_runs(a, b));
@@ -1777,20 +1784,27 @@ mod tests {
         assert_eq!(lu.cwd.as_deref(), Some("/tmp/x"));
         assert_eq!(lu.completed_at, Some(a(9)));
         assert_eq!(store.list_plan_runs(r.plan_id, 10).await.unwrap().len(), 1);
+        let de = |status| RunsWanted {
+            status: Some(status),
+            ..Default::default()
+        };
         assert_eq!(
             store
-                .list_all_plan_runs(10, 0, Some("completed"), None)
+                .list_all_plan_runs(&de("completed"), 10, 0)
                 .await
                 .unwrap()
                 .len(),
             1
         );
         assert!(store
-            .list_all_plan_runs(10, 0, Some("running"), None)
+            .list_all_plan_runs(&de("running"), 10, 0)
             .await
             .unwrap()
             .is_empty());
-        assert!(store.list_all_plan_runs(-1, 0, None, None).await.is_err());
+        assert!(store
+            .list_all_plan_runs(&de("running"), -1, 0)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

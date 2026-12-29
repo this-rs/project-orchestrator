@@ -44,7 +44,7 @@ use crate::api::handlers::{normalize_slug, AppError, OrchestratorState};
 use crate::chat::provider::{resolver, store as providers};
 use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
 use crate::neo4j::agent_execution::{AgentExecutionNode, CostBreakdownRow, CostGroupBy};
-use crate::neo4j::models::{PlanNode, PlanStatus, TaskStatus};
+use crate::neo4j::models::{PlanNode, PlanStatus, RunsWanted, TaskStatus};
 use crate::neo4j::GraphStore;
 use crate::runner::dispatch::resolve_run_location;
 use crate::runner::pull_request::{self, PullRequest};
@@ -528,6 +528,8 @@ struct RunsQuery {
     status: Option<String>,
     /// The slug of a workspace: the runs of the plans of its projects
     workspace_slug: Option<String>,
+    /// What the title of the plan or the branch has to hold
+    search: Option<String>,
 }
 
 /// A run, and what the plan that it is of is called.
@@ -550,10 +552,14 @@ impl List for Runs {
             let known = serde_json::from_value::<PlanRunStatus>(json!(status));
             known.map_err(|_| AppError::BadRequest(format!("Unknown run status: {status}")))?;
         }
-        let workspace = normalize_slug(asked.workspace_slug.as_deref());
+        let wanted = RunsWanted {
+            status: status.as_deref(),
+            workspace: normalize_slug(asked.workspace_slug.as_deref()),
+            words: asked.search.as_deref().unwrap_or_default().trim(),
+        };
         let runs = self
             .0
-            .list_all_plan_runs(limit as i64, offset as i64, status.as_deref(), workspace)
+            .list_all_plan_runs(&wanted, limit as i64, offset as i64)
             .await?;
         let mut titles = HashMap::new();
         for run in &runs {

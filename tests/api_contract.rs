@@ -1272,6 +1272,53 @@ async fn the_commits() {
     }
 }
 
+/// A page shows those that can start something in its workspace, and says what they start by its name.
+#[tokio::test]
+async fn the_event_triggers_of_a_workspace() {
+    let graph = Arc::new(MockGraphStore::new());
+    let workspace = test_workspace();
+    graph.create_workspace(&workspace).await.unwrap();
+    let [inside, outside] = ["inside", "outside"].map(test_project_named);
+    for project in [&inside, &outside] {
+        graph.create_project(project).await.unwrap();
+    }
+    let joins = graph.add_project_to_workspace(workspace.id, inside.id);
+    joins.await.unwrap();
+    let protocol = Protocol::new(Some(inside.id), "Release", Uuid::new_v4());
+    graph.upsert_protocol(&protocol).await.unwrap();
+    let api = Api::new(graph).await;
+    for (name, protocol, project) in [
+        ("everywhere", protocol.id, None),
+        ("inside", protocol.id, Some(inside.id)),
+        ("outside", protocol.id, Some(outside.id)),
+        ("starts nothing", Uuid::new_v4(), Some(inside.id)),
+    ] {
+        let asked = json!({"name": name, "protocol_id": protocol, "project_scope": project});
+        let made = api.ask("POST", "/api/event-triggers", Some(asked)).await;
+        assert_eq!(made.0, 200, "{}", made.1);
+    }
+    let names = |all: &Value| -> Vec<Value> {
+        let mut names: Vec<_> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| json!([it["name"], it.get("protocol_name")]))
+            .collect();
+        names.sort_by_key(|it| it.to_string());
+        names
+    };
+    let here = format!("/api/event-triggers?workspace_slug={}", workspace.slug);
+    let (_, all) = api.get(&here).await;
+    let expected = [
+        json!(["everywhere", "Release"]),
+        json!(["inside", "Release"]),
+        json!(["starts nothing", null]),
+    ];
+    assert_eq!(names(&all), expected);
+    let nowhere = api.get("/api/event-triggers?workspace_slug=nowhere").await;
+    assert_eq!(nowhere.0, 404);
+}
+
 #[tokio::test]
 async fn the_event_triggers() {
     let mut api = Api::new(Arc::new(MockGraphStore::new())).await;
@@ -7863,6 +7910,7 @@ async fn the_runs_that_are_asked_for_are_known() {
     graph.create_project(&project).await.unwrap();
     let mut plan = test_plan();
     plan.project_id = Some(project.id);
+    plan.title = "The next release".to_string();
     graph.create_plan(&plan).await.unwrap();
     let api = Api::new(graph.clone()).await;
     let (status, workspace) = api
@@ -7900,6 +7948,9 @@ async fn the_runs_that_are_asked_for_are_known() {
             vec![ids[1]],
         ),
         ("?workspace_slug=nowhere".into(), vec![]),
+        ("?search=%20next%20RELEASE%20".into(), vec![ids[1], ids[0]]),
+        ("?search=next+release&status=failed".into(), vec![ids[1]]),
+        ("?search=nothing+of+it".into(), vec![]),
     ] {
         let (status, runs) = api.get(&format!("/api/runs{asked}")).await;
         let runs: Vec<Value> = runs

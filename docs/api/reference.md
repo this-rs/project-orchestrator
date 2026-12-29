@@ -3203,6 +3203,29 @@ The runs of every protocol, the last started first, by `status`, `project_id` or
 A run is of the project that it was started in; one that says none is of the project of its protocol.
 `GET /api/protocols/runs/{run_id}/tree` answers one with those that it waits for, each named too.
 
+### GET /api/event-triggers -- Protected
+
+What makes a protocol start by itself. Those that can start something in a project (`project_id`) or in the projects of a
+workspace (`workspace_slug`), those of every project with them; all of them when neither is told. Each comes with the
+`protocol_name` of what it starts, absent when that protocol is gone.
+
+A trigger answers to the events whose kind is its `entity_type_pattern` and whose action is its `action_pattern` (`null`:
+whatever it is), and that say what its `payload_conditions` ask: a value for each name, or a list of which one is enough. With a
+`project_scope`, only to what is of that project, whether the event says it or not. It then rests for `cooldown_secs`. It never
+answers to the runs of the protocol that it starts. What `POST`, `PUT /{id}`, `DELETE /{id}`, `POST /{id}/enable` and
+`/{id}/disable` change holds from the next event on.
+
+### GET /api/runs -- Protected
+
+The runs of every plan, the last started first; each with its `plan_title`, empty when that plan is gone.
+
+| Parameter | |
+|---|---|
+| `workspace_slug` | Those of the plans of its projects |
+| `status` | `running`, `completed`, `completed_with_errors`, `failed`, `cancelled`, `budget_exceeded`, `interrupted`; `400` for another |
+| `search` | Words of the title of the plan, or of the branch |
+| `limit`, `offset` | 50 when nothing is told, 200 at most |
+
 ## Sync & Watch
 
 ### POST /api/sync -- Protected

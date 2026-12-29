@@ -8,7 +8,8 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::routing::{get, post};
@@ -18,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{act, create, list, read, serve, update};
+use super::{act, create, list, read, serve, update, workspace};
 use super::{Act, Create, Domain, Entity, List, NoFilter, Read, Resource, Result, Update, Written};
 use crate::api::double_option;
-use crate::api::handlers::{AppError, OrchestratorState};
+use crate::api::handlers::{normalize_slug, AppError, OrchestratorState};
 use crate::events::trigger::EventTrigger;
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::GraphStore;
@@ -85,14 +86,44 @@ impl Resource for Triggers {
 struct TriggersOf {
     /// Those of a project, with those of every project.
     project_id: Option<Uuid>,
+    /// The slug of a workspace: those of its projects, with those of every project.
+    workspace_slug: Option<String>,
+}
+
+/// A trigger, and what the protocol that it starts is called: nothing when that protocol is gone.
+#[derive(Serialize)]
+struct Named {
+    #[serde(flatten)]
+    trigger: EventTrigger,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_name: Option<String>,
 }
 
 impl List for Triggers {
     type Filter = TriggersOf;
-    type Answer = Vec<EventTrigger>;
+    type Answer = Vec<Named>;
 
-    async fn list(&self, _: (), of: TriggersOf) -> Result<Vec<EventTrigger>> {
-        Ok(self.0.list_event_triggers(of.project_id, false).await?)
+    async fn list(&self, _: (), of: TriggersOf) -> Result<Vec<Named>> {
+        let mut all = self.0.list_event_triggers(of.project_id, false).await?;
+        let slug = normalize_slug(of.workspace_slug.as_deref());
+        if let Some(slug) = slug.filter(|_| of.project_id.is_none()) {
+            let workspace = workspace(&*self.0, slug).await?;
+            let projects = self.0.list_workspace_projects(workspace.id).await?;
+            let projects: HashSet<Uuid> = projects.into_iter().map(|it| it.id).collect();
+            all.retain(|it| it.project_scope.is_none_or(|it| projects.contains(&it)));
+        }
+        let mut names = HashMap::new();
+        for trigger in &all {
+            if let Entry::Vacant(untold) = names.entry(trigger.protocol_id) {
+                let protocol = self.0.get_protocol(trigger.protocol_id).await?;
+                untold.insert(protocol.map(|protocol| protocol.name));
+            }
+        }
+        let named = all.into_iter().map(|trigger| Named {
+            protocol_name: names.get(&trigger.protocol_id).cloned().flatten(),
+            trigger,
+        });
+        Ok(named.collect())
     }
 }
 

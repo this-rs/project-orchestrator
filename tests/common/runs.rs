@@ -120,7 +120,12 @@ pub async fn check_the_runs_of_a_plan(store: &dyn GraphStore) {
     assert_eq!(mine(active), [e, h, l]);
     let here = Some(workspace.slug.as_str());
     let all = |limit, offset, status, workspace| async move {
-        let runs = store.list_all_plan_runs(limit, offset, status, workspace);
+        let wanted = RunsWanted {
+            status,
+            workspace,
+            words: "",
+        };
+        let runs = store.list_all_plan_runs(&wanted, limit, offset);
         mine(runs.await.unwrap())
     };
     assert_eq!(all(100_000, 0, None, None).await, [e, h, l, d]);
@@ -131,6 +136,22 @@ pub async fn check_the_runs_of_a_plan(store: &dyn GraphStore) {
     let status = Some("completed_with_errors");
     assert_eq!(all(10, 0, status, here).await, [d]);
     assert!(all(10, 0, None, Some("no workspace")).await.is_empty());
+    // The words are of the title of the plan, or of the branch; the status and the workspace hold with them.
+    let title = plan.title.to_uppercase();
+    let said = |words: String, status, workspace| async move {
+        let wanted = RunsWanted {
+            status,
+            workspace,
+            words: &words,
+        };
+        let runs = store.list_all_plan_runs(&wanted, 100_000, 0);
+        mine(runs.await.unwrap())
+    };
+    assert_eq!(said(title.clone(), None, here).await, [h, l, d]);
+    assert_eq!(said(title, status, here).await, [d]);
+    assert_eq!(said("RUN/x".to_string(), None, None).await, [d]);
+    let unsaid = Uuid::new_v4().to_string();
+    assert!(said(unsaid, None, None).await.is_empty());
 
     for plan in [plan.id, other.id] {
         store.delete_plan(plan).await.unwrap();

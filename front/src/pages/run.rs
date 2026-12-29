@@ -31,8 +31,8 @@ use crate::nav::{self, Concept};
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::{
-    Action, Each, Empty, Fact, Facts, Field, Form, OnceSure, RelativeTime, Row, RowMenu, Rows,
-    RowsToCome, Section, TryAgain, copied, icon, use_notices,
+    Action, Each, Empty, Fact, Facts, Field, Form, Notices, OnceSure, RelativeTime, Row, RowMenu,
+    Rows, RowsToCome, Section, TryAgain, copied, icon, use_notices,
 };
 use crate::{tr, trn};
 
@@ -184,25 +184,10 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>) -> impl IntoView {
     let started = Callback::new(move |()| to_the_last());
 
     let stopping = RwSignal::new(None::<Action>);
-    let stops = move |by_force: bool| {
-        move || {
-            leptos::task::spawn_local(async move {
-                let how = if by_force { "force-cancel" } else { "cancel" };
-                let to = format!("{}/run/{how}", at(id));
-                match api::change(Method::POST, &to, None::<&()>).await {
-                    Ok(()) => notices.done(tr!("front.run.stopped")),
-                    Err(why) => notices.failed(why.said()),
-                }
-                again.run(());
-            });
-        }
-    };
-    let stop = move || {
-        let stop = Action::new(tr!("front.run.stop"), lu::LuSquare, stops(false));
-        stop.once_sure(tr!("front.run.stopTitle"), tr!("front.run.stopSays"))
-    };
+    let stop = move || stops(notices, id, again);
     let force = move || {
-        let force = Action::new(tr!("front.run.force"), lu::LuBan, stops(true));
+        let force = cancels(notices, id, "force-cancel", again);
+        let force = Action::new(tr!("front.run.force"), lu::LuBan, force);
         force.once_sure(tr!("front.run.forceTitle"), tr!("front.run.forceSays"))
     };
     // There is something left to do: a plan whose tasks are all done has nothing to start.
@@ -327,6 +312,32 @@ fn Whole(id: Uuid, it: Memo<Option<PlanWhole>>) -> impl IntoView {
     }
 }
 
+/// Asks that the run of this plan ends, and says how it went.
+fn cancels(
+    notices: Notices,
+    plan: Uuid,
+    how: &'static str,
+    then: Callback<()>,
+) -> impl Fn() + Copy + Send + Sync + 'static {
+    move || {
+        leptos::task::spawn_local(async move {
+            let to = format!("{}/run/{how}", at(plan));
+            match api::change(Method::POST, &to, None::<&()>).await {
+                Ok(()) => notices.done(tr!("front.run.stopped")),
+                Err(why) => notices.failed(why.said()),
+            }
+            then.run(());
+        });
+    }
+}
+
+/// Stops the run of a plan, once one is sure.
+pub fn stops(notices: Notices, plan: Uuid, then: Callback<()>) -> Action {
+    let stop = cancels(notices, plan, "cancel", then);
+    let stop = Action::new(tr!("front.run.stop"), lu::LuSquare, stop);
+    stop.once_sure(tr!("front.run.stopTitle"), tr!("front.run.stopSays"))
+}
+
 fn wrong_runs(why: Failure, again: Callback<()>) -> impl IntoView {
     view! { <TryAgain title=tr!("siteOps.runnerDashboard.unavailable") why=why again=again /> }
 }
@@ -348,6 +359,22 @@ fn by(run: &PlanRunSeen) -> AnyView {
                 .into_any()
         }
         None => view! { <Fact says=says /> }.into_any(),
+    }
+}
+
+/// How a run stands or went, in a line of a list.
+pub fn told(run: &PlanRunSeen) -> impl IntoView + use<> {
+    let done = Signal::stored(Some(TasksDone {
+        total: run.total_tasks as u32,
+        completed: run.completed_tasks.len() as u32,
+    }));
+    view! {
+        {run_stands(&run.status)}
+        <Done of=done />
+        {failed(run.failed_tasks.len())}
+        <Took run=run.clone() />
+        {cost(run.cost_usd).map(|says| view! { <Fact drawing=lu::LuCoins says=says /> })}
+        {by(run)}
     }
 }
 
@@ -760,18 +787,7 @@ fn History(
             })
         });
         let title = in_full(&Moment::at(run.started_at.timestamp_millis()));
-        let done = Signal::stored(Some(TasksDone {
-            total: run.total_tasks as u32,
-            completed: run.completed_tasks.len() as u32,
-        }));
-        let facts = view! {
-            {run_stands(&run.status)}
-            <Done of=done />
-            {failed(run.failed_tasks.len())}
-            <Took run=run.clone() />
-            {cost(run.cost_usd).map(|says| view! { <Fact drawing=lu::LuCoins says=says /> })}
-            {by(&run)}
-        };
+        let facts = told(&run);
         view! { <Row title=title href=href chosen=chosen facts=ViewFnOnce::from(move || facts) /> }
     };
     view! {

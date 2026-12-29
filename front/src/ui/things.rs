@@ -3,6 +3,7 @@
 use icondata_core::Icon;
 use icondata_lu as lu;
 
+use super::words;
 use crate::tr;
 
 /// `File`, `file`, `feature_graph`: some answers write them as the graph does. One that has no name here is shown as it is.
@@ -36,7 +37,24 @@ pub fn kind_of(wire: &str) -> String {
         "commit" => tr!("graph.types.commit"),
         "alert" => tr!("front.now.alert"),
         "chat_session" | "conversation" => tr!("graph.types.chat_session"),
+        "protocol_run" => tr!("front.triggers.kind.protocolRun"),
+        "deployment" => tr!("front.triggers.kind.deployment"),
         _ => wire.replace('_', " "),
+    }
+}
+
+/// What was done, in a word.
+pub fn did(action: &str) -> String {
+    match action {
+        "created" => tr!("front.now.did.created"),
+        "updated" => tr!("front.now.did.updated"),
+        "deleted" => tr!("front.now.did.deleted"),
+        "linked" => tr!("front.now.did.linked"),
+        "unlinked" => tr!("front.now.did.unlinked"),
+        "progress" => tr!("activity.lifecycle.progress"),
+        "synced" => tr!("front.now.did.synced"),
+        "status_changed" => tr!("front.now.did.status"),
+        other => words::spelled(other),
     }
 }
 
