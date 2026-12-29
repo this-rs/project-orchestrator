@@ -2925,6 +2925,8 @@ impl super::agent_runtime::TurnServices for ManagerTurnServices {
                 None,
             );
         }
+        // Who waits for somebody is told here too: whichever engine asks, the cockpit hears it.
+        notify_attention_for_chat_event(&self.event_emitter, session_id, event);
         if let Some(nats) = &self.nats {
             nats.publish_chat_event(session_id, event.clone());
         }
@@ -23258,9 +23260,10 @@ async fn answer_granted_request(
     })
 }
 
-/// Relay a permission request / question as a light `attention_changed` on
-/// the general bus. Ids only: the command or question text never leaves the
-/// session's own WebSocket.
+/// Relay what changes who waits for somebody — a permission request, a question, what
+/// answers them, the end of the one that asked — as a light `attention_changed` on the
+/// general bus. Ids only: the command or question text never leaves the session's own
+/// WebSocket.
 fn notify_attention_for_chat_event(
     emitter: &Option<Arc<dyn crate::events::EventEmitter>>,
     session_id: &str,
@@ -23269,6 +23272,11 @@ fn notify_attention_for_chat_event(
     let reason = match event {
         ChatEvent::PermissionRequest { .. } => AttentionReason::PermissionRequest,
         ChatEvent::AskUserQuestion { .. } => AttentionReason::AskUserQuestion,
+        ChatEvent::PermissionDecision { .. } => AttentionReason::PermissionDecision,
+        ChatEvent::UserMessage { .. } => AttentionReason::UserMessage,
+        ChatEvent::SessionClosed { .. } | ChatEvent::SessionError { .. } => {
+            AttentionReason::SessionInactive
+        }
         _ => return,
     };
     notify_attention(
