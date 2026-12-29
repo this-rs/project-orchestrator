@@ -529,6 +529,9 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 /* These pages have no menu beside them: what one can do goes under the title where there is little room. */
 @media (max-width: 640px) {
   .po-alone .po-page-head { flex-wrap: wrap; }
+  /* Several things to do do not fit beside a title. */
+  .po-page-head:has(> .po-page-does) { flex-wrap: wrap; }
+  .po-page-head:has(> .po-page-does) > div { flex: 1 1 100%; }
   .po-alone .po-page-head > div:first-child { flex: 1 1 100%; }
   .po-alone .po-page-head > .vw-bouton { order: -1; }
   .po-entry .po-pass:not(.po-pass--new) { grid-template-columns: minmax(0, 1fr); }
@@ -886,3 +889,60 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
 .po-code-numbers p { margin: 0; overflow-wrap: anywhere; }
 .po-code-asked { margin-top: 16px; }
 .po-code-list--first > .po-rows > :nth-child(n + 9) { display: none; }
+
+/* What a workspace is made of when it runs: the drawing slides in its frame, and what one looks at is under it. */
+.po-system-top { scroll-margin-top: 12px; }
+.po-system { max-height: max(300px, 64vh); overflow: auto; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-system > svg { display: block; width: 100%; height: auto; margin: 0 auto; }
+.po-system-line { color: var(--po-edge); transition: opacity 140ms var(--po-ease); }
+.po-system-line > path { fill: none; stroke: currentColor; stroke-width: 1.3; }
+.po-system-line.is-optional > path:first-child { stroke-dasharray: 5 4; }
+.po-system-line > .po-system-end { fill: currentColor; stroke: none; }
+.po-system-line > text { fill: var(--po-ink-3); font-size: 10.5px; text-anchor: middle; paint-order: stroke; stroke: var(--po-card); stroke-width: 4px; stroke-linejoin: round; }
+.po-system-box { cursor: pointer; outline: none; transition: opacity 140ms var(--po-ease); }
+.po-system-box > rect { fill: var(--po-raised); stroke: var(--po-line-strong); stroke-width: 1; }
+.po-system-box > text { fill: var(--po-ink); font-size: 13px; font-weight: 600; pointer-events: none; }
+.po-system-box > .po-system-what { fill: var(--po-ink-3); font-size: 11px; font-weight: 400; }
+.po-system-box > .po-system-icon { color: var(--po-tier); }
+.po-system-box > .po-system-tier { fill: none; stroke: var(--po-tier); stroke-width: 3; stroke-linecap: round; }
+.po-system-box:hover > rect { stroke: var(--po-edge); }
+.po-system-box:focus-visible > rect { stroke: var(--po-accent); stroke-width: 2.5; }
+.is-entry { --po-tier: var(--po-info); }
+.is-gateway { --po-tier: var(--po-warning); }
+.is-service { --po-tier: var(--po-accent); }
+.is-library { --po-tier: var(--po-violet); }
+.is-data { --po-tier: var(--po-success); }
+.po-system-box.is-picked > rect { fill: var(--po-over); stroke: var(--po-accent); stroke-width: 2.5; }
+.po-system-box.is-stopped > rect { stroke: var(--po-danger); stroke-width: 2; }
+.po-system-box.is-lessened > rect { stroke: var(--po-warning); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.po-system-box.is-needed > rect { stroke: var(--po-info); stroke-width: 1.5; }
+.po-system-line.is-stopped { color: var(--po-danger); }
+.po-system-line.is-lessened { color: var(--po-warning); }
+.po-system-line.is-needed { color: var(--po-info); }
+.po-system-line:is(.is-stopped, .is-lessened, .is-needed) > path { stroke-width: 2; }
+/* The others fade, and stay: the shape of the whole is what one reads it by. */
+.po-system .is-aside { opacity: .28; }
+.po-system-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; padding: 0 4px; list-style: none; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-system-legend > li { display: flex; align-items: center; gap: 7px; }
+.po-system-key > path { fill: none; stroke: var(--po-ink-3); stroke-width: 1.5; }
+.po-system-key.is-optional > path { stroke-dasharray: 5 4; }
+.po-system-one { margin-top: 18px; padding: 14px 16px 4px; border: 1px solid var(--po-line-strong); border-radius: 12px; }
+.po-system-one > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--po-ink-3); font-size: 13px; }
+.po-system-one > header > .po-icon { width: 17px; height: 17px; color: var(--po-accent-ink); }
+.po-system-one > header > h2 { margin: 0; color: var(--po-ink); font-size: 16px; line-height: 24px; overflow-wrap: anywhere; }
+.po-system-one > header > .po-link { min-height: 0; }
+.po-system-does { display: flex; align-items: center; gap: 2px; margin-inline-start: auto; }
+.po-system-one > p { margin: 8px 0 0; color: var(--po-ink-2); font-size: 14px; line-height: 21px; overflow-wrap: anywhere; }
+.po-system-one > .po-system-verdict { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+.po-system-one > .po-system-verdict.po-tone--danger { color: var(--po-danger); }
+.po-system-one > .po-system-verdict.po-tone--success { color: var(--po-success); }
+.po-system-verdict > .po-icon { flex: none; width: 15px; height: 15px; }
+.po-system-one > .po-section { margin-top: 18px; }
+.po-system-one > .po-hint { margin: 14px 0 10px; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-system-tags { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.po-system-outline { margin-top: 26px; }
+@media (max-width: 640px) {
+  .po-system { max-height: 46vh; }
+  .po-system-one > header > h2 { flex: 1; }
+  .po-system-one > header > :is(span:not(.po-system-does), .po-link) { order: 1; }
+}

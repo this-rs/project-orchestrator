@@ -12,6 +12,7 @@ pub mod activity;
 pub mod attention;
 pub mod catalog;
 pub mod code;
+pub mod components;
 pub mod consent;
 pub mod conversations;
 pub mod dates;

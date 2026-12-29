@@ -157,9 +157,20 @@ async function run(browser) {
   const sharing = await open('sharing','projects/ws-proof/sharing')
   assert.equal(sharing.enabled,false)
   await ready(sharing.policy.mode)
-  const arch = await open('architecture','code/architecture',workspace)
-  assert(arch.total_files>=1)
-  await ready(arch.languages[0].language)
+  const base = await post('workspaces/convergence/components', {name:'Test base',component_type:'database'})
+  const drawn = await open('architecture','workspaces/convergence/topology')
+  assert(drawn.components.some(c=>c.component.id===base.id))
+  await page.getByRole('button',{name:'Add a component',exact:true}).click()
+  await page.locator('dialog[open]').getByLabel('Name',{exact:true}).fill('Test server')
+  await page.locator('dialog[open] button[type=submit]').click()
+  const one = page.locator('.po-system-one')
+  await one.locator('header h2').filter({hasText:'Test server'}).waitFor(visible)
+  const served = new URL(page.url()).searchParams.get('on')
+  await post('components/'+served+'/dependencies',{depends_on_id:base.id,protocol:'file'}).catch(()=>{})
+  // What needs it stops with it, and the drawing says so without being loaded again.
+  await page.locator('.po-system-box').filter({hasText:'Test base'}).click()
+  await one.getByText('1 component stops with it.').waitFor(visible)
+  await page.locator('.po-system-box.is-stopped').filter({hasText:'Test server'}).waitFor(visible)
   const search = await open('code?q=rehearsal_symbol','code/search',{...workspace,q:'rehearsal_symbol'})
   assert(search.hits.length)
   const refused = []
@@ -183,7 +194,7 @@ async function run(browser) {
   await page.locator('.po-page .po-row-title').filter({hasText:/^idle$/}).nth(1).waitFor(visible)
   assert.deepEqual(errors,[])
   assert(scripts.size && [...scripts].every(p=>p.startsWith('/next/')))
-  console.log(JSON.stringify({checked,project_id,trigger:trigger.id,plan:plan.id,files:arch.total_files,scripts:[...scripts]}))
+  console.log(JSON.stringify({checked,project_id,trigger:trigger.id,plan:plan.id,components:drawn.components.length,scripts:[...scripts]}))
 }
 ;(async()=>{
   const browser=await chromium.launch({headless:true})

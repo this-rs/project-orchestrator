@@ -94,54 +94,6 @@ pub fn Trajectory() -> impl IntoView {
     view! {<Page title=Concept::Trajectory.name()>{show}<More list=plans /></Page>}
 }
 
-fn counts(files: usize, functions: usize) -> String {
-    format!(
-        "{} {} · {} {}",
-        files,
-        tr!("front.projects.files"),
-        functions,
-        tr!("front.ops.functions")
-    )
-}
-
-#[component]
-pub fn Architecture() -> impl IntoView {
-    let here = Here::using();
-    let live = live::using();
-    let read = reading(move || {
-        live.follow(EntityType::Project);
-        let at = format!(
-            "/api/code/architecture?workspace_slug={}",
-            encoded(&here.slug.read())
-        );
-        async move { api::get::<po_contract::code::Architecture>(&at).await }
-    });
-    let body = show(read, move |result| {
-        let languages = rows(
-            result.languages,
-            |it| view! { <Row title=it.language says=counts(it.file_count,it.function_count) /> },
-        );
-        let modules = rows(
-            result.modules,
-            |it| view! { <Row title=it.path says=counts(it.files,it.functions) /> },
-        );
-        let orphans = rows(result.orphan_files, move |file| {
-            let at = format!(
-                "{}?file={}",
-                Concept::Code.at(&here.slug.read()),
-                encoded(&file)
-            );
-            view! { <Row title=file href=at /> }
-        });
-        view!{
-           <Section title=tr!("front.projects.files") count=Signal::stored(Some(result.total_files))>{languages}</Section>
-           <Section title=tr!("front.ops.modules")>{modules}</Section>
-           <Section title=tr!("intelDashboard.attention.orphansTerm") count=Signal::stored(Some(result.total_orphan_files))>{orphans}</Section>
-        }.into_any()
-    });
-    view! { <Page title=Concept::Architecture.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
-}
-
 /// For a bookmarked project, neither an unknown slug nor an empty workspace
 /// may turn a scoped operation into an operation on the first project.
 fn scope(all: &[ProjectSeen], wanted: &str) -> Option<ProjectSeen> {
