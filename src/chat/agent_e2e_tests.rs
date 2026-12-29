@@ -15930,6 +15930,7 @@ mod native_subagents {
             "default",
         )
         .await;
+        let mut bus = r.bus.subscribe();
         let started = tokio::time::Instant::now();
         let out = tokio::time::timeout(Duration::from_secs(60), r.run("ca1"))
             .await
@@ -15978,6 +15979,19 @@ mod native_subagents {
             )
         });
         assert!(denied, "answered with a deny: {kinds:?}");
+        // Whoever looks at who waits is told of both, whichever engine asked: a page that
+        // shows it is read again. Red before the fix: only Claude Code said it.
+        let mut told = Vec::new();
+        while let Ok(event) = bus.try_recv() {
+            if event.entity_type == crate::events::EntityType::AttentionChanged
+                && event.entity_id == child
+            {
+                told.push(event.payload["reasons"][0].as_str().unwrap().to_string());
+            }
+        }
+        let asked = told.iter().position(|it| it == "permission_request");
+        let decided = told.iter().position(|it| it == "permission_decision");
+        assert!(asked.is_some() && asked < decided, "{told:?}");
         let attention = crate::chat::attention::derive_session_attention(
             &crate::chat::attention::SessionAttentionInput {
                 session_id: children[0].id,
