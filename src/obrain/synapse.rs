@@ -367,12 +367,25 @@ pub(super) fn incidentes(db: &ObrainDB, noeud: NodeId) -> Result<Vec<Arete>> {
     Ok(v)
 }
 
-/// The edges of `type_` from `de` to `vers`.
+/// The edges of `type_` from `de` to `vers`. The others that `de` has are not read: a note may have
+/// thousands of synapses, and a new one looks for its own among them.
 pub(super) fn entre(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str) -> Result<Vec<Arete>> {
-    Ok(aretes_de(db, de, Direction::Outgoing, type_)?
-        .into_iter()
-        .filter(|a| a.vers == vers)
-        .collect())
+    let store = db.store();
+    let (bout, autre, sens) = match store.out_degree(de) <= store.in_degree(vers) {
+        true => (de, vers, Direction::Outgoing),
+        false => (vers, de, Direction::Incoming),
+    };
+    let entre_eux = |(n, id): (NodeId, EdgeId)| (n == autre).then_some(id);
+    let aretes = store.edges_from(bout, sens).into_iter();
+    aretes
+        .filter_map(entre_eux)
+        .filter_map(|id| match store.edge_type(id) {
+            None => Some(Err(anyhow!(
+                "arête {id:?} listée par le moteur mais illisible"
+            ))),
+            Some(t) => (&*t == type_).then(|| lire_arete(db, id)),
+        })
+        .collect()
 }
 
 /// Whether the creation of a synapse was cut inside the engine, before its first property.

@@ -728,6 +728,33 @@ impl Drop for EcritureDuCode<'_> {
     }
 }
 
+/// How much of a long write its next section takes, so that nobody waits for it: what the last one took
+/// says it. The same thousand links take 50 ms or two seconds, as what they link is in memory or not.
+struct Allure {
+    section: usize,
+    au_plus: usize,
+}
+
+impl Allure {
+    /// How long a section should hold the others.
+    const VOULU: Duration = Duration::from_millis(100);
+
+    fn au_plus(au_plus: usize) -> Self {
+        Self {
+            section: au_plus.min(64),
+            au_plus,
+        }
+    }
+
+    /// A section of `faits` held the others that long: the next one is twice as much at most, and four
+    /// times less.
+    fn apres(&mut self, faits: usize, tenu: Duration) {
+        let voulu = Self::VOULU.as_secs_f64() / tenu.as_secs_f64().max(1e-6);
+        let section = (faits as f64 * voulu.clamp(0.25, 2.0)) as usize;
+        self.section = section.clamp(1, self.au_plus);
+    }
+}
+
 /// What a write closure is given: the engine, the indexes, and the durability
 /// step.
 struct Ecriture<'a> {
@@ -1990,6 +2017,22 @@ mod tests {
             attente <= 3,
             "{attente} writes of the other between two: {ordre}"
         );
+    }
+
+    #[test]
+    fn a_section_is_as_long_as_the_others_can_wait() {
+        let mut allure = Allure::au_plus(1000);
+        for attendue in [64, 128, 256, 512, 1000, 1000] {
+            assert_eq!(allure.section, attendue);
+            allure.apres(allure.section, Duration::from_millis(5));
+        }
+        allure.apres(1000, Duration::from_millis(200));
+        assert_eq!(allure.section, 500);
+        allure.apres(500, Duration::from_secs(60));
+        assert_eq!(allure.section, 125);
+        allure.apres(1, Duration::from_secs(60));
+        assert_eq!(allure.section, 1);
+        assert_eq!(Allure::au_plus(10).section, 10);
     }
 
     #[test]

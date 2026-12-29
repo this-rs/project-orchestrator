@@ -20,9 +20,9 @@
 //! # Rules
 //!
 //! - **Only what changes is written**: an analysis of a code that did not move writes nothing.
-//! - **By sections** of [`PAR_SECTION`] nodes, each durable before the next, so that the others write in
-//!   between. A stop leaves the nodes that it did not reach as the last analysis had left them; the next
-//!   one, which the sync asks for, writes them all.
+//! - **By sections** of [`PAR_SECTION`] nodes at most, each durable before the next, so that the others
+//!   write in between ([`Allure`]). A stop leaves the nodes that it did not reach as the last analysis
+//!   had left them; the next one, which the sync asks for, writes them all.
 //! - What is not there is passed over: a file deleted while it was analysed has nothing to be told.
 //! - A measure that is no number refuses, before anything is written: the lists are sorted by it.
 //!
@@ -31,6 +31,7 @@
 //! - The date of each pass is not written on each node: nobody reads it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use anyhow::{bail, Result};
 use chrono::Utc;
@@ -52,9 +53,9 @@ use crate::obrain::note::supprimer_arete;
 use crate::obrain::synapse::synapses_de;
 use crate::obrain::task::ecritures;
 use crate::obrain::vues::{aretes_de_type, texte, voisins};
-use crate::obrain::{trace, Ecriture, Etat, ObrainGraphStore};
+use crate::obrain::{trace, Allure, Ecriture, Etat, ObrainGraphStore};
 
-/// How many nodes a section writes.
+/// How many nodes a section writes at most.
 pub(super) const PAR_SECTION: usize = 1000;
 /// From this weight on, a synapse links the files of its two notes.
 const SYNAPSE_FORTE: f64 = 0.3;
@@ -108,10 +109,13 @@ impl ObrainGraphStore {
         }
         // The functions of a file follow one another: it is read once.
         mesures.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let mut suite = mesures.into_iter().peekable();
-        while suite.peek().is_some() {
-            let section: Vec<(String, Mesures)> = suite.by_ref().take(PAR_SECTION).collect();
-            self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
+        let mut allure = Allure::au_plus(PAR_SECTION);
+        let mut suite = mesures.into_iter();
+        while suite.len() > 0 {
+            let section: Vec<(String, Mesures)> = suite.by_ref().take(allure.section).collect();
+            let combien = section.len();
+            let ecrire = move |w: &mut Ecriture<'_>| {
+                let debut = Instant::now();
                 let (db, mut a_poser) = (w.db, Vec::new());
                 {
                     let etat = w.index()?;
@@ -132,9 +136,10 @@ impl ObrainGraphStore {
                         w.poser(noeud, cle, valeur);
                     }
                     Ok(())
-                })
-            })
-            .await?;
+                })?;
+                Ok(debut.elapsed())
+            };
+            allure.apres(combien, self.ecrire_le_code(ecrire).await?);
         }
         Ok(())
     }

@@ -1717,8 +1717,10 @@ pub struct AppState {
 
 impl AppState {
     /// Create new application state with all services initialized
-    pub async fn new(config: Config) -> Result<Self> {
+    pub async fn new(mut config: Config) -> Result<Self> {
         let backend = crate::storage::StorageBackend::from_config(&config).await?;
+        // What `/health` says, and it is the one that is served.
+        config.storage_backend = backend.name.to_string();
 
         let parser = Arc::new(parser::CodeParser::new()?);
 
