@@ -51,7 +51,7 @@ fn Screens() -> impl IntoView {
                 <Route path=path!("/providers/:id") view=Provider />
                 <Route path=path!("/vault") view=Vault />
                 <ParentRoute path=path!("/workspace/:slug") view=Workspace>
-                    <Route path=path!("/") view=Decisions />
+                    <Route path=path!("/") view=Today />
                     <Route path=path!("/overview") view=Overview />
                     <Route path=path!("/decisions") view=Decisions />
                     <Route path=path!("/decisions/:id") view=Decision />

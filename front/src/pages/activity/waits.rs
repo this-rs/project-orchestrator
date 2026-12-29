@@ -224,7 +224,7 @@ fn why(reason: StuckReason) -> (Tone, String) {
 }
 
 /// The plan that runs already: only one does at a time.
-fn is_taken(runner: &RunnerState, plan: Uuid) -> Option<(Uuid, String)> {
+pub fn is_taken(runner: &RunnerState, plan: Uuid) -> Option<(Uuid, String)> {
     let busy = runner.busy_with.as_ref()?;
     (busy.plan_id != plan).then(|| (busy.plan_id, busy.plan_title.clone()))
 }

@@ -49,7 +49,7 @@ pub fn tone_of(status: WavePointStatus) -> Tone {
 }
 
 /// How many tasks are in each state, in words: what the marks say to whoever does not see them.
-fn in_words(waves: &[WaveSummaryDto]) -> String {
+pub fn in_words(waves: &[WaveSummaryDto]) -> String {
     let count = |status: WavePointStatus| {
         let points = waves.iter().flat_map(|it| &it.points);
         points.filter(|it| it.status == status).count()

@@ -1,6 +1,8 @@
 //! The day of whoever reads, and what of this workspace could go in it. A day belongs to an account, not to a
 //! workspace: what it holds of the others is counted here, and never lost when it is put in another order.
 
+mod word;
+
 use std::collections::HashSet;
 
 use futures_util::future::join_all;
@@ -15,21 +17,30 @@ use po_contract::plans::PlanSeen;
 use po_contract::tasks::{TaskListed, TaskPlace, TaskSeen, TaskStatus, TaskWhole};
 use uuid::Uuid;
 
+use self::word::{Ask, InAWord, Planned};
+use super::activity::bands::Stopped;
+use super::activity::now::Now;
+use super::automation::ToStart;
 use super::operations::show;
-use super::tasks::{Edit, InPlan, TaskRow, at, tasks, title_of};
+use super::tasks::{Edit, InPlan, TaskRow, at, change, tasks, title_of, to_status};
 use crate::api::{self, Asked, Failure, with_query};
 use crate::live;
 use crate::moment::Moment;
 use crate::nav::Concept;
 use crate::reading::{Paged, Reading, reading};
 use crate::shell::{Here, PageOf};
-use crate::ui::{Empty, More, Page, Rows, Section, Status, icon, use_notices};
+use crate::ui::{
+    Empty, ListGroup, More, Page, Rows, Section, Status, Tone, icon, percent, use_notices,
+};
 use crate::{tr, trn};
 
 /// How many are read at once, of what is under way and of what waits.
 const AT_ONCE: usize = 20;
 /// The plans whose next task is looked for: those that matter most.
 const PLANS: &str = "20";
+
+/// How much of what is only to be read is there first: none of it waits.
+const READ_FIRST: usize = 4;
 
 /// A day, seen from a workspace.
 #[derive(Clone, PartialEq)]
@@ -211,9 +222,26 @@ impl Agenda {
     }
 }
 
-/// The day itself, in the order that one wants.
+fn is_done(it: &TaskListed) -> bool {
+    it.task.status == TaskStatus::Completed
+}
+
+/// The day itself, in the order that one wants. What is done leaves the list, and stays in the day.
 fn planned(agenda: Agenda) -> impl IntoView {
-    let count = Signal::derive(move || agenda.day.ready().map(|day| day.ours.len()));
+    let count = Signal::derive(move || {
+        let left = agenda
+            .day
+            .ready()?
+            .ours
+            .into_iter()
+            .filter(|it| !is_done(it));
+        Some(left.count()).filter(|n| *n > 0)
+    });
+    let notices = use_notices();
+    let begins = move |id: Uuid| {
+        let done = tr!("tasks.toast.statusUpdated");
+        change(notices, id, to_status(TaskStatus::InProgress), done, || ());
+    };
     let body = show(agenda.day, move |day| {
         let elsewhere = (day.elsewhere > 0).then(|| {
             let says = trn!(
@@ -231,31 +259,60 @@ fn planned(agenda: Agenda) -> impl IntoView {
             .into_any();
         }
         let total = day.ours.len();
-        let done = day
-            .ours
-            .iter()
-            .filter(|it| it.task.status == TaskStatus::Completed)
-            .count();
+        let (done, left): (Vec<_>, Vec<_>) = day.ours.into_iter().partition(is_done);
         let again = Callback::new(move |()| agenda.day.again());
-        let rows = day.ours.into_iter().enumerate().map(move |(rank, it)| {
+        let (n, last) = (done.len(), left.len());
+        // The one to begin with: the first that nobody has begun.
+        let next = left
+            .iter()
+            .find(|it| it.task.status == TaskStatus::Pending)
+            .map(|it| it.task.id);
+        let row = move |it: TaskListed, moves: ViewFnOnce| {
             let id = it.task.id;
             let (plan, title) = (it.plan_id, it.plan_title);
+            let begin = (next == Some(id)).then(|| view! {
+                <button type="button" class="vw-bouton vw-bouton--primaire vw-bouton--petit po-fact--leads"
+                    on:click=move |_| begins(id)>{icon(lu::LuPlay)}{tr!("front.day.start")}</button>
+            });
             view! {
                 <TaskRow task=it.task edits=agenda.edits stands=Callback::new(|_| ()) again=again
                     facts=ViewFnOnce::from(move || view! {
                         <InPlan id=plan title=title />
                         <span class="po-day-moves">
-                            {agenda.button(tr!("front.today.up"), lu::LuArrowUp, rank == 0, move || agenda.carry(id, false))}
-                            {agenda.button(tr!("front.today.down"), lu::LuArrowDown, rank + 1 == total, move || agenda.carry(id, true))}
+                            {begin}
+                            {moves.run()}
                             {agenda.button(tr!("front.today.remove"), lu::LuX, false, move || agenda.put(id, false))}
                         </span>
                     }) />
             }
+        };
+        let rows = left.into_iter().enumerate().map(|(rank, it)| {
+            let id = it.task.id;
+            let moves = ViewFnOnce::from(move || view! {
+                {agenda.button(tr!("front.today.up"), lu::LuArrowUp, rank == 0, move || agenda.carry(id, false))}
+                {agenda.button(tr!("front.today.down"), lu::LuArrowDown, rank + 1 == last, move || agenda.carry(id, true))}
+            });
+            row(it, moves)
         });
         let rows = rows.collect_view();
+        let list = match last {
+            0 => view! { <p class="po-hint">{tr!("front.day.over")}</p> }.into_any(),
+            _ => view! { <Rows label=tr!("front.today.day")>{rows}</Rows> }.into_any(),
+        };
+        let over = done.into_iter().map(|it| row(it, ViewFnOnce::from(|| ())));
+        let over = over.collect_view();
+        let filled = format!("width:{}", percent(n as f64 / total as f64));
         view! {
-            <p class="po-hint">{tr!("front.today.progress", done = done, total = total)}</p>
-            <Rows label=tr!("front.today.day")>{rows}</Rows>
+            {(n > 0).then(|| view! {
+                <p class="po-day-far">
+                    <span class=format!("po-level {}", Tone::Success.class()) aria-hidden="true"><span style=filled></span></span>
+                    {tr!("front.today.progress", done = n, total = total)}
+                </p>
+            })}
+            {list}
+            {(n > 0).then(|| view! {
+                <ListGroup title=TaskStatus::Completed.word() count=n open=Signal::stored(last == 0)>{over}</ListGroup>
+            })}
             {elsewhere}
         }
         .into_any()
@@ -284,41 +341,55 @@ fn WaitsFor(id: Uuid) -> impl IntoView {
     }
 }
 
-/// Those of a status, page by page, but for those that the day holds or that `but` has.
-fn listed(
-    agenda: Agenda,
-    title: String,
+/// A list that the day can take from: the tasks of a status, page by page, but for those that the day holds or that are
+/// elsewhere on the page.
+#[derive(Clone, Copy)]
+struct Among {
     list: Paged<TaskListed>,
-    but: impl Fn(Uuid) -> bool + Copy + Send + Sync + 'static,
+    there: Memo<Vec<Uuid>>,
     why: fn(&TaskListed) -> ViewFnOnce,
-) -> impl IntoView {
-    let again = Callback::new(move |()| list.again());
-    let there = Memo::new(move |_| {
-        let ids = list.ids().into_iter();
-        ids.filter(|id| !agenda.holds(*id) && !but(*id))
-            .collect::<Vec<_>>()
-    });
-    // Those that were read and are elsewhere on the page are not counted twice.
-    let count = Signal::derive(move || {
-        let elsewhere = list.ids().len() - there.read().len();
-        Some(list.total()?.saturating_sub(elsewhere))
-    });
-    let rows = move || {
-        let rows = there.get().into_iter().filter_map(|id| {
-            let it = list.one(id)?;
-            let why = why(&it);
-            Some(agenda.other(it, again, why))
+}
+
+impl Among {
+    fn read(
+        agenda: Agenda,
+        status: TaskStatus,
+        but: impl Fn(&TaskListed) -> bool + Copy + Send + Sync + 'static,
+        why: fn(&TaskListed) -> ViewFnOnce,
+    ) -> Self {
+        let status = status.to_string();
+        let list = tasks(AT_ONCE, move || vec![("status", status.clone())]);
+        let there = Memo::new(move |_| {
+            let ids = list.ids().into_iter().filter(|id| !agenda.holds(*id));
+            let ids = ids.filter(|id| list.one(*id).is_some_and(|it| !but(&it)));
+            ids.collect::<Vec<_>>()
         });
-        rows.collect_view()
-    };
-    let title = StoredValue::new(title);
-    view! {
-        <Show when=move || count.get().is_some_and(|n| n > 0)>
-            <Section title=title.get_value() count=count>
-                <Rows label=title.get_value()>{rows}</Rows>
-                <Show when=move || list.ids().len() < list.total().unwrap_or_default()><More list=list /></Show>
-            </Section>
-        </Show>
+        Self { list, there, why }
+    }
+
+    /// Those that were read and are elsewhere are not counted twice.
+    fn count(self) -> usize {
+        let elsewhere = self.list.ids().len() - self.there.read().len();
+        let total = self.list.total().unwrap_or_default();
+        total.saturating_sub(elsewhere)
+    }
+
+    fn rows(self, agenda: Agenda) -> AnyView {
+        let list = self.list;
+        let again = Callback::new(move |()| list.again());
+        let rows = move || {
+            let rows = self.there.get().into_iter().filter_map(|id| {
+                let it = list.one(id)?;
+                let why = (self.why)(&it);
+                Some(agenda.other(it, again, why))
+            });
+            rows.collect_view()
+        };
+        view! {
+            {rows}
+            <Show when=move || list.ids().len() < list.total().unwrap_or_default()><More list=list /></Show>
+        }
+        .into_any()
     }
 }
 
@@ -326,9 +397,40 @@ fn nothing_more(_: &TaskListed) -> ViewFnOnce {
     ViewFnOnce::from(|| ())
 }
 
-fn schedule(date: String) -> impl IntoView {
+/// The lists of what else there is to do. One is there at a time: together, they are several screens long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Rest {
+    Next,
+    Going,
+    ToStart,
+    Blocked,
+    Others,
+}
+
+impl Rest {
+    const ALL: [Self; 5] = [
+        Self::Next,
+        Self::Going,
+        Self::ToStart,
+        Self::Blocked,
+        Self::Others,
+    ];
+
+    fn title(self) -> String {
+        match self {
+            Self::Next => tr!("front.today.next"),
+            Self::Going => TaskStatus::InProgress.word(),
+            Self::ToStart => tr!("pipeline.dashboard.ready"),
+            Self::Blocked => TaskStatus::Blocked.word(),
+            Self::Others => tr!("front.today.others"),
+        }
+    }
+}
+
+fn schedule(date: String, is_today: bool) -> impl IntoView {
     let (here, live) = (Here::using(), live::using());
     let asked = StoredValue::new(date);
+    let now = is_today.then(|| Now::read(true));
     let day = reading(move || {
         live.follow(EntityType::DayPlan);
         live.follow(EntityType::Task);
@@ -349,6 +451,29 @@ fn schedule(date: String) -> impl IntoView {
         busy: RwSignal::new(false),
         edits: RwSignal::new(None),
     };
+    let plan = Signal::derive(move || {
+        let ours = day.ready()?.ours;
+        let (done, left): (Vec<_>, Vec<_>) = ours.into_iter().partition(is_done);
+        let left = left.into_iter().map(|it| (it.task.id, title_of(&it.task)));
+        Some(Planned {
+            left: left.collect(),
+            done: done.len(),
+        })
+    });
+    // The plans that are carried out, and those that are shown with what stopped: they are not to be started from here too.
+    let at_work = Memo::new(move |_| {
+        let runs = now.and_then(|now| now.runs.get()).map(|it| it.plan_runs);
+        let runs = runs.unwrap_or_default().into_iter();
+        runs.map(|it| it.plan_id).collect::<HashSet<_>>()
+    });
+    let shown = Memo::new(move |_| {
+        let stopped = now.map(|now| now.stopped.get()).unwrap_or_default();
+        let stopped = stopped.into_iter().filter_map(|it| match it {
+            Stopped::Plan(it) => it.plan.map(|it| it.id),
+            Stopped::Request(_, from) => from.plan.map(|it| it.0),
+        });
+        stopped.chain(at_work.get()).collect::<HashSet<_>>()
+    });
     let ready = reading(move || {
         live.follow(EntityType::Task);
         live.follow(EntityType::Plan);
@@ -358,51 +483,127 @@ fn schedule(date: String) -> impl IntoView {
         let all = ready.ready().unwrap_or_default();
         all.into_iter().map(|it| it.task.id).collect::<HashSet<_>>()
     });
-    let of = |status: TaskStatus| {
-        let status = status.to_string();
-        tasks(AT_ONCE, move || vec![("status", status.clone())])
-    };
-    let (going, blocked, waiting) = (
-        of(TaskStatus::InProgress),
-        of(TaskStatus::Blocked),
-        of(TaskStatus::Pending),
-    );
-    let next = show(ready, move |all| {
-        let again = Callback::new(move |()| ready.again());
-        let none = all.is_empty();
-        let all: Vec<_> = all
-            .into_iter()
-            .filter(|it| !agenda.holds(it.task.id))
-            .collect();
-        if all.is_empty() && !none {
-            return view! { <p class="po-hint">{tr!("front.today.nextTaken")}</p> }.into_any();
-        }
-        if none {
-            return view! { <Empty title=tr!("front.today.nextEmpty") /> }.into_any();
-        }
-        let rows = all
-            .into_iter()
-            .map(move |it| agenda.other(it, again, ViewFnOnce::from(|| ())));
-        let rows = rows.collect_view();
-        view! { <Rows label=tr!("front.today.next")>{rows}</Rows> }.into_any()
-    });
-    let lists = Callback::new(move |()| {
-        day.again();
-        ready.again();
-        for list in [going, blocked, waiting] {
-            list.again();
-        }
-    });
     let why = |it: &TaskListed| {
         let id = it.task.id;
         ViewFnOnce::from(move || view! { <WaitsFor id=id /> })
     };
-    view! {
+    let nowhere = |_: &TaskListed| false;
+    // One that a plan does now is with that plan.
+    let by_a_plan = move |it: &TaskListed| at_work.read().contains(&it.plan_id);
+    let going = Among::read(agenda, TaskStatus::InProgress, by_a_plan, nothing_more);
+    let blocked = Among::read(agenda, TaskStatus::Blocked, nowhere, why);
+    let is_there = move |it: &TaskListed| is_next.read().contains(&it.task.id);
+    let others = Among::read(agenda, TaskStatus::Pending, is_there, nothing_more);
+    let to_start = ToStart::read(String::new, move |id| shown.read().contains(&id));
+
+    let to_take = Memo::new(move |_| {
+        let all = ready.ready().unwrap_or_default();
+        let all = all.into_iter().filter(|it| !agenda.holds(it.task.id));
+        all.collect::<Vec<_>>()
+    });
+    let count = move |it: Rest| match it {
+        Rest::Next => to_take.read().len(),
+        Rest::Going => going.count(),
+        Rest::ToStart => to_start.count.get(),
+        Rest::Blocked => blocked.count(),
+        Rest::Others => others.count(),
+    };
+    let picked = RwSignal::new(None::<Rest>);
+    // Until one picks: what can be begun now, or the first that has something.
+    let open = Memo::new(move |_| {
+        let has = |it: &Rest| count(*it) > 0;
+        let picked = picked.get().filter(has);
+        picked.or_else(|| Rest::ALL.into_iter().find(has))
+    });
+    let picks = move || {
+        let one = |it: Rest| {
+            let n = count(it);
+            let is_open = move || (open.get() == Some(it)).to_string();
+            (n > 0).then(|| view! {
+                <button type="button" aria-pressed=is_open on:click=move |_| picked.set(Some(it))>
+                    {it.title()}<small>{n}</small>
+                </button>
+            })
+        };
+        Rest::ALL.map(one).collect_view()
+    };
+    let taken = Memo::new(move |_| {
+        let by = now?.runner.get().busy_with?;
+        Some((by.plan_id, by.plan_title))
+    });
+    let start = move || {
+        let by = move || {
+            taken.get().map(|(id, title)| {
+                let href = here.one(Concept::Plans, id);
+                view! { <p class="po-hint">{tr!("front.now.taken")}" "<a class="po-link" href=href><bdi>{title}</bdi></a></p> }
+            })
+        };
+        view! {
+            {by}
+            <Rows label=Rest::ToStart.title()>{to_start.rows(Signal::derive(move || taken.read().is_some()))}</Rows>
+            {to_start.more()}
+        }
+        .into_any()
+    };
+    let to_begin = move || {
+        let again = Callback::new(move |()| ready.again());
+        let rows = to_take.get().into_iter();
+        let rows = rows.map(move |it| agenda.other(it, again, ViewFnOnce::from(|| ())));
+        rows.collect_view()
+    };
+    let list = move || match open.get() {
+        // Nothing is left to take: either all that is ready is in the day, or nothing is ready.
+        None => {
+            let says = match is_next.read().is_empty() {
+                true => tr!("front.today.nextEmpty"),
+                false => tr!("front.today.nextTaken"),
+            };
+            view! { <p class="po-hint">{says}</p> }.into_any()
+        }
+        Some(it @ Rest::Next) => view! { <Rows label=it.title()>{to_begin}</Rows> }.into_any(),
+        Some(Rest::ToStart) => start(),
+        Some(it) => {
+            let of = match it {
+                Rest::Going => going,
+                Rest::Blocked => blocked,
+                _ => others,
+            };
+            view! { <Rows label=it.title()>{of.rows(agenda)}</Rows> }.into_any()
+        }
+    };
+    let rest = show(ready, move |_| {
+        view! {
+            <div class="po-views po-picks" role="group" aria-label=tr!("front.day.rest")>{picks}</div>
+            {list}
+        }
+        .into_any()
+    });
+    let lists = Callback::new(move |()| {
+        day.again();
+        ready.again();
+        for it in [going, blocked, others] {
+            it.list.again();
+        }
+    });
+    let mine = view! {
         {planned(agenda)}
-        {listed(agenda, TaskStatus::InProgress.word(), going, |_| false, nothing_more)}
-        <Section title=tr!("front.today.next")>{next}</Section>
-        {listed(agenda, TaskStatus::Blocked.word(), blocked, |_| false, why)}
-        {listed(agenda, tr!("front.today.others"), waiting, move |id| is_next.read().contains(&id), nothing_more)}
+        <Section title=tr!("front.day.rest")>{rest}</Section>
+    };
+    let page = match now {
+        None => mine.into_any(),
+        Some(now) => view! {
+            <InAWord now=now planned=plan />
+            <Ask />
+            <div class="po-day-parts"><div>
+                <div>{now.asks()}{mine}</div>
+                <div>{now.goes()}{now.reads(READ_FIRST)}</div>
+            </div></div>
+        }
+        .into_any(),
+    };
+    view! {
+        {page}
+        {to_start.sheet()}
         {move || agenda.edits.get().map(|task| view! { <Edit task=task edits=agenda.edits on_done=lists /> })}
     }
 }
@@ -411,6 +612,7 @@ fn schedule(date: String) -> impl IntoView {
 pub fn Today() -> impl IntoView {
     let now = Moment::now();
     let local = format!("{:04}-{:02}-{:02}", now.year, now.month.0, now.day);
+    let today = StoredValue::new(local.clone());
     let date = use_query_map()
         .get_untracked()
         .get("date")
@@ -424,11 +626,15 @@ pub fn Today() -> impl IntoView {
             day.set(picked);
         }
     };
+    let of = move |date: String| {
+        let is_today = today.with_value(|it| *it == date);
+        schedule(date, is_today)
+    };
     view! {
-        <Page title=Concept::Today.name() under=ViewFnOnce::from(move || view! {
+        <Page title=Concept::Today.name() action=ViewFnOnce::from(move || view! {
             <input type="date" class="vw-champ-saisie po-day" aria-label=tr!("front.today.date") prop:value=day on:change=pick />
         })>
-            <For each=move || [day.get()] key=String::clone let(date)>{schedule(date)}</For>
+            <For each=move || [day.get()] key=String::clone children=of />
         </Page>
     }
 }

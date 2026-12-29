@@ -43,10 +43,10 @@ pub fn landing() -> Concept {
     let desired = leptos_router::hooks::use_query_map();
     use leptos::prelude::GetUntracked;
     let desired = desired.get_untracked().get("open");
-    landing_for(desired.as_deref(), standalone())
+    landing_for(desired.as_deref())
 }
 
-fn landing_for(desired: Option<&str>, standalone: bool) -> Concept {
+fn landing_for(desired: Option<&str>) -> Concept {
     match desired {
         Some("code") => Code,
         Some("today") => Today,
@@ -55,8 +55,7 @@ fn landing_for(desired: Option<&str>, standalone: bool) -> Concept {
         Some("tasks") => Tasks,
         Some("notes") => Notes,
         Some("milestones") => Objectives,
-        _ if standalone => Overview,
-        _ => Decisions,
+        _ => Today,
     }
 }
 
@@ -103,7 +102,7 @@ pub const GROUPS: [Group; 5] = [
     Group {
         id: "work",
         items: &[
-            Overview, Today, Trajectory, Projects, Objectives, Plans, Tasks,
+            Today, Overview, Trajectory, Projects, Objectives, Plans, Tasks,
         ],
         folded: false,
     },
@@ -150,7 +149,8 @@ impl Concept {
         }
         matches!(
             self,
-            Overview
+            Today
+                | Overview
                 | Decisions
                 | Notes
                 | Proposals
@@ -295,16 +295,13 @@ pub fn in_workspace(here: bool, workspace: &str, rest: &str) -> String {
 pub fn shown(group: &Group, profiles: Option<&[ProjectProfile]>) -> Vec<Concept> {
     let code = profiles.is_none_or(|all| all.contains(&ProjectProfile::Software));
     let items = group.items.iter().copied();
-    items
-        .filter(|it| standalone() || *it != Today)
-        .filter(|it| code || !it.is_about_code())
-        .collect()
+    items.filter(|it| code || !it.is_about_code()).collect()
 }
 
 /// The objectives of the projects have an address of their own, as in React.
 pub const OF_A_PROJECT: &str = "project-milestones";
 
-/// What an address of a workspace shows, and whether it shows one of them. A workspace opens on its decisions.
+/// What an address of a workspace shows, and whether it shows one of them. A workspace opens on the day.
 pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
     let (_, rest) = path.split_once("/workspace/").unwrap_or_default();
     let mut parts = rest.split('/').filter(|part| !part.is_empty()).skip(1);
@@ -312,7 +309,7 @@ pub fn shown_at(path: &str) -> (Option<Concept>, bool) {
         Some(OF_A_PROJECT) => Objectives.segment(),
         Some("chat") => Activity.segment(),
         Some(list) => list,
-        None => Decisions.segment(),
+        None => Today.segment(),
     };
     let mut all = GROUPS.iter().flat_map(|group| group.items);
     let concept = all.find(|it| it.segment() == list);
@@ -403,7 +400,7 @@ mod tests {
     #[test]
     fn an_address_says_what_one_looks_at() {
         let at = |rest: &str| shown_at(&format!("/next/workspace/atelier{rest}"));
-        assert_eq!(at(""), (Some(Decisions), false));
+        assert_eq!(at(""), (Some(Today), false));
         assert_eq!(at("/milestones"), (Some(Objectives), false));
         let one = of_entity("atelier", "milestone", "x").unwrap();
         assert_eq!(one, "/next/workspace/atelier/project-milestones/x");
@@ -424,7 +421,7 @@ mod tests {
             4
         );
         assert_eq!(shown(code, None).len(), 4);
-        assert_eq!(shown(&GROUPS[0], Some(&[])).len(), 6);
+        assert_eq!(shown(&GROUPS[0], Some(&[])).len(), 7);
     }
 
     #[test]
@@ -486,10 +483,9 @@ mod tests {
 
     #[test]
     fn unscoped_bookmarks_never_choose_an_arbitrary_address() {
-        assert_eq!(landing_for(Some("tasks"), true), Tasks);
-        assert_eq!(landing_for(Some("//example.org"), true), Overview);
-        assert_eq!(landing_for(None, false), Decisions);
-        assert_eq!(landing_for(None, true), Overview);
+        assert_eq!(landing_for(Some("tasks")), Tasks);
+        assert_eq!(landing_for(Some("//example.org")), Today);
+        assert_eq!(landing_for(None), Today);
     }
 
     #[test]

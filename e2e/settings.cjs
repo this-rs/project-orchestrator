@@ -26,7 +26,7 @@ async function open(browser) {
   const auth = await login
   assert(auth.ok(), 'login failed')
   const headers = { Authorization: 'Bearer ' + (await auth.json()).token }
-  await page.locator('a[href="/next/workspace/convergence/overview"]').waitFor(visible)
+  await page.locator('a[href="/next/workspace/convergence/today"]').waitFor(visible)
   async function get(path) {
     const response = await context.request.get('/api/chat/' + path, { headers })
     assert(response.ok(), path + ' gave ' + response.status())

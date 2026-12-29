@@ -369,8 +369,7 @@ fn WorkspaceChoice() -> impl IntoView {
                 face=move || view! { <span>{move || here.name()}</span>{icon(lu::LuChevronDown)} }>
                 <For each=others key=|it| it.id let(it)>
                     <MenuItem on_choice={
-                        let page = if nav::standalone() { "overview" } else { "decisions" };
-                        let to = format!("/workspace/{}/{page}", encoded(&it.slug));
+                        let to = format!("/workspace/{}/{}", encoded(&it.slug), Concept::Today.segment());
                         move || go.with_value(|go| go(&to, Default::default()))
                     }>{it.name.clone()}</MenuItem>
                 </For>

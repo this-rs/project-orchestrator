@@ -559,7 +559,47 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-facts .po-icon-button { margin-block: -8px; vertical-align: middle; }
 
 /* The day: which one, and the order of what it holds. */
-.po-day { width: auto; max-width: 100%; margin-top: 10px; }
+.po-page-head > .po-day { flex: none; width: 148px; }
+.po-day-far { display: flex; align-items: center; gap: 10px; margin: 0 4px 10px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-day-far > .po-level { flex: none; width: 96px; margin: 0; }
+
+/* The day: in a word first, what one asks of it, then what depends on whoever reads beside what goes on by itself. */
+.po-word { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px 32px; margin-top: 16px; padding: 18px 20px;
+  border: 1px solid var(--po-line); border-radius: 14px; background: linear-gradient(120deg, var(--po-accent-soft), transparent 55%), var(--po-card); }
+.po-word > div:first-child { flex: 1 1 320px; min-width: 0; }
+.po-word-says { margin: 0; font-size: 22px; font-weight: 600; line-height: 30px; letter-spacing: -.016em; text-wrap: balance; }
+.po-word-why { margin: 4px 0 0; color: var(--po-ink-2); font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.po-word-why > .po-link { text-align: start; }
+.po-word-comes { display: block; width: min(320px, 80%); height: 24px; border-radius: 6px; background: var(--po-line); }
+.po-elsewhere { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 10px; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-elsewhere > * { margin: 0; }
+.po-elsewhere > ul { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 0; list-style: none; }
+.po-elsewhere small { font-size: inherit; }
+.po-far { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.po-far > p { display: grid; gap: 1px; min-width: 0; margin: 0; font-size: 12px; line-height: 17px; color: var(--po-ink-3); }
+.po-far b { color: var(--po-ink); font-size: 13px; font-weight: 500; }
+.po-far small { font-size: inherit; color: var(--po-ink-2); }
+.po-ring { position: relative; flex: none; display: grid; place-items: center; width: 76px; height: 76px; }
+.po-ring > * { grid-area: 1 / 1; }
+.po-ring > svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+.po-ring circle { fill: none; stroke: var(--po-line-strong); stroke-width: 3.6; }
+.po-ring circle[class] { stroke: currentColor; }
+.po-ring > b { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.po-day-ask { margin-top: 14px; }
+.po-day-ask > div { display: flex; gap: 8px; }
+.po-day-ask input { flex: 1; min-width: 0; }
+.po-day-ask > p { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+@media (max-width: 860px) {
+  .po-day-ask > p { flex-wrap: nowrap; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; scrollbar-width: none; }
+  .po-day-ask > p > button { flex: none; }
+}
+.po-day-parts { container-type: inline-size; }
+.po-day-parts > div > div { min-width: 0; }
+@container (min-width: 860px) {
+  .po-day-parts > div { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 32px; align-items: start; }
+}
+.po-section > .po-picks { flex-wrap: wrap; margin: 0 0 12px; }
+.po-picks small { margin-inline-start: 6px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
 .po-day-moves { display: inline-flex; gap: 2px; }
 .po-day-moves > .vw-bouton { padding-inline: 8px; }
 

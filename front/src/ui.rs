@@ -30,7 +30,7 @@ pub use copy::{copied, kept_as, saved};
 pub use dates::{RelativeTime, provide_time};
 pub use figure::{Diagram, Figures, Wide as WideFigure};
 pub use filters::{Choice, FilterBar, Search, Select};
-pub use gauge::{Gauge, Gauges, percent};
+pub use gauge::{Gauge, Gauges, Ring, percent};
 pub use icon::icon;
 pub use listing::Listing;
 pub use menu::{Action, Confirm, Menu, MenuItem, OnceSure, Opens, RowMenu, WithAnything, unique};

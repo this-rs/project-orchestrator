@@ -40,7 +40,7 @@ async function signIn(browser) {
   ])
   assert(login.ok())
   const headers = { Authorization: 'Bearer ' + (await login.json()).token }
-  await page.locator('a[href="' + root + 'overview"]').waitFor()
+  await page.locator('a[href="' + root + 'today"]').waitFor()
   const request = async (path, data) => {
     const method = data === undefined ? 'GET' : 'POST'
     const response = await context.request.fetch(path, { method, headers, data })

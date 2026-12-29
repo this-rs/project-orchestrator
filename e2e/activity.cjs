@@ -186,6 +186,33 @@ async function qualify(browser) {
   // Its conversation is called as it is, and not as what every assistant of a run is told.
   assert.equal((await api('GET', sessions + '/' + did[0].session_id)).title, 'Say it once')
   for (const it of did) await api('DELETE', sessions + '/' + it.session_id)
+
+  // The day: a task is put in it from what is ready, begun and done there, and the sentence on top follows. A question
+  // that is asked from there begins a conversation beside the page.
+  const later = await api('POST', '/api/plans', { title: 'By hand', description: 'fixture', project_id: wsProof })
+  await api('PATCH', '/api/plans/' + later.id, { status: 'in_progress' })
+  const mine = await api('POST', '/api/plans/' + later.id + '/tasks', { title: 'Do it by hand', description: 'One step.' })
+  await page.goto(prefix)
+  assert.equal(new URL(page.url()).pathname, '/next' + prefix + '/today')
+  const says = text => page.locator('.po-word-says').filter({ hasText: text }).waitFor()
+  await page.locator('.po-picks').getByRole('button', { name: /^Up next/ }).click()
+  const ready = page.locator('.po-row').filter({ hasText: 'Do it by hand' })
+  await ready.getByRole('button', { name: 'Add to my day' }).click()
+  await says('One task is left today')
+  await ready.getByRole('button', { name: 'Begin' }).click()
+  await ready.getByText('In Progress', { exact: false }).first().waitFor()
+  assert.equal((await api('GET', '/api/tasks/' + mine.id)).task.status, 'in_progress')
+  await api('PATCH', '/api/tasks/' + mine.id, { status: 'completed' })
+  await says('All that was planned is done')
+  await page.getByLabel('Ask an assistant', { exact: true }).fill('Activity from the day')
+  const begins = response('POST', sessions)
+  await page.locator('.po-day-ask button[type=submit]').click()
+  const asked = await begins
+  assert(asked.ok(), await asked.text())
+  assert.equal(asked.request().postDataJSON().message, 'Activity from the day')
+  await page.waitForFunction(() => document.querySelectorAll('[data-chat-voice="assistant"]').length === 1 &&
+    !document.querySelector('.po-works, .po-talk-state'), null, { timeout: 90000 })
+  await api('DELETE', sessions + '/' + (await asked.json()).session_id)
   await page.goto(activity)
   await page.locator('.po-live--open').waitFor()
 
