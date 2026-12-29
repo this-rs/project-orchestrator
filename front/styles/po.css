@@ -529,6 +529,9 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 /* These pages have no menu beside them: what one can do goes under the title where there is little room. */
 @media (max-width: 640px) {
   .po-alone .po-page-head { flex-wrap: wrap; }
+  /* Several things to do do not fit beside a title. */
+  .po-page-head:has(> .po-page-does) { flex-wrap: wrap; }
+  .po-page-head:has(> .po-page-does) > div { flex: 1 1 100%; }
   .po-alone .po-page-head > div:first-child { flex: 1 1 100%; }
   .po-alone .po-page-head > .vw-bouton { order: -1; }
   .po-entry .po-pass:not(.po-pass--new) { grid-template-columns: minmax(0, 1fr); }
@@ -819,3 +822,127 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
 .po-key .po-link, .po-facts .po-link { padding: 0; min-height: 0; }
 @media (pointer: coarse) { .po-key .po-link, .po-every > .po-link { min-height: 40px; } }
+
+/* The code: seen from above, what a file holds, and what is linked to it. */
+.po-code-above { margin-top: 16px; }
+.po-code-above > .po-figure, .po-code-above > * { margin-block: 0; }
+.po-code-place { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 2px 0 0; color: var(--po-ink-3); font-size: 13px; }
+.po-code-place > code { min-width: 0; overflow-wrap: anywhere; }
+.po-code-stands { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 14px 0 0; color: var(--po-ink-3); font-size: 13px; }
+.po-code-says { flex-basis: 100%; margin: 0; color: var(--po-ink-2); font-size: 13px; line-height: 19px; }
+.po-code-names { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 4px 6px; margin: 0; padding: 0; list-style: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 18px; }
+.po-code-names > li { min-width: 0; max-width: 100%; padding: 0 6px; overflow: hidden; border-radius: 5px; background: var(--po-line); color: var(--po-ink-2); text-overflow: ellipsis; }
+.po-code-names > .po-code-more { background: none; color: var(--po-ink-3); }
+.po-code-names--lead > li { padding: 0; }
+.po-code-names--lead button { max-width: 100%; min-height: 26px; padding: 2px 8px; overflow: hidden; border: 0; border-radius: 5px; background: none; color: var(--po-accent-ink); font: inherit; text-overflow: ellipsis; cursor: pointer; }
+.po-code-names--lead button:hover { background: var(--po-accent-soft); }
+.po-code-lines { flex-basis: 100%; max-height: 220px; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 8px; background: var(--po-line); color: var(--po-ink-2); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 18px; }
+.po-code-languages { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.po-code-languages > li { display: grid; grid-template-columns: minmax(88px, 140px) minmax(0, 1fr) auto; align-items: center; gap: 12px; font-size: 13px; }
+.po-code-languages .po-level { grid-column: auto; width: 100%; margin: 0; color: var(--po-accent-ink); }
+.po-code-languages small { color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-levels { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 4px 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.po-code-heat { flex: none; width: 56px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--po-line-strong); color: var(--po-warning); }
+.po-code-heat > span { display: block; height: 100%; border-radius: 2px; background: currentColor; }
+.po-code-diff { display: inline-flex; gap: 7px; font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-flows, .po-code-steps, .po-code-functions { margin: 0; padding: 0; list-style: none; }
+.po-code-flows { overflow: hidden; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-code-flows > li + li { border-top: 1px solid var(--po-line); }
+.po-code-flows summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 14px; font-size: 13px; list-style: none; cursor: pointer; }
+.po-code-flows summary::-webkit-details-marker { display: none; }
+.po-code-flows summary:hover { background: var(--po-hover); }
+.po-code-flows summary > .po-icon { flex: none; width: 14px; height: 14px; color: var(--po-ink-3); transition: transform 140ms var(--po-ease); }
+.po-code-flows details[open] > summary > .po-icon { transform: rotate(90deg); }
+.po-code-flows summary > span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.po-code-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.po-code-flow > .po-icon { flex: none; width: 13px; height: 13px; color: var(--po-ink-3); }
+.po-code-flow > small { color: var(--po-ink-3); font-size: 12px; font-weight: 400; }
+.po-code-groups { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.po-code-groups > * { margin: 0; }
+.po-rows > .po-code-more { padding: 10px 16px; color: var(--po-ink-3); font-size: 12px; }
+.po-code-flows summary > small { flex: none; color: var(--po-ink-3); font-size: 12px; }
+.po-code-flows .po-code-steps, .po-code-flows .po-hint { margin: 0; padding: 4px 14px 12px 36px; }
+.po-code-steps { counter-reset: step; }
+.po-code-steps > li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 4px 0; font-size: 13px; line-height: 20px; }
+ol.po-code-steps > li { counter-increment: step; }
+ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; content: counter(step); }
+.po-code-steps > li > code, .po-code-steps > li > a { min-width: 0; overflow-wrap: anywhere; }
+.po-code-functions { overflow: hidden; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-code-names + .po-code-functions, .po-code-names + .po-group { margin-top: 12px; }
+.po-code-function { display: flex; align-items: center; gap: 12px; padding-inline-end: 14px; }
+.po-code-function + .po-code-function { border-top: 1px solid var(--po-line); }
+.po-code-function:hover { background: var(--po-hover); }
+.po-code-function > button { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 0 12px; min-width: 0; min-height: 38px; padding: 8px 0 8px 14px; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; line-height: 20px; text-align: start; cursor: pointer; }
+.po-code-function > button > code { overflow-wrap: anywhere; }
+.po-code-function > button > span { flex: 1 1 200px; min-width: 0; overflow: hidden; color: var(--po-ink-3); text-overflow: ellipsis; white-space: nowrap; }
+.po-code-function--own > button > code { color: var(--po-ink-3); }
+.po-code-function > small { flex: none; color: var(--po-ink-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.po-code-closer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.po-code-closer h3 { margin: 6px 0 0; font-size: 13px; font-weight: 600; line-height: 20px; }
+.po-code-closer h3 > small { margin-inline-start: 7px; color: var(--po-ink-3); font-weight: 400; }
+.po-code-closer .po-section:first-child { margin-top: 0; }
+.po-code-closer .po-hint { margin: 0; }
+.po-code-numbers { margin-top: 16px; }
+.po-code-numbers > .po-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; background: var(--po-line); }
+.po-code-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-card); }
+.po-code-numbers dd { order: -1; margin: 0; font-size: 20px; font-weight: 600; line-height: 26px; text-align: start; }
+.po-code-numbers p { margin: 0; overflow-wrap: anywhere; }
+.po-code-asked { margin-top: 16px; }
+.po-code-list--first > .po-rows > :nth-child(n + 9) { display: none; }
+
+/* What a workspace is made of when it runs: the drawing slides in its frame, and what one looks at is under it. */
+.po-system-top { scroll-margin-top: 12px; }
+.po-system { max-height: max(300px, 64vh); overflow: auto; border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-system > svg { display: block; width: 100%; height: auto; margin: 0 auto; }
+.po-system-line { color: var(--po-edge); transition: opacity 140ms var(--po-ease); }
+.po-system-line > path { fill: none; stroke: currentColor; stroke-width: 1.3; }
+.po-system-line.is-optional > path:first-child { stroke-dasharray: 5 4; }
+.po-system-line > .po-system-end { fill: currentColor; stroke: none; }
+.po-system-line > text { fill: var(--po-ink-3); font-size: 10.5px; text-anchor: middle; paint-order: stroke; stroke: var(--po-card); stroke-width: 4px; stroke-linejoin: round; }
+.po-system-box { cursor: pointer; outline: none; transition: opacity 140ms var(--po-ease); }
+.po-system-box > rect { fill: var(--po-raised); stroke: var(--po-line-strong); stroke-width: 1; }
+.po-system-box > text { fill: var(--po-ink); font-size: 13px; font-weight: 600; pointer-events: none; }
+.po-system-box > .po-system-what { fill: var(--po-ink-3); font-size: 11px; font-weight: 400; }
+.po-system-box > .po-system-icon { color: var(--po-tier); }
+.po-system-box > .po-system-tier { fill: none; stroke: var(--po-tier); stroke-width: 3; stroke-linecap: round; }
+.po-system-box:hover > rect { stroke: var(--po-edge); }
+.po-system-box:focus-visible > rect { stroke: var(--po-accent); stroke-width: 2.5; }
+.is-entry { --po-tier: var(--po-info); }
+.is-gateway { --po-tier: var(--po-warning); }
+.is-service { --po-tier: var(--po-accent); }
+.is-library { --po-tier: var(--po-violet); }
+.is-data { --po-tier: var(--po-success); }
+.po-system-box.is-picked > rect { fill: var(--po-over); stroke: var(--po-accent); stroke-width: 2.5; }
+.po-system-box.is-stopped > rect { stroke: var(--po-danger); stroke-width: 2; }
+.po-system-box.is-lessened > rect { stroke: var(--po-warning); stroke-width: 1.5; stroke-dasharray: 5 4; }
+.po-system-box.is-needed > rect { stroke: var(--po-info); stroke-width: 1.5; }
+.po-system-line.is-stopped { color: var(--po-danger); }
+.po-system-line.is-lessened { color: var(--po-warning); }
+.po-system-line.is-needed { color: var(--po-info); }
+.po-system-line:is(.is-stopped, .is-lessened, .is-needed) > path { stroke-width: 2; }
+/* The others fade, and stay: the shape of the whole is what one reads it by. */
+.po-system .is-aside { opacity: .28; }
+.po-system-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 10px 0 0; padding: 0 4px; list-style: none; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-system-legend > li { display: flex; align-items: center; gap: 7px; }
+.po-system-key > path { fill: none; stroke: var(--po-ink-3); stroke-width: 1.5; }
+.po-system-key.is-optional > path { stroke-dasharray: 5 4; }
+.po-system-one { margin-top: 18px; padding: 14px 16px 4px; border: 1px solid var(--po-line-strong); border-radius: 12px; }
+.po-system-one > header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--po-ink-3); font-size: 13px; }
+.po-system-one > header > .po-icon { width: 17px; height: 17px; color: var(--po-accent-ink); }
+.po-system-one > header > h2 { margin: 0; color: var(--po-ink); font-size: 16px; line-height: 24px; overflow-wrap: anywhere; }
+.po-system-one > header > .po-link { min-height: 0; }
+.po-system-does { display: flex; align-items: center; gap: 2px; margin-inline-start: auto; }
+.po-system-one > p { margin: 8px 0 0; color: var(--po-ink-2); font-size: 14px; line-height: 21px; overflow-wrap: anywhere; }
+.po-system-one > .po-system-verdict { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+.po-system-one > .po-system-verdict.po-tone--danger { color: var(--po-danger); }
+.po-system-one > .po-system-verdict.po-tone--success { color: var(--po-success); }
+.po-system-verdict > .po-icon { flex: none; width: 15px; height: 15px; }
+.po-system-one > .po-section { margin-top: 18px; }
+.po-system-one > .po-hint { margin: 14px 0 10px; color: var(--po-ink-3); font-size: 12px; line-height: 18px; }
+.po-system-tags { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.po-system-outline { margin-top: 26px; }
+@media (max-width: 640px) {
+  .po-system { max-height: 46vh; }
+  .po-system-one > header > h2 { flex: 1; }
+  .po-system-one > header > :is(span:not(.po-system-does), .po-link) { order: 1; }
+}

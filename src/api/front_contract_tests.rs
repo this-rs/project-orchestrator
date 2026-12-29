@@ -55,6 +55,8 @@ use crate::test_helpers::{
     test_project_named, test_task, test_workspace,
 };
 
+mod code;
+mod components;
 mod features;
 mod personas;
 mod plan_runs;

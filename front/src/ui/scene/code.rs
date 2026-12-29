@@ -77,9 +77,8 @@ pub fn Code(asked: Asked) -> impl IntoView {
         };
         if it.kind == CodePartKind::File {
             let slug = here.map(|it| it.slug.get()).unwrap_or_default();
-            let to = nav::of_entity(&slug, "file", &it.path);
-            return to
-                .map(|to| view! { <p><A href=to attr:class="po-link">{tr!("front.scene.code.see")}</A></p> })
+            let to = project.with_value(|project| nav::file_of(&slug, project, &it.path));
+            return view! { <p><A href=to attr:class="po-link">{tr!("front.scene.code.see")}</A></p> }
                 .into_any();
         }
         let is_here = it.path == *is_in.read();

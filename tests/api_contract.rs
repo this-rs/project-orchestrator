@@ -1260,6 +1260,8 @@ async fn the_commits() {
     for uri in [
         "/api/commits/cafe01/files",
         "/api/files/history?path=src/a.rs&limit=5",
+        "/api/files/history?file_path=src/a.rs",
+        "/api/files/history?path=src/a.rs&file_path=src/a.rs",
         "/api/files/co-changers?path=src/a.rs",
         &of_project,
     ] {

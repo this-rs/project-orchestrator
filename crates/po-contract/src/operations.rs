@@ -5,48 +5,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Architecture {
-    pub total_files: usize,
-    pub total_orphan_files: usize,
-    pub languages: Vec<Language>,
-    pub modules: Vec<Module>,
-    pub orphan_files: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Language {
-    pub language: String,
-    pub file_count: usize,
-    pub function_count: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Module {
-    pub path: String,
-    pub files: usize,
-    pub functions: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct CodeMatches {
-    pub hits: Vec<CodeHit>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct CodeHit {
-    pub document: CodeFile,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct CodeFile {
-    pub path: String,
-    pub language: String,
-    pub symbols: Vec<String>,
-    pub signatures: Vec<String>,
-    pub project_slug: String,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct MatrixEntry {
     pub environment: Environment,
     pub latest_deployment: Option<Deployment>,

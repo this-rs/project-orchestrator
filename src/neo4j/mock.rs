@@ -11057,10 +11057,29 @@ impl CommitStore for MockGraphStore {
 
     async fn get_file_history(
         &self,
-        _file_path: &str,
-        _limit: Option<i64>,
+        file_path: &str,
+        limit: Option<i64>,
     ) -> Result<Vec<FileHistoryEntry>> {
-        Ok(vec![])
+        let touched = self.commit_files.read().await;
+        let commits = self.commits.read().await;
+        let changes = |hash: &String| {
+            let files = touched.get(hash);
+            files.is_some_and(|files| files.iter().any(|path| path == file_path))
+        };
+        let changed = commits.values().filter(|commit| changes(&commit.hash));
+        let mut history: Vec<_> = changed
+            .map(|commit| FileHistoryEntry {
+                hash: commit.hash.clone(),
+                message: commit.message.clone(),
+                author: commit.author.clone(),
+                timestamp: commit.timestamp,
+                additions: None,
+                deletions: None,
+            })
+            .collect();
+        history.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp));
+        history.truncate(limit.map_or(usize::MAX, |limit| limit.max(0) as usize));
+        Ok(history)
     }
 
     async fn ping_freshness_for_files(&self, file_paths: &[String]) -> Result<usize> {
@@ -11118,11 +11137,30 @@ impl CommitStore for MockGraphStore {
 
     async fn get_file_co_changers(
         &self,
-        _file_path: &str,
-        _min_count: i64,
-        _limit: i64,
+        file_path: &str,
+        min_count: i64,
+        limit: i64,
     ) -> Result<Vec<CoChanger>> {
-        Ok(vec![])
+        let touched = self.commit_files.read().await;
+        let mut counts = std::collections::BTreeMap::<&str, i64>::new();
+        for files in touched.values() {
+            if files.iter().any(|path| path == file_path) {
+                for path in files.iter().filter(|path| *path != file_path) {
+                    *counts.entry(path).or_default() += 1;
+                }
+            }
+        }
+        let often = counts.into_iter().filter(|(_, count)| *count >= min_count);
+        let mut changers: Vec<_> = often
+            .map(|(path, count)| CoChanger {
+                path: path.to_string(),
+                count,
+                last_at: None,
+            })
+            .collect();
+        changers.sort_by_key(|changer| std::cmp::Reverse(changer.count));
+        changers.truncate(limit.max(0) as usize);
+        Ok(changers)
     }
 
     async fn compute_co_changed_transitive(
