@@ -433,7 +433,7 @@ pub(super) fn id_du_noeud(db: &ObrainDB, noeud: NodeId) -> Result<Uuid> {
 /// A property of a node, as the engine holds it (never from an index).
 pub(super) fn propriete(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<Value>> {
     let valeur = super::vues::valeur(db, noeud, cle);
-    if valeur.is_none() && db.store().get_node_labels(noeud).is_none() {
+    if valeur.is_none() && etiquettes::de(db, noeud).is_none() {
         bail!("nœud {noeud:?} indexé mais absent de la base");
     }
     Ok(valeur.filter(|v| !matches!(v, Value::Null)))

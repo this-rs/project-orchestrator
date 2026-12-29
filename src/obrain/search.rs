@@ -39,10 +39,11 @@
 //! # Score and order
 //!
 //! `SearchHit::score` is in `[0, 1]` and the hits are returned in decreasing score:
-//! `score = (1 − δ) × coverage + δ × b/(1 + b)` with `coverage` the share of the query that the document
-//! has, `b` its BM25 score on the same words and `δ = 10⁻³`. Each word counts for how rare it is, so
-//! that `how does the migration start` ranks by `migration`. The coverage decides (as Meilisearch's
-//! "words" rule ranks documents matching more of the query first); BM25 breaks ties. The score is
+//! `score = (1 − δ) × coverage + δ × tie_break` with `coverage` the share of the query that the document
+//! has, `tie_break` what tells apart two that have as much of it, and `δ = 10⁻³`. Each word counts for how
+//! rare it is, so that `how does the migration start` ranks by `migration`. The coverage decides (as
+//! Meilisearch's "words" rule ranks documents matching more of the query first); then whether the words
+//! follow one another and come early, with BM25. The score is
 //! ABSOLUTE for one query in one index (its statistics are the same whatever the filter), so lists of
 //! several projects merged by score (`modules/code.rs`) keep one order, and a duplicate of the query
 //! scores ≥ 0.999 (`chat/feedback.rs` thresholds at 0.85 on the first hit).
@@ -53,7 +54,8 @@
 //!   piece is found by its parts (`getNodeProperty` by `node`). The last word may still be being typed,
 //!   and a word that few documents have is found with a typo: one from five letters, two from nine, not
 //!   on the first letter (which Meilisearch allows) nor in a number.
-//! - **Ranking.** Meilisearch also ranks by attribute order and proximity. The score is not its own.
+//! - **Ranking.** Meilisearch goes through its rules one by one, the attributes among them. Here BM25 and the
+//!   place of the words weigh together. The score is not its own.
 //! - **Empty query.** A query with no alphanumeric character (`""`, `"*"`) is
 //!   Meilisearch's placeholder search: documents that pass the filters, here by
 //!   increasing `id`, with score 1.0.
@@ -126,6 +128,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use nexus_claude::memory::{MemoryProvider, MessageDocument};
 use obrain_common::types::{NodeId, Value};
+use obrain_core::index::text::WordHit;
 use obrain_engine::ObrainDB;
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
@@ -811,9 +814,8 @@ impl ObrainSearchStore {
 }
 
 /// The score of a hit (module doc, "Score and order").
-fn score(couverture: f64, bm25: f64) -> f64 {
-    let b = bm25.max(0.0);
-    (1.0 - DELTA) * couverture + DELTA * (b / (1.0 + b))
+fn score(hit: &WordHit) -> f64 {
+    (1.0 - DELTA) * hit.coverage + DELTA * hit.tie_break()
 }
 
 /// The document that a node holds; none if it was deleted since the index gave it.
@@ -886,7 +888,7 @@ fn chercher_dans<D: Document>(
             }
             if let Some(document) = lire_doc(hit.node)? {
                 trouves.push(SearchHit {
-                    score: score(hit.coverage, hit.score),
+                    score: score(hit),
                     document,
                 });
             }

@@ -4,7 +4,7 @@ Cette branche (`consolidation/obrain-default`) est le lieu unique du chantier.
 Plan PO : `bf3ab074-467e-4b34-b92e-4b19040d8ece` (projet PO Backend).
 Plan jumeau pour la migration des données : `250c63fb-0298-4980-bb16-7e6d3773b5d7`.
 
-**État au 24/12/2026.** Ce fichier dit ce qui est fait et ce qui ne l'est pas. Une phrase qui porte une date de novembre dit l'état d'alors (« Relecture du 23/11 », en fin de fichier, dit ce qui avait été vérifié). **La définition et l'état détaillé des portes de la migration vivent dans `docs/migration/GATES.md`** : ce fichier ne les recopie pas, il renvoie à elles.
+**État au 24/12/2026, et au 29/12 pour ce qui touche la bascule.** Ce fichier dit ce qui est fait et ce qui ne l'est pas. Une phrase qui porte une date de novembre dit l'état d'alors (« Relecture du 23/11 », en fin de fichier, dit ce qui avait été vérifié). **La définition et l'état détaillé des portes de la migration vivent dans `docs/migration/GATES.md`** : ce fichier ne les recopie pas, il renvoie à elles.
 
 ## Règles de la branche
 
@@ -36,17 +36,17 @@ L'attente est la **nanoseconde sur des millions de nœuds**, pas la centaine de 
 
 ## Porte de bascule (« ça fonctionne complètement »)
 
-État au 24/12/2026, d'après `docs/migration/GATES.md` (qui fait foi pour le détail et les limites de chaque porte). **Tout ce que la CI peut prouver sur une base jetable l'est ; rien ne l'est encore sur la vraie base** : la bascule n'a pas lieu, et la directive du 20/11 la tient fermée tant que la migration n'est pas complète.
+État au 29/12/2026, d'après `docs/migration/GATES.md` (qui fait foi pour le détail et les limites de chaque porte). **La bascule a été répétée en entier sur une copie de la vraie base (28/12), aller et retour** ; elle n'a pas eu lieu, et c'est à Théotime d'en décider.
 
 | # | Condition | Porte (GATES.md) | État |
 |---|---|---|---|
 | a | Conformité générique identique sur Neo4j et Obrain (mêmes valeurs, même ordre) | G4 | **verte en CI** : les contrôles de chaque domaine et les 48 contrôles transverses tournent sur Neo4j et sur Obrain, et aucune méthode ne refuse plus |
-| b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | **tenue par construction** : PO compare la demande à tous les vecteurs, sans index approché ; à la taille de la production une recherche partout prend 21 ms (G8) |
-| c | Graphe migré, aller-retour vérifié | G7 | **verte en CI** : la copie d'un Neo4j que PO a rempli lui-même (45 000 nœuds, 190 000 liens) est relue entière, comptes et empreintes, avec ses dates à la nanoseconde ; elle se fait à côté et prend sa place d'un seul renommage ; **non rejoué sur la copie complète** (33 Go) |
-| d | Double-run sans divergence de justesse | G9 | **outil écrit et joué en CI** (23/12) : les lectures qu'un PO a gardées dans son journal sont posées aux deux bases ; reste un jour de vrai trafic, sur la copie de la vraie base |
-| e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; à jouer sur la copie complète |
+| b | recall@10 ≥ 0,95 à 25 000 vecteurs 768-d, après réouverture | — | **tenue par construction** : PO compare la demande à tous les vecteurs, sans index approché ; à la taille de la production une recherche partout prend 21 ms (G8). Vérifié sur la vraie base : là où Neo4j et Obrain donnent d'autres voisins, ceux d'Obrain sont les plus proches |
+| c | Graphe migré, aller-retour vérifié | G7 | **verte en CI et sur la vraie base** (28/12 : 6,5 millions de nœuds, 11,3 millions de liens, 22 minutes) : la copie d'un Neo4j que PO a rempli lui-même (45 000 nœuds, 190 000 liens) est relue entière, comptes et empreintes, avec ses dates à la nanoseconde ; elle se fait à côté et prend sa place d'un seul renommage |
+| d | Double-run sans divergence de justesse | G9 | **jouée sur la vraie base** (28/12) : 2 453 lectures remplies de ce qu'elle contient ; 130 divergences, toutes expliquées, dont deux défauts d'Obrain corrigés (#1666). Reste un jour du journal de PO |
+| e | Retour arrière = une variable de configuration | G10 | **en CI depuis le 23/12** (`Parité REST`) — `storage.backend: default` avec `storage.migration.from: obrain` rend toute la base, écritures d'après la bascule comprises, à un Neo4j et un Meilisearch vides, et relit tout avant de servir ; **joué sur la vraie base** (28/12, 79 minutes) |
 
-Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI depuis le 24/12, à refaire sur la vraie base), **G8** performance (mesurée à la taille de la production le 25/12 : tenue sur les lectures et les écritures, pas sur l'ouverture, 4 à 5 s), **G11** stabilité des tests (verte depuis le 24/12 : vingt passages de suite sans un échec).
+Autres portes qui bloquent la bascule : **G6** parité de lecture sur copie (verte en CI, et jouée sur la vraie base avec G9), **G8** performance (sur la vraie base, une lecture prend 1,7 ms à la médiane contre 14,1 sur Neo4j ; l'ouverture prend 7 à 12 s et croît avec la base), **G11** stabilité des tests (verte depuis le 24/12 : vingt passages de suite sans un échec).
 
 ## État des lots
 
@@ -116,8 +116,8 @@ La branche va vers `main` par **#1324**, un brouillon dont la description dit o�
 
 Fait depuis la dernière version de cette liste : fusion des correctifs obrain dont PO dépend (tous fusionnés, voir le tableau plus bas), `SearchStore` (**O-SEARCH**, #1251), migrateur dans le dépôt (#1256), **magasin de trajectoires** (`ObrainTrajectoryStore`, `src/obrain/trajectoire.rs`), cliquet des traits portés (G2).
 
-1. **Répéter la bascule sur la vraie base** (G6, G7, G9, G10) : une commande en prend une copie, la porte dans Obrain, rejoue un jour de lectures sur les deux, puis rend tout à un Neo4j vide (`docs/migration/GATES.md`, « La répétition de la bascule »). La CI la joue sur une petite base ; il faut la machine où est la vraie.
-2. **Ce qui croît encore avec la base** (G8) : l'ouverture (4 à 5 s à 3,9 millions de nœuds, 14 à 20 avant le 25/12), la lecture de ce que l'on cherche en arrière-plan (10 s), une recherche de vecteur sans projet (21 ms).
+1. **La bascule elle-même.** Répétée en entier sur une copie de la vraie base le 28/12 (`docs/migration/GATES.md`, « Sur la vraie base »). Elle arrête PO le temps de la copie, 22 minutes, et Neo4j reste tel quel. Il manque la décision, et si l'on veut une preuve de plus, un jour du journal de PO rejoué sur les deux bases.
+2. **Ce qui croît encore avec la base** (G8) : l'ouverture (7 à 12 s sur la vraie base), la lecture de ce que l'on cherche en arrière-plan, les vues qui parcourent tout un projet (0,1 à 0,5 s ; 3,4 s pour le graphe d'un workspace, 58 Mo), une recherche de vecteur sans projet (21 ms).
 3. **Stabilité des tests** (G11) : vingt passages de suite le 24/12. Poser l'étiquette `boucle-obrain` sur une PR les rejoue.
 4. **Épingles** : `pins.toml` dit celles de `this` et d'`obrain`. Une remontée d'épingle est un acte délibéré, dans le commit qui en a besoin.
 5. **Descendre `main`** dans la branche avant toute PR vers `main` (le retard se mesure par la commande de la règle 2 ; contenu de `origin/main` : porte G1).

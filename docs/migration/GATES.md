@@ -40,18 +40,18 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 
 ## Vue d'ensemble
 
-| # | Porte | Ce qu'elle prouve | Où elle tourne | État réel (relu le 24/12/2026) |
+| # | Porte | Ce qu'elle prouve | Où elle tourne | État réel (relu le 24/12/2026, G6 à G10 le 29/12) |
 |---|---|---|---|---|
 | G1 | containment | la branche contient `origin/main` | CI, Lint & Format | **verte** (24/12/2026) : `main` est descendu le 22/12 (#1507, #1509) |
 | G2 | cliquet des traits portés | le cliquet est exactement l'ensemble des traits portés **selon le compilateur**, et il ne rétrécit pas | CI : Obrain backend (test du cliquet) + Lint & Format (`migration-gate --strict --base`) | **22 / 22** portés, et plus aucune méthode ne refuse à chaque appel depuis le 23/12 ; `SearchStore` porté (#1251, barre de performance non tenue, G8) |
 | G3 | défaut neo4j | détecteur sur la source : le défaut reste Neo4j (définition, fabrique, câblage, déploiement) | CI, Lint & Format (même commande) | **conforme** ; détecteur, pas preuve de comportement (angles morts listés) |
 | G4 | conformité des stores | les contrôles par domaine répondent pareil sur Neo4j, le mock et obrain | CI : Integration Tests (Neo4j réel) et Obrain backend | jambe **Neo4j : tourne en CI**. Jambe **obrain** : les modules `obrain_` tournent dans le job Obrain backend. Les 48 contrôles transverses de `all_checks!` tournent aussi sur obrain |
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
-| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 271 routes de lecture, après 940 écritures ; à refaire sur la vraie base avec un vrai trafic (G9) |
-| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Non rejoué sur la copie complète (33 Go)** |
-| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue** : à 3,9 millions de nœuds les lectures et les écritures répondent en moins de 5 ms, sauf une recherche de vecteur dans toute la base (21 ms) ; l'ouverture (4 à 5 s), puis la lecture de ce que l'on cherche, en arrière-plan (10 s), croissent avec la base |
-| G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; reste un jour de vrai trafic, sur la copie de la vraie base |
-| G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. Reste à exercer sur une copie de la vraie base |
+| G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 271 routes de lecture, après 940 écritures. **Jouée sur la vraie base le 28/12** : chaque différence a sa cause (« Sur la vraie base », plus bas) |
+| G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Verte sur la vraie base (28/12)** : 6,5 millions de nœuds et 11,3 millions de liens copiés, relus et comparés |
+| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue à la lettre, et plus rapide que Neo4j sur la vraie base** (28/12) : médiane de 1,7 ms contre 14,1. Croissent encore avec la base : l'ouverture (7 à 12 s), la lecture de ce que l'on cherche, en arrière-plan, et les vues qui parcourent tout un projet (0,1 à 0,5 s, 3,4 s pour le graphe d'un workspace) |
+| G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; **joué sur la vraie base le 28/12** : 2 453 lectures remplies de ce qu'elle contient, chaque divergence expliquée. Reste un jour du journal de PO |
+| G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. **Exercé sur la vraie base le 28/12** : tout est rendu, relu et comparé en 79 minutes |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **verte** (24/12) : vingt passages de suite, aucun échec |
 
 ## Détail des portes automatisées
@@ -361,8 +361,9 @@ réponses se jugent encore. La commande finit en échec s'il reste une divergenc
 **Ce qui le prouve.** Le job `Parité REST` rejoue les lectures du banc sur les deux bases, par les commandes de la
 répétition (plus bas).
 
-**Ce qui reste** : un vrai jour, sur la copie de la vraie base. Le journal nomme des personnes, des projets et ce
-qu'elles cherchent : il ne va pas dans le dépôt.
+**Ce qui reste** : un vrai jour. La répétition du 28/12 (plus bas) a rejoué les lectures du banc, remplies de ce que
+contient la vraie base, pas le journal de PO. Ce journal nomme des personnes, des projets et ce qu'elles cherchent : il
+ne va pas dans le dépôt.
 
 **La conception du 24/11 (`859da3d6`) est remplacée.** Son premier niveau comparait des requêtes Cypher traduites pour
 Obrain : l'adaptateur n'en envoie aucune. Le deuxième posait chaque lecture à l'autre moteur, en direct. Or aucune
@@ -410,13 +411,79 @@ après la relecture ou après les documents : la base est intacte, rien n'est se
 `storage::migrate` et `storage::mod` : le retour se fait une fois, un échec laisse la base telle quelle, un marqueur
 illisible est un refus.
 
-**Ce qui n'est pas encore prouvé** : la durée sur la base entière, et l'exercice sur une vraie copie.
+**Sur la base entière (28/12/2026)** : 79 minutes et 17 Go de mémoire au plus, sur une copie de la vraie base
+(« Sur la vraie base », plus bas).
 
 **La conception du 24/11 (`9bbbbbb1`) est remplacée.** Elle prévoyait un journal des écritures par domaine, leur
 rejeu, et le refus des domaines sans inverse prouvé. Elle écartait la recopie entière parce qu'il aurait fallu un
 second chemin de migration avant de pouvoir livrer quoi que ce soit. Ce chemin existe maintenant, il ne demande
 aucun journal, et un écrivain inconnu ne lui échappe pas : tout ce que la base tient est rendu, qui que ce soit
 qui l'ait écrit. Il n'y a plus de cas où le retour est une simple variable : PO écrit dès son premier démarrage.
+
+### Sur la vraie base (28/12/2026)
+
+La commande de la section suivante a été jouée deux fois sur une copie de la base de production, sur le Mac où elle est ;
+la première s'est arrêtée après l'ouverture, trop longue, la seconde est allée au bout : 6,5 millions de nœuds, 11,3 millions de liens, 22 Go dans Neo4j et 6 Go dans Meilisearch. PO est reparti dès
+que ses données ont été copiées. Aucun journal d'un jour n'avait été gardé : les 271 lectures du banc ont été remplies de
+ce que la base contient, pour douze projets, soit 2 453 lectures.
+
+| | Première fois | Seconde fois |
+|---|---|---|
+| copier, relire, comparer | 1 540 s, 44 Go de mémoire au plus | 1 345 s, 24,5 Go |
+| sur le disque | | 26 Go |
+| ouvrir | 541 s | 7 à 12 s, une minute si rien n'est en cache |
+| toutes les lectures, l'une après l'autre | | 229 s, contre 1 106 s sur Neo4j |
+| … la médiane | | 1,7 ms, contre 14,1 ms |
+| tout rendre à un Neo4j vide, relire, comparer | | 4 741 s, 17,4 Go |
+
+Entre les deux, le moteur a été corrigé : sous macOS, il rouvrait chaque fichier de colonne à chaque nœud lu pour savoir où
+étaient ses trous, ce qui prenait neuf minutes à chaque ouverture.
+
+**Ce que PO tient en mémoire** : 16,5 Go après toutes les lectures, dont l'essentiel est le cache des fichiers de la base,
+que le système reprend quand il en a besoin ; ce qui est à PO seul allait de 0,8 à 1,4 Go. PO sur Neo4j en tient 1 Go,
+sans compter Neo4j et Meilisearch.
+
+**Les 130 divergences sur 2 453, par cause.** Aucune n'est une donnée perdue :
+
+- les notes et les décisions proches d'une autre : Neo4j compresse ses vecteurs et surestime la ressemblance d'environ
+  0,035 ; Obrain compare les vrais vecteurs, et rend les vrais plus proches ;
+- la recherche de code : Meilisearch gardait 24 000 fichiers que le graphe n'a plus (89 000 contre 65 000) ;
+- la recherche par mots : les deux moteurs ne classent pas pareil (« Pertinence », plus bas) ;
+- des listes sans ordre dit, que Neo4j rend comme elles viennent ;
+- le catalogue des relations, dont Neo4j estime les volumes ;
+- un fichier ou une décision que deux projets partagent : Neo4j en prend un, n'importe lequel ;
+- deux défauts d'Obrain, corrigés dans #1666 : la forme du graphe taisait ce qui mène à une étiquette rare, et le détail
+  d'un processus montrait une étape vide quand une ancienne base la relie à un fichier.
+
+**Les lectures qui parcourent un projet**, lentes à la répétition, après #1666 (projet de PO, base ouverte, deuxième
+demande) :
+
+| | Répétition | Après | Neo4j |
+|---|---|---|---|
+| la santé du code | 5,5 s | 0,5 s | 6,4 s |
+| les traits d'un type | 5,9 s | 0,1 s | 0,6 à 1 s |
+| le tableau de santé | 2,8 s | 0,3 s | 0,9 s |
+| la feuille de route proposée | 2,8 s | 0,3 s | 0,8 s |
+| l'aide dont les tâches ont besoin | 3,3 s | 0,3 s | 0,8 s |
+| le bilan de ce qui est su | 2,8 s | 0,3 s | 7,2 s |
+| le graphe d'un workspace (58 Mo) | 4,5 s | 2 à 3,4 s | 30 s |
+
+**Pertinence.** 297 notes, 200 décisions et 24 fichiers tirés au hasard ; on cherche chacun par ce dont on s'en souvient, avec
+la même question des deux côtés. La bonne réponse vient en premier, puis dans les dix premières :
+
+| | Meilisearch | Obrain, moteur du 28/12 | Obrain après #1666 |
+|---|---|---|---|
+| une note, par le début d'une phrase | 75 %, 80 % | 83 %, 98 % | 92 %, 99 % |
+| une note, pendant qu'on l'écrit | 75 %, 80 % | 77 %, 96 % | 87 %, 97 % |
+| une note, par trois mots pris n'importe où | 50 %, 70 % | 59 %, 85 % | 57 %, 85 % |
+| une note, par trois mots dont un mal écrit | 50 %, 69 % | 60 %, 84 % | 56 %, 84 % |
+| une décision, par le début d'une phrase | 99 %, 100 % | 100 %, 100 % | 100 %, 100 % |
+| une décision, par trois mots | 95 %, 100 % | 98 %, 100 % | 98 %, 100 % |
+| un fichier, par le début d'un commentaire | 96 %, 96 % | 88 %, 100 % | 92 %, 100 % |
+| un fichier, pendant qu'on l'écrit | 96 %, 96 % | 75 %, 100 % | 79 %, 100 % |
+
+Environ une note sur cinq ne sort de l'index de Meilisearch par aucune question : elle semble y manquer. Vingt-quatre fichiers sont peu : un
+seul vaut quatre points. Le banc est hors du dépôt : ses questions sont des morceaux de vraies notes.
 
 ### La répétition de la bascule (G7 à G10, sur la vraie base)
 
