@@ -451,6 +451,33 @@ Entre les deux, le moteur a été corrigé : sous macOS, il rouvrait chaque fich
 Le système montre aussi jusqu'à 16 Go de cache des fichiers de la base : il les reprend quand il en a besoin. Le PO en
 service tient 3,2 Go après seize jours, et à côté Neo4j 4,3 Go et Meilisearch 2,6 Go, que la bascule rend.
 
+**En écriture (29/12).** La répétition ne montre qu'un PO qui lit. Un PO qui sert vraiment, sur un clone de cette base :
+entretien du démarrage, quatre écrivains et huit lecteurs sans pause pendant douze minutes, un dépôt de 1 600 fichiers lu en
+entier, puis un arrêt, et un `kill -9` en pleine écriture. Il était enfermé : ni réseau, ni agent, ni écriture ailleurs.
+
+| | Avant les corrections ci-dessous | Après |
+|---|---|---|
+| écritures par minute, chacune durable avant sa réponse | 840 | 2 160 |
+| une lecture : 99 sur 100, la pire | 0,2 s, 33 s | 0,03 s, 1,6 s |
+| une écriture : 99 sur 100, la pire | 2,7 s, 45 s | 0,6 s, 2,0 s |
+| pendant la lecture du dépôt, la pire lecture, la pire écriture | 37 s, 36 s | 1,8 s, 1,9 s |
+| lire le dépôt | 184 s | 52 s |
+| mémoire tenue à la fin | 2,1 Go | 2,2 Go |
+| écritures acquittées puis relues après l'arrêt et le `kill -9` | 9 044, aucune perdue | 13 951, aucune perdue |
+
+Le Mac travaillait à autre chose pendant la première mesure, et moins pendant la seconde : une part de la différence vient de
+là. Les pires attentes, elles, avaient chacune leur cause :
+
+- la passe qui oublie des synapses jugeait et récrivait tout sous un seul verrou : elle procède par petits lots ;
+- le verrou des écrivains revenait à celui qui venait de le lâcher : ils sont servis dans l'ordre où ils ont demandé ;
+- une section du graphe du code pouvait durer 2,4 s : elle dure ce que les autres peuvent attendre, un dixième de seconde ;
+- les vecteurs des fonctions s'écrivaient un par un, une centaine de fils à la fois : un fichier et ses fonctions font une
+  écriture, quatre fichiers à la fois ;
+- le premier qui cherchait un symbole par son nom lisait ceux de toute la base en tenant les index.
+
+Dans la première minute, ce qui est cherché pour la première fois attend encore que l'index soit lu : 4 à 9 s. PO dit dans son
+journal tout verrou tenu plus d'une demi-seconde, et par quoi.
+
 **Les 130 divergences sur 2 453, par cause.** Aucune n'est une donnée perdue :
 
 - les notes et les décisions proches d'une autre : Neo4j compresse ses vecteurs et surestime la ressemblance d'environ
