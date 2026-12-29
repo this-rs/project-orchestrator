@@ -5,7 +5,7 @@ use icondata_core::Icon;
 use icondata_lu as lu;
 use leptos::prelude::*;
 use po_contract::conversations::{ConversationSeen, SpawnedBySeen, Subject};
-use po_contract::settings::ProvidersSeen;
+use po_contract::engines::Engines;
 use uuid::Uuid;
 
 use super::doing::{Now, doing};
@@ -20,7 +20,7 @@ use crate::{tr, trn};
 
 /// What the conversations run on, by the names that somebody gave them.
 #[derive(Clone, Copy)]
-pub struct Providers(pub Reading<ProvidersSeen>);
+pub struct Providers(pub Reading<Engines>);
 
 /// What a call may do in it, in a colour, and in words for whoever does not see it.
 fn mode(it: &str) -> (&'static str, String) {

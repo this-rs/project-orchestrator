@@ -3,11 +3,13 @@
 //!
 //! One that is given for all those chats is given by the account that decides for everybody.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{graph, keep, stored};
@@ -15,7 +17,8 @@ use crate::api::handlers::{AppError, OrchestratorState};
 use crate::auth::jwt::Claims;
 use crate::chat::provider::resolver::CLAUDE_CODE;
 use crate::chat::provider::settings::{
-    consent_view, project_scope, ConsentRecord, ConsentView, CONSENT_PREFIX, NO_PROJECT_SCOPE,
+    consent_view, project_scope, ConsentRecord, ConsentView, InstanceRecord, CONSENT_PREFIX,
+    NO_PROJECT_SCOPE,
 };
 use crate::chat::provider::store;
 use crate::modules::code::{Answer, Server};
@@ -53,6 +56,25 @@ async fn all(state: &OrchestratorState, project: Option<&str>) -> Answer<Vec<Con
     Ok(Json(given.iter().map(view).collect()))
 }
 
+fn still_there(it: &InstanceRecord, origin: &str) -> Result<()> {
+    if it.origin == origin {
+        return Ok(());
+    }
+    let why = "origin_mismatch: the instance no longer points at the origin you were shown";
+    Err(AppError::Conflict(why.to_string()))
+}
+
+fn agreed(it: &InstanceRecord, claims: &Claims) -> ConsentRecord {
+    ConsentRecord {
+        provider_id: it.id.clone(),
+        origin: it.origin.clone(),
+        consented_by: claims.email.clone(),
+        consented_at: Utc::now().to_rfc3339(),
+        credential_ref: Some(it.credential_ref.clone()),
+        host_key_fingerprint: it.host_key_fingerprint(),
+    }
+}
+
 /// Where it goes and with what are those that the person saw (A28): if either changes, the consent holds no more.
 async fn give(
     state: &OrchestratorState,
@@ -67,18 +89,8 @@ async fn give(
     }
     let graph = graph(state);
     let it = stored(graph.as_ref(), id).await?;
-    if it.origin != origin {
-        let why = "origin_mismatch: the instance no longer points at the origin you were shown";
-        return Err(AppError::Conflict(why.to_string()));
-    }
-    let consent = ConsentRecord {
-        provider_id: id.to_string(),
-        origin: it.origin.clone(),
-        consented_by: claims.email.clone(),
-        consented_at: Utc::now().to_rfc3339(),
-        credential_ref: Some(it.credential_ref.clone()),
-        host_key_fingerprint: it.host_key_fingerprint(),
-    };
+    still_there(&it, origin)?;
+    let consent = agreed(&it, claims);
     let key = format!("{CONSENT_PREFIX}{id}");
     keep(graph.as_ref(), scope, &key, &consent).await?;
     Ok(Json(consent_view(&consent, Some(&it))))
@@ -167,6 +179,126 @@ pub(super) async fn revoke_outside_projects(
 ) -> Result<StatusCode> {
     who_decides_for_all(&state, &claims)?;
     take_back(&state, NO_PROJECT_SCOPE, &id).await
+}
+
+/// Who lets their content go to one instance, all at once: the same consents, from where one sets it up.
+#[derive(Serialize)]
+pub(super) struct Given {
+    provider_id: String,
+    /// Where it goes.
+    origin: String,
+    /// Nobody is asked: every project, and what is outside of any, may use it (B30).
+    asks_nobody: bool,
+    /// What the chats outside of any project gave.
+    outside: Option<ConsentView>,
+    /// Every project, whether it gave one or not.
+    projects: Vec<OfAProject>,
+}
+
+#[derive(Serialize)]
+struct OfAProject {
+    slug: String,
+    /// None: the project is gone, and what it gave is still kept.
+    name: Option<String>,
+    consent: Option<ConsentView>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Changed {
+    /// Where it was when the person was asked: it still has to be there.
+    origin: String,
+    #[serde(default)]
+    allow: BTreeSet<String>,
+    #[serde(default)]
+    withdraw: BTreeSet<String>,
+    /// For the chats outside of any project. Not said: it stays as it is.
+    outside: Option<bool>,
+}
+
+async fn given(state: &OrchestratorState, it: &InstanceRecord) -> Answer<Given> {
+    let graph = graph(state);
+    let key = format!("{CONSENT_PREFIX}{}", it.id);
+    let read = |(scope, says): (String, String)| {
+        let consent = serde_json::from_str::<ConsentRecord>(&says).ok()?;
+        Some((scope, consent_view(&consent, Some(it))))
+    };
+    let kept = graph.llm_settings_by_key(&key).await?;
+    let mut kept: BTreeMap<String, ConsentView> = kept.into_iter().filter_map(read).collect();
+    let outside = kept.remove(NO_PROJECT_SCOPE);
+    let all = graph.list_projects().await?.into_iter();
+    let mut projects: Vec<_> = all
+        .map(|project| OfAProject {
+            consent: kept.remove(&project_scope(&project.slug)),
+            slug: project.slug,
+            name: Some(project.name),
+        })
+        .collect();
+    let prefix = project_scope("");
+    projects.extend(kept.into_iter().filter_map(|(scope, consent)| {
+        let slug = scope.strip_prefix(&prefix)?.to_string();
+        let consent = Some(consent);
+        Some(OfAProject {
+            slug,
+            name: None,
+            consent,
+        })
+    }));
+    projects.sort_by_cached_key(|it| {
+        let name = it.name.as_ref().map(|name| name.to_lowercase());
+        (name.is_none(), name, it.slug.clone())
+    });
+    Ok(Json(Given {
+        provider_id: it.id.clone(),
+        origin: it.origin.clone(),
+        asks_nobody: it.auto_consent,
+        outside,
+        projects,
+    }))
+}
+
+pub(super) async fn to_one(State(state): Server, Path(id): Path<String>) -> Answer<Given> {
+    given(&state, &stored(graph(&state).as_ref(), &id).await?).await
+}
+
+/// Several at once. What is not named stays as it is, and nothing is written when one of them cannot be: a project that
+/// does not exist, or an instance that went elsewhere.
+pub(super) async fn change_to_one(
+    State(state): Server,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<String>,
+    Json(said): Json<Changed>,
+) -> Answer<Given> {
+    who_sets(&state, &claims)?;
+    if said.outside.is_some() {
+        who_decides_for_all(&state, &claims)?;
+    }
+    let both = said.allow.intersection(&said.withdraw).next();
+    if let Some(slug) = both {
+        let why = format!("project '{slug}' is both allowed and withdrawn");
+        return Err(AppError::BadRequest(why));
+    }
+    let store = graph(&state);
+    let it = stored(store.as_ref(), &id).await?;
+    still_there(&it, &said.origin)?;
+    for slug in &said.allow {
+        project(store.as_ref(), slug).await?;
+    }
+    let outside = said.outside.map(|yes| (NO_PROJECT_SCOPE.to_string(), yes));
+    let scopes = |all: &BTreeSet<String>, yes: bool| -> Vec<_> {
+        all.iter().map(|slug| (project_scope(slug), yes)).collect()
+    };
+    let changes = scopes(&said.withdraw, false).into_iter();
+    let changes = changes.chain(scopes(&said.allow, true)).chain(outside);
+    let key = format!("{CONSENT_PREFIX}{id}");
+    for (scope, yes) in changes {
+        match yes {
+            true => keep(store.as_ref(), &scope, &key, &agreed(&it, &claims)).await?,
+            // It was taken back already: that is what is asked.
+            false => drop(store.delete_llm_setting(&scope, &key).await?),
+        }
+    }
+    given(&state, &it).await
 }
 
 #[derive(Deserialize)]

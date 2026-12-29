@@ -1424,6 +1424,7 @@ fn well_asked(path: &str) -> Value {
     let file = || json!({"entity_type": "File", "entity_id": "src/nowhere.rs"});
     match path {
         "/api/chat/llm-consents/{provider_id}"
+        | "/api/chat/providers/{id}/consents"
         | "/api/projects/{slug}/llm-consent"
         | "/api/projects/{slug}/llm-consent/{provider_id}"
         | "/api/projects/{slug}/llm-consents"

@@ -304,6 +304,8 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-tag { padding: 1px 6px; border: 1px solid var(--po-line-strong); border-radius: 5px; color: var(--po-ink-2); font-size: 11px; }
 .po-status { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; white-space: nowrap; }
 .po-status > .po-icon { width: 14px; height: 14px; }
+.po-section p.po-status { white-space: normal; }
+.po-section p.po-status > .po-icon { flex: none; }
 .po-rows--to-come .po-row { flex-direction: column; gap: 10px; padding: 15px 16px; }
 .po-rows--to-come span { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, .07); animation: po-beat 1.6s ease-in-out infinite; }
 .po-rows--to-come span:first-child { width: min(46%, 380px); }
@@ -523,7 +525,14 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-sign-in form { display: grid; gap: 14px; width: 100%; margin-top: 8px; text-align: start; }
 .po-sign-in .vw-bouton { width: 100%; }
 .po-alone { height: 100dvh; overflow-y: auto; padding: env(safe-area-inset-top) 16px max(48px, env(safe-area-inset-bottom)); }
-.po-alone .po-page { max-width: 640px; }
+.po-alone .po-page { max-width: 720px; }
+/* These pages have no menu beside them: what one can do goes under the title where there is little room. */
+@media (max-width: 640px) {
+  .po-alone .po-page-head { flex-wrap: wrap; }
+  .po-alone .po-page-head > div:first-child { flex: 1 1 100%; }
+  .po-alone .po-page-head > .vw-bouton { order: -1; }
+  .po-entry .po-pass:not(.po-pass--new) { grid-template-columns: minmax(0, 1fr); }
+}
 
 @keyframes po-beat { 50% { opacity: .45; } }
 @media (prefers-reduced-motion: reduce) {
@@ -715,3 +724,58 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
 .po-run-spent + .po-link { min-height: 0; padding: 0; }
 .po-ran-error { max-height: 30dvh; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 8px; background: rgba(0, 0, 0, .28); color: var(--po-danger);
   font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* What one ticks in a form, with what it means under it. */
+.po-box { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 0 10px; padding: 6px 4px; border-radius: 8px; color: var(--po-ink); line-height: 20px; cursor: pointer; }
+.po-box:hover { background: var(--po-hover); }
+.po-box:has(> input:disabled) { cursor: default; }
+.po-box > input { width: 16px; height: 16px; margin: 2px 0; accent-color: var(--po-accent-full); }
+.po-box small { display: block; color: var(--po-ink-3); font-size: 12px; line-height: 17px; }
+.po-box--apart { padding-top: 12px; border-top: 1px solid var(--po-line); border-radius: 0 0 8px 8px; }
+.po-boxes { display: grid; max-height: min(44dvh, 380px); overflow-y: auto; }
+.po-boxes--open { max-height: none; }
+.po-every { display: flex; gap: 4px 16px; margin: 0; padding-inline: 4px; }
+@media (pointer: coarse) { .po-box { padding-block: 12px; } }
+
+/* The safe, inside a form that puts something in it or takes something from it. */
+.po-entry { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; margin: 0; padding: 10px 12px 12px; border: 1px solid var(--po-line); border-radius: 10px; }
+.po-entry > legend { display: flex; align-items: center; gap: 6px; padding-inline: 6px; margin-inline-start: -6px; color: var(--po-ink-2); font-size: 12px; font-weight: 500; }
+.po-entry > legend > .po-icon { width: 13px; height: 13px; }
+.po-entry p { margin: 0; overflow-wrap: anywhere; }
+.po-entry .po-hint { padding: 0; }
+.po-entry > .vw-bouton { justify-self: start; }
+.po-entry--bare { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.po-entry--bare:empty { display: none; }
+/* The words of the lock are as wide as the field under them. */
+.po-entry .po-pass > label > span { white-space: normal; line-height: 17px; }
+.po-pass--new { grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); }
+.po-secret-value > textarea { flex: 1; min-width: 0; font: 12.5px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.po-masked { -webkit-text-security: disc; }
+.po-form > .po-hint, .po-entry--bare > .po-hint { margin-top: -6px; }
+.po-make { display: grid; justify-items: start; gap: 14px; }
+.po-make > .po-entry { width: 100%; }
+.po-door { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: var(--po-radius); }
+.po-door > p { flex: 1 1 260px; min-width: 0; align-items: flex-start; margin: 0; white-space: normal; line-height: 19px; }
+.po-door > .po-opening, .po-door > .po-pass-done { flex: 1 1 100%; }
+
+/* The engines: which one is plugged in, and how it is. */
+.po-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+.po-presets > li > button { display: grid; align-content: start; gap: 3px; width: 100%; height: 100%; padding: 11px 13px; border: 1px solid var(--po-line); border-radius: 10px; background: none;
+  color: var(--po-ink-3); font: inherit; font-size: 12px; line-height: 17px; text-align: start; cursor: pointer; transition: border-color var(--po-quick) var(--po-ease), background var(--po-quick) var(--po-ease); }
+.po-presets > li > button:hover { border-color: var(--po-edge); background: var(--po-hover); }
+.po-presets b { color: var(--po-ink); font-size: 14px; line-height: 20px; font-weight: 550; }
+.po-preset-said { display: grid; justify-items: start; gap: 6px; margin: 0; color: var(--po-ink-2); line-height: 20px; }
+.po-preset-said > .po-link { display: inline-flex; align-items: center; gap: 5px; padding: 0; font-size: 12px; }
+.po-preset-said > .po-link > .po-icon { width: 13px; height: 13px; }
+.po-rest { border-block: 1px solid var(--po-line); }
+.po-rest > summary { padding: 11px 4px; color: var(--po-ink-2); font-size: 13px; cursor: pointer; }
+.po-rest[open] { padding-bottom: 16px; }
+.po-engine-state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.po-engine-state > .po-status { margin-inline-end: auto; }
+.po-engine-why, .po-engine-said { display: grid; gap: 8px; margin-top: 12px; padding: 12px 14px; border: 1px solid var(--po-line); border-radius: 10px; background: rgba(255, 255, 255, .018); }
+.po-engine-why { border-color: color-mix(in srgb, var(--po-warning) 34%, transparent); }
+:is(.po-engine-why, .po-engine-said) p { margin: 0; overflow-wrap: anywhere; }
+.po-page .po-quota { margin-top: 12px; }
+.po-key { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.po-key .po-link, .po-facts .po-link { padding: 0; min-height: 0; }
+@media (pointer: coarse) { .po-key .po-link, .po-every > .po-link { min-height: 40px; } }
