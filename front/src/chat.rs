@@ -57,11 +57,14 @@ pub use beside::ticks;
 pub use call::tool_named;
 pub use doing::doing;
 pub use draft::forget_all as forget_drafts;
+pub use engine::unusable;
 pub use from_here::AskHere;
 pub use list::List;
 pub use panel::{Panel, Toggle, opens_what_is_pressed};
 pub use piece::lasts;
+pub use ran::Executions;
 pub use row::short_model;
+pub use tool::does;
 
 const SESSIONS: &str = "/api/chat/sessions";
 

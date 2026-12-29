@@ -152,6 +152,43 @@ async function qualify(browser) {
   const ranks = await persisted(2)
   await compare(2)
 
+  // A plan is carried out from its page, by the same model, and its run is followed there: nobody says where the project is.
+  const wsProof = (await api('GET', '/api/projects/ws-proof')).id
+  const plan = await api('POST', '/api/plans', { title: 'Two steps', description: 'fixture', project_id: wsProof })
+  const task = await api('POST', '/api/plans/' + plan.id + '/tasks', { title: 'Say it once', description: 'Answer, and nothing else.' })
+  await page.goto(prefix + '/plans/' + plan.id + '/runner')
+  const row = page.locator('.po-wave .po-row').filter({ hasText: 'Say it once' })
+  await row.getByText('Pending', { exact: true }).waitFor()
+  await page.locator('.po-thing-does').getByRole('button', { name: 'Launch', exact: true }).click()
+  const sheet = page.locator('dialog')
+  await sheet.locator('select').first().selectOption('essai')
+  await sheet.locator('input').fill('100 000')
+  const starts = response('POST', '/api/plans/' + plan.id + '/run')
+  await sheet.locator('button[type=submit]').click()
+  const started = await starts
+  assert.equal(started.status(), 202, await started.text())
+  assert.deepEqual(started.request().postDataJSON(),
+    { cwd: '.', triggered_by: 'manual', provider: 'essai', max_tokens: 100000 })
+  let run
+  for (const until = Date.now() + 120000; Date.now() < until; await delay(500)) {
+    [run] = await api('GET', '/api/plans/' + plan.id + '/runs?limit=1')
+    if (run && run.status !== 'running') break
+  }
+  assert(run.completed_at, 'the run did not end')
+  assert(run.cwd && run.cwd !== '.', 'the run has no directory')
+  const did = await api('GET', '/api/runs/' + run.run_id + '/agent-executions')
+  assert(did.length > 0 && did.every(it => it.task_id === task.id && it.session_id), JSON.stringify([run, did]))
+  // A task is not given the commits that were there before it.
+  assert.deepEqual(did.flatMap(it => it.commits), [])
+  await row.getByRole('link', { name: 'Open the conversation' }).waitFor()
+  await row.getByRole('button', { name: 'Details' }).click()
+  await row.locator('.po-ran').first().waitFor()
+  // Its conversation is called as it is, and not as what every assistant of a run is told.
+  assert.equal((await api('GET', sessions + '/' + did[0].session_id)).title, 'Say it once')
+  for (const it of did) await api('DELETE', sessions + '/' + it.session_id)
+  await page.goto(activity)
+  await page.locator('.po-live--open').waitFor()
+
   // A legacy deep link in another workspace must be rejected before the
   // transcript is requested, even for this same signed-in account.
   await api('POST', '/api/workspaces', { name: 'Elsewhere', slug: 'elsewhere' })

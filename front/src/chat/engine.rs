@@ -189,7 +189,7 @@ fn short(model: &str) -> String {
 }
 
 /// Why nothing can run there now, when it is so.
-fn unusable(it: &Engine) -> Option<String> {
+pub fn unusable(it: &Engine) -> Option<String> {
     if it.allowed_for_project == Some(false) {
         return Some(tr!("providers.notAllowed"));
     }
@@ -240,9 +240,9 @@ pub fn known() -> Known {
     expect_context()
 }
 
-/// An engine of this server, as it was last read.
+/// An engine of this server, as it was last read. None: it is not known, or nothing around reads them.
 pub fn one(id: &str) -> Option<Engine> {
-    known().engine(id)
+    use_context::<Known>()?.engine(id)
 }
 
 /// What it is called: by its id when it is not there any more.

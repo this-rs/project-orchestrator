@@ -28,6 +28,7 @@ mod proposals;
 mod protocol;
 mod protocols;
 mod relations;
+mod run;
 mod settings;
 mod sign_in;
 mod skill;
@@ -51,8 +52,8 @@ pub use notes::Notes;
 pub use objective::{ObjectiveOfProject, ObjectiveOfWorkspace};
 pub use objectives::Objectives;
 pub use operations::{
-    Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Runner,
-    Sharing, Trajectory, Triggers,
+    Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Sharing,
+    Trajectory, Triggers,
 };
 pub use persona::Persona;
 pub use personas::Personas;
@@ -64,6 +65,7 @@ pub use proposal::Proposal;
 pub use proposals::Proposals;
 pub use protocol::Protocol;
 pub use protocols::Protocols;
+pub use run::Runner;
 pub use settings::{Providers, Settings};
 pub use sign_in::SignIn;
 pub use skill::Skill;
