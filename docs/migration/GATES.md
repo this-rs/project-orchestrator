@@ -49,7 +49,7 @@ Ce que ça **ne** couvre pas, et qu'il faut savoir :
 | G5 | refus nommés | une méthode non portée refuse par son nom (`NonPorte`), jamais un résultat vide | build + CI, Obrain backend | le générateur refuse la compilation si un impl manuel oublie une méthode ; la liste des refus écrits à la main (`REFUS_ECRITS_A_LA_MAIN`) est vide depuis le 23/12. Le job exécute avec la feature les tests unitaires dont le nom contient `obrain`, sans exclusion |
 | G6 | parité de lecture sur copie | les mêmes requêtes REST rendent les mêmes réponses sur Neo4j et sur sa copie Obrain | CI, `Parité REST` : à chaque PR qui touche la copie ou le banc, et à la demande | **verte** (24/12) : aucune différence sans raison écrite sur les 271 routes de lecture, après 940 écritures. **Jouée sur la vraie base le 28/12** : chaque différence a sa cause (« Sur la vraie base », plus bas) |
 | G7 | oracle de copie | comptes par type, empreinte par label, zéro quarantaine après migration | CI, `Parité REST` : `tests/obrain_migrateur.rs` contre un vrai Neo4j, puis la copie d'un monde peuplé par les routes ; tests de `storage::migrator` | **verte sur les bases jetables** : celle des tests, et celle que PO remplit par ses routes (45 000 nœuds, 190 000 liens) ; comptes par type, empreinte par label, zéro quarantaine, dates à la nanoseconde. La source n'est pas gelée pendant la copie : PO doit être seul à y écrire. **Verte sur la vraie base (28/12)** : 6,5 millions de nœuds et 11,3 millions de liens copiés, relus et comparés |
-| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue à la lettre, et plus rapide que Neo4j sur la vraie base** (28/12) : médiane de 1,7 ms contre 14,1. Croissent encore avec la base : l'ouverture (7 à 12 s), la lecture de ce que l'on cherche, en arrière-plan, et les vues qui parcourent tout un projet (0,1 à 0,5 s, 3,4 s pour le graphe d'un workspace) |
+| G8 | performance | barre de `CONSOLIDATION.md` : rien ne croît avec N sur un chemin de requête | **manuel** | **non tenue à la lettre, et plus rapide que Neo4j sur la vraie base** (28/12) : médiane de 1,7 ms contre 14,1. Croissent encore avec la base : l'ouverture (5 à 12 s), la lecture de ce que l'on cherche, en arrière-plan, et les vues qui parcourent tout un projet (0,1 à 0,5 s, 3,4 s pour le graphe d'un workspace) |
 | G9 | double-run | un même trafic sur Neo4j et sur sa copie Obrain, divergences classées | CI, `Parité REST` (le trafic du banc) ; à la main pour un vrai jour | **l'outil est écrit et joué en CI** (23/12, `tests/parite/rejouer.py`) ; **joué sur la vraie base le 28/12** : 2 453 lectures remplies de ce qu'elle contient, chaque divergence expliquée. Reste un jour du journal de PO |
 | G10 | retour arrière | revenir à Neo4j ne perd aucune écriture | CI, `Parité REST` : la copie reçoit d'autres écritures puis est rendue à un Neo4j vide, et les mêmes routes y donnent les mêmes réponses ; `tests/obrain_migrateur.rs` ; tests de `storage::migrate`, `storage::mod` et `storage::migrator` | **le retour rend toute la base** (23/12, `src/storage/migrator/retour.rs`), relue et comparée avant de servir ; revenir à l'ancien Neo4j sans rien rendre reste refusé. **Exercé sur la vraie base le 28/12** : tout est rendu, relu et comparé en 79 minutes |
 | G11 | stabilité des tests | aucun test de la migration ne passe ou n'échoue au hasard | CI, `Stabilité des suites Obrain` : toutes les suites vingt fois de suite, en posant l'étiquette `boucle-obrain` sur une PR | **verte** (24/12) : vingt passages de suite, aucun échec |
@@ -439,9 +439,17 @@ ce que la base contient, pour douze projets, soit 2 453 lectures.
 Entre les deux, le moteur a été corrigé : sous macOS, il rouvrait chaque fichier de colonne à chaque nœud lu pour savoir où
 étaient ses trous, ce qui prenait neuf minutes à chaque ouverture.
 
-**Ce que PO tient en mémoire** : 16,5 Go après toutes les lectures, dont l'essentiel est le cache des fichiers de la base,
-que le système reprend quand il en a besoin ; ce qui est à PO seul allait de 0,8 à 1,4 Go. PO sur Neo4j en tient 1 Go,
-sans compter Neo4j et Meilisearch.
+**Avec #1666 (29/12), le Mac au calme**, vingt genres de lectures tirés au hasard pendant 15 s :
+
+| | |
+|---|---|
+| ouvrir | 5,3 s ; ce que l'on cherche est lu 12 s plus tard, en arrière-plan |
+| mémoire que PO tient | 0,8 Go une fois ouvert, 1,4 Go après les lectures |
+| 1, 8, puis 32 lecteurs à la fois | 108, 371, 482 lectures par seconde |
+| s'arrêter | 0,4 s |
+
+Le système montre aussi jusqu'à 16 Go de cache des fichiers de la base : il les reprend quand il en a besoin. Le PO en
+service tient 3,2 Go après seize jours, et à côté Neo4j 4,3 Go et Meilisearch 2,6 Go, que la bascule rend.
 
 **Les 130 divergences sur 2 453, par cause.** Aucune n'est une donnée perdue :
 
@@ -481,6 +489,9 @@ la même question des deux côtés. La bonne réponse vient en premier, puis dan
 | une décision, par trois mots | 95 %, 100 % | 98 %, 100 % | 98 %, 100 % |
 | un fichier, par le début d'un commentaire | 96 %, 96 % | 88 %, 100 % | 92 %, 100 % |
 | un fichier, pendant qu'on l'écrit | 96 %, 96 % | 75 %, 100 % | 79 %, 100 % |
+
+Une recherche de notes prend 4 ms à la médiane, contre 18 sur Meilisearch ; de code, 5 ms contre 6, mais une sur vingt
+dépasse 50 ms, contre 17.
 
 Environ une note sur cinq ne sort de l'index de Meilisearch par aucune question : elle semble y manquer. Vingt-quatre fichiers sont peu : un
 seul vaut quatre points. Le banc est hors du dépôt : ses questions sont des morceaux de vraies notes.
