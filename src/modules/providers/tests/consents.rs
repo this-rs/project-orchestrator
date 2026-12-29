@@ -160,6 +160,123 @@ async fn that_account_is_known_by_its_address() {
 }
 
 // ============================================================================
+// From where one instance is set up
+// ============================================================================
+
+const TO_IT: &str = "/api/chat/providers/deepseek/consents";
+
+/// Who lets their content go there: each project by its name, and whether what it gave still holds.
+fn who_gave(given: &Value) -> Vec<(&str, Option<bool>)> {
+    let all = given["projects"].as_array().unwrap().iter();
+    all.map(|it| {
+        let slug = it["slug"].as_str().unwrap();
+        (slug, it["consent"]["valid"].as_bool())
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn several_projects_consent_to_one_instance_at_once() {
+    let state = server(None, with_root()).await;
+    let app = create_router(state.clone());
+    let engine = deepseek(&format!("{THERE}/v1"));
+    assert_eq!(
+        reply(&app, auth_json("POST", ALL, engine)).await.0,
+        StatusCode::CREATED
+    );
+    let before = read(&app, TO_IT).await;
+    assert_eq!(who_gave(&before), [("p", None), ("q", None)]);
+    assert_eq!(
+        (
+            &before["origin"],
+            &before["asks_nobody"],
+            &before["outside"]
+        ),
+        (&json!(THERE), &json!(false), &Value::Null)
+    );
+
+    let says = |more: Value| {
+        let mut says = from(THERE);
+        says.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        says
+    };
+    // Nothing is written when one of them cannot be.
+    let elsewhere = json!({"origin": "https://1.1.1.1", "allow": ["p"]});
+    for (wrong, status) in [
+        (
+            says(json!({"allow": ["p", "ghost"]})),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            says(json!({"allow": ["p"], "withdraw": ["p"]})),
+            StatusCode::BAD_REQUEST,
+        ),
+        (elsewhere, StatusCode::CONFLICT),
+        // Where the chats of everybody may go is said by the account that decides for all.
+        (
+            says(json!({"allow": ["p"], "outside": true})),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (got, why) = reply(&app, auth_json("PUT", TO_IT, wrong.clone())).await;
+        assert_eq!(got, status, "{wrong}: {why}");
+        assert_eq!(read(&app, TO_IT).await, before, "{wrong}");
+    }
+    let agent = agent_bearer(Uuid::new_v4());
+    let by_an_agent = says(json!({"allow": ["p"]}));
+    let by_an_agent = asks(&agent, "PUT", TO_IT, Some(&by_an_agent));
+    assert_eq!(reply(&app, by_an_agent).await.0, StatusCode::FORBIDDEN);
+
+    let both = says(json!({"allow": ["p", "q"]}));
+    let (status, given) = reply(&app, auth_json("PUT", TO_IT, both)).await;
+    assert_eq!(status, StatusCode::OK, "{given}");
+    assert_eq!(who_gave(&given), [("p", Some(true)), ("q", Some(true))]);
+    assert_eq!(read(&app, TO_IT).await, given);
+    // They are the same consents as those of each project.
+    assert_eq!(
+        read(&app, OF_P).await,
+        json!([given["projects"][0]["consent"]])
+    );
+    assert!(is_allowed(&app, Some("q")).await && !is_allowed(&app, None).await);
+
+    // One that has nothing to take back is not a failure, and what is not named stays.
+    let less = says(json!({"withdraw": ["p", "ghost"], "outside": true}));
+    let (status, given) = reply(&app, root_json("PUT", TO_IT, less)).await;
+    assert_eq!(status, StatusCode::OK, "{given}");
+    assert_eq!(who_gave(&given), [("p", None), ("q", Some(true))]);
+    assert_eq!(given["outside"]["valid"], true);
+    assert!(is_allowed(&app, None).await && !is_allowed(&app, Some("p")).await);
+
+    // A project that is gone is said to be, for what it gave is kept.
+    let consent = serde_json::to_string(&json!({"provider_id": "deepseek", "origin": THERE,
+        "consented_by": "me", "consented_at": "2026-12-29T00:00:00Z", "credential_ref": "none"}))
+    .unwrap();
+    let store = state.orchestrator.neo4j();
+    let key = "consent:deepseek";
+    store
+        .put_llm_setting("project:gone", key, &consent)
+        .await
+        .unwrap();
+    let given = read(&app, TO_IT).await;
+    assert_eq!(who_gave(&given)[2], ("gone", Some(false)));
+    assert_eq!(given["projects"][2]["name"], Value::Null);
+    // What the screens read of it, and of the instance.
+    let seen: po_contract::providers::Consents = serde_json::from_value(given).unwrap();
+    let gone = seen.projects[2].consent.as_ref().unwrap();
+    assert!(seen.outside.unwrap().valid && !gone.valid);
+    let whole = read(&app, &format!("{ALL}/deepseek")).await;
+    let whole: po_contract::providers::Instance = serde_json::from_value(whole).unwrap();
+    assert_eq!(
+        (&*whole.origin, &*whole.credential_ref),
+        (THERE, "vault:deepseek")
+    );
+    let nobody = auth_get("/api/chat/providers/ghost/consents");
+    assert_eq!(reply(&app, nobody).await.0, StatusCode::NOT_FOUND);
+}
+
+// ============================================================================
 // Which engine does what, and what was sent
 // ============================================================================
 

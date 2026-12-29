@@ -7,14 +7,12 @@ use po_contract::engines::{Consented, Engine, Fault, Health};
 
 use super::engine;
 use crate::api::{self, Asked, encoded};
+use crate::pages::{PROVIDERS as SETTINGS, page_of_engine as page_of};
 use crate::safe::{self, Opening};
 use crate::session;
 use crate::talk::fault::{self, Fix};
 use crate::tr;
 use crate::ui::{copied, icon, use_notices};
-
-/// The settings of the engines. These screens do not have all of them yet: they are those of the others.
-const SETTINGS: &str = "/providers";
 
 /// What can be done from where it is said. Nothing is offered that could not be.
 #[derive(Clone, Copy, Default)]
@@ -44,22 +42,13 @@ pub async fn allows(project: Option<&str>, provider_id: &str, origin: &str) -> A
     api::change(Method::PUT, &at, Some(&with)).await
 }
 
+/// Its page, which has its key, its address and who may use it. None is named: that of all of them.
 fn settings_of(id: Option<&str>) -> String {
-    match id {
-        Some(id) => format!("{SETTINGS}?instance={}", encoded(id)),
-        None => SETTINGS.to_string(),
-    }
-}
-
-fn consents_of(project: Option<&str>) -> String {
-    match project {
-        Some(slug) => format!("{SETTINGS}?project={}#consent", encoded(slug)),
-        None => format!("{SETTINGS}#consent"),
-    }
+    id.map_or_else(|| SETTINGS.to_string(), page_of)
 }
 
 fn link(to: String, says: String) -> AnyView {
-    view! { <a class="po-link" href=to rel="external">{says}</a> }.into_any()
+    view! { <a class="po-link" href=to>{says}</a> }.into_any()
 }
 
 fn press(says: String, what: impl Fn() + 'static) -> AnyView {
@@ -255,12 +244,12 @@ fn Does(
                 _ => {}
             }
             if scope == Some("project") {
-                let to = consents_of(project.as_deref());
+                let to = settings_of(id);
                 all.push(link(to, tr!("providerErrors.consent.review")));
             }
         }
         "origin_mismatch" => {
-            let to = consents_of(project.as_deref());
+            let to = settings_of(id);
             all.push(link(to, tr!("providerErrors.consent.review")));
         }
         "provider_not_chosen" => {
@@ -276,7 +265,7 @@ fn Does(
             }
             all.push(match session::decides_for_all() {
                 true => link(
-                    format!("{SETTINGS}#roles"),
+                    SETTINGS.to_string(),
                     tr!("providerErrors.candidates.setPilot"),
                 ),
                 false => view! { <span>{tr!("providerErrors.candidates.askAdminPilot")}</span> }

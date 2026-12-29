@@ -31,6 +31,7 @@ use crate::ui::words;
 pub use lacks::Lacks;
 pub use menu::EngineMenu;
 pub use modes::ModeMenu;
+pub use quota::Quota;
 
 /// The engine of a conversation that names none.
 const CLAUDE: &str = "claude-code";

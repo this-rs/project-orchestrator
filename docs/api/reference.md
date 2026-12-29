@@ -464,6 +464,18 @@ curl -X POST -H "Authorization: Bearer <JWT>" \
 
 ---
 
+### GET /api/chat/providers/{id}/consents -- Protected
+### PUT /api/chat/providers/{id}/consents -- Protected (human only)
+
+Who lets their content go to one instance: `{provider_id, origin, asks_nobody, outside, projects: [{slug, name,
+consent}]}`. Every project is there, `consent: null` for one that gave none and `name: null` for one that is gone;
+`consent.valid` is false once the instance went elsewhere or changed its key.
+
+`PUT {"origin": "https://api.example.com", "allow": ["my-project"], "withdraw": ["other"], "outside": true}` changes
+several at once and answers the same. What it does not name stays as it is. Nothing is written when one is refused: 404
+unknown project or instance, 409 `origin_mismatch`, 400 a project on both sides, 403 `root_required` for `outside`. The
+[guide](../guides/providers.md) has the route of each project.
+
 ## Network Tools of Native Sessions -- Protected
 
 What a project consents to for the network tools of `nexus-tools` (`WebFetch`, `WebSearch`, the

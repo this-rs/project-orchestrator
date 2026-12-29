@@ -1349,11 +1349,28 @@ mod tests {
         let _serial = SERIAL.lock().await;
         let (app, _) = app().await;
         let t = tokens();
-        open_with_secret(&app, &t).await;
+        let proof = open_with_secret(&app, &t).await;
         let (s, body) = call(&app, "GET", "/api/vault", &t.human, None).await;
         assert_eq!(s, StatusCode::OK);
         assert!(body.contains("demo-secret"));
         assert!(!body.contains(VALUE));
+        // What the screens read of it: the names, and who may read them.
+        let all = serde_json::json!({"secrets": {"kind": "all"}, "scope": {"kind": "anywhere"}});
+        let named = serde_json::json!({"secrets": {"kind": "names", "names": ["demo-secret"]},
+            "scope": {"kind": "project", "value": "p"}, "note": "for the tests"});
+        for grant in [all, named] {
+            let at = "/api/vault/grants";
+            let grant = Some(grant);
+            let made = call_with_proof(&app, "POST", at, &t.human, Some(&proof), grant).await;
+            assert_eq!(made.0, StatusCode::CREATED, "{}", made.1);
+        }
+        let (_, body) = call(&app, "GET", "/api/vault", &t.human, None).await;
+        let seen: VaultSeen = serde_json::from_str(&body).unwrap();
+        assert!(seen.initialized && seen.unlocked_until.is_some());
+        assert_eq!(seen.secrets[0].name, "demo-secret");
+        assert!(seen.grants.iter().all(|it| it.secrets.has("demo-secret")));
+        let project = Reader::Project("p".into());
+        assert!(seen.grants.iter().any(|it| it.scope == project));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1528,7 +1545,7 @@ mod tests {
             let answer = SecretAnswer {
                 action: "provide",
                 value: Some("ghp_0123456789abcdef"),
-                scope: Some(Reader::Session(&asked.session_id)),
+                scope: Some(Reader::Session(asked.session_id.clone())),
                 minutes: Some(60),
                 passphrase: Some(pass),
                 unlock_minutes: Some(15),

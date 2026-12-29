@@ -16,13 +16,10 @@ use crate::api::{self, Failure};
 use crate::live;
 use crate::nav::Concept;
 use crate::reading::reading;
-use crate::safe::{self, Passphrase, Safe, choices, is_wrong_passphrase};
+use crate::safe::{self, GIVEN_FOR, Passphrase, Safe, choices, is_wrong_passphrase};
 use crate::shell::Here;
 use crate::tr;
 use crate::ui::{Choice, Select, icon, things};
-
-/// How long what is given can be read, in minutes.
-const GIVEN_FOR: [i64; 4] = [60, 1_440, 10_080, 43_200];
 
 /// The secrets that an agent of this conversation asks for. The server holds the list: one that is answered somewhere else
 /// goes from here too.
@@ -57,8 +54,9 @@ pub fn Secrets(id: Uuid, heard: Heard) -> impl IntoView {
     }
 }
 
+/// One that an agent waits for, and what one answers it.
 #[component]
-fn Secret(it: SecretAsked) -> impl IntoView {
+pub fn Secret(it: SecretAsked) -> impl IntoView {
     let safe = Safe::using();
     let (value, shows) = (RwSignal::new(String::new()), RwSignal::new(false));
     let passphrase = RwSignal::new(String::new());
@@ -90,8 +88,8 @@ fn Secret(it: SecretAsked) -> impl IntoView {
                 action,
                 value: (action == "provide").then_some(value.as_str()),
                 scope: (!is_no).then_some(match project {
-                    Some(slug) => Reader::Project(slug),
-                    None => Reader::Session(&it.session_id),
+                    Some(slug) => Reader::Project(slug.to_string()),
+                    None => Reader::Session(it.session_id.clone()),
                 }),
                 minutes: minutes.read_untracked().parse().ok().filter(|_| !is_no),
                 passphrase: (!is_no && who.get_untracked()).then_some(passphrase.as_str()),
@@ -201,7 +199,7 @@ fn Secret(it: SecretAsked) -> impl IntoView {
         Some(Some(why)) => view! { <p class="vw-champ-erreur">{why}</p> }.into_any(),
         Some(None) => view! {
             <p>{tr!("siteChat.secretTray.noVault")}" "
-                <a class="po-link" href=safe::PAGE rel="external" target="_blank">{tr!("siteChat.secretTray.createVault")}</a>
+                <a class="po-link" href=safe::PAGE target="_blank">{tr!("siteChat.secretTray.createVault")}</a>
                 " "{tr!("siteChat.secretTray.comeBack")}</p>
         }
         .into_any(),
