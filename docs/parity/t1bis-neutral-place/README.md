@@ -29,8 +29,9 @@ Total of the three turns: 0.0146 USD.
 - A `CLAUDE.md` or `.claude/` that a user puts in an ancestor of `<config dir>` (for example in
   `~/Library/` or `~/.config/`) WOULD be read by the CLI: the host does not guard against it, and
   the measurement only says there is none on this machine.
-- Files the model writes in the neutral directory are lost when the session is closed (the
-  directory is removed); the transcript in `~/.claude/projects/` is not.
+- Files the model writes in the neutral directory are not removed: at the close of the session, and
+  at the next start-up, the directory goes only when it is empty. (Until 29/12/2026 they were lost
+  with it.)
 - The host spawns the CLI with stream-json input and its own MCP server; this record uses `-p` with
   no MCP server. The resume path (`--resume <id>` from the stored `cli_session_id`) is the same.
 
