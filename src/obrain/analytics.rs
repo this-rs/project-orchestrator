@@ -1886,7 +1886,8 @@ impl AnalyticsStore for ObrainGraphStore {
         embedding: &[f32],
         model: &str,
     ) -> Result<()> {
-        self.donner_son_vecteur_au_fichier(file_path, embedding, model)
+        const M: &str = "AnalyticsStore::set_file_embedding (quarantaine)";
+        self.donner_leurs_vecteurs(M, file_path, Some(embedding), &[], model)
             .await
     }
     async fn set_function_embedding(
@@ -1896,7 +1897,21 @@ impl AnalyticsStore for ObrainGraphStore {
         embedding: &[f32],
         model: &str,
     ) -> Result<()> {
-        self.donner_son_vecteur_a_la_fonction(function_name, file_path, embedding, model)
+        const M: &str = "AnalyticsStore::set_function_embedding (quarantaine)";
+        self.donner_leurs_vecteurs(M, file_path, None, &[(function_name, embedding)], model)
+            .await
+    }
+    async fn set_code_embeddings(
+        &self,
+        file_path: &str,
+        file: &[f32],
+        functions: &[(String, Vec<f32>)],
+        model: &str,
+    ) -> Result<()> {
+        const M: &str = "AnalyticsStore::set_code_embeddings (quarantaine)";
+        let functions = functions.iter().map(|(name, v)| (name.as_str(), &v[..]));
+        let functions: Vec<_> = functions.collect();
+        self.donner_leurs_vecteurs(M, file_path, Some(file), &functions, model)
             .await
     }
     async fn vector_search_files(
