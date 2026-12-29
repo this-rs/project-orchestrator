@@ -162,6 +162,7 @@ impl Concept {
                 | Personas
                 | Skills
                 | Protocols
+                | FeatureGraphs
         )
     }
 

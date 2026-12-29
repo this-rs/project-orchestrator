@@ -6739,7 +6739,7 @@ mod with_the_feature {
             served.iter().filter(|m| m.starts_with(of)).count()
         };
         assert_eq!(served("PersonaStore::"), 40);
-        assert_eq!(served("FeatureGraphStore::"), 13);
+        assert_eq!(served("FeatureGraphStore::"), 14);
     }
 
     /// A node of a foreign base, by label and properties (no `created_at`: unreadable).

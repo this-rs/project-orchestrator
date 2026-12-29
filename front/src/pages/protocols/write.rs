@@ -138,7 +138,10 @@ pub fn Write(project: String, open: RwSignal<bool>) -> impl IntoView {
         if named.is_none() {
             no_name.set(Some(tr!("forms.error.name")));
         }
-        let project_id = project.read_untracked().parse().unwrap_or_default();
+        // The projects of a workspace that one has just come to are not known yet.
+        let Ok(project_id) = project.read_untracked().parse() else {
+            return no_name.set(Some(tr!("forms.error.project")));
+        };
         let fields = Rename {
             name: named.clone().unwrap_or_default(),
             description: filled(description).unwrap_or_default(),

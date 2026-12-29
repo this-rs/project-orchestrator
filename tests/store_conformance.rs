@@ -64,7 +64,8 @@ pub mod conformance {
     pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_again_as_it_was,
-        check_a_feature_graph_is_built_from_a_function, check_feature_graphs_are_measured,
+        check_a_feature_graph_is_built_from_a_function,
+        check_a_list_of_feature_graphs_is_the_one_asked, check_feature_graphs_are_measured,
     };
     pub use crate::common::hand_links::{
         check_a_component_is_in_one_project, check_a_protocol_is_of_one_skill,
@@ -13348,6 +13349,7 @@ macro_rules! feature_graph_checks {
                 check_a_feature_graph_is_built_from_a_function,
                 check_a_feature_graph_is_built_again_as_it_was,
                 check_feature_graphs_are_measured,
+                check_a_list_of_feature_graphs_is_the_one_asked,
             ]
         );
     };

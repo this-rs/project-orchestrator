@@ -17,6 +17,9 @@ env:
   # Celui de `ci.yml`.
   NEO4J_VERSION: 5.26.31
   NEO4J_URI: bolt://127.0.0.1:17687
+  MEILISEARCH_VERSION: v1.34.3
+  MEILISEARCH_URL: http://127.0.0.1:17700
+  MEILISEARCH_KEY: la-cle-de-l-autre-po
 
 jobs:
   ecrans:
@@ -120,7 +123,16 @@ jobs:
           tar czf po-next-mac.tar.gz po-next
           ls -lh po-next-mac.tar.gz po-next/bin
 
-      # Il joue la base de l'autre PO. 17687 n'est le port de rien qui serve.
+      # Celle que l'on peut prendre pendant qu'elle s'essaie, et chercher ce qui manque si l'essai échoue.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-mac-a-l-essai
+          path: ${{ runner.temp }}/po-next-mac.tar.gz
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+      # Ils jouent la base de l'autre PO. 17687 et 17700 ne sont les ports de rien qui serve.
       - name: Un Neo4j
         run: |
           cd "$RUNNER_TEMP"
@@ -143,6 +155,20 @@ jobs:
             sleep 2
           done
           tail -50 neo4j/logs/*.log; exit 1
+
+      - name: Un Meilisearch
+        run: |
+          mkdir -p "$RUNNER_TEMP/meilisearch"
+          cd "$RUNNER_TEMP/meilisearch"
+          if curl -fsSL -o meilisearch "https://github.com/meilisearch/meilisearch/releases/download/$MEILISEARCH_VERSION/meilisearch-macos-apple-silicon"; then
+            chmod +x meilisearch
+          else
+            brew install meilisearch
+            ln -sf "$(brew --prefix)/bin/meilisearch" meilisearch
+          fi
+          nohup ./meilisearch --no-analytics --http-addr 127.0.0.1:17700 --master-key "$MEILISEARCH_KEY" > meilisearch.log 2>&1 &
+          for _ in $(seq 30); do curl -sf "$MEILISEARCH_URL/health" > /dev/null && exit 0; sleep 1; done
+          tail -50 meilisearch.log; exit 1
 
       - name: Poser, lire un projet, montrer une copie, mettre à jour, enlever
         run: scripts/launchd/essai-po-next.sh "$RUNNER_TEMP/po-next-mac.tar.gz" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/neo4j"

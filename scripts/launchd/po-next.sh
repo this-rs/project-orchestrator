@@ -16,12 +16,15 @@
 # `PO_APP_DIR` le lui dit (src/app_dir.rs). Il ne lit ni n'écrit rien de l'autre PO : ni sa base, ni son dossier, ni la
 # configuration de Claude Code, qui reste à l'autre. Un projet qu'on lui donne est lu, comme le fait l'autre PO.
 #
-# `mes-donnees` est la seule exception, et il la demande : il lit le Neo4j de l'autre PO, sans y écrire et sans l'arrêter,
+# `mes-donnees` est la seule exception, et il la demande : il lit le Neo4j de l'autre PO, et son Meilisearch où sont les
+# mots des conversations, sans y écrire et sans l'arrêter,
 # et en fait une copie dans ~/.po-next, refaite à chaque démarrage et jetée à l'arrêt. PO y est en lecture seule : ni
 # agent, ni plan, ni déclencheur n'en part une deuxième fois. Si l'autre PO écrit pendant la copie, elle est refusée.
 #
 #   NEO4J                                  le conteneur, s'il a un autre nom que celui de docker-compose.yml
 #   NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD  s'il n'est pas dans Docker, ou si le mot de passe a changé depuis sa création
+#   MEILISEARCH                            de même, le conteneur de Meilisearch
+#   MEILISEARCH_URL, MEILISEARCH_KEY       de même, s'il n'est pas dans Docker, ou si sa clé a changé
 #
 # Posé, il ne répond qu'à ce Mac. `telephone` l'ouvre au réseau où le Mac est, après l'avoir demandé : il faut toujours s'y
 # connecter, mais rien n'y est chiffré. L'adresse et un code à scanner sont dans ses réglages.
@@ -157,19 +160,35 @@ telephone() {
 }
 
 # ── Une copie des données de l'autre PO ──
+# reglage_du <conteneur> <variable> : ce qu'elle vaut dans ce conteneur. Rien, s'il n'est pas là.
+reglage_du() {
+  command -v docker > /dev/null || return 0
+  { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2> /dev/null || true; } | sed -n "s/^$2=//p" | head -1
+}
+# port_du <conteneur> <port> : celui de ce Mac.
+port_du() {
+  command -v docker > /dev/null || return 0
+  { docker port "$1" "$2/tcp" 2> /dev/null || true; } | head -1 | sed 's/.*://'
+}
 mes_donnees() {
   local conteneur="${NEO4J:-orchestrator-neo4j}" uri="${NEO4J_URI:-}" compte="${NEO4J_USER:-}" secret="${NEO4J_PASSWORD:-}"
+  local recherche="${MEILISEARCH:-orchestrator-meilisearch}" ou="${MEILISEARCH_URL:-}" cle="${MEILISEARCH_KEY:-}"
   local auth documents reponse
   if [ -z "$uri" ] || [ -z "$secret" ]; then
     command -v docker > /dev/null || refuser "Docker n'est pas là : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
-    auth="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$conteneur" 2> /dev/null |
-      sed -n 's/^NEO4J_AUTH=//p' | head -1)" || true
-    [ -n "$uri" ] || uri="bolt://127.0.0.1:$(docker port "$conteneur" 7687/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+    auth="$(reglage_du "$conteneur" NEO4J_AUTH)"
+    [ -n "$uri" ] || uri="bolt://127.0.0.1:$(port_du "$conteneur" 7687)"
     [ -n "$compte" ] || compte="${auth%%/*}"
     [ -n "$secret" ] || secret="${auth#*/}"
     [ "$uri" != "bolt://127.0.0.1:" ] && [ -n "$secret" ] ||
       refuser "le conteneur $conteneur n'est pas là, ou ne dit pas son compte : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
   fi
+  # Le port et la clé de docker-compose.yml, si rien ne dit autre chose.
+  [ -n "$ou" ] || ou="$(port_du "$recherche" 7700)"
+  case "$ou" in *[!0-9]*) ;; *) ou="http://127.0.0.1:${ou:-7700}" ;; esac
+  [ -n "$cle" ] || cle="$(reglage_du "$recherche" MEILI_MASTER_KEY)"
+  curl -s -m 5 -o /dev/null "$ou/health" ||
+    refuser "Meilisearch ne répond pas à $ou, où sont les mots des conversations : le démarrer, ou donner MEILISEARCH_URL et MEILISEARCH_KEY"
   dire "Ce PO va montrer une copie de ce qu'il y a dans $uri."
   dire "L'autre PO n'est ni arrêté ni modifié ; il peut être plus lent le temps de la lecture. Mieux vaut qu'aucun agent n'y"
   dire "travaille pendant ce temps. Ici, tout se lit et rien ne s'écrit : \`po-next ma-base\` pour y revenir."
@@ -184,6 +203,8 @@ mes_donnees() {
     echo "NEO4J_URI=$uri"
     echo "NEO4J_USER=${compte:-neo4j}"
     echo "NEO4J_PASSWORD=$secret"
+    echo "MEILISEARCH_URL=$ou"
+    [ -z "$cle" ] || echo "MEILISEARCH_KEY=$cle"
     # Ses fichiers joints, que cette copie lit où ils sont.
     [ ! -d "$documents" ] || echo "DOCUMENTS_STORAGE_DIR=$documents"
   } > "$ORIGINAL"

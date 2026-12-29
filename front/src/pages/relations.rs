@@ -72,6 +72,9 @@ where
 #[component]
 pub fn Several<T, V>(
     #[prop(into)] title: String,
+    /// What its name means.
+    #[prop(optional, into)]
+    says: String,
     of: Signal<Vec<T>>,
     row: impl Fn(T) -> V + Copy + Send + Sync + 'static,
 ) -> impl IntoView
@@ -88,7 +91,7 @@ where
     });
     view! {
         <Show when=move || count.get() != 0>
-            <ListGroup title=title.clone() count=count><Each of=seen row=row /></ListGroup>
+            <ListGroup title=title.clone() says=says.clone() count=count><Each of=seen row=row /></ListGroup>
             <Show when=move || count.get().gt(&most.get())>
                 <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
                     {tr!("ui.loadMore.more")}

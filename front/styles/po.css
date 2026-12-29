@@ -598,3 +598,15 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
   .po-machine:has(> .po-run) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
   .po-machine > .po-run { margin-top: 26px; }
 }
+.po-tour { scroll-margin-top: 16px; }
+.po-tour > .po-views { margin: 0 0 12px; }
+.po-roles { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0 0; padding: 0 4px; color: var(--po-ink-3); font-size: 12px; list-style: none; }
+.po-roles > li { display: inline-flex; align-items: center; gap: 6px; }
+.po-roles i { width: 10px; height: 10px; border-radius: 3px; }
+.po-signature { margin: 8px 0; padding: 8px 10px; overflow-x: auto; border-radius: 8px; background: rgba(255, 255, 255, .04); font-size: 12px; line-height: 18px; }
+.po-ticks { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
+.po-tick-line { display: flex; align-items: flex-start; gap: 10px; min-height: 24px; color: var(--po-ink-2); font-size: 13px; line-height: 20px; cursor: pointer; }
+.po-tick-line > input { flex: none; width: 16px; height: 16px; margin-top: 2px; accent-color: var(--po-accent); }
+.po-entities { margin-top: 18px; }
+.po-filters-line > .po-views { flex: none; margin: 0; }
+@media (max-width: 860px) { .po-filters-line:has(> .po-views) { flex-wrap: wrap; } }

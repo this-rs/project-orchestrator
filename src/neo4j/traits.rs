@@ -5343,6 +5343,14 @@ pub trait FeatureGraphStore: Send + Sync {
     /// List feature graphs, optionally filtered by project
     async fn list_feature_graphs(&self, project_id: Option<Uuid>) -> Result<Vec<FeatureGraphNode>>;
 
+    /// A page of the feature graphs that are wanted, each with how much it includes, and how many there are in all.
+    async fn list_feature_graphs_among(
+        &self,
+        wanted: &FeatureGraphsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FeatureGraphNode>, usize)>;
+
     /// Delete a feature graph and all its INCLUDES_ENTITY relationships
     async fn delete_feature_graph(&self, id: Uuid) -> Result<bool>;
 

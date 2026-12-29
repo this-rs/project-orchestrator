@@ -17,6 +17,7 @@ pub mod decisions;
 pub mod documents;
 pub mod engines;
 pub mod events;
+pub mod features;
 pub mod feedback;
 pub mod figures;
 pub mod intelligence;

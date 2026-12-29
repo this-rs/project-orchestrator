@@ -20,7 +20,7 @@ use leptos_router::components::A;
 use po_scene::{Look, Picture, Scene, Show, Told};
 
 use self::code::Code;
-use self::made::Made;
+pub use self::made::Made;
 use self::plan::Plan;
 use self::stage::{Clock, Drawn, Hand, Mark, Stage, numbers};
 use super::{Sheet, icon};

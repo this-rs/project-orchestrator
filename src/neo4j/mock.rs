@@ -20627,6 +20627,18 @@ impl FeatureGraphStore for MockGraphStore {
         result.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(result)
     }
+    async fn list_feature_graphs_among(
+        &self,
+        wanted: &FeatureGraphsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FeatureGraphNode>, usize)> {
+        let mut kept = self.list_feature_graphs(None).await?;
+        kept.retain(|graph| wanted.holds(graph));
+        kept.sort_by(|a, b| wanted.order(a, b));
+        let total = kept.len();
+        Ok((kept.into_iter().skip(offset).take(limit).collect(), total))
+    }
     async fn delete_feature_graph(&self, id: Uuid) -> Result<bool> {
         let removed = self.feature_graphs.write().await.remove(&id).is_some();
         self.feature_graph_entities.write().await.remove(&id);
