@@ -22,7 +22,7 @@ use super::{said, Domain, Entity, Result};
 use crate::api::handlers::{AppError, OrchestratorState};
 use crate::mcp_federation::client::McpTransportConfig;
 use crate::mcp_federation::registry::{self, FederationError, ServerSummary};
-use crate::mcp_federation::{saved, McpTransport};
+use crate::mcp_federation::{saved, DiscoveredTool, McpTransport};
 use crate::neo4j::models::McpServerNode;
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
@@ -194,8 +194,16 @@ async fn take_out(State(state): Server, Path(id): Path<String>) -> Answer<Value>
 async fn tools(State(state): Server, Path(id): Path<String>) -> Answer<Value> {
     let there = {
         let registry = state.mcp_registry.read().await;
+        let policy = registry.security_policy();
+        // An assistant that calls one that is refused is told so: whoever looks at them is told before.
+        let said = |tool: &DiscoveredTool| {
+            let allowed = policy.enforce(&id, &tool.name, &tool.category);
+            let mut said = json!(tool);
+            said["refused_by"] = json!(allowed.err().map(|why| why.rule));
+            said
+        };
         let there = registry.get(&id);
-        there.map(|server| json!(server.discovered_tools))
+        there.map(|server| Value::from_iter(server.discovered_tools.iter().map(said)))
     };
     match there {
         Some(tools) => Ok(Json(tools)),

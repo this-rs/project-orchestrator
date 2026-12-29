@@ -15,6 +15,24 @@ const root = '/next/workspace/convergence/'
 const project_id = env.PO_TEST_PROJECT
 const visible = { timeout: 30000 }
 
+// A tool server: it needs a key, and says so on its error output before it stops.
+const toolServerSource = `
+if (process.env.REHEARSAL_KEY !== 'rehearsal-key') { console.error('REHEARSAL_KEY is wrong'); process.exit(3) }
+const tool = (name, description) => ({ name, description, inputSchema: { type: 'object', properties: {} } })
+const answers = {
+  initialize: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'rehearsal' } },
+  'tools/list': { tools: [tool('list_rehearsals', 'Lists the rehearsals.'), tool('delete_rehearsal', 'Deletes one.')] },
+  'tools/call': { content: [{ type: 'text', text: 'none' }] },
+}
+console.log('starting')
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line)
+  if (id === undefined) return
+  console.log(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: method } }))
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result: answers[method] || {} }))
+})
+`
+
 async function run(browser) {
   const context = await browser.newContext({ baseURL, locale: 'en-US' })
   const page = await context.newPage()
@@ -196,8 +214,29 @@ async function run(browser) {
   assert.deepEqual(refused,[])
   const config = await open('neural-routing','neural-routing/status')
   await ready(config.mode+' ·')
-  const servers = await open('mcp-federation','mcp-federation/servers')
-  await ready(servers.length?servers[0].display_name:'No results')
+  // Plugged in the way its documentation says; when its program refuses to start, one reads why.
+  const program = join(env.TMPDIR, 'tool-server.cjs')
+  await writeFile(program, toolServerSource)
+  assert.deepEqual(await open('mcp-federation','mcp-federation/servers'),[])
+  await ready('No MCP servers yet')
+  await page.getByRole('button',{name:'Connect server',exact:true}).first().click()
+  const plug = page.locator('dialog[open]')
+  const block = {command:process.execPath, args:[program], env:{REHEARSAL_KEY:'not-the-key'}}
+  await plug.getByLabel('How to reach it').fill(JSON.stringify({mcpServers:{Rehearsal:block}}))
+  const connect = plug.getByRole('button',{name:'Connect',exact:true})
+  await connect.click()
+  await plug.getByRole('alert').filter({hasText:'REHEARSAL_KEY is wrong'}).waitFor(visible)
+  await plug.getByLabel('Value',{exact:true}).fill('rehearsal-key')
+  await connect.click()
+  await page.locator('.po-page h1').filter({hasText:'Rehearsal'}).waitFor(visible)
+  await ready('list_rehearsals')
+  const given = await get('mcp-federation/servers/rehearsal/tools')
+  assert.deepEqual(given.map(t=>[t.name,t.refused_by]),[['list_rehearsals',null],['delete_rehearsal','allow_mutations']])
+  assert.equal(given[0].profile.response_shape,'object')
+  await page.locator('.po-page-does').getByRole('button',{name:'Actions'}).click()
+  await page.getByRole('menuitem',{name:'Disconnect'}).click()
+  await page.locator('dialog[open] .vw-bouton--danger').click()
+  await ready('No MCP servers yet')
   await open('admin','admin/backfill-embeddings/status')
   await ready('Ws Proof')
   await page.locator('.po-page .po-row-title').filter({hasText:/^idle$/}).nth(1).waitFor(visible)

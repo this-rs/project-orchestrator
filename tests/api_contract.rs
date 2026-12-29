@@ -9,7 +9,7 @@ use project_orchestrator::*;
 #[path = "../src/test_helpers.rs"]
 mod test_helpers;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +19,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use po_contract::tool_servers::{
+    Does, Plugged, Reached, Refusal, ServedTool, ToPlugIn, ToolServer,
+};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::Semaphore;
@@ -14785,7 +14788,15 @@ async fn the_tools_of_other_servers() {
     assert_eq!(api.get(servers).await, (200, json!([])));
 
     let there = a_tool_server(Arc::new(Semaphore::new(9))).await;
-    let there = json!({"transport": "streamable_http", "url": there, "display_name": "There"});
+    let written = ToPlugIn {
+        server_id: "there".into(),
+        display_name: "There".into(),
+        reached: Reached::StreamableHttp {
+            url: there,
+            headers: BTreeMap::new(),
+        },
+    };
+    let there = json!(written);
     let (status, plugged) = plug_in(&api, "there", there.clone()).await;
     assert_eq!(status, 201, "{plugged}");
     let kept = |of: &Value| {
@@ -14806,6 +14817,11 @@ async fn the_tools_of_other_servers() {
     assert_eq!(json!(kept(&plugged)), is("connected"));
     assert_eq!(plugged["circuit_breaker_state"], "closed");
     assert_eq!(plugged["stats"]["call_count"], 0);
+    assert_eq!(plugged["stats"]["error_rate"], 0.0);
+    assert!(
+        plugged["stats"]["latency_p50"].is_null(),
+        "nobody called it"
+    );
     let twice = "MCP server 'there' is already connected. Disconnect first.";
     let twice = error(StatusCode::CONFLICT, twice);
     assert_eq!(plug_in(&api, "there", there.clone()).await, twice);
@@ -14826,6 +14842,19 @@ async fn the_tools_of_other_servers() {
         ])
     );
     assert!(tools[0]["profile"].is_object() && tools[1]["profile"].is_null());
+    // As the screen reads them.
+    let seen: Vec<ServedTool> = serde_json::from_value(json!(tools)).unwrap();
+    assert_eq!((seen[0].category, seen[0].refused_by), (Does::Query, None));
+    assert_eq!(seen[1].refused_by, Some(Refusal::AllowMutations));
+    let seen: ToolServer = serde_json::from_value(plugged.clone()).unwrap();
+    assert_eq!(seen.status, Plugged::Connected);
+    assert_eq!((seen.stats.call_count, seen.stats.latency_p50), (0, None));
+    // By default, what changes something is refused to an assistant that calls it.
+    let refused = json!([null, "allow_mutations"]);
+    assert_eq!(
+        json!([tools[0]["refused_by"], tools[1]["refused_by"]]),
+        refused
+    );
     let probe = format!("{one}/probe");
     let probed = json!({"server_id": "there", "probed": 1, "total": 2});
     assert_eq!(api.ask("POST", &probe, None).await, (200, probed));

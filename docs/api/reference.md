@@ -572,10 +572,10 @@ The MCP servers that this one is plugged into: their tools are given to the agen
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | /api/mcp-federation/servers | Those that are plugged in, and those that are known and did not answer (`status: "disconnected"`) |
+| GET | /api/mcp-federation/servers/{id} | One of them. `stats` says how many calls and errors, `error_rate` (0 to 1), and `latency_p50`, `latency_p95` in milliseconds, null while nobody called it |
 | POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should: for a program, what it said on its error output. A program gets the variables of `env`, and of those of PO the ones that an agent gets (`CHAT_CHILD_ENV_INHERIT` adds to them) |
-| GET | /api/mcp-federation/servers/{id} | One of them |
 | DELETE | /api/mcp-federation/servers/{id} | Takes it out, and forgets it |
-| GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, and those of PO that look like it. None while it is disconnected |
+| GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, those of PO that look like it, and the rule by which an assistant that calls it is refused (`refused_by`: `allow_mutations`, `allowed_servers`, or null). None while it is disconnected |
 | POST | /api/mcp-federation/servers/{id}/probe | Tries again those of its tools that only read: `{server_id, probed, total}` |
 | POST | /api/mcp-federation/servers/{id}/reconnect | Plugs it in again, the way it was. While the new one has not answered, the one that is there stays |
 

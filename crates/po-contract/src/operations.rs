@@ -18,15 +18,6 @@ pub struct Routing {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Server {
-    pub id: String,
-    pub display_name: String,
-    pub status: String,
-    pub transport_type: String,
-    pub tool_count: usize,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Job {
     pub status: String,
     pub progress: Option<Progress>,
