@@ -160,6 +160,7 @@ struct Lien {
 impl ObrainGraphStore {
     /// Draws the links that the base has both ends of.
     pub(in crate::obrain) async fn lier_le_code(&self, demandes: Vec<Demande>) -> Result<()> {
+        self.connaitre_les_noms().await?;
         let mut allure = Allure::au_plus(PAR_SECTION);
         let mut reste = demandes.into_iter();
         while reste.len() > 0 {

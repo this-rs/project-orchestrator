@@ -23,7 +23,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use obrain_common::types::{EdgeId, NodeId, PropertyKey, Value};
 use obrain_core::graph::Direction;
 use obrain_engine::ObrainDB;
@@ -429,6 +429,17 @@ pub(super) fn noeud_du_fichier(etat: &Etat, chemin: &str) -> Option<NodeId> {
 // ============================================================================
 
 impl ObrainGraphStore {
+    /// Reads the names of the symbols, unless it is done, and holds nobody meanwhile.
+    pub(super) async fn connaitre_les_noms(&self) -> Result<()> {
+        if self.interne.noms.sont_connus() {
+            return Ok(());
+        }
+        let interne = self.interne.clone();
+        tokio::task::spawn_blocking(move || interne.noms.connaitre(&interne.db))
+            .await
+            .context("tâche bloquante obrain interrompue")
+    }
+
     /// The names a file declares, each once, in the order of its lines. A file that is not in the base
     /// declares nothing, as on Neo4j.
     pub(super) async fn noms_du_fichier(&self, chemin: &str) -> Result<FileSymbolNamesNode> {

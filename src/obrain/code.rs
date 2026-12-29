@@ -956,6 +956,7 @@ impl CodeStore for ObrainGraphStore {
         project_id: Option<Uuid>,
     ) -> Result<Vec<FunctionPlaceNode>> {
         let nom = name.to_string();
+        self.connaitre_les_noms().await?;
         self.lire_le_graphe_indexe(move |db, etat| {
             let contenus = project_id.map(|projet| etat.code.contenus_de(projet));
             let trouvees = lectures::fonctions_nommees(db, &etat.code.noms, &nom, &contenus);

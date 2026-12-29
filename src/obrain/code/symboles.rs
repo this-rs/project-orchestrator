@@ -580,6 +580,7 @@ impl ObrainGraphStore {
         self.lire(|_, etat| {
             fichiers_vises(etat, methode, symboles.iter().map(|s| s.fichier.as_str()))
         })?;
+        self.connaitre_les_noms().await?;
         let mut allure = Allure::au_plus(PAR_SECTION);
         let mut morceaux = par_fichiers(symboles).into_iter().peekable();
         while let Some(mut section) = morceaux.next() {
