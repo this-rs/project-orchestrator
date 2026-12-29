@@ -57,7 +57,7 @@ async fn the_runs_of_a_plan_are_read_as_the_screen_does() {
     let at = |what: &str| format!("/api/plans/{}/{what}", plan.id);
     let all: Vec<PlanRunSeen> = screens.reads(&at("runs?limit=20")).await;
     let one: PlanRunSeen = screens.reads(&format!("/api/runs/{}", run.run_id)).await;
-    assert_eq!(all, [one.clone()]);
+    assert_eq!(all, std::slice::from_ref(&one));
     assert_eq!((one.run_id, one.plan_id), (run.run_id, plan.id));
     assert_eq!(
         (&*one.status, one.is_running()),
