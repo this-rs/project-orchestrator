@@ -4829,13 +4829,11 @@ impl PlanRunStore for Neo4jClient {
     }
     async fn list_all_plan_runs(
         &self,
+        wanted: &RunsWanted<'_>,
         limit: i64,
         offset: i64,
-        status: Option<&str>,
-        workspace_slug: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::RunnerState>> {
-        self.list_all_plan_runs_impl(limit, offset, status, workspace_slug)
-            .await
+        self.list_all_plan_runs_impl(wanted, limit, offset).await
     }
     async fn list_plan_runs(
         &self,

@@ -47,20 +47,6 @@ pub struct CodeFile {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Run {
-    pub run_id: Uuid,
-    pub plan_id: Uuid,
-    #[serde(default)]
-    pub plan_title: String,
-    pub total_tasks: usize,
-    pub completed_tasks: Vec<Uuid>,
-    pub failed_tasks: Vec<Uuid>,
-    pub status: String,
-    pub started_at: DateTime<Utc>,
-    pub current_task_title: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct MatrixEntry {
     pub environment: Environment,
     pub latest_deployment: Option<Deployment>,
@@ -80,18 +66,6 @@ pub struct Deployment {
     pub status: String,
     pub started_at: DateTime<Utc>,
     pub commit_sha: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Trigger {
-    pub id: Uuid,
-    pub name: String,
-    pub enabled: bool,
-    pub project_scope: Option<Uuid>,
-    pub protocol_id: Uuid,
-    pub entity_type_pattern: Option<String>,
-    pub action_pattern: Option<String>,
-    pub cooldown_secs: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

@@ -3,6 +3,7 @@
 use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
+use super::models::RunsWanted;
 use super::unsigned::unsigned;
 use crate::runner::{PlanRunStatus, RunnerState, TriggerSource};
 use anyhow::Result;
@@ -11,18 +12,25 @@ use uuid::Uuid;
 
 /// Cypher of `list_all_plan_runs_impl`. The workspace slug and the status are
 /// bound as `$ws_slug` / `$status` by the caller.
-pub(crate) fn list_all_plan_runs_cypher(by_workspace: bool, by_status: bool) -> String {
-    let mut cypher = String::new();
-    if by_workspace {
+pub(crate) fn list_all_plan_runs_cypher(wanted: &RunsWanted<'_>) -> String {
+    let mut cypher = String::from(match (wanted.workspace, wanted.words) {
         // Scope to workspace: traverse PlanRun->Plan<-Project->Workspace
-        cypher.push_str(
-            "MATCH (w:Workspace {slug: $ws_slug})<-[:BELONGS_TO_WORKSPACE]-(proj:Project)-[:HAS_PLAN]->(plan:Plan)<-[:RUNS]-(r:PlanRun)\n",
-        );
-    } else {
-        cypher.push_str("MATCH (r:PlanRun)\n");
+        (Some(_), _) => {
+            "MATCH (w:Workspace {slug: $ws_slug})<-[:BELONGS_TO_WORKSPACE]-(proj:Project)-[:HAS_PLAN]->(plan:Plan)<-[:RUNS]-(r:PlanRun)\n"
+        }
+        (None, "") => "MATCH (r:PlanRun)\n",
+        (None, _) => "MATCH (r:PlanRun)\nOPTIONAL MATCH (r)-[:RUNS]->(plan:Plan)\nWITH r, plan\n",
+    });
+    let mut asked = Vec::new();
+    if wanted.status.is_some() {
+        asked.push("r.status = $status");
     }
-    if by_status {
-        cypher.push_str("WHERE r.status = $status\n");
+    if !wanted.words.is_empty() {
+        asked
+            .push("(toLower(plan.title) CONTAINS $words OR toLower(r.git_branch) CONTAINS $words)");
+    }
+    if !asked.is_empty() {
+        cypher.push_str(&format!("WHERE {}\n", asked.join(" AND ")));
     }
     cypher.push_str(
         "RETURN r\nORDER BY r.started_at DESC, r.run_id DESC\nSKIP $offset\nLIMIT $limit",
@@ -215,18 +223,20 @@ impl Neo4jClient {
     /// a project in that workspace (via `:RUNS`→`:Plan`←`:HAS_PLAN`←`:Project`→`:BELONGS_TO_WORKSPACE`→`:Workspace`).
     pub async fn list_all_plan_runs_impl(
         &self,
+        wanted: &RunsWanted<'_>,
         limit: i64,
         offset: i64,
-        status: Option<&str>,
-        workspace_slug: Option<&str>,
     ) -> Result<Vec<RunnerState>> {
-        let cypher = list_all_plan_runs_cypher(workspace_slug.is_some(), status.is_some());
+        let cypher = list_all_plan_runs_cypher(wanted);
         let mut q = query(&cypher).param("limit", limit).param("offset", offset);
-        if let Some(s) = status {
+        if let Some(s) = wanted.status {
             q = q.param("status", s.to_string());
         }
-        if let Some(ws) = workspace_slug {
+        if let Some(ws) = wanted.workspace {
             q = q.param("ws_slug", ws.to_string());
+        }
+        if !wanted.words.is_empty() {
+            q = q.param("words", wanted.words.to_lowercase());
         }
 
         let mut result = self.graph.execute(q).await?;
@@ -354,17 +364,25 @@ impl Neo4jClient {
 
 #[cfg(test)]
 mod injection_tests {
-    use super::list_all_plan_runs_cypher;
+    use super::{list_all_plan_runs_cypher, RunsWanted};
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
 
     #[test]
     fn plan_runs_query_binds_workspace_slug_and_status() {
-        let c = list_all_plan_runs_cypher(true, true);
+        let every = RunsWanted {
+            status: Some("it's"),
+            workspace: Some("it's"),
+            words: "it's",
+        };
+        let c = list_all_plan_runs_cypher(&every);
         assert!(c.contains("{slug: $ws_slug}"), "{c}");
         assert!(c.contains("r.status = $status"), "{c}");
         // no string literal can carry user data
         assert!(!c.contains('\''), "{c}");
-        assert!(!list_all_plan_runs_cypher(false, false).contains("$ws_slug"));
+        let c = list_all_plan_runs_cypher(&RunsWanted::default());
+        for asked in ["$ws_slug", "$status", "$words", "WHERE"] {
+            assert!(!c.contains(asked), "{c}");
+        }
     }
 }

@@ -2427,6 +2427,17 @@ impl std::str::FromStr for FeatureGraphSort {
     }
 }
 
+/// Which runs of plans a list holds, whatever their plan is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunsWanted<'a> {
+    /// The word of its status. None: whatever it is.
+    pub status: Option<&'a str>,
+    /// The slug of a workspace: the runs of the plans of its projects. None: of every plan.
+    pub workspace: Option<&'a str>,
+    /// What the title of its plan or its branch has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
+}
+
 /// Which feature graphs a list holds.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FeatureGraphsWanted<'a> {

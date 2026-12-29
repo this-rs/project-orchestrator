@@ -7,6 +7,7 @@ use crate::neo4j::traits::*;
 
 use super::TriggerProvider;
 use crate::events::{CrudEvent, EntityType};
+use crate::neo4j::models::RunsWanted;
 use crate::neo4j::traits::GraphStore;
 use crate::runner::dispatch::{DispatchOutcome, FireRequest, TriggerDispatcher};
 use crate::runner::models::TriggerType;
@@ -274,7 +275,7 @@ async fn chain_depth_of_event(
     // a time, so the event inherits that run's depth. Over-counting only ends
     // a chain sooner; under-counting let it loop.
     let around = graph
-        .list_all_plan_runs(CHAIN_RECENT_RUNS, 0, None, None)
+        .list_all_plan_runs(&RunsWanted::default(), CHAIN_RECENT_RUNS, 0)
         .await
         .unwrap_or_else(|e| {
             warn!("Event chain depth: recent runs unreadable, counted as none: {e:#}");

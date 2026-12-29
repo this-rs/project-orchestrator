@@ -41,7 +41,7 @@ use crate::chat::attachment::{
 use crate::chat::attention::{derive_attention, SessionAttentionInput};
 use crate::neo4j::models::{
     ChatEventRecord, ChatSessionNode, DecisionStatus, PlanNode, PlanStatus, PlansTaskGraph,
-    TaskNode, TaskStatus,
+    RunsWanted, TaskNode, TaskStatus,
 };
 use crate::neo4j::traits::GraphStore;
 
@@ -271,6 +271,10 @@ async fn list_open_rfcs(
 pub async fn build_attention(graph: &dyn GraphStore, p: &AttentionParams) -> AttentionResponse {
     let now = p.now;
     let ws = p.workspace_slug.as_deref();
+    let runs_here = RunsWanted {
+        workspace: ws,
+        ..Default::default()
+    };
     let mut errs = Errors::default();
 
     // ---- round 1: every independent source, concurrently ----
@@ -290,7 +294,7 @@ pub async fn build_attention(graph: &dyn GraphStore, p: &AttentionParams) -> Att
         graph.list_workspaces(),
         graph.list_project_workspace_rows(),
         graph.list_plans_filtered(None, ws, None, None, None, None, PLAN_LIMIT, 0, None, "desc"),
-        graph.list_all_plan_runs(RUN_LIMIT, 0, None, ws),
+        graph.list_all_plan_runs(&runs_here, RUN_LIMIT, 0),
         graph.list_all_tasks_filtered(
             None,
             None,

@@ -19959,17 +19959,26 @@ impl PlanRunStore for MockGraphStore {
     }
     async fn list_all_plan_runs(
         &self,
+        wanted: &RunsWanted<'_>,
         limit: i64,
         offset: i64,
-        status: Option<&str>,
-        workspace_slug: Option<&str>,
     ) -> anyhow::Result<Vec<crate::runner::RunnerState>> {
         self.log_read("list_all_plan_runs")?;
-        let plans = self.plans_in_scope(None, workspace_slug).await;
+        let plans = self.plans_in_scope(None, wanted.workspace).await;
+        let known = self.plans.read().await;
+        let words = wanted.words.to_lowercase();
+        let holds = |text: &str| text.to_lowercase().contains(&words);
         let runs = self.plan_runs.read().await;
         let mut result: Vec<_> = runs
             .values()
-            .filter(|run| status.is_none_or(|status| run.status.to_string() == status))
+            .filter(|run| {
+                let status = wanted.status;
+                status.is_none_or(|status| run.status.to_string() == status)
+            })
+            .filter(|run| {
+                let title = known.get(&run.plan_id).map(|plan| &*plan.title);
+                holds(&run.git_branch) || title.is_some_and(holds)
+            })
             .filter(|run| {
                 plans
                     .as_ref()

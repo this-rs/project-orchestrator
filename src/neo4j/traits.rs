@@ -5053,15 +5053,12 @@ pub trait PlanRunStore: Send + Sync {
     /// List all PlanRuns with status=Running (for crash recovery at boot).
     async fn list_active_plan_runs(&self) -> Result<Vec<crate::runner::RunnerState>>;
 
-    /// List all PlanRuns across all plans, ordered by started_at desc.
-    /// If `workspace_slug` is provided, only returns runs for plans belonging to
-    /// projects in that workspace.
+    /// The runs of every plan that are wanted, the last started first.
     async fn list_all_plan_runs(
         &self,
+        wanted: &RunsWanted<'_>,
         limit: i64,
         offset: i64,
-        status: Option<&str>,
-        workspace_slug: Option<&str>,
     ) -> Result<Vec<crate::runner::RunnerState>>;
 
     /// List all PlanRuns for a given plan, ordered by started_at desc.
