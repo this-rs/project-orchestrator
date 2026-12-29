@@ -572,7 +572,7 @@ The MCP servers that this one is plugged into: their tools are given to the agen
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | /api/mcp-federation/servers | Those that are plugged in, and those that are known and did not answer (`status: "disconnected"`) |
-| POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should |
+| POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should: for a program, what it said on its error output. A program gets the variables of `env`, and of those of PO the ones that an agent gets (`CHAT_CHILD_ENV_INHERIT` adds to them) |
 | GET | /api/mcp-federation/servers/{id} | One of them |
 | DELETE | /api/mcp-federation/servers/{id} | Takes it out, and forgets it |
 | GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, and those of PO that look like it. None while it is disconnected |

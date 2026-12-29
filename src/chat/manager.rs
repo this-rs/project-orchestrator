@@ -4128,19 +4128,34 @@ pub(crate) fn child_env_policy() -> nexus_claude::EnvPolicy {
 
 /// [`child_env_policy`] with the operator list given explicitly (testable).
 pub(crate) fn child_env_policy_with(operator_list: &str) -> nexus_claude::EnvPolicy {
+    nexus_claude::EnvPolicy::claude_code().with_inherited(inherited_with(operator_list))
+}
+
+/// The variables of this server that a program it starts inherits besides the base allowlist: the tooling list and
+/// the operator's (`CHAT_CHILD_ENV_INHERIT`).
+pub(crate) fn child_env_inherit_names() -> Vec<String> {
+    inherited_with(&std::env::var(CHILD_ENV_INHERIT_VAR).unwrap_or_default())
+}
+
+fn inherited_with(operator_list: &str) -> Vec<String> {
     let operator = operator_list
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         // An operator cannot hand the server's own secrets to agents by listing them.
-        .filter(|name| !SERVER_ONLY_SECRETS.contains(name))
-        .map(str::to_string);
-    nexus_claude::EnvPolicy::claude_code().with_inherited(
-        CHILD_ENV_TOOLING
-            .iter()
-            .map(|name| (*name).to_string())
-            .chain(operator),
-    )
+        .filter(|name| !SERVER_ONLY_SECRETS.contains(name));
+    let names = CHILD_ENV_TOOLING.iter().copied().chain(operator);
+    names.map(str::to_string).collect()
+}
+
+/// The environment of a program that is not an agent, such as a tool server: the base allowlist and
+/// [`child_env_inherit_names`]. Not what the Claude Code CLI signs in with.
+pub(crate) fn child_env() -> impl Iterator<Item = (String, std::ffi::OsString)> {
+    let base = nexus_claude::transport::spawn::BASE_ENV_ALLOWLIST.iter();
+    let names = base.map(|name| (*name).to_string());
+    names
+        .chain(child_env_inherit_names())
+        .filter_map(|name| std::env::var_os(&name).map(|value| (name, value)))
 }
 
 pub(crate) fn server_secrets_to_hide(present: impl Fn(&str) -> bool) -> Vec<&'static str> {
@@ -19573,23 +19588,6 @@ impl ChatManager {
         record.kind == super::provider::settings::KIND_CLAUDE_CODE_REMOTE && !record.allow_trust
     }
 
-    /// Names of the server variables handed to an agent besides the base
-    /// allowlist: the tooling list and the operator's, never a server secret.
-    fn child_env_inherit_names() -> Vec<String> {
-        let operator = std::env::var(CHILD_ENV_INHERIT_VAR).unwrap_or_default();
-        CHILD_ENV_TOOLING
-            .iter()
-            .map(|name| (*name).to_string())
-            .chain(
-                operator
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty() && !SERVER_ONLY_SECRETS.contains(name))
-                    .map(str::to_string),
-            )
-            .collect()
-    }
-
     /// Whether this server's `nexus-tools` (the one native sessions get) embeds Obscura: then the
     /// built-in `obscura` search engine exists ([`super::provider::nexus_tools::BUILTIN_OBSCURA_ID`]).
     pub async fn nexus_tools_embeds_obscura(&self) -> bool {
@@ -20001,7 +19999,7 @@ impl ChatManager {
             spec.limits.max_tokens = max_tokens.or(self.config.native_session_max_tokens);
         }
         spec.env = EnvSpec {
-            inherit: Self::child_env_inherit_names(),
+            inherit: child_env_inherit_names(),
             set: Default::default(),
         };
         // What the historical engine sets in a local Claude CLI's environment, so its shell
