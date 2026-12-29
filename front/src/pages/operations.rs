@@ -6,22 +6,19 @@ use leptos_router::hooks::use_query_map;
 use po_contract::{
     events::EntityType,
     operations as op,
-    plans::PlanSeen,
     workspaces::{ProjectProfile, ProjectSeen},
 };
 use serde::de::DeserializeOwned;
 
-use super::plans::{Done, how_far, of_it};
 use crate::address::keep;
 use crate::api::{self, encoded};
 use crate::live;
 use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
-use crate::shell::{Here, listed};
+use crate::shell::Here;
 use crate::tr;
 use crate::ui::{
-    Choice, Empty, More, Page, RelativeTime, Row, Rows, RowsToCome, Section, Select, Status,
-    TryAgain, use_notices,
+    Choice, Empty, Page, Row, Rows, RowsToCome, Section, Select, TryAgain, use_notices,
 };
 
 fn load<T>(at: String, events: &'static [EntityType]) -> Reading<T>
@@ -64,34 +61,6 @@ pub(super) fn rows<T: Send + 'static, V: IntoView + 'static>(
 
 fn refresh<T: Clone + Send + Sync + 'static>(read: Reading<T>) -> impl IntoView {
     view! { <button class="vw-bouton" type="button" on:click=move |_| read.again()>{tr!("front.chat.refresh")}</button> }
-}
-
-#[component]
-pub fn Trajectory() -> impl IntoView {
-    let here = Here::using();
-    let plans = listed::<PlanSeen>("/api/plans", 50, EntityType::Plan, Vec::new);
-    let done = how_far("plan", move || plans.ids());
-    let show = move || match plans.state.get() {
-        Answer::Waiting => view! {<RowsToCome rows=5 />}.into_any(),
-        Answer::Failed(why) => {
-            let again = Callback::new(move |()| plans.again());
-            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
-        }
-        Answer::Ready(pages) => {
-            let mut plans = pages.items;
-            plans.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.id)));
-            rows(plans, move |plan| {
-                let id = plan.id;
-                let when = plan.created_at.timestamp_millis();
-                view! {
-                    <Row title=plan.title href=here.one(Concept::Plans,id) says=plan.status.word()
-                        trailing=ViewFnOnce::from(move ||view!{ <RelativeTime ms=when /> })
-                        facts=ViewFnOnce::from(move ||view!{ <Done of=of_it(done,id) /> }) />
-                }
-            })
-        }
-    };
-    view! {<Page title=Concept::Trajectory.name()>{show}<Show when=move || plans.ids().len() < plans.total().unwrap_or_default()><More list=plans /></Show></Page>}
 }
 
 /// For a bookmarked project, neither an unknown slug nor an empty workspace

@@ -151,6 +151,7 @@ impl Concept {
             self,
             Today
                 | Overview
+                | Trajectory
                 | Decisions
                 | Notes
                 | Proposals

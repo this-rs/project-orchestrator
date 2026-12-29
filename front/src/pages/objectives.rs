@@ -144,10 +144,10 @@ pub fn delete(run: impl Fn() + Send + Sync + 'static) -> Action {
 
 /// How far those that are shown are, by their tasks: those of the workspace, and those of its projects.
 #[derive(Clone, Copy)]
-struct HowFar([(&'static str, Counted); 2]);
+pub struct HowFar([(&'static str, Counted); 2]);
 
 impl HowFar {
-    fn of(shown: impl Fn() -> Vec<ObjectiveSeen> + Copy + Send + Sync + 'static) -> Self {
+    pub fn of(shown: impl Fn() -> Vec<ObjectiveSeen> + Copy + Send + Sync + 'static) -> Self {
         Self(["milestone", "workspace_milestone"].map(|kind| {
             let ids = Memo::new(move |_| {
                 let shown = shown().into_iter().filter(|it| kind_of(it) == kind);
@@ -157,7 +157,7 @@ impl HowFar {
         }))
     }
 
-    fn done(self, it: &ObjectiveSeen) -> impl IntoView + use<> {
+    pub fn done(self, it: &ObjectiveSeen) -> impl IntoView + use<> {
         let (kind, id) = (kind_of(it), it.id);
         let its = self.0.into_iter().find(|(of, _)| *of == kind);
         its.map(|(_, all)| view! { <Done of=of_it(all, id) /> })
@@ -165,7 +165,7 @@ impl HowFar {
 }
 
 /// The objectives of the workspace and of its projects, in the order that they come, page by page.
-fn objectives(
+pub fn objectives(
     at_once: usize,
     kept: impl Fn() -> Vec<(&'static str, String)> + 'static,
 ) -> Paged<ObjectiveSeen> {
@@ -195,7 +195,7 @@ fn whose_choices(here: Here) -> Vec<Choice> {
 
 /// Whose it is, in a line of facts: a project, or the whole workspace.
 #[component]
-fn Whose(project: Option<Uuid>) -> impl IntoView {
+pub fn Whose(project: Option<Uuid>) -> impl IntoView {
     let here = Here::using();
     move || {
         let (drawing, name) = match project {

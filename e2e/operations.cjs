@@ -87,6 +87,8 @@ async function run(browser) {
   const workspace = {workspace_slug:'convergence'}
   await open('trajectory','plans',workspace)
   await page.locator('.po-page a[href="'+root+'plans/'+plan.id+'"]').filter({hasText:plan.title}).waitFor(visible)
+  await page.locator('.po-way').filter({hasText:'Ws Proof'}).getByRole('button',{name:'The tasks of “Release train”'}).click()
+  await page.locator('.po-way-tasks').getByText('No tasks').waitFor(visible)
   await open('plans/'+plan.id+'/runner','plans/'+plan.id+'/runs')
   await ready(plan.title)
   await ready('Nothing to carry out')

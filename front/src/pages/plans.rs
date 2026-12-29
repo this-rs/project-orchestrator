@@ -271,7 +271,7 @@ fn PlanBoard(
 }
 
 /// The plans of the workspace, the latest first, page by page.
-fn plans(
+pub fn plans(
     at_once: usize,
     kept: impl Fn() -> Vec<(&'static str, String)> + 'static,
 ) -> Paged<PlanSeen> {
@@ -337,7 +337,7 @@ fn List(
 
 /// The plan of a list that is written again.
 #[component]
-fn Edits(edits: RwSignal<Option<PlanSeen>>, plans: Paged<PlanSeen>) -> impl IntoView {
+pub fn Edits(edits: RwSignal<Option<PlanSeen>>, plans: Paged<PlanSeen>) -> impl IntoView {
     move || {
         edits.get().map(|plan| {
             let open = RwSignal::new(true);
@@ -398,8 +398,9 @@ pub fn PlansOf(project: Uuid) -> impl IntoView {
     }
 }
 
+/// One of a list: where it stands, which one can change, how far it is, and its menu.
 #[component]
-fn PlanRow(
+pub fn PlanRow(
     plan: PlanSeen,
     plans: Paged<PlanSeen>,
     done: Counted,
