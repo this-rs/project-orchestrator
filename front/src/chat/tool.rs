@@ -89,6 +89,21 @@ pub fn tool_of(call: &Call) -> Tool {
         .unwrap_or(Tool::Other)
 }
 
+/// What a call does, in a few words, for whoever only follows from afar: its name, and what tells it from another.
+pub fn does(tool: &str, input: &Value) -> String {
+    let call = Call {
+        tool: tool.to_string(),
+        input: input.clone(),
+        ..Call::default()
+    };
+    let tool = tool_of(&call);
+    let gist = tool.gist(&call);
+    match gist.trim() {
+        "" => tool.name(&call),
+        gist => format!("{} · {gist}", tool.name(&call)),
+    }
+}
+
 impl Tool {
     /// The place of its drawing, in the colour of what it does: what runs, what changes, what leaves the machine.
     pub fn class(&self) -> &'static str {

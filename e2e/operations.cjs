@@ -71,7 +71,8 @@ async function run(browser) {
   await page.locator('.po-page a[href="'+root+'plans/'+plan.id+'"]').filter({hasText:plan.title}).waitFor(visible)
   await open('plans/'+plan.id+'/runner','plans/'+plan.id+'/runs')
   await ready(plan.title)
-  await ready('No results')
+  await ready('Nothing to carry out')
+  await ready('No pipeline runs yet')
   // An account's day can span projects outside this workspace.
   const day = '2026-12-27'
   const createTask = (id, title) => post('plans/'+id+'/tasks', {title, description:'Test task'})

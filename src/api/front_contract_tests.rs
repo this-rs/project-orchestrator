@@ -57,6 +57,7 @@ use crate::test_helpers::{
 
 mod features;
 mod personas;
+mod plan_runs;
 mod protocols;
 mod skills;
 

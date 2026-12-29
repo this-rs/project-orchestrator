@@ -319,6 +319,8 @@ impl Neo4jClient {
             completed_tasks: parse_uuid_list(&completed_tasks_str),
             failed_tasks: parse_uuid_list(&failed_tasks_str),
             retry_counts: std::collections::HashMap::new(),
+            failures: std::collections::HashMap::new(),
+            stopped_because: None,
             git_branch: node.get("git_branch").unwrap_or_default(),
             started_at: started_at.parse()?,
             completed_at: completed_at.and_then(|s| s.parse().ok()),

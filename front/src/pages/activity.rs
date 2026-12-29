@@ -3,7 +3,7 @@
 
 mod bands;
 mod journal;
-mod runs;
+pub mod runs;
 mod waits;
 
 use std::collections::HashMap;

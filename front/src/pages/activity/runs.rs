@@ -27,12 +27,15 @@ pub fn cost(usd: f64) -> Option<String> {
 /// For how long, while it goes on.
 #[component]
 pub fn Since(#[prop(into)] from: String) -> impl IntoView {
-    let from = instant(&from);
+    instant(&from).map(|from| view! { <GoesOn from=from /> })
+}
+
+/// The same, from an instant in milliseconds since 1970.
+#[component]
+pub fn GoesOn(from: i64) -> impl IntoView {
     let now = RwSignal::new(now_ms());
     ticks(now, Signal::stored(true));
-    from.map(|from| {
-        view! { <span class="po-fact">{icon(lu::LuClock)}<bdi>{move || lasts(now.get() - from)}</bdi></span> }
-    })
+    view! { <span class="po-fact">{icon(lu::LuClock)}<bdi>{move || lasts(now.get() - from)}</bdi></span> }
 }
 
 pub fn tone_of(status: WavePointStatus) -> Tone {

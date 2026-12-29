@@ -690,3 +690,25 @@ button.po-nav-title[aria-expanded='false'] .po-icon { rotate: -90deg; }
   .po-wait-own > input { font-size: 16px; }
   .po-now-tasks > li > .po-icon-button { width: 40px; height: 40px; }
 }
+
+/* A run of a plan: its waves, and what each assistant does. */
+.po-wave { margin-top: 14px; }
+.po-wave > h3 { margin: 0 0 6px; font-size: 13px; }
+.po-wave > h3 > button { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; width: 100%; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 8px; background: none;
+  color: var(--po-ink-2); font-size: 12px; text-align: start; }
+.po-wave > h3 > button:hover { background: var(--po-hover); }
+.po-wave > h3 > button > b { color: var(--po-ink); font-size: 13px; font-weight: 600; }
+.po-wave > h3 > button > .po-icon { width: 14px; height: 14px; margin-inline-end: -4px; color: var(--po-ink-3); transition: rotate var(--po-quick) var(--po-ease); }
+.po-wave > h3 > button[aria-expanded='false'] > .po-icon { rotate: -90deg; }
+.po-wave > h3 .po-done { margin-inline-start: auto; }
+.po-wave > .po-hint { margin: 0 8px 8px; }
+.po-row-facts > :is(.po-run-doing, .po-run-made, .po-run-why) { position: relative; z-index: 1; flex: 1 0 100%; min-width: 0; margin: 4px 0 0; }
+.po-run-doing { overflow: hidden; color: var(--po-ink-2); font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.po-run-why { max-height: 180px; overflow: auto; color: var(--po-ink-2); white-space: pre-line; overflow-wrap: anywhere; }
+.po-run-made { margin-top: 8px; }
+.po-now-does:not(:has(> *)) { display: none; }
+.po-thing + .po-card { margin-top: 14px; }
+.po-run-spent { margin-inline-end: 10px; font-variant-numeric: tabular-nums; }
+.po-run-spent + .po-link { min-height: 0; padding: 0; }
+.po-ran-error { max-height: 30dvh; margin: 0; padding: 8px 10px; overflow: auto; border-radius: 8px; background: rgba(0, 0, 0, .28); color: var(--po-danger);
+  font: 12px/18px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }

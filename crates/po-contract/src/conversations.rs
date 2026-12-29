@@ -267,7 +267,7 @@ pub struct Execution {
     pub status: String,
     #[serde(default)]
     pub cost_usd: f64,
-    /// A list, written in a text.
+    /// How many times each was used, or their list: written in a text.
     #[serde(default)]
     pub tools_used: String,
     #[serde(default)]
@@ -280,6 +280,12 @@ pub struct Execution {
     pub model: Option<String>,
     #[serde(default)]
     pub provider_id: Option<String>,
+    /// From 1: a task that failed can be tried again in the same run.
+    #[serde(default)]
+    pub attempt: u32,
+    /// What was measured of it, written in a text.
+    #[serde(default)]
+    pub report_json: Option<String>,
 }
 
 /// The conversations where something was said: `/api/chat/search`.
