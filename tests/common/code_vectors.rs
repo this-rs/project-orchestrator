@@ -56,6 +56,23 @@ pub async fn check_the_code_is_found_by_its_vectors(store: &dyn GraphStore) {
     assert_eq!(paths(files(2, None).await), [&*c.elsewhere, &*c.engine]);
 
     let (start, report) = (c.start().name, c.report().name);
+    let functions = |limit: usize, project: Option<Uuid>| async move {
+        let found = store.vector_search_functions(question, limit, project);
+        found.await.unwrap()
+    };
+    // A file and its functions together, as a sync gives them; `report` is of another file.
+    let together = [
+        (start.clone(), around.at(0.3)),
+        (report.clone(), around.at(0.99)),
+    ];
+    let (engine, whole_file) = (&c.engine, around.at(0.9));
+    let given = store.set_code_embeddings(engine, &whole_file, &together, "m");
+    given.await.unwrap();
+    let found = functions(10, mine).await;
+    assert_eq!((found.len(), &found[0].0), (1, &start));
+    assert!(close(found[0].2, 0.3), "{found:?}");
+    assert!(close(files(1, mine).await[0].1, 0.9));
+
     for (name, file, cos) in [
         (&start, &c.engine, 0.8),
         (&report, &c.usage, 0.6),
@@ -67,10 +84,6 @@ pub async fn check_the_code_is_found_by_its_vectors(store: &dyn GraphStore) {
         let given = store.set_function_embedding(name, file, &vector, "m").await;
         given.unwrap();
     }
-    let functions = |limit: usize, project: Option<Uuid>| async move {
-        let found = store.vector_search_functions(question, limit, project);
-        found.await.unwrap()
-    };
     let found = functions(10, mine).await;
     assert!(
         close(found[0].2, 0.8) && close(found[1].2, 0.6),

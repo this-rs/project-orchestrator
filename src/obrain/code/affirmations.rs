@@ -61,6 +61,7 @@ impl ObrainGraphStore {
         projet: Option<Uuid>,
     ) -> Result<Option<bool>> {
         let (genre, nom) = (genre.to_string(), nom.to_string());
+        self.connaitre_les_noms().await?;
         self.lire_le_graphe_indexe(move |db, etat| {
             let trouvees = nommees(db, etat, &genre, &nom, projet);
             Ok(trouvees.map(|trouvees| !trouvees.is_empty()))
@@ -80,6 +81,7 @@ impl ObrainGraphStore {
             return Ok(None);
         };
         let [de, vers] = [de, vers].map(|(genre, nom)| (genre.to_string(), nom.to_string()));
+        self.connaitre_les_noms().await?;
         self.lire_le_graphe_indexe(move |db, etat| {
             let trouver = |(genre, nom): &(String, String)| nommees(db, etat, genre, nom, projet);
             let (Some(de), Some(vers)) = (trouver(&de), trouver(&vers)) else {

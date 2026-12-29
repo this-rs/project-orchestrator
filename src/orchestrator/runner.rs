@@ -23,11 +23,16 @@ use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use super::context::ContextBuilder;
+
+/// How many files are embedded at the same time. A repository has thousands: all at once, they held as
+/// many texts and vectors in memory, and whoever wrote something else came after all of them.
+static EMBEDDING_TURNS: Semaphore = Semaphore::const_new(4);
+
 /// Normalize a file path to an absolute, lexically clean form.
 /// - Resolves `~` to home directory
 /// - Resolves `.` and `..`
@@ -2380,18 +2385,23 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
     }
 
     fn spawn_file_embeddings(&self, parsed: &ParsedFile) {
-        if let Some(provider) = self.embedding_provider.clone() {
-            let neo4j = self.state.neo4j.clone();
-            let parsed = parsed.clone();
-            let file_path = normalize_path(&parsed.path);
-            tokio::spawn(async move {
-                if let Err(e) =
-                    Self::embed_parsed_file(&provider, &neo4j, &parsed, &file_path).await
-                {
-                    tracing::warn!(file = %file_path, error = %e, "Failed to embed file (best-effort)");
-                }
-            });
-        }
+        let Some(provider) = self.embedding_provider.clone() else {
+            return;
+        };
+        let neo4j = self.state.neo4j.clone();
+        let file_path = normalize_path(&parsed.path);
+        // Only what is embedded waits for its turn, not the whole parsed file.
+        let (texts, functions) = Self::code_embedding_texts(parsed);
+        tokio::spawn(async move {
+            let Ok(_turn) = EMBEDDING_TURNS.acquire().await else {
+                return;
+            };
+            let embedded =
+                Self::embed_parsed_file(&provider, &neo4j, &file_path, texts, functions).await;
+            if let Err(e) = embedded {
+                tracing::warn!(file = %file_path, error = %e, "Failed to embed file (best-effort)");
+            }
+        });
     }
 
     /// Stage multiple parsed files in the graph. Return their File nodes with
@@ -2647,75 +2657,42 @@ Respond with ONLY a JSON array, no markdown fences, no explanation:
         format!("{}({}){}{}", func.name, params, ret, doc)
     }
 
-    /// Embed a parsed file and its public functions into Neo4j.
+    /// What is embedded of a file: a text for it, then one for each of its functions that is worth it
+    /// (public or documented), and the names of these.
+    fn code_embedding_texts(parsed: &ParsedFile) -> (Vec<String>, Vec<String>) {
+        let worth_it = |f: &&crate::neo4j::models::FunctionNode| {
+            f.docstring.is_some()
+                || matches!(f.visibility, crate::neo4j::models::Visibility::Public)
+        };
+        let functions = || parsed.functions.iter().filter(worth_it);
+        let mut texts = vec![Self::build_file_embedding_text(parsed)];
+        texts.extend(functions().map(Self::build_function_embedding_text));
+        (texts, functions().map(|f| f.name.clone()).collect())
+    }
+
+    /// Embed a file and its functions ([`Self::code_embedding_texts`]), and store their vectors.
     ///
-    /// Best-effort: logs warnings on failure but never returns errors that block sync.
     /// Uses embed_batch for efficiency (one API call for file + all functions).
     async fn embed_parsed_file(
         provider: &Arc<dyn EmbeddingProvider>,
         neo4j: &Arc<dyn crate::neo4j::GraphStore>,
-        parsed: &ParsedFile,
         file_path: &str,
+        texts: Vec<String>,
+        functions: Vec<String>,
     ) -> Result<()> {
-        // Build texts to embed
-        let file_text = Self::build_file_embedding_text(parsed);
-
-        // Collect functions that are worth embedding (public or have docstrings)
-        let embeddable_functions: Vec<&crate::neo4j::models::FunctionNode> = parsed
-            .functions
-            .iter()
-            .filter(|f| {
-                f.docstring.is_some()
-                    || matches!(f.visibility, crate::neo4j::models::Visibility::Public)
-            })
-            .collect();
-
-        let func_texts: Vec<String> = embeddable_functions
-            .iter()
-            .map(|f| Self::build_function_embedding_text(f))
-            .collect();
-
-        // Build batch: file text first, then function texts
-        let mut all_texts = vec![file_text];
-        all_texts.extend(func_texts.clone());
-
-        // Single batch embed call
-        let embeddings = provider.embed_batch(&all_texts).await?;
-
-        if embeddings.is_empty() {
+        let mut embeddings = provider.embed_batch(&texts).await?.into_iter();
+        let Some(file) = embeddings.next() else {
             return Ok(());
-        }
-
-        let model = provider.model_name().to_string();
-
-        // Store file embedding (first result)
+        };
+        let functions: Vec<(String, Vec<f32>)> = functions.into_iter().zip(embeddings).collect();
         neo4j
-            .set_file_embedding(file_path, &embeddings[0], &model)
+            .set_code_embeddings(file_path, &file, &functions, provider.model_name())
             .await?;
-
-        // Store function embeddings (remaining results)
-        for (i, func) in embeddable_functions.iter().enumerate() {
-            if let Some(emb) = embeddings.get(i + 1) {
-                if let Err(e) = neo4j
-                    .set_function_embedding(&func.name, file_path, emb, &model)
-                    .await
-                {
-                    tracing::warn!(
-                        function = %func.name,
-                        file = %file_path,
-                        error = %e,
-                        "Failed to store function embedding"
-                    );
-                }
-            }
-        }
-
         tracing::debug!(
             file = %file_path,
-            functions = embeddable_functions.len(),
+            functions = functions.len(),
             "Embedded file and functions"
         );
-
         Ok(())
     }
 

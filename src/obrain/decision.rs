@@ -112,7 +112,7 @@ use uuid::Uuid;
 use super::liens::Portee;
 use super::task::projet_de_la_tache;
 use super::vecteur::{Embedding, VecteurStocke};
-use super::vues::voisins;
+use super::vues::{texte, voisins};
 #[cfg(any(test, feature = "mock-store"))]
 use super::Interruption;
 use super::{
@@ -251,10 +251,7 @@ impl Attaches {
             };
             match &*e.edge_type {
                 APPARTIENT => {
-                    let id = db.get_node(source).and_then(|n| {
-                        n.get_property("id")
-                            .and_then(|v| v.as_str().and_then(|t| t.parse::<Uuid>().ok()))
-                    });
+                    let id = texte(db, source, "id").and_then(|t| t.parse::<Uuid>().ok());
                     a.projets
                         .extend(id.filter(|id| projets.noeud_de(*id) == Some(source)));
                 }

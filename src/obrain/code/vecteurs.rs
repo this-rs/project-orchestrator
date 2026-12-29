@@ -21,7 +21,10 @@
 //!   find fewer than the project has.
 //! - Of the functions of one name in a file, the first gets the vector; there, any of them.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
+use obrain_common::types::Value;
 use obrain_engine::ObrainDB;
 use uuid::Uuid;
 
@@ -87,65 +90,67 @@ impl IndexCode {
 }
 
 impl ObrainGraphStore {
-    pub(in crate::obrain) async fn donner_son_vecteur_au_fichier(
+    /// Gives a file its vector, and these functions of it theirs, in one write.
+    pub(in crate::obrain) async fn donner_leurs_vecteurs(
         &self,
+        methode: &'static str,
         chemin: &str,
-        vecteur: &[f32],
+        du_fichier: Option<&[f32]>,
+        des_fonctions: &[(&str, &[f32])],
         modele: &str,
     ) -> Result<()> {
-        let vecteur = Embedding::nouveau(vecteur.into()).with_context(|| chemin.to_string())?;
-        let (chemin, bloc) = (chemin.to_string(), vecteur.bloc(modele.to_string()));
+        let lire = |vecteur: &[f32]| Embedding::nouveau(vecteur.into());
+        let du_fichier = du_fichier.map(lire).transpose();
+        let du_fichier = du_fichier.with_context(|| chemin.to_string())?;
+        let mut des_noms: HashMap<String, Value> = HashMap::new();
+        for (nom, vecteur) in des_fonctions {
+            let vecteur = lire(vecteur).with_context(|| format!("{nom}, de {chemin}"))?;
+            des_noms.insert(nom.to_string(), vecteur.bloc(modele.to_string()));
+        }
+        let (chemin, modele) = (chemin.to_string(), modele.to_string());
         self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
             let noeud = {
-                const M: &str = "AnalyticsStore::set_file_embedding (quarantaine)";
                 let etat = w.index()?;
-                etat.code.refus_si_quarantaine(M, [&chemin])?;
+                etat.code.refus_si_quarantaine(methode, [&chemin])?;
                 etat.code.noeud_de(&chemin)
             };
             let Some(noeud) = noeud else {
                 return Ok(());
             };
-            w.verifier_vivants(&[noeud], "vecteur d'un fichier")?;
-            w.etape()?;
-            w.poser(noeud, BLOC, bloc);
-            w.rendre_durable()?;
-            if let Some(fichier) = w.index_mut()?.code.fichiers.get_mut(&chemin) {
-                fichier.vecteur = VecteurStocke::Present(vecteur).into();
+            w.verifier_vivants(&[noeud], "vecteurs d'un fichier")?;
+            // The first of each name.
+            let mut premieres: HashMap<String, _> = HashMap::new();
+            let siennes = match des_noms.is_empty() {
+                true => Vec::new(),
+                false => fonctions_de(w.db, noeud),
+            };
+            for fonction in siennes {
+                let lu = Lu::de(w.db, fonction);
+                let nom = lu.texte("name").filter(|nom| des_noms.contains_key(nom));
+                let place = (lu.entier("line_start"), lu.texte("id"), fonction);
+                if let Some(nom) = nom {
+                    let premiere = premieres.entry(nom).or_insert_with(|| place.clone());
+                    if place < *premiere {
+                        *premiere = place;
+                    }
+                }
             }
-            Ok(())
-        })
-        .await
-    }
-
-    pub(in crate::obrain) async fn donner_son_vecteur_a_la_fonction(
-        &self,
-        nom: &str,
-        chemin: &str,
-        vecteur: &[f32],
-        modele: &str,
-    ) -> Result<()> {
-        let vecteur = Embedding::nouveau(vecteur.into());
-        let bloc = vecteur.with_context(|| format!("{nom}, de {chemin}"))?;
-        let bloc = bloc.bloc(modele.to_string());
-        let (nom, chemin) = (nom.to_string(), chemin.to_string());
-        self.ecrire_le_code(move |w: &mut Ecriture<'_>| {
-            let fichier = {
-                const M: &str = "AnalyticsStore::set_function_embedding (quarantaine)";
-                let etat = w.index()?;
-                etat.code.refus_si_quarantaine(M, [&chemin])?;
-                etat.code.noeud_de(&chemin)
-            };
-            let siennes = fichier.into_iter().flat_map(|f| fonctions_de(w.db, f));
-            let place = |noeud| {
-                let lu = Lu::de(w.db, noeud);
-                let place = (lu.entier("line_start"), lu.texte("id"));
-                (lu.texte("name").as_deref() == Some(&nom)).then_some((place, noeud))
-            };
-            let Some((_, noeud)) = siennes.filter_map(place).min() else {
-                return Ok(());
-            };
-            w.etape()?;
-            w.poser(noeud, BLOC, bloc);
+            if let Some(vecteur) = &du_fichier {
+                w.etape()?;
+                w.poser(noeud, BLOC, vecteur.bloc(modele));
+            }
+            for (nom, bloc) in des_noms {
+                if let Some((_, _, fonction)) = premieres.get(&nom) {
+                    w.etape()?;
+                    w.poser(*fonction, BLOC, bloc);
+                }
+            }
+            w.rendre_durable()?;
+            if let Some(vecteur) = du_fichier {
+                if let Some(fichier) = w.index_mut()?.code.fichiers.get_mut(&chemin) {
+                    fichier.vecteur = VecteurStocke::Present(vecteur).into();
+                }
+            }
             Ok(())
         })
         .await

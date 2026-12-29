@@ -2400,6 +2400,25 @@ pub trait AnalyticsStore: Send + Sync {
         model: &str,
     ) -> Result<()>;
 
+    /// The vectors of a file and of its functions, each by its name: in one write where the store can.
+    /// What fails keeps nothing from the others, and the first failure is returned.
+    async fn set_code_embeddings(
+        &self,
+        file_path: &str,
+        file: &[f32],
+        functions: &[(String, Vec<f32>)],
+        model: &str,
+    ) -> Result<()> {
+        let mut done = self.set_file_embedding(file_path, file, model).await;
+        for (name, embedding) in functions {
+            let given = self
+                .set_function_embedding(name, file_path, embedding, model)
+                .await;
+            done = done.and(given);
+        }
+        done
+    }
+
     /// Search files by vector similarity using the HNSW index.
     /// Returns file paths with cosine similarity scores, ordered descending.
     /// Optionally filtered by project_id.

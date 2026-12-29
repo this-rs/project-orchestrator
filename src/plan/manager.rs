@@ -10,9 +10,13 @@ use crate::meilisearch::SearchStore;
 use crate::neo4j::models::*;
 use crate::neo4j::GraphStore;
 use anyhow::Result;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// How many tasks of a plan are read at the same time.
+const TASKS_AT_A_TIME: usize = 32;
 
 /// Manager for plan operations
 pub struct PlanManager {
@@ -119,15 +123,13 @@ impl PlanManager {
             None => return Ok(None),
         };
 
-        let tasks = self.neo4j.get_plan_tasks(plan_id).await?;
-        let mut task_details = Vec::new();
-
-        for task in tasks {
-            let details = self.get_task_details(task.id).await?;
-            if let Some(d) = details {
-                task_details.push(d);
-            }
-        }
+        // Several at a time: on Obrain, each waits for the write of the code that is under way, and
+        // together they wait for one.
+        let tasks = self.neo4j.get_plan_tasks(plan_id).await?.into_iter();
+        let details = tasks.map(|task| self.get_task_details(task.id));
+        let details = stream::iter(details).buffered(TASKS_AT_A_TIME);
+        let task_details = details.try_collect::<Vec<_>>().await?;
+        let task_details = task_details.into_iter().flatten().collect();
 
         // Get constraints from Neo4j
         let constraints = self.neo4j.get_plan_constraints(plan_id).await?;

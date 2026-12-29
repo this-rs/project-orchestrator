@@ -11,7 +11,7 @@ use obrain_engine::ObrainDB;
 use serde::{Deserialize, Serialize};
 
 use super::task::ecritures;
-use super::vues::aretes_de_type;
+use super::vues::{aretes_de_type, texte};
 use super::{Ecriture, RapportOuverture};
 
 /// The link being written, on the node it leaves.
@@ -103,10 +103,7 @@ pub(super) fn remplacer(
 
 /// At open, before the edges of this node are read: finishes the link that it says is under way.
 pub(super) fn achever(db: &ObrainDB, de: NodeId, rapport: &mut RapportOuverture) {
-    let commence = db
-        .get_node(de)
-        .and_then(|n| n.get_property(COMMENCE)?.as_str().map(str::to_string));
-    let Some(commence) = commence else {
+    let Some(commence) = texte(db, de, COMMENCE) else {
         return;
     };
     let Ok(lien) = serde_json::from_str::<LienCommence>(&commence) else {

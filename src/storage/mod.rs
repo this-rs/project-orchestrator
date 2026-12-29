@@ -46,6 +46,9 @@ pub struct StorageBackend {
     pub trajectories: Arc<dyn neural_routing_runtime::TrajectoryStore>,
     /// What the built graph store actually supports.
     pub capabilities: StoreCapabilities,
+    /// Which one it is. Not always the one that was asked for: a migration that is refused stays on
+    /// its source.
+    pub name: &'static str,
 }
 
 /// Which storage backend to build.
@@ -58,6 +61,16 @@ enum BackendKind {
     Memory,
     /// The obrain backend — an embedded obrain base, PO as its single writer.
     Obrain,
+}
+
+impl BackendKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => DEFAULT_BACKEND,
+            Self::Memory => MEMORY_BACKEND,
+            Self::Obrain => OBRAIN_BACKEND,
+        }
+    }
 }
 
 /// What [`StorageBackend::resolve_kind`] chose: the backend, the configuration
@@ -373,6 +386,7 @@ impl StorageBackend {
             search,
             trajectories: nr_store.clone(),
             capabilities,
+            name: BackendKind::Default.name(),
         })
     }
 
@@ -403,6 +417,7 @@ impl StorageBackend {
             // just sees an empty store (consistent with "lost at shutdown").
             trajectories: Arc::new(NoopTrajectoryStore),
             capabilities,
+            name: BackendKind::Memory.name(),
         })
     }
 
@@ -473,9 +488,9 @@ impl StorageBackend {
                  are left untouched and ignored"
             );
         }
-        tracing::warn!(
+        tracing::info!(
             path = %store.chemin().display(),
-            "storage backend: obrain (not a production mode)"
+            "storage backend: obrain"
         );
         match store.semer_les_profils().await {
             Ok(0) => {}
@@ -494,6 +509,7 @@ impl StorageBackend {
             search,
             trajectories,
             capabilities,
+            name: BackendKind::Obrain.name(),
         })
     }
 

@@ -13,8 +13,10 @@
 //!   ([`achever`]), and are looked for only when there is such a batch. A text that does not say what its document says is
 //!   written again by the reading, under the writer lock.
 //! - **A reading that fails is tried again** by the next one who needs the kind.
-//! - **A base closes once the readings under way have ended**, and none starts after.
+//! - **A base that closes stops the readings under way**, waits for them, and none starts after. Only the engine making
+//!   one text index is waited for to its end.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
@@ -29,6 +31,8 @@ pub(in crate::obrain) struct Recherche {
     genres: [Mutex<Option<Arc<Lu>>>; 4],
     /// The engine keeps one list of its indexes, and writes it whole: they are made one after the other.
     indexation: Mutex<()>,
+    /// The base closes: what is being read is of no use any more.
+    arret: AtomicBool,
 }
 
 /// A kind that was read.
@@ -62,9 +66,17 @@ impl Recherche {
         self.genres[genre as usize].try_lock().ok()?.clone()
     }
 
-    /// Waits for the readings under way. None starts while this is held.
+    /// Stops the readings under way, and waits for them. None starts after.
     pub(in crate::obrain) fn arreter(&self) -> [MutexGuard<'_, Option<Arc<Lu>>>; 4] {
+        self.arret.store(true, Ordering::Release);
         self.genres.each_ref().map(verrou)
+    }
+
+    fn continuer(&self) -> Result<()> {
+        if self.arret.load(Ordering::Acquire) {
+            bail!("la base obrain se ferme : ce que l'on cherche n'est plus lu");
+        }
+        Ok(())
     }
 }
 
@@ -149,6 +161,7 @@ fn lire<D: Document>(interne: &Interne) -> Result<Lu> {
     let mut rapport = RapportOuverture::default();
     let (mut brouillons, mut textes) = (Vec::new(), Vec::new());
     for noeud in etiquettes::noeuds(db, label) {
+        interne.recherche.continuer()?;
         let tenu = db.get_node(noeud).map(|n| Tenu::de::<D>(db, noeud, &n));
         let mut ecarter = |raison: String| {
             let quarantaine = &mut rapport.en_quarantaine;
@@ -173,10 +186,7 @@ fn lire<D: Document>(interne: &Interne) -> Result<Lu> {
         }
     }
     if !(brouillons.is_empty() && textes.is_empty()) {
-        let _ecrivain = interne
-            .ecrivain
-            .lock()
-            .map_err(|_| anyhow!("verrou d'écriture obrain empoisonné"))?;
+        let _ecrivain = interne.a_son_tour()?;
         ferme_ou_indetermine(interne)?;
         interne.disque.de_la_place(&interne.chemin)?;
         for noeud in brouillons {
@@ -192,6 +202,7 @@ fn lire<D: Document>(interne: &Interne) -> Result<Lu> {
             .map_err(|e| anyhow!("documents de {label} réparés, non rendus durables : {e}"))?;
     }
     let indexation = verrou(&interne.recherche.indexation);
+    interne.recherche.continuer()?;
     // Whatever the engine loaded from disk is not trusted (`search.rs`, "The text index").
     db.drop_text_index(label, TEXTE);
     db.create_text_index(label, TEXTE)

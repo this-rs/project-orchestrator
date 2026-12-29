@@ -57,13 +57,8 @@ fn refus_contextuel<T>(methode: &'static str, raison: String) -> Result<T> {
 /// then the node was quarantined at open.
 pub(super) fn noeud_de_cet_id(db: &ObrainDB, etiquette: &str, id: Uuid) -> bool {
     let voulu = id.to_string();
-    etiquettes::noeuds(db, etiquette).into_iter().any(|n| {
-        db.get_node(n).is_some_and(|nd| {
-            nd.get_property("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s == voulu)
-        })
-    })
+    let mut noeuds = etiquettes::noeuds(db, etiquette).into_iter();
+    noeuds.any(|n| texte(db, n, "id").as_ref() == Some(&voulu))
 }
 
 /// [`noeud_de_cet_id`] for a project.
@@ -71,12 +66,14 @@ pub(super) fn projet_en_quarantaine(db: &ObrainDB, id: Uuid) -> bool {
     noeud_de_cet_id(db, "Project", id)
 }
 
+/// A property of a node, and nothing else of it: a note has its text and its vector beside its status.
+pub(super) fn valeur(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<Value> {
+    db.store().get_node_property(noeud, &PropertyKey::new(cle))
+}
+
 /// A property of a node, when it is a text.
 pub(super) fn texte(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<String> {
-    let valeur = db
-        .store()
-        .get_node_property(noeud, &PropertyKey::new(cle))?;
-    valeur.as_str().map(str::to_string)
+    valeur(db, noeud, cle)?.as_str().map(str::to_string)
 }
 
 /// A number, whole or not.
@@ -87,8 +84,7 @@ pub(super) fn en_nombre(valeur: &Value) -> Option<f64> {
 
 /// A property of a node, when it is a number.
 pub(super) fn nombre(db: &ObrainDB, noeud: NodeId, cle: &str) -> Option<f64> {
-    let valeur = db.store().get_node_property(noeud, &PropertyKey::new(cle));
-    en_nombre(&valeur?)
+    en_nombre(&valeur(db, noeud, cle)?)
 }
 
 /// How many edges of this type a node has, when the engine keeps the count.
@@ -222,10 +218,7 @@ impl ObrainGraphStore {
 /// A string property read raw: absent or null is `None`; present with another type is an
 /// error naming the node (never read as absent).
 fn texte_brut(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<String>> {
-    match db
-        .get_node(noeud)
-        .and_then(|n| n.get_property(cle).cloned())
-    {
+    match valeur(db, noeud, cle) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_str()
@@ -235,10 +228,7 @@ fn texte_brut(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<String>>
 }
 
 fn entier_brut(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<i64>> {
-    match db
-        .get_node(noeud)
-        .and_then(|n| n.get_property(cle).cloned())
-    {
+    match valeur(db, noeud, cle) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_int64()
@@ -249,10 +239,7 @@ fn entier_brut(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<i64>> {
 
 /// A date property, by the single decoder, written RFC 3339.
 fn date_brute(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<String>> {
-    match db
-        .get_node(noeud)
-        .and_then(|n| n.get_property(cle).cloned())
-    {
+    match valeur(db, noeud, cle) {
         None => Ok(None),
         Some(v) => Ok(super::date_valeur(&v, cle)
             .map_err(|e| anyhow!("nœud {noeud:?} : {e}"))?

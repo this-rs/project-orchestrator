@@ -17,7 +17,8 @@
 //! - **What is kept follows what the base holds**, not all that was written: a name goes with its symbol
 //!   ([`Noms::oublier`]). None takes another: a function of another name is another symbol.
 //! - The names that the base had when it opened are read when someone first looks for one, without waiting for
-//!   the writer: what is written meanwhile is noted all the same.
+//!   the writer: what is written meanwhile is noted all the same. It takes seconds on a million symbols:
+//!   who holds the indexes or the writer asks for them before (`connaitre_les_noms`).
 
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -94,6 +95,15 @@ impl Noms {
         nouveaux
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&place);
+    }
+
+    /// Reads the names that the base had, unless it is done.
+    pub(super) fn connaitre(&self, db: &ObrainDB) {
+        self.anciens.get_or_init(|| lire(db));
+    }
+
+    pub(super) fn sont_connus(&self) -> bool {
+        self.anciens.get().is_some()
     }
 
     /// The functions, structs, traits and enums of this name in the whole base, the oldest first.

@@ -231,7 +231,7 @@ fn evaluer(
     if etat.notes.reservee(id) {
         bail!("{M} : la note {id} est en quarantaine (illisible ou en double à l'ouverture)");
     }
-    let Some((note, noeud)) = etat.notes.note_et_noeud(id) else {
+    let Some((note, noeud)) = etat.notes.avec_noeud(id) else {
         bail!("{M} : le nœud Note {v:?} (id {id}) n'est pas dans l'index des notes");
     };
     if noeud != v {
@@ -357,7 +357,7 @@ impl<'a> FournisseurVoisins<'a> {
         if self.etat.notes.reservee(id) {
             bail!("{M} : la graine {id} est en quarantaine");
         }
-        let Some((_, n)) = self.etat.notes.note_et_noeud(id) else {
+        let Some((_, n)) = self.etat.notes.avec_noeud(id) else {
             bail!("{M} : la graine {id} n'est pas une note de ce backend");
         };
         match self.evaluation(n)? {

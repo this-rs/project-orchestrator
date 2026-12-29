@@ -288,6 +288,19 @@ impl ObrainGraphStore {
                 labels.insert(label);
             }
             types.extend(formes.iter().map(|(relation, ..)| relation.clone()));
+            // What arrives at a label that shares: the engine only knows the one that they share.
+            for label in labels.iter().filter(|label| etiquettes::partage(label)) {
+                for noeud in etiquettes::noeuds(db, label) {
+                    let aretes = store.edges_from(noeud, Direction::Incoming);
+                    let pas = aretes.len().div_ceil(ECHANTILLON).max(1);
+                    for (autre, arete) in aretes.into_iter().step_by(pas) {
+                        let relation = store.edge_type(arete);
+                        if let (Some(relation), Some(de)) = (relation, etiquette(db, autre)) {
+                            formes.insert((relation.to_string(), de, label.clone()));
+                        }
+                    }
+                }
+            }
             // The sample passes over what few nodes have. The engine knows the labels at each end of a type.
             for relation in &types {
                 for sens in [Direction::Outgoing, Direction::Incoming] {

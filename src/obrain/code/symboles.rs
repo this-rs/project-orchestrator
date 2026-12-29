@@ -36,11 +36,13 @@
 //!
 //! - A symbol whose file is not in the base is refused, before anything is written. Neo4j creates it
 //!   under no file, where no read of a file or of a project finds it.
-//! - A call writes by sections of [`PAR_SECTION`] symbols, each durable before the next: a sync of ten
-//!   thousand functions does not hold the other writers. Neo4j runs one transaction.
+//! - A call writes by sections of [`PAR_SECTION`] symbols at most, each durable before the next, and as
+//!   many as the others can wait for ([`Allure`]): a sync of ten thousand functions does not hold them.
+//!   Neo4j runs one transaction.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use obrain_common::types::{NodeId, PropertyKey, Value};
@@ -57,7 +59,7 @@ use crate::neo4j::symbol_key::{
 };
 use crate::obrain::task::{detacher, ecritures, supprimer_a_l_ouverture};
 use crate::obrain::vues::texte;
-use crate::obrain::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
+use crate::obrain::{etiquettes, trace, Allure, Ecriture, ObrainGraphStore, RapportOuverture};
 
 /// On a file: its symbols are being written.
 pub(super) const EN_COURS: &str = "_en_cours";
@@ -69,7 +71,7 @@ const ID: &str = "id";
 pub(super) const POUR: &str = "IMPLEMENTS_FOR";
 pub(super) const REALISE: &str = "IMPLEMENTS_TRAIT";
 
-/// How many symbols a section writes.
+/// How many symbols a section writes at most, but for a file that has more.
 const PAR_SECTION: usize = 250;
 /// The symbols of one file stay in one section up to this many: they are matched to its nodes in one go.
 const PAR_FICHIER: usize = 1000;
@@ -499,8 +501,8 @@ fn fichiers_vises<'s>(
     Ok(vises)
 }
 
-/// The last word on each symbol, by sections.
-fn sections(symboles: Vec<Symbole>) -> Vec<Vec<Symbole>> {
+/// The last word on each symbol, file after file, [`PAR_FICHIER`] of one at a time.
+fn par_fichiers(symboles: Vec<Symbole>) -> Vec<Vec<Symbole>> {
     let mut rangs: HashMap<(Genre, String), (String, usize)> = HashMap::new();
     let mut ordre: Vec<String> = Vec::new();
     let mut par_fichier: HashMap<String, Vec<Symbole>> = HashMap::new();
@@ -518,19 +520,16 @@ fn sections(symboles: Vec<Symbole>) -> Vec<Vec<Symbole>> {
             }
         }
     }
-    let mut sections: Vec<Vec<Symbole>> = Vec::new();
+    let mut morceaux: Vec<Vec<Symbole>> = Vec::new();
     for fichier in ordre {
         let mut reste = par_fichier.remove(&fichier).unwrap_or_default();
         while !reste.is_empty() {
             let suite = reste.split_off(reste.len().min(PAR_FICHIER));
-            match sections.last_mut() {
-                Some(s) if s.len() + reste.len() <= PAR_SECTION => s.append(&mut reste),
-                _ => sections.push(reste),
-            }
+            morceaux.push(reste);
             reste = suite;
         }
     }
-    sections
+    morceaux
 }
 
 /// What to do of a symbol.
@@ -581,9 +580,27 @@ impl ObrainGraphStore {
         self.lire(|_, etat| {
             fichiers_vises(etat, methode, symboles.iter().map(|s| s.fichier.as_str()))
         })?;
-        for section in sections(symboles) {
-            self.ecrire_le_code(move |w: &mut Ecriture<'_>| ecrire_la_section(w, methode, section))
-                .await?;
+        // What an `impl` block is for is looked for by its name; the others are written without waiting.
+        if symboles.iter().any(|s| s.genre == Genre::Impl) {
+            self.connaitre_les_noms().await?;
+        }
+        let mut allure = Allure::au_plus(PAR_SECTION);
+        let mut morceaux = par_fichiers(symboles).into_iter().peekable();
+        while let Some(mut section) = morceaux.next() {
+            loop {
+                let place = allure.section.saturating_sub(section.len());
+                let Some(mut suivant) = morceaux.next_if(|m| m.len() <= place) else {
+                    break;
+                };
+                section.append(&mut suivant);
+            }
+            let combien = section.len();
+            let ecrire = move |w: &mut Ecriture<'_>| {
+                let debut = Instant::now();
+                ecrire_la_section(w, methode, section)?;
+                Ok(debut.elapsed())
+            };
+            allure.apres(combien, self.ecrire_le_code(ecrire).await?);
         }
         Ok(())
     }

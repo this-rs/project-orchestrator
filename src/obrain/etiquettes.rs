@@ -1,9 +1,10 @@
 //! The labels of a base.
 //!
-//! The engine gives each label one bit of 64, and stops the process at the first node of a 65th. This
+//! The first 64 labels of a base have a bit of their own in the engine, which has long refused a 65th. This
 //! backend has more than that, and a base copied from Neo4j brings some that nothing reads any more. The
 //! labels that a base holds in numbers have their own bit ([`A_SON_BIT`]); all the others share the one of
-//! [`PARTAGEE`], where each node says its label in a property ([`DITE`]).
+//! [`PARTAGEE`], where each node says its label in a property ([`DITE`]). What the engine tells of the labels
+//! is of these alone: it does not know what an edge leads to when its end shares ([`partage`]).
 //!
 //! No other module names a label to the engine: a test of `mod.rs` refuses it.
 
@@ -78,10 +79,15 @@ const DITE: &str = "_etiquette";
 /// On a copied node that has nothing to say but its label: it is whole ([`achever`]).
 const NU: &str = "_nu";
 
+/// Whether the nodes of this label share one with those of others.
+pub(super) fn partage(etiquette: &str) -> bool {
+    !A_SON_BIT.contains(&etiquette)
+}
+
 /// How a node of this label is written: the label that the engine is given, and the property that says the
 /// label when it is shared.
 pub(crate) fn ecrite(etiquette: &str) -> (&str, Option<(&'static str, Value)>) {
-    if A_SON_BIT.contains(&etiquette) {
+    if !partage(etiquette) {
         return (etiquette, None);
     }
     (PARTAGEE, Some((DITE, Value::from(etiquette))))

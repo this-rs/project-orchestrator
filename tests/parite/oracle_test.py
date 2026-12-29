@@ -19,7 +19,7 @@ from formes import formes, schema
 from lectures import lisible, trie
 from monde import avec_ses_notes
 from oracle import ecarts, juger, rapprocher, vides
-from rejouer import adresses, relever_deux_fois, routeur, verdict
+from rejouer import adresses, rejouer, relever_deux_fois, routeur, verdict
 
 ROUTE = "/api/tasks"
 RECHERCHE = "/api/code/search"
@@ -332,6 +332,10 @@ class Rejeu(unittest.TestCase):
         egales, premiere = lu(trouves((0.9, "a"), (0.9, "b"))), lu(trouves((0.9, "b"), (0.9, "a")))
         self.assertTrue(verdict(RECHERCHE, egales, copy.deepcopy(egales))[1])
         self.assertFalse(verdict(RECHERCHE, egales, premiere)[1])
+        # Muette au banc, une route a de quoi répondre sur une vraie base.
+        muette = next(route for route in admis.MUETTES if route not in admis.CLASSEES and route not in admis.ORDRES)
+        self.assertEqual(verdict(muette, un, un)[:2], ("identique", True))
+        self.assertFalse(verdict(muette, un, deux)[1])
 
     def test_ce_qui_part_de_voisins_est_rejoue_avec_eux(self):
         posees = []
@@ -346,6 +350,26 @@ class Rejeu(unittest.TestCase):
         self.assertEqual(posees[2], "/api/notes/search-semantic?query=vent+marin&limit=20")
         self.assertEqual((lue["voisins"], lue["en_mots"]), ([{"id": posees[2]}], True))
         self.assertEqual((len(posees), "voisins" in seule, seule["en_mots"]), (5, False, False))
+
+    def test_une_lecture_sans_reponse_n_arrete_pas_les_autres(self):
+        def demander(_, adresse, delai=0):
+            if adresse in ("copie/api/plans", "source/api/tasks"):
+                raise TimeoutError("timed out")
+            return 200, [{"id": 1}], 1.0
+
+        def rejeu(*lues):
+            with (tempfile.NamedTemporaryFile("w") as journal, tempfile.NamedTemporaryFile("r") as rapport,
+                  mock.patch("rejouer.demander", demander), contextlib.redirect_stdout(io.StringIO())):
+                journal.writelines(f"method=GET uri={lue} v\n" for lue in lues)
+                journal.flush()
+                return rejouer("source", "copie", journal.name, rapport.name), rapport.read()
+
+        # La copie qui se tait est une divergence ; la source qui se tait ne prouve rien.
+        etat, dit = rejeu("/api/plans", "/api/tasks", "/api/notes")
+        self.assertEqual(etat, 1)
+        self.assertIn("3 lectures rejouées", dit)
+        self.assertIn("| `/api/plans` | copie sans réponse | copie : pas de réponse (timed out) |", dit)
+        self.assertEqual(rejeu("/api/tasks", "/api/notes")[0], 0)
 
     def test_le_skill_lu_est_celui_qui_a_la_note_du_monde(self):
         note, autre = ({"notes": [{"id": qui}]} for qui in ("n", "m"))

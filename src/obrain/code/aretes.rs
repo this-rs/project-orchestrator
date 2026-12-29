@@ -16,7 +16,8 @@
 //! - **One edge per pair** and per relation, with the properties of the last call (`MERGE`, `SET`); one
 //!   that is there, and says the same, is not written again.
 //! - **An edge that has properties is written whole** ([`trace::tracer`]).
-//! - **By sections** of [`PAR_SECTION`] links, each durable before the next.
+//! - **By sections** of [`PAR_SECTION`] links at most, each durable before the next, and as many as the
+//!   others can wait for ([`Allure`]).
 //!
 //! # Differences with the Neo4j adapter
 //!
@@ -27,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::Result;
 use obrain_common::types::{NodeId, Value};
@@ -37,7 +39,7 @@ use super::symboles::{commencer, finir, sorties, Contenu, Genre, Regard, POUR, R
 use super::Etat;
 use crate::neo4j::models::FileChangedInfo;
 use crate::obrain::task::ecritures;
-use crate::obrain::{trace, Ecriture, ObrainGraphStore};
+use crate::obrain::{trace, Allure, Ecriture, ObrainGraphStore};
 use crate::parser::noise_filter::is_builtin_call;
 use crate::parser::FunctionCall;
 
@@ -56,7 +58,7 @@ pub(in crate::obrain) const RELATIONS_DU_CODE: [&str; 6] =
 /// The types that an import, or the body of a function, may name.
 const TYPES: [Genre; 3] = [Genre::Structure, Genre::Enumeration, Genre::Trait];
 
-/// How many links a section writes.
+/// How many links a section writes at most.
 const PAR_SECTION: usize = 1000;
 
 /// Where a name is looked for, past the file that says it.
@@ -158,12 +160,18 @@ struct Lien {
 impl ObrainGraphStore {
     /// Draws the links that the base has both ends of.
     pub(in crate::obrain) async fn lier_le_code(&self, demandes: Vec<Demande>) -> Result<()> {
-        let mut reste = demandes;
-        while !reste.is_empty() {
-            let suite = reste.split_off(reste.len().min(PAR_SECTION));
-            let section = std::mem::replace(&mut reste, suite);
-            self.ecrire_le_code(move |w: &mut Ecriture<'_>| lier_la_section(w, section))
-                .await?;
+        self.connaitre_les_noms().await?;
+        let mut allure = Allure::au_plus(PAR_SECTION);
+        let mut reste = demandes.into_iter();
+        while reste.len() > 0 {
+            let section: Vec<Demande> = reste.by_ref().take(allure.section).collect();
+            let combien = section.len();
+            let ecrire = move |w: &mut Ecriture<'_>| {
+                let debut = Instant::now();
+                lier_la_section(w, section)?;
+                Ok(debut.elapsed())
+            };
+            allure.apres(combien, self.ecrire_le_code(ecrire).await?);
         }
         Ok(())
     }

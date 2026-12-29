@@ -115,6 +115,7 @@
 //! edges are deleted AFTER the live edges exist: a cut keeps the archive.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -142,6 +143,8 @@ const BORNE_PROVENANCE: usize = 4096;
 const PLANCHER_REVIVAL: f64 = 0.02;
 /// The property of a `Project` node that holds when its deep maintenance last ran.
 const PROJET_DEEP: &str = "last_deep_maintenance_at";
+/// How many notes one call of the writer decays the energy of.
+const ENERGIE_PAR_LOT: usize = 1024;
 
 // ============================================================================
 // The ends of an edge, and the edges themselves
@@ -219,23 +222,7 @@ impl Arete {
 
     /// The weight: a number, or an error (never a default).
     pub(super) fn poids(&self) -> Result<f64> {
-        match self.get("weight") {
-            None => bail!(
-                "arête {SYNAPSE} {:?} → {:?} sans propriété `weight`",
-                self.de,
-                self.vers
-            ),
-            Some(v) => v
-                .as_float64()
-                .or_else(|| v.as_int64().map(|i| i as f64))
-                .ok_or_else(|| {
-                    anyhow!(
-                        "arête {SYNAPSE} {:?} → {:?} : `weight` n'est pas un nombre ({v:?})",
-                        self.de,
-                        self.vers
-                    )
-                }),
-        }
+        poids_lu(self.get("weight"), self.de, self.vers)
     }
 
     /// An optional number property: absent is `None`, a non-number is an error.
@@ -272,23 +259,98 @@ pub(super) fn lire_arete(db: &ObrainDB, id: EdgeId) -> Result<Arete> {
     })
 }
 
-/// The edges of `type_` leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`).
+/// The weight of a synapse: a number, or an error (never a default).
+fn poids_lu(poids: Option<&Value>, de: NodeId, vers: NodeId) -> Result<f64> {
+    let Some(poids) = poids else {
+        bail!("arête {SYNAPSE} {de:?} → {vers:?} sans propriété `weight`");
+    };
+    super::vues::en_nombre(poids).ok_or_else(|| {
+        anyhow!("arête {SYNAPSE} {de:?} → {vers:?} : `weight` n'est pas un nombre ({poids:?})")
+    })
+}
+
+/// A synapse, of which only the ends are read: its weight is when it is asked for, and the rest is
+/// left where it is. A project has a hundred thousand of them, and most readings want no more.
+pub(super) struct Synapse<'a> {
+    db: &'a ObrainDB,
+    id: EdgeId,
+    pub(super) de: NodeId,
+    pub(super) vers: NodeId,
+}
+
+impl Synapse<'_> {
+    /// The weight: a number, or an error (never a default).
+    pub(super) fn poids(&self) -> Result<f64> {
+        let cle = PropertyKey::new("weight");
+        let poids = self.db.store().get_edge_property(self.id, &cle);
+        let poids = poids.filter(|v| !matches!(v, Value::Null));
+        poids_lu(poids.as_ref(), self.de, self.vers)
+    }
+
+    /// The end that is not `noeud`.
+    pub(super) fn autre_que(&self, noeud: NodeId) -> NodeId {
+        match self.de == noeud {
+            true => self.vers,
+            false => self.de,
+        }
+    }
+}
+
+/// The edges of `type_` at `noeud`, each with its other end. The engine tells the type of an edge
+/// without reading the edge.
+fn du_type(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+    type_: &str,
+) -> Result<Vec<(NodeId, EdgeId)>> {
+    let store = db.store();
+    let mut v = Vec::new();
+    for (autre, id) in store.edges_from(noeud, sens) {
+        match store.edge_type(id) {
+            None => bail!("arête {id:?} listée par le moteur mais illisible"),
+            Some(t) if &*t == type_ => v.push((autre, id)),
+            Some(_) => {}
+        }
+    }
+    Ok(v)
+}
+
+/// The synapses leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`).
+pub(super) fn synapses_de(
+    db: &ObrainDB,
+    noeud: NodeId,
+    sens: Direction,
+) -> Result<Vec<Synapse<'_>>> {
+    let synapse = |(autre, id)| {
+        let (de, vers) = match sens {
+            Direction::Incoming => (autre, noeud),
+            _ => (noeud, autre),
+        };
+        Synapse { db, id, de, vers }
+    };
+    let synapses = du_type(db, noeud, sens, SYNAPSE)?.into_iter();
+    Ok(synapses.map(synapse).collect())
+}
+
+/// Every synapse touching `noeud`, in both directions, each once.
+pub(super) fn synapses_autour(db: &ObrainDB, noeud: NodeId) -> Result<Vec<Synapse<'_>>> {
+    let mut synapses = synapses_de(db, noeud, Direction::Outgoing)?;
+    let entrantes = synapses_de(db, noeud, Direction::Incoming)?;
+    // One that goes from a note to itself is already among those that leave it.
+    synapses.extend(entrantes.into_iter().filter(|s| s.de != noeud));
+    Ok(synapses)
+}
+
+/// The edges of `type_` leaving `noeud` (`Outgoing`) or arriving at it (`Incoming`), whole.
 pub(super) fn aretes_de(
     db: &ObrainDB,
     noeud: NodeId,
     sens: Direction,
     type_: &str,
 ) -> Result<Vec<Arete>> {
-    let mut v = Vec::new();
-    for (_, id) in db.store().edges_from(noeud, sens) {
-        let Some(e) = db.get_edge(id) else {
-            bail!("arête {id:?} listée par le moteur mais illisible");
-        };
-        if &*e.edge_type == type_ {
-            v.push(lire_arete(db, id)?);
-        }
-    }
-    Ok(v)
+    let aretes = du_type(db, noeud, sens, type_)?.into_iter();
+    aretes.map(|(_, id)| lire_arete(db, id)).collect()
 }
 
 /// Every `SYNAPSE` edge touching `noeud`, in both directions, each once.
@@ -305,12 +367,25 @@ pub(super) fn incidentes(db: &ObrainDB, noeud: NodeId) -> Result<Vec<Arete>> {
     Ok(v)
 }
 
-/// The edges of `type_` from `de` to `vers`.
+/// The edges of `type_` from `de` to `vers`. The others that `de` has are not read: a note may have
+/// thousands of synapses, and a new one looks for its own among them.
 pub(super) fn entre(db: &ObrainDB, de: NodeId, vers: NodeId, type_: &str) -> Result<Vec<Arete>> {
-    Ok(aretes_de(db, de, Direction::Outgoing, type_)?
-        .into_iter()
-        .filter(|a| a.vers == vers)
-        .collect())
+    let store = db.store();
+    let (bout, autre, sens) = match store.out_degree(de) <= store.in_degree(vers) {
+        true => (de, vers, Direction::Outgoing),
+        false => (vers, de, Direction::Incoming),
+    };
+    let entre_eux = |(n, id): (NodeId, EdgeId)| (n == autre).then_some(id);
+    let aretes = store.edges_from(bout, sens).into_iter();
+    aretes
+        .filter_map(entre_eux)
+        .filter_map(|id| match store.edge_type(id) {
+            None => Some(Err(anyhow!(
+                "arête {id:?} listée par le moteur mais illisible"
+            ))),
+            Some(t) => (&*t == type_).then(|| lire_arete(db, id)),
+        })
+        .collect()
 }
 
 /// Whether the creation of a synapse was cut inside the engine, before its first property.
@@ -365,11 +440,7 @@ pub(super) fn genre_de(db: &ObrainDB, noeud: NodeId) -> Result<Option<Genre>> {
 
 /// The `id` property of a node, as a UUID: an error when it is absent or unreadable.
 pub(super) fn id_du_noeud(db: &ObrainDB, noeud: NodeId) -> Result<Uuid> {
-    db.get_node(noeud)
-        .and_then(|n| {
-            n.get_property("id")
-                .and_then(|v| v.as_str().map(str::to_string))
-        })
+    super::vues::texte(db, noeud, "id")
         .ok_or_else(|| anyhow!("nœud {noeud:?} sans propriété `id` lisible"))?
         .parse()
         .map_err(|e| anyhow!("nœud {noeud:?} : `id` n'est pas un UUID : {e}"))
@@ -377,12 +448,11 @@ pub(super) fn id_du_noeud(db: &ObrainDB, noeud: NodeId) -> Result<Uuid> {
 
 /// A property of a node, as the engine holds it (never from an index).
 pub(super) fn propriete(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<Value>> {
-    let n = db
-        .get_node(noeud)
-        .ok_or_else(|| anyhow!("nœud {noeud:?} indexé mais absent de la base"))?;
-    Ok(n.get_property(cle)
-        .filter(|v| !matches!(v, Value::Null))
-        .cloned())
+    let valeur = super::vues::valeur(db, noeud, cle);
+    if valeur.is_none() && etiquettes::de(db, noeud).is_none() {
+        bail!("nœud {noeud:?} indexé mais absent de la base");
+    }
+    Ok(valeur.filter(|v| !matches!(v, Value::Null)))
 }
 
 pub(super) fn nombre_du_noeud(db: &ObrainDB, noeud: NodeId, cle: &str) -> Result<Option<f64>> {
@@ -664,6 +734,70 @@ pub(super) fn statut_brut_actif(db: &ObrainDB, noeud: NodeId) -> Result<bool> {
 // The methods
 // ============================================================================
 
+/// `update_energy_scores` for these notes: what each holds now, decayed since its own stamp. Answers how
+/// many changed.
+fn energies(
+    w: &mut Ecriture<'_>,
+    lot: &[Uuid],
+    endormis: &HashSet<Uuid>,
+    demi_vie: f64,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut a_faire: Vec<(Uuid, f64, f64)> = Vec::new();
+    {
+        let etat = w.index()?;
+        for id in lot {
+            let Some((n, noeud)) = etat.notes.avec_noeud(*id) else {
+                continue;
+            };
+            // `n.status = 'active' AND n.energy > 0.0` on the raw properties.
+            if !statut_brut_actif(w.db, noeud)? {
+                continue;
+            }
+            let Some(energie) = nombre_du_noeud(w.db, noeud, "energy")? else {
+                continue;
+            };
+            if energie.is_nan() || energie <= 0.0 {
+                continue;
+            }
+            let get = |cle: &str| {
+                super::vues::valeur(w.db, noeud, cle).filter(|v| !matches!(v, Value::Null))
+            };
+            let stampe = super::date_propriete(&get, "energy_updated_at")?;
+            let dort = n.project_id.is_some_and(|p| endormis.contains(&p));
+            let jours = match stampe {
+                Some(s) if !dort => (now - s).num_milliseconds() as f64 / 86_400_000.0,
+                _ => 0.0,
+            };
+            let nouvelle = energie * (-jours / demi_vie).exp();
+            let ramenee = if nouvelle < 0.05 { 0.0 } else { nouvelle };
+            a_faire.push((n.id, energie, ramenee));
+        }
+    }
+    let mut publiees = Vec::new();
+    let mut mises_a_jour = 0;
+    ecritures(w, |w| {
+        for (id, avant, apres) in &a_faire {
+            // The stamp first, the energy last (the one rule, see the header): a cut between the two
+            // loses this decay, the next pass takes it from the new stamp; it can never decay the same
+            // days twice.
+            let mut p = vec![("energy_updated_at", Value::from(now.to_rfc3339()))];
+            if (avant - apres).abs() > 0.001 {
+                p.push(("energy", Value::from(*apres)));
+                mises_a_jour += 1;
+            }
+            publiees.extend(note::poser_proprietes_de_note(w, *id, p)?);
+        }
+        Ok(())
+    })?;
+    w.rendre_durable()?;
+    let mut etat = w.index_mut()?;
+    for e in publiees {
+        etat.notes.publier_entree(e);
+    }
+    Ok(mises_a_jour)
+}
+
 impl ObrainGraphStore {
     // ---- synapses ----------------------------------------------------------
 
@@ -757,8 +891,8 @@ impl ObrainGraphStore {
             // two different weights answers twice.
             let mut lignes: BTreeSet<(Uuid, u64)> = BTreeSet::new();
             let mut poids: BTreeMap<u64, f64> = BTreeMap::new();
-            for a in incidentes(db, n)? {
-                let autre = if a.de == n { a.vers } else { a.de };
+            for a in synapses_autour(db, n)? {
+                let autre = a.autre_que(n);
                 if genre_de(db, autre)? != Some(Genre::Note) {
                     continue;
                 }
@@ -810,7 +944,7 @@ impl ObrainGraphStore {
                     }
                     // (p:Project)-[:HAS_NOTE]->(n1:Note)-[s:SYNAPSE]->(n2:Note)
                     for (_, noeud) in etat.notes.du_projet(pid) {
-                        for a in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                        for a in synapses_de(db, noeud, Direction::Outgoing)? {
                             if genre_de(db, a.vers)? == Some(Genre::Note) {
                                 v.push(a.poids()?);
                             }
@@ -822,7 +956,7 @@ impl ObrainGraphStore {
                     // decision carries one.
                     for etiquette in ["Note", "Decision"] {
                         for noeud in etiquettes::noeuds(db, etiquette) {
-                            for a in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                            for a in synapses_de(db, noeud, Direction::Outgoing)? {
                                 v.push(a.poids()?);
                             }
                         }
@@ -845,7 +979,7 @@ impl ObrainGraphStore {
             let dans: HashMap<NodeId, Uuid> = notes.iter().map(|(id, n)| (*n, *id)).collect();
             let mut v: Vec<(String, String, f64)> = Vec::new();
             for (a_id, noeud) in &notes {
-                for s in aretes_de(db, *noeud, Direction::Outgoing, SYNAPSE)? {
+                for s in synapses_de(db, *noeud, Direction::Outgoing)? {
                     let Some(b_id) = dans.get(&s.vers) else {
                         continue;
                     };
@@ -894,7 +1028,7 @@ impl ObrainGraphStore {
             }
             let mut v: Vec<(String, String, f64)> = Vec::new();
             for (a_id, noeud) in admis.iter().map(|(n, i)| (*i, *n)) {
-                for s in aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)? {
+                for s in synapses_de(db, noeud, Direction::Outgoing)? {
                     let Some(b_id) = admis.get(&s.vers) else {
                         continue;
                     };
@@ -1176,8 +1310,8 @@ impl ObrainGraphStore {
                 return Ok(Vec::new());
             };
             let mut lignes: BTreeSet<(Uuid, u64, &'static str)> = BTreeSet::new();
-            for a in incidentes(db, b.noeud)? {
-                let autre = if a.de == b.noeud { a.vers } else { a.de };
+            for a in synapses_autour(db, b.noeud)? {
+                let autre = a.autre_que(b.noeud);
                 let Some(genre) = genre_de(db, autre)? else {
                     continue;
                 };
@@ -1212,7 +1346,7 @@ impl ObrainGraphStore {
                 if !etat.notes.avec_vecteur_actif(n.id) {
                     continue;
                 }
-                if !aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
+                if !synapses_de(db, noeud, Direction::Outgoing)?.is_empty() {
                     continue;
                 }
                 v.push(n);
@@ -1248,7 +1382,7 @@ impl ObrainGraphStore {
             }
             let mut v: Vec<&DecisionNode> = Vec::new();
             for (d, noeud) in etat.decisions.avec_vecteur() {
-                if aretes_de(db, noeud, Direction::Outgoing, SYNAPSE)?.is_empty() {
+                if synapses_de(db, noeud, Direction::Outgoing)?.is_empty() {
                     v.push(d);
                 }
             }
@@ -1305,72 +1439,26 @@ impl ObrainGraphStore {
                  (reçu {demi_vie})"
             );
         }
-        self.ecrire(
-            || (),
-            move |(), w: &mut Ecriture<'_>| {
-                let now = Utc::now();
-                // What is read, from the indexes and the engine, before the first write.
-                let mut a_faire: Vec<(Uuid, f64, f64)> = Vec::new();
-                {
-                    let etat = w.index()?;
-                    refus_si_notes_en_quarantaine(&etat, "update_energy_scores")?;
-                    let endormis = projets_endormis(&etat, now)?;
-                    for (n, noeud) in etat.notes.toutes_avec_noeud() {
-                        // `n.status = 'active' AND n.energy > 0.0` on the raw properties.
-                        if !statut_brut_actif(w.db, noeud)? {
-                            continue;
-                        }
-                        let Some(energie) = nombre_du_noeud(w.db, noeud, "energy")? else {
-                            continue;
-                        };
-                        if energie.is_nan() || energie <= 0.0 {
-                            continue;
-                        }
-                        let get = |cle: &str| {
-                            w.db.get_node(noeud).and_then(|x| {
-                                x.get_property(cle)
-                                    .filter(|v| !matches!(v, Value::Null))
-                                    .cloned()
-                            })
-                        };
-                        let stampe = super::date_propriete(&get, "energy_updated_at")?;
-                        let dort = n.project_id.is_some_and(|p| endormis.contains(&p));
-                        let jours = match stampe {
-                            Some(s) if !dort => (now - s).num_milliseconds() as f64 / 86_400_000.0,
-                            _ => 0.0,
-                        };
-                        let nouvelle = energie * (-jours / demi_vie).exp();
-                        let ramenee = if nouvelle < 0.05 { 0.0 } else { nouvelle };
-                        a_faire.push((n.id, energie, ramenee));
-                    }
-                }
-                let mut publiees = Vec::new();
-                let mut mises_a_jour = 0usize;
-                ecritures(w, |w| {
-                    for (id, avant, apres) in &a_faire {
-                        // The stamp first, the energy last (the one rule, see the header): a
-                        // cut between the two loses this decay, the next pass takes it from
-                        // the new stamp; it can never decay the same days twice.
-                        let mut p = vec![("energy_updated_at", Value::from(now.to_rfc3339()))];
-                        if (avant - apres).abs() > 0.001 {
-                            p.push(("energy", Value::from(*apres)));
-                            mises_a_jour += 1;
-                        }
-                        if let Some(e) = note::poser_proprietes_de_note(w, *id, p)? {
-                            publiees.push(e);
-                        }
-                    }
-                    Ok(())
-                })?;
-                w.rendre_durable()?;
-                let mut etat = w.index_mut()?;
-                for e in publiees {
-                    etat.notes.publier_entree(e);
-                }
-                Ok(mises_a_jour)
-            },
-        )
-        .await
+        let now = Utc::now();
+        let (notes, endormis) = self.lire(|_, etat| {
+            refus_si_notes_en_quarantaine(etat, "update_energy_scores")?;
+            let notes: Vec<Uuid> = etat.notes.toutes_avec_noeud().map(|(n, _)| n.id).collect();
+            Ok((notes, projets_endormis(etat, now)?))
+        })?;
+        let endormis = Arc::new(endormis);
+        let mut mises_a_jour = 0;
+        // Every note of the base: by batches, so that nobody waits for the whole.
+        for lot in notes.chunks(ENERGIE_PAR_LOT) {
+            let (lot, endormis) = (lot.to_vec(), endormis.clone());
+            let lot = self.un_lot(move |s| {
+                s.ecrire(
+                    || (),
+                    move |(), w: &mut Ecriture<'_>| energies(w, &lot, &endormis, demi_vie, now),
+                )
+            });
+            mises_a_jour += lot.await?;
+        }
+        Ok(mises_a_jour)
     }
 
     pub(super) async fn energie_renforcer(&self, id: Uuid, quantite: f64) -> Result<()> {

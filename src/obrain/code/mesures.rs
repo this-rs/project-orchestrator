@@ -387,6 +387,7 @@ impl ObrainGraphStore {
         genre: &str,
     ) -> Result<Option<NodeAnalyticsRow>> {
         let (nom, est_une_fonction) = (nom.to_string(), genre == "function");
+        self.connaitre_les_noms().await?;
         self.lire_le_graphe_indexe(move |db, etat| {
             let noms = &etat.code.noms;
             let noeud = match est_une_fonction {
@@ -415,6 +416,7 @@ impl ObrainGraphStore {
         projet: Uuid,
     ) -> Result<Option<NodeGdsMetrics>> {
         let (nom, genre) = (nom.to_string(), genre.to_string());
+        self.connaitre_les_noms().await?;
         self.lire_le_graphe_indexe(move |db, etat| {
             let (contenus, noms) = (etat.code.contenus_de(projet), &etat.code.noms);
             let noeud = match genre.as_str() {
@@ -491,7 +493,7 @@ impl ObrainGraphStore {
         self.lire_le_graphe_indexe(move |db, etat| {
             let sien = etat.code.est_d_un_de(&[projet], &chemin);
             let noeud = etat.code.noeud_de(&chemin).filter(|_| sien);
-            let rang = noeud.and_then(|n| Lu::de(db, n).mesure("cc_pagerank"));
+            let rang = noeud.and_then(|n| nombre(db, n, "cc_pagerank"));
             Ok(rang.unwrap_or(0.0))
         })
         .await

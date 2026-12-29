@@ -446,6 +446,8 @@ pub(super) struct IndexNotes {
     /// note may not take one of them, or two nodes would share an id.
     reserves: HashSet<Uuid>,
     par_id: HashMap<Uuid, EntreeNote>,
+    /// The note that a node is: what an edge leads to is a node.
+    par_noeud: HashMap<NodeId, Uuid>,
     /// Notes attached to a project, by project id.
     par_projet: HashMap<Uuid, BTreeSet<Uuid>>,
     /// Notes with no project (`project_id` absent).
@@ -482,8 +484,7 @@ impl IndexNotes {
     }
 
     /// The note this backend holds under `id`, and its node (none for an unknown id).
-    #[cfg(test)]
-    pub(super) fn note_et_noeud(&self, id: Uuid) -> Option<(&Note, NodeId)> {
+    pub(super) fn avec_noeud(&self, id: Uuid) -> Option<(&Note, NodeId)> {
         self.par_id.get(&id).map(|e| (&e.note, e.noeud))
     }
 
@@ -519,12 +520,14 @@ impl IndexNotes {
         for l in &e.liens {
             self.par_cible.entry(l.cible).or_default().insert(rang);
         }
+        self.par_noeud.insert(e.noeud, id);
         self.par_id.insert(id, e);
     }
 
     /// Remove an entry and all its memberships.
     fn desinscrire(&mut self, id: Uuid) -> Option<EntreeNote> {
         let e = self.par_id.remove(&id)?;
+        self.par_noeud.remove(&e.noeud);
         match e.note.project_id {
             Some(p) => {
                 if let Some(s) = self.par_projet.get_mut(&p) {
