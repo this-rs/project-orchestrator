@@ -580,7 +580,10 @@ impl ObrainGraphStore {
         self.lire(|_, etat| {
             fichiers_vises(etat, methode, symboles.iter().map(|s| s.fichier.as_str()))
         })?;
-        self.connaitre_les_noms().await?;
+        // What an `impl` block is for is looked for by its name; the others are written without waiting.
+        if symboles.iter().any(|s| s.genre == Genre::Impl) {
+            self.connaitre_les_noms().await?;
+        }
         let mut allure = Allure::au_plus(PAR_SECTION);
         let mut morceaux = par_fichiers(symboles).into_iter().peekable();
         while let Some(mut section) = morceaux.next() {
