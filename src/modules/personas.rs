@@ -32,21 +32,22 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{
-    act, add, create, delete, list, read, remove, run, said, serve, there, update, within, Thing,
+    act, add, create, delete, list, read, remove, run, said, serve, there, update, within,
+    workspace, Thing,
 };
 use super::{
     Act, Add, Create, Delete, Domain, Entity, List, NoFilter, Read, Remove, Resource, Result, Run,
     Served, Update, Written,
 };
 use crate::api::handlers::{AppError, OrchestratorState};
-use crate::api::{PaginatedResponse, PaginationParams};
+use crate::api::{double_option, PaginatedResponse, PaginationParams};
 use crate::chat::skill_hook::{PersonaFileIndex, PersonaMatchSource, SkillActivationHook};
 use crate::events::{CrudAction, CrudEvent, EntityType};
 use crate::neo4j::analytics::LearningHealthReport;
 use crate::neo4j::models::{
-    DecisionNode, DecisionStatus, PersonaImportResult, PersonaNode, PersonaOrigin, PersonaPackage,
-    PersonaPackageSource, PersonaStatus, PersonaSubgraph, PersonaWeightedRelation, PortablePersona,
-    PortablePersonaDecision, PortablePersonaNote,
+    DecisionNode, DecisionStatus, Knows, PersonaImportResult, PersonaNode, PersonaOrigin,
+    PersonaPackage, PersonaPackageSource, PersonaStatus, PersonaSubgraph, PersonaWeightedRelation,
+    PersonasWanted, PortablePersona, PortablePersonaDecision, PortablePersonaNote,
 };
 use crate::neo4j::persona::PersonaProposal;
 use crate::neo4j::GraphStore;
@@ -249,30 +250,77 @@ impl Resource for Personas {
     type Id = Uuid;
 }
 
-/// Query parameters for listing the personas of a project
+/// Query parameters for listing personas: those of a project, or those of the projects of a workspace and of none
 #[derive(Deserialize)]
 struct Wanted {
-    project_id: Uuid,
+    project_id: Option<Uuid>,
+    workspace_slug: Option<String>,
     status: Option<String>,
+    /// `knows`: with how much each knows.
+    with: Option<String>,
+    /// `search` is in the name or in the description; `sort_by=status` puts first those that serve.
     #[serde(flatten)]
     page: PaginationParams,
+    search: Option<String>,
+}
+
+/// A persona in a list.
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    persona: PersonaNode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    knows: Option<Knows>,
 }
 
 impl List for Personas {
     type Filter = Wanted;
-    type Answer = PaginatedResponse<PersonaNode>;
+    type Answer = PaginatedResponse<Listed>;
 
-    async fn list(&self, _: (), wanted: Wanted) -> Result<PaginatedResponse<PersonaNode>> {
+    async fn list(&self, _: (), wanted: Wanted) -> Result<PaginatedResponse<Listed>> {
         let page = &wanted.page;
         page.validate().map_err(AppError::BadRequest)?;
         let status = wanted.status.as_deref().map(str::parse).transpose();
         let status = status.map_err(AppError::BadRequest)?;
         let (limit, offset) = (page.validated_limit(), page.offset);
-        let listed = self
-            .0
-            .list_personas(wanted.project_id, status, limit, offset);
-        let (personas, total) = listed.await?;
-        Ok(PaginatedResponse::new(personas, total, limit, offset))
+        let store = &*self.0;
+        let projects = match (wanted.project_id, &wanted.workspace_slug) {
+            (Some(project), _) => vec![project],
+            (None, Some(slug)) => {
+                let workspace = workspace(store, slug).await?;
+                let projects = store.list_workspace_projects(workspace.id).await?;
+                projects.into_iter().map(|project| project.id).collect()
+            }
+            (None, None) => {
+                let why = "project_id or workspace_slug is required";
+                return Err(AppError::BadRequest(why.into()));
+            }
+        };
+        let among = PersonasWanted {
+            projects: &projects,
+            global: wanted.project_id.is_none(),
+            status,
+            words: wanted.search.as_deref().unwrap_or_default().trim(),
+            by_status: page.sort_by.as_deref() == Some("status"),
+        };
+        let (personas, total) = store.list_personas_among(&among, limit, offset).await?;
+        let mut known = match wanted.with.as_deref() {
+            Some("knows") => {
+                let ids: Vec<Uuid> = personas.iter().map(|persona| persona.id).collect();
+                store.what_personas_know(&ids).await?
+            }
+            _ => HashMap::new(),
+        };
+        let listed = personas.into_iter().map(|persona| Listed {
+            knows: known.remove(&persona.id),
+            persona,
+        });
+        Ok(PaginatedResponse::new(
+            listed.collect(),
+            total,
+            limit,
+            offset,
+        ))
     }
 }
 
@@ -332,17 +380,23 @@ impl Read for Personas {
     }
 }
 
-/// Request to change a persona: what is told changes, the rest stays
+/// Request to change a persona: what is told changes, the rest stays. How it works can be told `null`: it goes back to
+/// what is usual
 #[derive(Deserialize)]
 struct UpdatePersonaBody {
     name: Option<String>,
     description: Option<String>,
     status: Option<String>,
-    complexity_default: Option<String>,
-    timeout_secs: Option<u64>,
-    max_cost_usd: Option<f64>,
-    model_preference: Option<String>,
-    system_prompt_override: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    complexity_default: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    timeout_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    max_cost_usd: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    model_preference: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    system_prompt_override: Option<Option<String>>,
     energy: Option<f64>,
     cohesion: Option<f64>,
 }
@@ -354,7 +408,8 @@ impl Update for Personas {
     async fn update(&self, id: Uuid, req: UpdatePersonaBody) -> Result<Written<PersonaNode>> {
         let before = named(&*self.0, id).await?;
         let (name, description) = (req.name.as_deref(), req.description.as_deref());
-        check(name, description, req.system_prompt_override.as_deref())?;
+        let prompt = req.system_prompt_override.as_ref();
+        check(name, description, prompt.and_then(Option::as_deref))?;
         let status = req.status.as_deref().map(str::parse).transpose();
         let status = status.map_err(AppError::BadRequest)?;
         let from_0_to_1 = |told: Option<f64>, was: f64| told.map_or(was, |v| v.clamp(0.0, 1.0));
@@ -362,11 +417,13 @@ impl Update for Personas {
             name: req.name.unwrap_or(before.name),
             description: req.description.unwrap_or(before.description),
             status: status.unwrap_or(before.status),
-            complexity_default: req.complexity_default.or(before.complexity_default),
-            timeout_secs: req.timeout_secs.or(before.timeout_secs),
-            max_cost_usd: req.max_cost_usd.or(before.max_cost_usd),
-            model_preference: req.model_preference.or(before.model_preference),
-            system_prompt_override: req.system_prompt_override.or(before.system_prompt_override),
+            complexity_default: req.complexity_default.unwrap_or(before.complexity_default),
+            timeout_secs: req.timeout_secs.unwrap_or(before.timeout_secs),
+            max_cost_usd: req.max_cost_usd.unwrap_or(before.max_cost_usd),
+            model_preference: req.model_preference.unwrap_or(before.model_preference),
+            system_prompt_override: req
+                .system_prompt_override
+                .unwrap_or(before.system_prompt_override),
             energy: from_0_to_1(req.energy, before.energy),
             cohesion: from_0_to_1(req.cohesion, before.cohesion),
             updated_at: Some(Utc::now()),
@@ -1055,6 +1112,8 @@ struct AutoBuildPersonaBody {
     entry_function: Option<String>,
     /// How far the calls are followed: 3 when it is not told.
     depth: Option<usize>,
+    /// Files that the analysis of the code put together, as `/api/personas/detect` proposes them.
+    community_id: Option<i64>,
 }
 
 impl Create for FromCode {
@@ -1065,26 +1124,41 @@ impl Create for FromCode {
     async fn create(&self, _: (), req: AutoBuildPersonaBody) -> Result<Written<PersonaNode>> {
         check(Some(&req.name), Some(&req.description), None)?;
         let (pattern, entry) = (req.file_pattern.as_deref(), req.entry_function.as_deref());
-        if pattern.is_none() && entry.is_none() {
-            let why = "at least one of file_pattern or entry_function is required";
+        if pattern.is_none() && entry.is_none() && req.community_id.is_none() {
+            let why = "at least one of file_pattern, entry_function or community_id is required";
             return Err(AppError::BadRequest(why.into()));
         }
+        let project = req.project_id;
+        let of_community = match req.community_id {
+            None => vec![],
+            Some(id) => {
+                let files = self.0.get_community_files(project, id).await?;
+                if files.is_empty() {
+                    let why = format!("the project has no community {id}");
+                    return Err(AppError::NotFound(why));
+                }
+                files
+            }
+        };
         let described = match req.description.is_empty() {
             true => {
                 let from = pattern.map(|p| format!(" from pattern '{p}'"));
                 let and = entry.map(|f| format!(" + entry '{f}'"));
-                let (from, and) = (from.unwrap_or_default(), and.unwrap_or_default());
-                format!("Auto-built persona{from}{and}")
+                let of = req.community_id.map(|id| format!(" of community {id}"));
+                let all = [of, from, and].into_iter().flatten();
+                format!("Auto-built persona{}", all.collect::<String>())
             }
             false => req.description,
         };
-        let project = req.project_id;
         let persona = PersonaNode {
             description: described,
             ..new_persona(Some(project), req.name, PersonaOrigin::AutoBuild)
         };
         self.0.create_persona(&persona).await?;
 
+        for path in of_community {
+            self.0.add_persona_file(persona.id, &path, 1.0).await?;
+        }
         if let Some(pattern) = pattern {
             let pattern = pattern.to_lowercase();
             let has_it = |path: &str| {

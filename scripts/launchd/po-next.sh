@@ -9,17 +9,25 @@
 #   po-next [ouvrir | etat | demarrer | arreter | journal | projet <dossier> | desinstaller [--oui]]
 #   po-next mes-donnees [--oui]     montre une copie des données de l'autre PO, en lecture seule
 #   po-next ma-base                 revient à sa base à lui, où l'on peut écrire et discuter
+#   po-next telephone [--oui | fermer]
+#                                   répond aussi aux téléphones du même réseau, ou n'y répond plus
 #
 # Tout ce qu'il a est dans un dossier, ~/.po-next : les programmes, les écrans, la base, le coffre, les journaux.
 # `PO_APP_DIR` le lui dit (src/app_dir.rs). Il ne lit ni n'écrit rien de l'autre PO : ni sa base, ni son dossier, ni la
 # configuration de Claude Code, qui reste à l'autre. Un projet qu'on lui donne est lu, comme le fait l'autre PO.
 #
-# `mes-donnees` est la seule exception, et il la demande : il lit le Neo4j de l'autre PO, sans y écrire et sans l'arrêter,
+# `mes-donnees` est la seule exception, et il la demande : il lit le Neo4j de l'autre PO, et son Meilisearch où sont les
+# mots des conversations, sans y écrire et sans l'arrêter,
 # et en fait une copie dans ~/.po-next, refaite à chaque démarrage et jetée à l'arrêt. PO y est en lecture seule : ni
 # agent, ni plan, ni déclencheur n'en part une deuxième fois. Si l'autre PO écrit pendant la copie, elle est refusée.
 #
 #   NEO4J                                  le conteneur, s'il a un autre nom que celui de docker-compose.yml
 #   NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD  s'il n'est pas dans Docker, ou si le mot de passe a changé depuis sa création
+#   MEILISEARCH                            de même, le conteneur de Meilisearch
+#   MEILISEARCH_URL, MEILISEARCH_KEY       de même, s'il n'est pas dans Docker, ou si sa clé a changé
+#
+# Posé, il ne répond qu'à ce Mac. `telephone` l'ouvre au réseau où le Mac est, après l'avoir demandé : il faut toujours s'y
+# connecter, mais rien n'y est chiffré. L'adresse et un code à scanner sont dans ses réglages.
 #
 # Son service launchd (dev.this-rs.po-next) n'est pas dans ~/Library/LaunchAgents : il ne revient pas tout seul après
 # un redémarrage du Mac. `po-next demarrer` le relance.
@@ -109,20 +117,78 @@ servir() {
     "$DOSSIER/bin/orchestrator" --config "$CONFIG" serve --leptos-only ${lecture[@]+"${lecture[@]}"}
 }
 
+# ── Le téléphone ──
+ouvert() { grep -q '^  bind_addr: "0.0.0.0"$' "$CONFIG"; }
+
+# Où un téléphone le trouve : par le nom du Mac, qui reste quand son adresse change.
+adresse_du_reseau() {
+  local nom
+  nom="$(scutil --get LocalHostName 2> /dev/null | tr '[:upper:]' '[:lower:]')" || true
+  if [ -n "$nom" ]; then echo "http://$nom.local:$(port)/next/"; else echo "voir ses réglages, « Sur votre téléphone »"; fi
+}
+
+ecouter() {
+  sed "s/^  bind_addr: .*/  bind_addr: \"$1\"/" "$CONFIG" > "$CONFIG.neuf"
+  mv "$CONFIG.neuf" "$CONFIG"
+  arreter
+  demarrer
+}
+
+telephone() {
+  local reponse
+  if [ "${1:-}" = fermer ]; then
+    if ouvert; then ecouter 127.0.0.1; fi
+    dire "Il ne répond plus qu'à ce Mac."
+    return 0
+  fi
+  if ! ouvert; then
+    if [ "${1:-}" != --oui ]; then
+      dire "Le prochain PO répondra à tout ce qui est sur le même réseau que ce Mac. Il faudra toujours s'y connecter, mais"
+      dire "sans https : à ne faire que sur un réseau de confiance."
+      printf 'Continuer ? [o/N] '
+      read -r reponse
+      case "$reponse" in o | O | oui) ;; *) dire "Rien n'est ouvert."; return 0 ;; esac
+    fi
+    ecouter 0.0.0.0
+  fi
+  demarrer
+  dire "Sur le téléphone : $(adresse_du_reseau)"
+  dire "  compte        $(compte)"
+  dire "  mot de passe  $(passe)"
+  dire "Si macOS demande d'accepter les connexions entrantes d'« orchestrator », c'est lui : Autoriser."
+  dire "Pour le refermer : ~/.po-next/po-next telephone fermer"
+}
+
 # ── Une copie des données de l'autre PO ──
+# reglage_du <conteneur> <variable> : ce qu'elle vaut dans ce conteneur. Rien, s'il n'est pas là.
+reglage_du() {
+  command -v docker > /dev/null || return 0
+  { docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2> /dev/null || true; } | sed -n "s/^$2=//p" | head -1
+}
+# port_du <conteneur> <port> : celui de ce Mac.
+port_du() {
+  command -v docker > /dev/null || return 0
+  { docker port "$1" "$2/tcp" 2> /dev/null || true; } | head -1 | sed 's/.*://'
+}
 mes_donnees() {
   local conteneur="${NEO4J:-orchestrator-neo4j}" uri="${NEO4J_URI:-}" compte="${NEO4J_USER:-}" secret="${NEO4J_PASSWORD:-}"
+  local recherche="${MEILISEARCH:-orchestrator-meilisearch}" ou="${MEILISEARCH_URL:-}" cle="${MEILISEARCH_KEY:-}"
   local auth documents reponse
   if [ -z "$uri" ] || [ -z "$secret" ]; then
     command -v docker > /dev/null || refuser "Docker n'est pas là : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
-    auth="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$conteneur" 2> /dev/null |
-      sed -n 's/^NEO4J_AUTH=//p' | head -1)" || true
-    [ -n "$uri" ] || uri="bolt://127.0.0.1:$(docker port "$conteneur" 7687/tcp 2> /dev/null | head -1 | sed 's/.*://')"
+    auth="$(reglage_du "$conteneur" NEO4J_AUTH)"
+    [ -n "$uri" ] || uri="bolt://127.0.0.1:$(port_du "$conteneur" 7687)"
     [ -n "$compte" ] || compte="${auth%%/*}"
     [ -n "$secret" ] || secret="${auth#*/}"
     [ "$uri" != "bolt://127.0.0.1:" ] && [ -n "$secret" ] ||
       refuser "le conteneur $conteneur n'est pas là, ou ne dit pas son compte : donner NEO4J_URI, NEO4J_USER et NEO4J_PASSWORD"
   fi
+  # Le port et la clé de docker-compose.yml, si rien ne dit autre chose.
+  [ -n "$ou" ] || ou="$(port_du "$recherche" 7700)"
+  case "$ou" in *[!0-9]*) ;; *) ou="http://127.0.0.1:${ou:-7700}" ;; esac
+  [ -n "$cle" ] || cle="$(reglage_du "$recherche" MEILI_MASTER_KEY)"
+  curl -s -m 5 -o /dev/null "$ou/health" ||
+    refuser "Meilisearch ne répond pas à $ou, où sont les mots des conversations : le démarrer, ou donner MEILISEARCH_URL et MEILISEARCH_KEY"
   dire "Ce PO va montrer une copie de ce qu'il y a dans $uri."
   dire "L'autre PO n'est ni arrêté ni modifié ; il peut être plus lent le temps de la lecture. Mieux vaut qu'aucun agent n'y"
   dire "travaille pendant ce temps. Ici, tout se lit et rien ne s'écrit : \`po-next ma-base\` pour y revenir."
@@ -137,6 +203,8 @@ mes_donnees() {
     echo "NEO4J_URI=$uri"
     echo "NEO4J_USER=${compte:-neo4j}"
     echo "NEO4J_PASSWORD=$secret"
+    echo "MEILISEARCH_URL=$ou"
+    [ -z "$cle" ] || echo "MEILISEARCH_KEY=$cle"
     # Ses fichiers joints, que cette copie lit où ils sont.
     [ ! -d "$documents" ] || echo "DOCUMENTS_STORAGE_DIR=$documents"
   } > "$ORIGINAL"
@@ -290,6 +358,7 @@ installer() {
   etat
   dire ""
   dire "Y voir mes données (une copie, en lecture seule) : ~/.po-next/po-next mes-donnees"
+  dire "L'avoir sur mon téléphone : ~/.po-next/po-next telephone"
   dire "L'arrêter : ~/.po-next/po-next arreter     L'enlever : ~/.po-next/po-next desinstaller"
   [ -z "$ouvrir" ] || ouvrir_page
 }
@@ -303,6 +372,7 @@ etat() {
   else
     dire "  montre        sa base à lui"
   fi
+  if ouvert; then dire "  téléphone     $(adresse_du_reseau)"; fi
   dire "  compte        $(compte)"
   dire "  mot de passe  $(passe)"
   dire "  version       $(cat "$DOSSIER/version")"
@@ -336,6 +406,7 @@ case "${1:-ouvrir}" in
   servir) servir ;;
   mes-donnees) mes_donnees "${2:-}"; ouvrir_page ;;
   ma-base) ma_base; etat; ouvrir_page ;;
+  telephone) telephone "${2:-}" ;;
   desinstaller) desinstaller "${2:-}" ;;
   *) refuser "commande inconnue : $1" ;;
 esac

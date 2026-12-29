@@ -64,7 +64,8 @@ pub mod conformance {
     pub use crate::common::documents::*;
     pub use crate::common::feature_graphs::{
         check_a_feature_graph_includes_the_code, check_a_feature_graph_is_built_again_as_it_was,
-        check_a_feature_graph_is_built_from_a_function, check_feature_graphs_are_measured,
+        check_a_feature_graph_is_built_from_a_function,
+        check_a_list_of_feature_graphs_is_the_one_asked, check_feature_graphs_are_measured,
     };
     pub use crate::common::hand_links::{
         check_a_component_is_in_one_project, check_a_protocol_is_of_one_skill,
@@ -74,11 +75,11 @@ pub mod conformance {
     use crate::common::linked_entities::{LinkedEntities, KINDS};
     pub use crate::common::paths::*;
     pub use crate::common::personas::{
-        check_a_persona_grows, check_a_persona_is_linked_to_what_it_knows,
-        check_a_project_stagnates, check_an_upkeep_merges_the_same_personas,
-        check_personas_are_compared_and_merged, check_personas_are_kept_up,
-        check_the_personas_next_to_a_file, check_the_personas_that_a_file_concerns,
-        check_the_personas_that_a_text_concerns,
+        check_a_list_of_personas_is_the_one_asked, check_a_persona_grows,
+        check_a_persona_is_linked_to_what_it_knows, check_a_project_stagnates,
+        check_an_upkeep_merges_the_same_personas, check_personas_are_compared_and_merged,
+        check_personas_are_kept_up, check_the_personas_next_to_a_file,
+        check_the_personas_that_a_file_concerns, check_the_personas_that_a_text_concerns,
     };
     pub use crate::common::project_deletion::{
         check_a_project_goes_with_its_work, check_a_shared_decision_stays_with_the_other_project,
@@ -13348,6 +13349,7 @@ macro_rules! feature_graph_checks {
                 check_a_feature_graph_is_built_from_a_function,
                 check_a_feature_graph_is_built_again_as_it_was,
                 check_feature_graphs_are_measured,
+                check_a_list_of_feature_graphs_is_the_one_asked,
             ]
         );
     };
@@ -13366,6 +13368,7 @@ macro_rules! persona_checks {
             $factory,
             [
                 check_a_persona_is_linked_to_what_it_knows,
+                check_a_list_of_personas_is_the_one_asked,
                 check_the_personas_that_a_file_concerns,
                 check_the_personas_next_to_a_file,
                 check_the_personas_that_a_text_concerns,
@@ -13532,6 +13535,7 @@ macro_rules! run_checks {
                 check_the_alerts_that_wait,
                 check_the_runs_of_a_plan,
                 check_what_makes_a_protocol,
+                check_a_list_of_protocols_is_the_one_asked,
                 check_the_runs_of_every_protocol,
                 check_the_states_made_for_a_run,
                 check_when_a_project_was_maintained,
@@ -13547,6 +13551,7 @@ conformance_suite!(
     MockFactory,
     [
         check_the_alerts_that_wait,
+        check_a_list_of_protocols_is_the_one_asked,
         check_the_runs_of_every_protocol,
         check_what_a_project_plans,
         check_a_project_is_counted,

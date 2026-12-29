@@ -44,7 +44,7 @@ use super::vues::degre;
 use super::{etiquettes, trace, Ecriture, ObrainGraphStore, RapportOuverture};
 use crate::neo4j::models::{
     FeatureGraphComparison, FeatureGraphDetail, FeatureGraphNode, FeatureGraphOverlap,
-    FeatureGraphStatistics,
+    FeatureGraphSort, FeatureGraphStatistics, FeatureGraphsWanted,
 };
 use crate::neo4j::traits::FeatureGraphStore;
 use crate::neo4j::Missing;
@@ -373,6 +373,48 @@ impl FeatureGraphStore for ObrainGraphStore {
             };
             let graphes = etat.graphes.listes(project_id).into_iter();
             Ok(graphes.map(compter).collect())
+        })
+        .await
+    }
+
+    async fn list_feature_graphs_among(
+        &self,
+        wanted: &FeatureGraphsWanted<'_>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FeatureGraphNode>, usize)> {
+        let (projets, mots) = (
+            wanted.projects.map(<[Uuid]>::to_vec),
+            wanted.words.to_string(),
+        );
+        let sort = wanted.sort;
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let wanted = FeatureGraphsWanted {
+                projects: projets.as_deref(),
+                words: &mots,
+                sort,
+            };
+            let compter = |e: &EntreeGraphe| FeatureGraphNode {
+                entity_count: Some(degre(db, e.noeud, Direction::Outgoing, INCLUT) as i64),
+                ..e.graphe.clone()
+            };
+            let tous = etat.graphes.listes(None).into_iter();
+            let mut gardes: Vec<&EntreeGraphe> = tous.filter(|e| wanted.holds(&e.graphe)).collect();
+            let total = gardes.len();
+            // What each includes is only counted for those that are shown, unless it says which ones they are.
+            let page: Vec<FeatureGraphNode> = match wanted.sort {
+                FeatureGraphSort::Entities => {
+                    let mut comptes: Vec<_> = gardes.into_iter().map(compter).collect();
+                    comptes.sort_by(|a, b| wanted.order(a, b));
+                    comptes.into_iter().skip(offset).take(limit).collect()
+                }
+                FeatureGraphSort::Changed | FeatureGraphSort::Name => {
+                    gardes.sort_by(|a, b| wanted.order(&a.graphe, &b.graphe));
+                    let page = gardes.into_iter().skip(offset).take(limit);
+                    page.map(compter).collect()
+                }
+            };
+            Ok((page, total))
         })
         .await
     }

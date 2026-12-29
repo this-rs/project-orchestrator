@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::decisions::{
     AffectsRelation, DecisionChange, DecisionNode, DecisionStatus, DecisionTimelineEntry,
 };
@@ -69,17 +68,12 @@ fn Whole(
         change_status(notices, id, chosen.clone(), move || decision.again());
         decision.amend(move |it| it.status = chosen);
     });
-    let go = StoredValue::new_local(use_navigate());
     let delete = move || {
-        let to = format!(
-            "/workspace/{}/decisions",
-            encoded(&here.slug.get_untracked())
-        );
         leptos::task::spawn_local(async move {
             match api::change(Method::DELETE, &format!("/api/decisions/{id}"), None::<&()>).await {
                 Ok(()) => {
                     notices.done(tr!("siteKnowledge.decisions.deleted"));
-                    go.try_with_value(|go| go(&to, Default::default()));
+                    here.goes_back(&id.to_string(), Concept::Decisions);
                 }
                 Err(why) => notices.failed(why.said()),
             }

@@ -12,7 +12,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::skills::{can_be_met, forget};
-use super::{create, delete, in_a_project, list, read, said, serve, skills, update, within};
+use super::{
+    create, delete, in_a_project, list, read, said, serve, skills, update, within, workspace,
+};
 use super::{
     Create, Delete, Domain, Entity, List, NoFilter, Read, Resource, Result, Served, Update, Written,
 };
@@ -39,8 +41,9 @@ use crate::protocol::routing::{
     RelevanceVector, RouteResponse,
 };
 use crate::protocol::{
-    validate_protocol_structure, Protocol, ProtocolState, ProtocolTransition, ProtocolViolation,
-    StateType, TriggerConfig, ValidatableState, ValidatableTransition,
+    validate_protocol_structure, Holds, Protocol, ProtocolState, ProtocolTransition,
+    ProtocolViolation, ProtocolsWanted, StateType, TriggerConfig, ValidatableState,
+    ValidatableTransition,
 };
 use crate::skills::{SkillNode, SkillStatus, SkillTrigger};
 
@@ -346,29 +349,75 @@ impl Resource for Protocols {
     type Id = Uuid;
 }
 
-/// Query parameters for listing the protocols of a project
+/// Query parameters for listing the protocols of a project, or of all the projects of a workspace: those that are of none
+/// come with them
 #[derive(Deserialize)]
 struct ProtocolsListQuery {
     #[serde(flatten)]
     page: PaginationParams,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
+    workspace_slug: Option<String>,
     /// `system` or `business`
     category: Option<String>,
+    /// `itself`: only those that start without being asked to
+    starts: Option<String>,
+    /// In the name or in the description
+    search: Option<String>,
+    /// `holds`: with what each is made of, and how it went last
+    with: Option<String>,
+}
+
+/// A protocol in a list.
+#[derive(Serialize)]
+struct Listed {
+    #[serde(flatten)]
+    protocol: Protocol,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holds: Option<Holds>,
 }
 
 impl List for Protocols {
     type Filter = ProtocolsListQuery;
-    type Answer = PaginatedResponse<Protocol>;
+    type Answer = PaginatedResponse<Listed>;
 
-    async fn list(&self, _: (), asked: ProtocolsListQuery) -> Result<PaginatedResponse<Protocol>> {
+    async fn list(&self, _: (), asked: ProtocolsListQuery) -> Result<PaginatedResponse<Listed>> {
         let page = &asked.page;
         page.validate().map_err(AppError::BadRequest)?;
         let category = known(asked.category.as_deref())?;
         let (limit, offset) = (page.validated_limit(), page.offset);
-        let project = Some(asked.project_id);
-        let listed = self.0.list_protocols(project, category, limit, offset);
-        let (protocols, total) = listed.await?;
-        Ok(PaginatedResponse::new(protocols, total, limit, offset))
+        let store = &*self.0;
+        let projects = match (asked.project_id, &asked.workspace_slug) {
+            (Some(project), _) => vec![project],
+            (None, Some(slug)) => {
+                let workspace = workspace(store, slug).await?;
+                let projects = store.list_workspace_projects(workspace.id).await?;
+                projects.into_iter().map(|project| project.id).collect()
+            }
+            (None, None) => {
+                let why = "project_id or workspace_slug is required";
+                return Err(AppError::BadRequest(why.into()));
+            }
+        };
+        let wanted = ProtocolsWanted {
+            projects: &projects,
+            category,
+            by_itself: asked.starts.as_deref() == Some("itself"),
+            words: asked.search.as_deref().unwrap_or_default().trim(),
+        };
+        let (protocols, total) = store.list_protocols_among(&wanted, limit, offset).await?;
+        let mut held = match asked.with.as_deref() {
+            Some("holds") => {
+                let ids: Vec<Uuid> = protocols.iter().map(|protocol| protocol.id).collect();
+                store.what_protocols_hold(&ids).await?
+            }
+            _ => HashMap::new(),
+        };
+        let listed = protocols.into_iter().map(|protocol| Listed {
+            holds: held.remove(&protocol.id),
+            protocol,
+        });
+        let listed = listed.collect();
+        Ok(PaginatedResponse::new(listed, total, limit, offset))
     }
 }
 

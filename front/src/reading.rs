@@ -179,6 +179,7 @@ fn becomes<T: PartialEq + Send + Sync + 'static>(state: RwSignal<Answer<T>>, kno
 pub struct Pages<T> {
     offset: Option<usize>,
     revision: Option<String>,
+    #[serde(alias = "feature_graphs")]
     pub items: Vec<T>,
     pub total: usize,
 }

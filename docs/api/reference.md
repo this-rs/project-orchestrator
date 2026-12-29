@@ -631,6 +631,18 @@ The files and the connections that the server holds open, and how many it refuse
 `max_connections`, `connections_rejected`, `accept_errors`. What cannot be counted is `null`, with
 its reason. See [File descriptors](../guides/file-descriptors.md).
 
+### GET /api/server/addresses -- Protected
+
+Where a phone, or another computer, finds this server.
+
+```json
+{ "public_url": "https://po.example", "is_open": true, "nearby": ["http://my-mac.local:8080", "http://192.168.1.20:8080"] }
+```
+
+`public_url` is `server.public_url`, and is absent without one. `is_open` says whether the server listens to its network;
+when it only listens to its own computer (`server.bind_addr: 127.0.0.1`), `nearby` is empty. The name of a Mac comes
+before its address, which its network can change.
+
 ### GET /api/setup-status -- Public
 
 `{ "configured": true }` once somebody went through the setup wizard.
@@ -2851,7 +2863,11 @@ The part of the code of a project that makes a feature.
 
 ### GET /api/feature-graphs -- Protected
 
-`{feature_graphs, count}`, the last changed first; `project_id` for those of one project.
+The feature graphs (`{"feature_graphs": [...], "count": 2, "total": 12}`): of a project (`project_id`), of all the projects of a
+workspace (`workspace_slug`), or all of them when neither is told. Each says how much it includes (`entity_count`). `count` is how
+many are answered, `total` how many there are. `search`: words of the name, of the description or of the entry function.
+`sort_by`: `updated_at` (the last changed first, as it is when nothing is told), `name` or `entities`. `limit` (at most 100) and
+`offset` ask for a page; without `limit`, all of them.
 
 ### POST /api/feature-graphs -- Protected
 
@@ -3125,6 +3141,67 @@ curl -H "Authorization: Bearer <JWT>" \
 ```
 
 ---
+
+## Personas -- Protected
+
+Who an agent can be: what it knows first, and how it works.
+
+### GET /api/personas
+
+Of a project (`project_id`), or of all the projects of a workspace (`workspace_slug`): those that are of no project come with
+these. One of the two is required.
+
+| Parameter | |
+|-----------|---|
+| `status` | `active`, `emerging`, `dormant`, `archived` |
+| `search` | In the name or in the description, whatever the case |
+| `sort_by=status` | Those that serve first, the archived ones last; else, the most alive first |
+| `with=knows` | Each says how much it knows: `"knows": {"files": 12, "first_files": ["src/api/routes.rs"], "skills": 1}` |
+| `limit`, `offset` | |
+
+### PUT /api/personas/{persona_id}
+
+What is told changes, the rest stays. `complexity_default`, `timeout_secs`, `max_cost_usd`, `model_preference` and
+`system_prompt_override` told `null` go back to what is usual.
+
+### POST /api/personas/auto-build
+
+One that begins with what a part of the code is: `{project_id, name, description?}` and at least one of `entry_function` (and
+what it calls, `depth` calls away), `file_pattern` (`src/api/**`), `community_id` (files that the analysis of the code put
+together, as `POST /api/personas/detect?project_id=` proposes them; `404` when the project has none of this number).
+
+### GET /api/personas/{persona_id}/subgraph
+
+All that it is linked to: `files`, `functions`, `notes`, `decisions`, `skills`, `protocols`, `parents`, `children`, each with
+its `weight`. What an identifier does not name is told by its `name` (the first 300 characters of a note or of a decision) and
+a `detail`: the type of a note, what a decision chose, the status of a skill.
+
+---
+
+## Protocols -- Protected
+
+A protocol is a procedure: states, and what makes one go from one to the next. Each time that one goes through it is a run.
+
+### GET /api/protocols -- Protected
+
+Those of a project (`project_id`) or of all the projects of a workspace (`workspace_slug`), the last changed first. Those that
+are of no project come with either. `400` when neither is told.
+
+| Parameter | |
+|---|---|
+| `category` | `system` or `business` |
+| `starts` | `itself`: only those that start without being asked to (`event`, `scheduled`, `auto`) |
+| `search` | Words of the name or of the description |
+| `with` | `holds`: each comes with `holds`, what it is made of (`states`, `transitions`, `sub_protocols`) and its `last_run` |
+| `limit`, `offset` | A page |
+
+`GET /api/protocols/{protocol_id}` answers one with all its `states` and all its `transitions`.
+
+### GET /api/protocols/runs -- Protected
+
+The runs of every protocol, the last started first, by `status`, `project_id` or `workspace_slug`; each with its `protocol_name`.
+A run is of the project that it was started in; one that says none is of the project of its protocol.
+`GET /api/protocols/runs/{run_id}/tree` answers one with those that it waits for, each named too.
 
 ## Sync & Watch
 

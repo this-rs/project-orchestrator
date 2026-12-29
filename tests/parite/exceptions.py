@@ -37,6 +37,7 @@ MUETTES = {
     "/api/plans/{plan_id}/run/status": SANS_AGENT,
     "/api/plans/{plan_id}/runs": SANS_AGENT,
     "/api/runs": SANS_AGENT,
+    "/api/server/addresses": "les adresses de la machine du serveur, pas la base ; celui d'ici n'écoute que pour elle",
     "/api/trajectories": SANS_AGENT,
     "/api/trajectories/stats": SANS_AGENT,
     "/api/triggers/{trigger_id}/firings": SANS_AGENT,

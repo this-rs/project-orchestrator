@@ -69,9 +69,7 @@ pub fn comes(
     });
 }
 
-pub fn now_ms() -> i64 {
-    js_sys::Date::now() as i64
-}
+pub use crate::moment::now_ms;
 
 /// The time, each second, for as long as something `runs`: what is under way says for how long.
 pub fn ticks(now: RwSignal<i64>, runs: Signal<bool>) {

@@ -516,6 +516,20 @@ impl ObrainGraphStore {
     }
 
     /// The communities of a project that no persona covers, the largest first, then the greatest.
+    /// The files of a project that its analysis put together, by path.
+    pub(super) async fn fichiers_de_la_communaute(
+        &self,
+        projet: Uuid,
+        communaute: i64,
+    ) -> Result<Vec<String>> {
+        self.lire_le_graphe_indexe(move |db, etat| {
+            let siens = communautes(db, etat, projet).remove(&communaute);
+            let siens = siens.map(|c| c.fichiers).unwrap_or_default().into_iter();
+            Ok(siens.map(|(chemin, _)| chemin).collect())
+        })
+        .await
+    }
+
     pub(super) async fn proposer_des_personas(&self, projet: Uuid) -> Result<Vec<PersonaProposal>> {
         let seuils = self.seuils_des_personas(projet).await?;
         self.lire_le_graphe_indexe(move |db, etat| {

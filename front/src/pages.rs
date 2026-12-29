@@ -2,12 +2,13 @@
 
 mod activity;
 mod agenda;
-mod catalog;
 pub mod conversations;
 mod decision;
 mod decisions;
 mod documents;
 mod elsewhere;
+mod feature;
+mod features;
 mod intelligence;
 mod note;
 mod notes;
@@ -16,12 +17,16 @@ mod objectives;
 mod one;
 mod operations;
 mod parts;
+mod persona;
+mod personas;
 mod plan;
 mod plans;
 mod project;
 mod projects;
 mod proposal;
 mod proposals;
+mod protocol;
+mod protocols;
 mod relations;
 mod settings;
 mod sign_in;
@@ -34,11 +39,12 @@ mod workspaces;
 
 pub use activity::{Activity, Conversation};
 pub use agenda::Today;
-pub use catalog::{FeatureGraph, FeatureGraphs, Persona, Personas, Protocol, Protocols};
 pub use decision::Decision;
 pub use decisions::Decisions;
 pub use documents::Documents;
 pub use elsewhere::Elsewhere;
+pub use feature::FeatureGraph;
+pub use features::FeatureGraphs;
 pub use intelligence::{Graph, Intelligence, Vectors};
 pub use note::Note;
 pub use notes::Notes;
@@ -48,12 +54,16 @@ pub use operations::{
     Admin, Architecture, Automation, Code, Deployments, McpFederation, NeuralRouting, Runner,
     Sharing, Trajectory, Triggers,
 };
+pub use persona::Persona;
+pub use personas::Personas;
 pub use plan::Plan;
 pub use plans::Plans;
 pub use project::Project;
 pub use projects::Projects;
 pub use proposal::Proposal;
 pub use proposals::Proposals;
+pub use protocol::Protocol;
+pub use protocols::Protocols;
 pub use settings::{Providers, Settings};
 pub use sign_in::SignIn;
 pub use skill::Skill;

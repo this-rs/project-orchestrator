@@ -2400,6 +2400,68 @@ pub struct FeatureGraphNode {
     pub filter_community: Option<bool>,
 }
 
+/// What comes first in a list of feature graphs. Of two that are as much, the greatest identifier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeatureGraphSort {
+    /// The last changed.
+    #[default]
+    Changed,
+    /// By their name, whatever the case.
+    Name,
+    /// Those that include the most.
+    Entities,
+}
+
+impl std::str::FromStr for FeatureGraphSort {
+    type Err = String;
+
+    fn from_str(said: &str) -> Result<Self, Self::Err> {
+        match said {
+            "updated_at" => Ok(Self::Changed),
+            "name" => Ok(Self::Name),
+            "entities" => Ok(Self::Entities),
+            _ => Err(format!(
+                "Unknown sort: {said} (updated_at, name or entities)"
+            )),
+        }
+    }
+}
+
+/// Which feature graphs a list holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FeatureGraphsWanted<'a> {
+    /// Those of these projects. None: of all of them.
+    pub projects: Option<&'a [Uuid]>,
+    /// What the name, the description or the entry function has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
+    pub sort: FeatureGraphSort,
+}
+
+impl FeatureGraphsWanted<'_> {
+    /// Whether this one is of the list.
+    pub fn holds(&self, graph: &FeatureGraphNode) -> bool {
+        let words = self.words.to_lowercase();
+        let said = |text: &str| text.to_lowercase().contains(&words);
+        let is_said = |text: &Option<String>| text.as_deref().is_some_and(said);
+        self.projects
+            .is_none_or(|all| all.contains(&graph.project_id))
+            && (words.is_empty()
+                || said(&graph.name)
+                || is_said(&graph.description)
+                || is_said(&graph.entry_function))
+    }
+
+    /// Which of two comes first, once what they include is counted.
+    pub fn order(&self, a: &FeatureGraphNode, b: &FeatureGraphNode) -> std::cmp::Ordering {
+        let first = match self.sort {
+            FeatureGraphSort::Changed => b.updated_at.cmp(&a.updated_at),
+            FeatureGraphSort::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            FeatureGraphSort::Entities => b.entity_count.cmp(&a.entity_count),
+        };
+        first.then_with(|| b.id.cmp(&a.id))
+    }
+}
+
 /// Role of an entity within a feature graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -2832,79 +2894,7 @@ pub struct RiskFactors {
 // Persona Node (Living Personas — Adaptive Knowledge Agents)
 // ============================================================================
 
-/// Origin of a persona: how it was created.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersonaOrigin {
-    /// Created automatically from graph analysis (communities, call graph, etc.)
-    AutoBuild,
-    /// Created manually by the user or agent
-    #[default]
-    Manual,
-    /// Imported from another project via PersonaPackage
-    Imported,
-}
-
-impl std::fmt::Display for PersonaOrigin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::AutoBuild => write!(f, "auto_build"),
-            Self::Manual => write!(f, "manual"),
-            Self::Imported => write!(f, "imported"),
-        }
-    }
-}
-
-impl std::str::FromStr for PersonaOrigin {
-    type Err = String;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "auto_build" => Ok(Self::AutoBuild),
-            "manual" => Ok(Self::Manual),
-            "imported" => Ok(Self::Imported),
-            _ => Err(format!("Unknown PersonaOrigin: {s}")),
-        }
-    }
-}
-
-/// Status of a persona lifecycle.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PersonaStatus {
-    /// Recently used, ready for activation
-    Active,
-    /// Not used recently, still available
-    Dormant,
-    /// Newly created, accumulating knowledge
-    #[default]
-    Emerging,
-    /// Archived, no longer available for activation
-    Archived,
-}
-
-impl std::fmt::Display for PersonaStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Active => write!(f, "active"),
-            Self::Dormant => write!(f, "dormant"),
-            Self::Emerging => write!(f, "emerging"),
-            Self::Archived => write!(f, "archived"),
-        }
-    }
-}
-
-impl std::str::FromStr for PersonaStatus {
-    type Err = String;
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s {
-            "active" => Ok(Self::Active),
-            "dormant" => Ok(Self::Dormant),
-            "emerging" => Ok(Self::Emerging),
-            "archived" => Ok(Self::Archived),
-            _ => Err(format!("Unknown PersonaStatus: {s}")),
-        }
-    }
-}
+pub use po_contract::personas::{Knows, PersonaOrigin, PersonaStatus};
 
 /// A Living Persona — an adaptive knowledge agent connected to the graph.
 ///
@@ -2980,11 +2970,46 @@ fn default_energy() -> f64 {
     0.5
 }
 
+/// Which personas a list holds, the most alive first.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PersonasWanted<'a> {
+    /// Those of these projects.
+    pub projects: &'a [Uuid],
+    /// And those that are of none.
+    pub global: bool,
+    pub status: Option<PersonaStatus>,
+    /// What the name or the description has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
+    /// By status first, in the order of [`PersonaStatus::ALL`].
+    pub by_status: bool,
+}
+
+impl PersonasWanted<'_> {
+    /// Whether this one is of the list.
+    pub fn holds(&self, persona: &PersonaNode) -> bool {
+        let words = self.words.to_lowercase();
+        let said = |text: &str| text.to_lowercase().contains(&words);
+        let of_these = |id: Uuid| self.projects.contains(&id);
+        persona.project_id.map_or(self.global, of_these)
+            && self.status.is_none_or(|status| persona.status == status)
+            && (words.is_empty() || said(&persona.name) || said(&persona.description))
+    }
+
+    /// Which of two comes first.
+    pub fn order(&self, a: &PersonaNode, b: &PersonaNode) -> std::cmp::Ordering {
+        let stands = |persona: &PersonaNode| self.by_status.then(|| persona.status.rank());
+        let by_status = stands(a).cmp(&stands(b));
+        by_status
+            .then_with(|| b.energy.total_cmp(&a.energy))
+            .then_with(|| b.id.cmp(&a.id))
+    }
+}
+
 /// A weighted relation from a Persona to a knowledge entity.
 ///
 /// Used for KNOWS (File/Function), USES (Note/Decision) relations
 /// that carry a relevance weight.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PersonaWeightedRelation {
     /// Target entity type (e.g., "file", "function", "note", "decision")
     pub entity_type: String,
@@ -2992,7 +3017,16 @@ pub struct PersonaWeightedRelation {
     pub entity_id: String,
     /// Relevance weight [0,1] — evolves with usage
     pub weight: f64,
+    /// How one calls it, for what has no name in its identifier: the beginning of a note, of a decision, a name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The type of a note, what a decision chose, the status of a skill
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
+
+/// How much of a note or of a decision [`PersonaWeightedRelation::name`] says, in characters.
+pub const PERSONA_RELATION_NAME: usize = 300;
 
 /// Summary of a persona's knowledge subgraph — the full "expert context".
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3967,6 +4001,7 @@ mod tests {
             entity_type: "file".to_string(),
             entity_id: "/src/main.rs".to_string(),
             weight: 0.85,
+            ..Default::default()
         };
         let json = serde_json::to_string(&rel).unwrap();
         let de: PersonaWeightedRelation = serde_json::from_str(&json).unwrap();
@@ -3997,6 +4032,7 @@ mod tests {
                 entity_type: "file".to_string(),
                 entity_id: "/src/lib.rs".to_string(),
                 weight: 1.0,
+                ..Default::default()
             }],
             functions: vec![],
             notes: vec![],

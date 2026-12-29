@@ -159,7 +159,10 @@ impl Concept {
                 | Plans
                 | Projects
                 | Objectives
+                | Personas
                 | Skills
+                | Protocols
+                | FeatureGraphs
         )
     }
 
@@ -387,7 +390,7 @@ mod tests {
     #[test]
     fn a_screen_that_came_is_here_and_the_others_are_where_they_were() {
         assert_eq!(Decisions.at("atelier"), "/next/workspace/atelier/decisions");
-        assert_eq!(Personas.at("atelier"), "/workspace/atelier/personas");
+        assert_eq!(Triggers.at("atelier"), "/workspace/atelier/triggers");
         assert_eq!(
             Decisions.one_at("a b", "x/y"),
             "/next/workspace/a%20b/decisions/x%2Fy"

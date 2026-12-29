@@ -589,6 +589,23 @@ impl IndexRuns {
 }
 
 /// `ORDER BY started_at DESC, id DESC`.
+impl IndexRuns {
+    /// The last run of each of these protocols that has one.
+    pub(super) fn derniers(&self, protocoles: &[Uuid]) -> HashMap<Uuid, &ProtocolRun> {
+        let mut derniers: HashMap<Uuid, &ProtocolRun> = HashMap::new();
+        for run in self.runs.values().map(|f| &f.valeur) {
+            if !protocoles.contains(&run.protocol_id) {
+                continue;
+            }
+            let tenu = derniers.entry(run.protocol_id).or_insert(run);
+            if plus_recent_d_abord(run, tenu).is_lt() {
+                *tenu = run;
+            }
+        }
+        derniers
+    }
+}
+
 fn plus_recent_d_abord(a: &ProtocolRun, b: &ProtocolRun) -> std::cmp::Ordering {
     b.started_at
         .cmp(&a.started_at)
@@ -772,7 +789,7 @@ impl ProtocolRunStore for ObrainGraphStore {
         offset: usize,
     ) -> Result<(Vec<ProtocolRun>, usize)> {
         self.lire(|_, etat| {
-            // The scope is resolved through the OWNING PROTOCOL's `project_id`;
+            // The scope is that of the run, else of the protocol that it is of: one of no project runs in each;
             // `project_id` wins over `workspace_slug`. An unknown slug is no project.
             let portee: Option<HashSet<Uuid>> = if let Some(p) = project_id {
                 Some(HashSet::from([p]))
@@ -787,11 +804,10 @@ impl ProtocolRunStore for ObrainGraphStore {
                 .filter(|r| status.is_none_or(|s| r.status == s))
                 .filter(|r| {
                     portee.as_ref().is_none_or(|projets| {
-                        etat.protocoles
-                            .protocoles
-                            .get(&r.protocol_id)
-                            .and_then(|p| p.valeur.project_id)
-                            .is_some_and(|p| projets.contains(&p))
+                        let protocole = etat.protocoles.protocoles.get(&r.protocol_id);
+                        let du_sien = protocole.and_then(|p| p.valeur.project_id);
+                        let projet = r.project_id.or(du_sien);
+                        projet.is_some_and(|p| projets.contains(&p))
                     })
                 })
                 .collect();

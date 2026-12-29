@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::decisions::DecisionNode;
 use po_contract::events::EntityType;
 use po_contract::notes::{NoteSeen, NoteStatus};
@@ -16,18 +15,18 @@ use super::notes::{self, Kind, Tags};
 use super::one::{One, Without, named_here};
 use super::parts::filled;
 use super::projects::page_of;
-use super::relations::unlink;
+use super::relations::{Several, unlink};
 use super::skills::{Rewrite, Template, at, cohesion, ends, energy, rate, stands};
 use crate::api;
 use crate::live;
 use crate::moment::{Moment, in_full};
-use crate::nav::{self, Concept};
+use crate::nav::Concept;
 use crate::reading::{Answer, Reading, reading};
 use crate::shell::Here;
 use crate::ui::{
-    Action, Each, Empty, Fact, Facts, Field, Form, Gauge, Gauges, ListGroup, Prose, RelativeTime,
-    Row, RowMenu, Rows, RowsToCome, Section, StatusChoice, Tone, TryAgain, copied, icon, percent,
-    saved, shown, use_notices, words,
+    Action, Empty, Fact, Facts, Field, Form, Gauge, Gauges, Prose, RelativeTime, Row, RowMenu,
+    Rows, RowsToCome, Section, StatusChoice, Tone, TryAgain, copied, icon, percent, saved, shown,
+    use_notices, words,
 };
 use crate::{tr, trn};
 
@@ -77,11 +76,7 @@ fn Whole(id: Uuid, it: Memo<Option<SkillSeen>>, skill: Reading<SkillSeen>) -> im
         skill.amend(move |it| it.status = status);
     });
     let doing = RwSignal::new(None::<Doing>);
-    let go = StoredValue::new_local(use_navigate());
-    let to_the_list = move || {
-        let list = Concept::Skills.at(&here.slug.get_untracked());
-        go.try_with_value(|go| go(nav::within(&list), Default::default()));
-    };
+    let to_the_list = move || here.goes_back(&id.to_string(), Concept::Skills);
     let export = move || {
         let name = name.read_untracked().to_lowercase();
         let name = name.split_whitespace().collect::<Vec<_>>().join("-");
@@ -324,36 +319,6 @@ fn Health(id: Uuid, it: Memo<Option<SkillSeen>>) -> impl IntoView {
 // ============================================================================
 // What it knows
 // ============================================================================
-
-/// Some rows of a long list, then the others when one asks for them.
-#[component]
-fn Several<T, V>(
-    #[prop(into)] title: String,
-    of: Signal<Vec<T>>,
-    row: impl Fn(T) -> V + Copy + Send + Sync + 'static,
-) -> impl IntoView
-where
-    T: serde::Serialize + Clone + Send + Sync + 'static,
-    V: IntoView + 'static,
-{
-    const AT_ONCE: usize = 20;
-    let most = RwSignal::new(AT_ONCE);
-    let count = Signal::derive(move || of.read().len());
-    let seen = Signal::derive(move || {
-        let of = of.read();
-        of.iter().take(most.get()).cloned().collect::<Vec<_>>()
-    });
-    view! {
-        <Show when=move || count.get() != 0>
-            <ListGroup title=title.clone() count=count><Each of=seen row=row /></ListGroup>
-            <Show when=move || count.get().gt(&most.get())>
-                <button type="button" class="vw-bouton po-more" on:click=move |_| most.update(|n| *n += AT_ONCE)>
-                    {tr!("ui.loadMore.more")}
-                </button>
-            </Show>
-        </Show>
-    }
-}
 
 #[component]
 fn Members(id: Uuid, it: Memo<Option<SkillSeen>>) -> impl IntoView {

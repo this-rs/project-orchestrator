@@ -1408,7 +1408,8 @@ fn persona_tool() -> ToolDefinition {
                 "conflict_strategy": {"type": "string", "description": "Conflict strategy (import): skip, merge, replace. Default: skip"},
                 "file_pattern": {"type": "string", "description": "Glob pattern to discover files (auto_build). E.g. 'src/neo4j/**'"},
                 "entry_function": {"type": "string", "description": "Entry function to explore call graph from (auto_build)"},
-                "depth": {"type": "integer", "description": "Exploration depth from entry point (auto_build). Default: 3"}
+                "depth": {"type": "integer", "description": "Exploration depth from entry point (auto_build). Default: 3"},
+                "community_id": {"type": "integer", "description": "Files that the code analysis put together, by the community_id that detect proposes (auto_build)"}
             })),
             required: Some(vec!["action".to_string()]),
         },

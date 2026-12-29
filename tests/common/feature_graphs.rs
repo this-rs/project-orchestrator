@@ -493,3 +493,79 @@ pub async fn check_feature_graphs_are_measured(store: &dyn GraphStore) {
         store.delete_feature_graph(graph).await.unwrap();
     }
 }
+
+/// A list holds the graphs of some projects, or of all of them, by what they say, and in the order that is asked: each with how
+/// much it includes.
+pub async fn check_a_list_of_feature_graphs_is_the_one_asked(store: &dyn GraphStore) {
+    let c = CodeBase::new();
+    c.write(store).await.unwrap();
+    let word = Uuid::new_v4().simple().to_string();
+    let make = |project: Uuid, name: &str, seconds: i64| {
+        let mut it = a_feature_graph(project, &format!("{name} {word}"));
+        it.updated_at += chrono::Duration::seconds(seconds);
+        it
+    };
+    let mut chat = make(c.project.id, "Chat", 1);
+    chat.description = Some("What ONE says".into());
+    let mut start = make(c.project.id, "about to start", 2);
+    start.entry_function = Some("run_engine".into());
+    let far = make(c.other.id, "Elsewhere", 3);
+    for graph in [&chat, &start, &far] {
+        store.create_feature_graph(graph).await.unwrap();
+    }
+    let project = Some(c.project.id);
+    for path in [&c.engine, &c.usage] {
+        let added = store.add_entity_to_feature_graph(chat.id, "file", path, None, project);
+        assert!(added.await.unwrap());
+    }
+    // To include something is a change.
+    let (chat, far, start) = ("Chat", "Elsewhere", "about");
+    let both: &'static [Uuid] = vec![c.project.id, c.other.id].leak();
+    let word: &'static str = word.leak();
+    let list = |wanted: FeatureGraphsWanted<'static>, limit, offset| async move {
+        let listed = store.list_feature_graphs_among(&wanted, limit, offset);
+        let (page, total) = listed.await.unwrap();
+        let one = |it: &FeatureGraphNode| {
+            let name = it.name.split(' ').next().unwrap();
+            (name.to_string(), it.entity_count.unwrap())
+        };
+        (page.iter().map(one).collect::<Vec<_>>(), total)
+    };
+    let said = |all: &[(&str, i64)]| {
+        let all = all.iter().map(|(name, many)| (name.to_string(), *many));
+        all.collect::<Vec<_>>()
+    };
+    let every = FeatureGraphsWanted {
+        words: word,
+        ..Default::default()
+    };
+    let last_changed = said(&[(chat, 2), (far, 0), (start, 0)]);
+    assert_eq!(list(every, usize::MAX, 0).await, (last_changed.clone(), 3));
+    let of_both = FeatureGraphsWanted {
+        projects: Some(both),
+        ..every
+    };
+    assert_eq!(list(of_both, 10, 0).await, (last_changed, 3));
+    assert_eq!(list(of_both, 1, 1).await, (said(&[(far, 0)]), 3));
+    let by = |sort| FeatureGraphsWanted { sort, ..of_both };
+    let by_name = said(&[(start, 0), (chat, 2), (far, 0)]);
+    assert_eq!(list(by(FeatureGraphSort::Name), 10, 0).await.0, by_name);
+    let most = list(by(FeatureGraphSort::Entities), 1, 0).await;
+    assert_eq!(most, (said(&[(chat, 2)]), 3));
+    let of_one = FeatureGraphsWanted {
+        projects: Some(&both[..1]),
+        words: "",
+        ..every
+    };
+    assert_eq!(list(of_one, 10, 0).await.1, 2);
+    for (words, found) in [("one SAYS", chat), ("Run_Engine", start)] {
+        let found = said(&[(found, if found == chat { 2 } else { 0 })]);
+        let asked = FeatureGraphsWanted { words, ..of_one };
+        assert_eq!(list(asked, 10, 0).await, (found, 1), "{words}");
+    }
+    let nowhere = FeatureGraphsWanted {
+        projects: Some(&[]),
+        ..every
+    };
+    assert_eq!(list(nowhere, 10, 0).await, (vec![], 0));
+}

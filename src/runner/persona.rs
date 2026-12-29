@@ -792,22 +792,26 @@ mod tests {
                     entity_type: "file".to_string(),
                     entity_id: "src/main.rs".to_string(),
                     weight: 0.9,
+                    ..Default::default()
                 },
                 PersonaWeightedRelation {
                     entity_type: "file".to_string(),
                     entity_id: "src/lib.rs".to_string(),
                     weight: 0.7,
+                    ..Default::default()
                 },
             ],
             functions: vec![PersonaWeightedRelation {
                 entity_type: "function".to_string(),
                 entity_id: "handle_request".to_string(),
                 weight: 0.8,
+                ..Default::default()
             }],
             notes: vec![PersonaWeightedRelation {
                 entity_type: "note".to_string(),
                 entity_id: Uuid::new_v4().to_string(),
                 weight: 0.6,
+                ..Default::default()
             }],
             decisions: vec![],
             skills: vec![],

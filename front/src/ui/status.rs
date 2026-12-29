@@ -4,8 +4,10 @@ use leptos::prelude::*;
 use po_contract::decisions::DecisionStatus;
 use po_contract::notes::{NoteImportance, NoteStatus};
 use po_contract::objectives::MilestoneStatus;
+use po_contract::personas::PersonaStatus;
 use po_contract::plans::PlanStatus;
 use po_contract::projects::ReleaseStatus;
+use po_contract::protocols::RunStatus;
 use po_contract::rfcs::RfcStatus;
 use po_contract::skills::SkillStatus;
 use po_contract::tasks::{StepStatus, TaskStatus};
@@ -288,6 +290,30 @@ impl Status for ReleaseStatus {
     }
 }
 
+impl Status for PersonaStatus {
+    fn all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Active => Tone::Success,
+            Self::Emerging => Tone::Info,
+            Self::Dormant => Tone::Neutral,
+            Self::Archived => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Active => tr!("ui.status.active"),
+            Self::Emerging => tr!("ui.status.emerging"),
+            Self::Dormant => tr!("ui.status.dormant"),
+            Self::Archived => tr!("ui.status.archived"),
+        }
+    }
+}
+
 impl Status for SkillStatus {
     fn all() -> Vec<Self> {
         Self::ALL.to_vec()
@@ -315,6 +341,35 @@ impl Status for SkillStatus {
             Self::Imported => tr!("ui.status.imported"),
             Self::Dormant => tr!("ui.status.dormant"),
             Self::Archived => tr!("ui.status.archived"),
+        }
+    }
+}
+
+impl Status for RunStatus {
+    fn all() -> Vec<Self> {
+        vec![
+            Self::Running,
+            Self::Completed,
+            Self::Failed,
+            Self::Cancelled,
+        ]
+    }
+
+    fn tone(&self) -> Tone {
+        match self {
+            Self::Running => Tone::Progress,
+            Self::Completed => Tone::Success,
+            Self::Failed => Tone::Danger,
+            Self::Cancelled => Tone::Muted,
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            Self::Running => tr!("ui.status.running"),
+            Self::Completed => tr!("ui.status.completed"),
+            Self::Failed => tr!("ui.status.failed"),
+            Self::Cancelled => tr!("ui.status.cancelled"),
         }
     }
 }
@@ -381,6 +436,7 @@ pub fn stands(kind: &str, status: &str) -> AnyView {
         "milestone" | "workspace_milestone" => of::<MilestoneStatus>(status),
         "release" => of::<ReleaseStatus>(status),
         "rfc" => of::<RfcStatus>(status),
+        "protocol_run" => of::<RunStatus>(status),
         _ => None,
     };
     known.unwrap_or_else(|| {

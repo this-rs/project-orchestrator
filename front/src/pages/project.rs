@@ -1,7 +1,6 @@
 use gloo_net::http::Method;
 use icondata_lu as lu;
 use leptos::prelude::*;
-use leptos_router::hooks::use_navigate;
 use po_contract::events::EntityType;
 use po_contract::projects::{
     CreateReleaseRequest, KnownOfIt, ProjectWhole, ReleaseSeen, ReleaseStatus, Synced,
@@ -74,16 +73,15 @@ fn Whole(
             .is_some_and(|it| it.profile == ProjectProfile::Software)
     });
     let edits = RwSignal::new(None::<ProjectSeen>);
-    let go = StoredValue::new_local(use_navigate());
     let remove = move || {
-        let to = Concept::Projects.at(&here.slug.get_untracked());
+        let last = slug.get_value();
         let at = at(&slug.read_value());
         leptos::task::spawn_local(async move {
             match api::change(Method::DELETE, &at, None::<&()>).await {
                 Ok(()) => {
                     here.projects.again();
                     notices.done(tr!("projects.detail.deleted"));
-                    go.try_with_value(|go| go(nav::within(&to), Default::default()));
+                    here.goes_back(&last, Concept::Projects);
                 }
                 Err(why) => notices.failed(why.said()),
             }
