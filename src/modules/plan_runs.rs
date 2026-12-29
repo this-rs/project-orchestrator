@@ -46,6 +46,7 @@ use crate::events::{CrudAction, CrudEvent, EntityType, EventEmitter};
 use crate::neo4j::agent_execution::{AgentExecutionNode, CostBreakdownRow, CostGroupBy};
 use crate::neo4j::models::{PlanNode, PlanStatus, TaskStatus};
 use crate::neo4j::GraphStore;
+use crate::runner::dispatch::resolve_run_location;
 use crate::runner::pull_request::{self, PullRequest};
 use crate::runner::vector::{
     compare_vectors, predict_run, ComparisonResult, ExecutionVector, RunPrediction,
@@ -143,7 +144,7 @@ impl Resource for UnderWay {
 /// Request to run a plan
 #[derive(Deserialize)]
 struct RunPlanRequest {
-    /// Where its agents work; `.` for the directory of the project
+    /// Where its agents work; `.` for the directory of the project: the one that is named, or that of the plan
     cwd: String,
     project_slug: Option<String>,
     /// `manual` when it does not say, `chat` or `schedule`
@@ -176,6 +177,20 @@ fn not_started(error: anyhow::Error) -> AppError {
         Some(RunRefused::Busy(why)) => AppError::Conflict(why.clone()),
         Some(RunRefused::Unfit(why)) => AppError::BadRequest(why.clone()),
         None => AppError::Internal(error),
+    }
+}
+
+/// Where its agents work, and whose directory it is. Nobody named one: that of the project of the plan, and a plan that has
+/// none is refused before anything starts.
+async fn place(
+    store: &dyn GraphStore,
+    plan: Uuid,
+    cwd: String,
+    project: Option<String>,
+) -> anyhow::Result<(String, Option<String>)> {
+    match project {
+        None if matches!(cwd.trim(), "" | ".") => resolve_run_location(store, plan).await,
+        project => Ok((cwd, project)),
     }
 }
 
@@ -222,9 +237,12 @@ impl Sign for UnderWay {
             model: req.model,
             max_tokens: req.max_tokens,
         });
-        let start = runner.start(id, source, req.cwd, req.project_slug).await;
+        let start = async {
+            let (cwd, project) = place(store, id, req.cwd, req.project_slug).await?;
+            runner.start(id, source, cwd, project).await
+        };
         // The run tells of itself.
-        Ok(Written::quietly(start.map_err(not_started)?))
+        Ok(Written::quietly(start.await.map_err(not_started)?))
     }
 }
 
@@ -251,7 +269,10 @@ async fn again(
     };
     to_do_again(store, id, task).await?;
     is_now(TaskStatus::Pending);
-    let start = runner.start(id, TriggerSource::Manual, ".".into(), None);
+    let start = async {
+        let (cwd, project) = place(store, id, ".".into(), None).await?;
+        runner.start(id, TriggerSource::Manual, cwd, project).await
+    };
     match start.await {
         Ok(start) => Ok((StatusCode::ACCEPTED, Json(start))),
         Err(error) => {

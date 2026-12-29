@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::response::Response;
-use serde::{Deserialize, Serialize};
+use po_contract::activity::ActivityFrame as Frame;
+use serde::Deserialize;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -113,14 +114,6 @@ fn kinds(list: &str) -> Result<HashSet<ActivityCategory>> {
     };
     let read = |name: String| ActivityCategory::parse(&name).ok_or_else(|| unknown(&name));
     names(list).into_iter().map(read).collect()
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Frame {
-    Ready { seq: u64, replayed: usize },
-    Activity { event: ActivityEvent },
-    LagDropped { skipped: u64 },
 }
 
 struct Journal {

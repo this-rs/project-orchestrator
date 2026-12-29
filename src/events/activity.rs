@@ -22,8 +22,6 @@
 //! past its capacity the oldest entries are gone and the client is told
 //! (`lag_dropped` / [`ActivityHub::replay_since`] returning a gap), never
 //! silently given a contiguous-looking history.
-use super::types::{CrudEvent, EntityType};
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -39,142 +37,7 @@ pub const ACTIVITY_BUFFER_CAPACITY: usize = 1000;
 /// Capacity of the live broadcast channel feeding `/ws/activity` subscribers.
 pub const ACTIVITY_BROADCAST_CAPACITY: usize = 1024;
 
-/// What kind of thing the event is about — the axis the Activity Hub filters on.
-///
-/// This is deliberately *not* [`EntityType`]: the UI groups by what the user is
-/// watching (a plan run, a protocol run, a conversation), and several entity
-/// types collapse into one category (the runner writes `Runner` events whose id
-/// is the plan run id).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActivityCategory {
-    /// A plan execution (`PlanRun`), emitted by the runner.
-    PlanRun,
-    /// An FSM protocol execution (`ProtocolRun`).
-    ProtocolRun,
-    /// A conversation (`ChatSession`), including its background work.
-    ChatSession,
-    /// Anything else in the graph: plan, task, step, note, decision, …
-    Entity,
-    /// The orchestrator's own machinery: ingestion progress, attention changes.
-    System,
-}
-
-impl ActivityCategory {
-    /// The wire name (`snake_case`), used in `?entity_types=` filters.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::PlanRun => "plan_run",
-            Self::ProtocolRun => "protocol_run",
-            Self::ChatSession => "chat_session",
-            Self::Entity => "entity",
-            Self::System => "system",
-        }
-    }
-
-    /// Parse a wire name, case-insensitively. Unknown names are `None` so a
-    /// caller can refuse them instead of silently subscribing to nothing.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "plan_run" | "planrun" => Some(Self::PlanRun),
-            "protocol_run" | "protocolrun" => Some(Self::ProtocolRun),
-            "chat_session" | "chatsession" => Some(Self::ChatSession),
-            "entity" => Some(Self::Entity),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-
-    /// The category a CRUD event belongs to.
-    pub fn of(entity_type: &EntityType) -> Self {
-        match entity_type {
-            EntityType::Runner => Self::PlanRun,
-            EntityType::ProtocolRun => Self::ProtocolRun,
-            EntityType::ChatSession => Self::ChatSession,
-            EntityType::Ingestion | EntityType::AttentionChanged | EntityType::Learning => {
-                Self::System
-            }
-            _ => Self::Entity,
-        }
-    }
-}
-
-/// One normalized record of something that happened.
-///
-/// Serialized as-is on `/ws/activity`; the frontend type is a hand mirror of
-/// this struct (`src/types/activity.ts`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActivityEvent {
-    /// Strictly increasing within a process; the client's replay cursor.
-    pub seq: u64,
-    /// RFC 3339 timestamp of the mutation.
-    pub ts: String,
-    /// The axis the UI groups and filters on.
-    pub category: ActivityCategory,
-    /// The graph entity type, as emitted (`runner`, `task`, …).
-    pub entity_type: String,
-    /// The mutated entity's id. For a plan run this *is* the run id; for a
-    /// protocol run and a chat session, likewise.
-    pub entity_id: String,
-    /// The mutation, as emitted (`created`, `updated`, `status_changed`, …).
-    pub action: String,
-    /// Owning project when the emitter knew it. `None` is common (the runner and
-    /// the chat manager do not stamp it) — the WebSocket handler resolves it
-    /// from the run/session id before filtering, so a client never has to guess.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_id: Option<String>,
-    /// Human label when the payload carries one (`title`, `name`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// Short status hint when the payload carries one (`status`, `new_status`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    /// The emitter's own payload, untouched: a `RunnerEvent` for a plan run, the
-    /// `ChatEvent`-derived fields for a session, the CRUD payload otherwise.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub detail: serde_json::Value,
-}
-
-impl ActivityEvent {
-    /// Build an event from a CRUD event, attributing it to `seq`.
-    ///
-    /// `project_id` of the CRUD event wins; when it is absent the field stays
-    /// `None` and the caller (the WebSocket handler) may fill it in — see the
-    /// module docs on why runner and chat events arrive unscoped.
-    pub fn from_crud(event: &CrudEvent, seq: u64) -> Self {
-        let payload = &event.payload;
-        Self {
-            seq,
-            ts: event.timestamp.clone(),
-            category: ActivityCategory::of(&event.entity_type),
-            entity_type: wire_name(&event.entity_type),
-            entity_id: event.entity_id.clone(),
-            action: wire_name(&event.action),
-            project_id: event.project_id.clone(),
-            title: payload
-                .get("title")
-                .or_else(|| payload.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            status: payload
-                .get("new_status")
-                .or_else(|| payload.get("status"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            detail: payload.clone(),
-        }
-    }
-}
-
-/// Serialize an enum to its `snake_case` wire name without allocating a `String`
-/// through serde (falls back to the variant name lowercased, which cannot happen
-/// in practice but must not panic if a variant is added without a serializer).
-fn wire_name<T: Serialize>(value: &T) -> String {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(s)) => s,
-        _ => "unknown".to_string(),
-    }
-}
+pub use po_contract::activity::{ActivityCategory, ActivityEvent};
 
 /// The activity feed: sequence counter + replay buffer + live broadcast.
 ///
@@ -288,7 +151,7 @@ impl ActivityHub {
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::CrudAction;
+    use super::super::types::{CrudAction, CrudEvent, EntityType};
     use super::*;
 
     fn crud(entity_type: EntityType, action: CrudAction, id: &str) -> CrudEvent {
