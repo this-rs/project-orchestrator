@@ -201,7 +201,7 @@ async function qualify(browser) {
       assert.equal(response.status(), 200, path)
       return response.json()
     }
-    await page.locator('a[href="/next/workspace/convergence/overview"]').waitFor()
+    await page.locator('a[href="/next/workspace/convergence/today"]').waitFor()
     if (phase === 'create') {
       const seeded = await context.request.post('/api/workspaces', { headers, data: { name: 'Upgrade', slug: space } })
       assert.equal(seeded.status(), 201)

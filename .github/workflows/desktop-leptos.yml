@@ -172,7 +172,7 @@ jobs:
                   click(".po-page-head button")
                   enter("dialog[open] input", "Native desktop")
                   click("dialog[open] button[type=submit]")
-                  path = "/next/workspace/native-desktop/overview"
+                  path = "/next/workspace/native-desktop/today"
                   element(f'a[href="{path}"]')
                   check_preferences()
                   click(f'a[href="{path}"]')

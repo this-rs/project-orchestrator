@@ -31,7 +31,7 @@ async function signIn(browser) {
   const auth = await login
   assert(auth.ok(), 'password login failed')
   const headers = { Authorization: 'Bearer ' + (await auth.json()).token }
-  await page.locator('a[href="/next/workspace/convergence/overview"]').waitFor(visible)
+  await page.locator('a[href="/next/workspace/convergence/today"]').waitFor(visible)
   async function request(method, path, data) {
     const response = await context.request.fetch(path, { method, headers, data, timeout: 65000 })
     assert(response.ok(), method + ' ' + path + ' gave ' + response.status())

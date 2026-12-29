@@ -55,7 +55,8 @@ def check_dist(dist):
             wasm.append(name)
         else:
             require(re.fullmatch(r"(?:fonts/[^/]+\.(?:woff2|txt)|texts/[a-z]+\.json|"
-                                 r"logo-[0-9]+\.png|favicon\.ico|po(?:-[0-9a-f]+)?\.css|"
+                                 r"(?:logo-[0-9]+|app-(?:[0-9]+|apple))\.png|app\.webmanifest|favicon\.ico|"
+                                 r"(?:po|chat)(?:-[0-9a-f]+)?\.css|"
                                  r"po[-_]front(?:_bg\.wasm)?\.d\.ts)", name),
                     f"unexpected asset {name}")
     require(len(scripts) == len(wasm) == 1, "expected one Trunk module and one WASM binary")

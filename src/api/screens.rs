@@ -80,7 +80,7 @@ fn legacy(path: &str) -> Option<String> {
         _ => {
             if let Some(slug) = path.strip_prefix("/workspaces/") {
                 return (!slug.is_empty() && !slug.contains('/'))
-                    .then(|| format!("/next/workspace/{slug}/overview"));
+                    .then(|| format!("/next/workspace/{slug}/today"));
             }
             let rest = path.strip_prefix("/workspace/")?;
             if rest.is_empty() || rest.starts_with('/') {
@@ -89,7 +89,7 @@ fn legacy(path: &str) -> Option<String> {
             Some(if rest.contains('/') {
                 format!("/next/workspace/{rest}")
             } else {
-                format!("/next/workspace/{rest}/overview")
+                format!("/next/workspace/{rest}/today")
             })
         }
     }
@@ -251,8 +251,8 @@ mod tests {
             ("/vault", "/next/vault"),
             ("/code", "/next/?open=code"),
             ("/today", "/next/?open=today"),
-            ("/workspace/acme", "/next/workspace/acme/overview"),
-            ("/workspaces/acme", "/next/workspace/acme/overview"),
+            ("/workspace/acme", "/next/workspace/acme/today"),
+            ("/workspaces/acme", "/next/workspace/acme/today"),
             (
                 "/workspace/acme/notes/42?tab=a",
                 "/next/workspace/acme/notes/42?tab=a",

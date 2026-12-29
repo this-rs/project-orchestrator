@@ -209,6 +209,17 @@ impl Chat {
         self.shows(None);
     }
 
+    /// Asks something from a page, about nothing in particular: a conversation begins with it.
+    pub fn asks(&self, said: String) {
+        self.begins();
+        self.asked.set(Some(from_here::Question {
+            said,
+            about: None,
+            anchor: None,
+            project: None,
+        }));
+    }
+
     fn shows_aside(&self, which: Aside) {
         self.aside
             .update(|it| *it = (*it != Some(which)).then_some(which));

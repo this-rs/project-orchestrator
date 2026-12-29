@@ -563,6 +563,10 @@ jobs:
           { echo "| file | bytes | gzip |"; echo "|---|---|---|"
             for f in *.wasm *.js *.css; do echo "| $f | $(wc -c < "$f") | $(gzip -9c "$f" | wc -c) |"; done
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      # The package for the desktop admits the files that it knows, and is built only when it changes itself: a file that is
+      # added to the screens is refused here, and not the next time that somebody makes one.
+      - name: The package for the desktop admits these files
+        run: python3 -B desktop/leptos/check.py dist/next
 
   # ==========================================================================
   # Desktop - the Tauri crate compiles and its tests pass

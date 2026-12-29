@@ -27,7 +27,7 @@ async function qualify(browser) {
     assert.equal((await mode.json()).leptos_only, true)
     for (const [from,to] of [
       ['/', '/next/'], ['/login', '/next/'], ['/workspace-selector', '/next/'],
-      ['/workspace/convergence', '/next/workspace/convergence/overview'],
+      ['/workspace/convergence', '/next/workspace/convergence/today'],
       ['/workspace/convergence/notes?q=avant%20apres', '/next/workspace/convergence/notes?q=avant%20apres'],
       ['/plans', '/next/?open=plans'],
     ]) {
@@ -47,8 +47,8 @@ async function qualify(browser) {
   const auth = await login
   assert(auth.ok(), 'password login failed')
   const headers = { Authorization: 'Bearer '+(await auth.json()).token }
-  const route = '/next/workspace/reprise/overview'
-  await page.locator('a[href="/next/workspace/convergence/overview"]').waitFor(visible)
+  const route = '/next/workspace/reprise/today'
+  await page.locator('a[href="/next/workspace/convergence/today"]').waitFor(visible)
   await page.locator('.po-page-head button').click()
   const form = page.locator('dialog[open]')
   await form.locator('input').nth(0).fill('Équipe avant')
@@ -56,6 +56,8 @@ async function qualify(browser) {
   await form.locator('textarea').fill('Une description persistante')
   await form.locator('button[type=submit]').click()
   await page.locator('a[href="'+route+'"]').click()
+  await page.getByRole('heading', { name: 'Today', exact: true }).waitFor(visible)
+  await page.locator('.po-nav a[href="/next/workspace/reprise/overview"]').click()
   await page.getByRole('heading', { name: 'Équipe avant', exact: true }).waitFor(visible)
   const old = await (await api.get('/api/workspaces/reprise', {headers})).json()
   assert(old.id && old.slug === 'reprise')
@@ -63,7 +65,7 @@ async function qualify(browser) {
   await form.locator('input').fill('Équipe après')
   await form.locator('button[type=submit]').click()
   await page.getByRole('heading', { name: 'Équipe après', exact: true }).waitFor(visible)
-  await page.goto('/workspace/convergence')
+  await page.goto('/workspace/convergence/overview')
   await page.locator('.po-page .po-row-link').filter({ hasText: 'Ws Proof' }).waitFor(visible)
   const paths = await page.locator('.po-shell a[href]').evaluateAll(nodes => nodes.map(n => n.getAttribute('href')))
   assert(paths.length >= 8 && paths.every(p => p.startsWith('/next/')), JSON.stringify(paths))

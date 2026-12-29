@@ -1,87 +1,39 @@
 //! What happens now in a workspace: who waits for an answer, what stopped, what works, and all that is done, line by line.
 //! And the address of a conversation, that is read in the chat, over every page.
 
-mod bands;
+pub mod bands;
 mod journal;
+pub mod now;
 pub mod runs;
-mod waits;
-
-use std::collections::HashMap;
+pub mod waits;
 
 use leptos::prelude::*;
 use po_contract::activity::ActivitySnapshot;
-use po_contract::attention::{AttentionResponse, RunnerState, RunnerStatus, Thread};
 use po_contract::conversations::ConversationSeen;
-use po_contract::events::EntityType;
 use po_contract::workspaces::ProjectSeen;
 use uuid::Uuid;
 
-use self::bands::Bands;
 use self::journal::{IsLive, Journal, Names};
-use self::runs::{AllThatRuns, apart};
-use self::waits::{Request, StoppedOnes, ToRead};
+use self::now::{Now, goes_to};
 use super::one::named_here;
-use crate::api::{self, Asked, Failure, encoded, with_query};
+use crate::api::{self, Asked, Failure, encoded};
 use crate::chat::{Chat, List, View, asked};
-use crate::live::{self, Line};
+use crate::live::Line;
 use crate::nav::Concept;
-use crate::reading::{Reading, Shape, reading};
 use crate::shell::Here;
-use crate::ui::{Empty, Page, RowsToCome, Section, TryAgain};
+use crate::ui::{Page, Section, TryAgain};
 use crate::{tr, trn};
 
 /// What asks for somebody first, then what stopped, then what goes on by itself.
 #[component]
 pub fn Activity() -> impl IntoView {
-    let (here, live) = (Here::using(), live::using());
-    let within = move |at: &str| with_query(at, &[("workspace_slug", Some(&*here.slug.read()))]);
-    let attention: Reading<AttentionResponse> = reading(move || {
-        live.follow(EntityType::AttentionChanged);
-        live.follow(EntityType::Decision);
-        let at = within("/api/attention");
-        async move { api::get(&at).await }
-    });
-    let running: Reading<ActivitySnapshot> = reading(move || {
-        for what in [
-            EntityType::Runner,
-            EntityType::ProtocolRun,
-            EntityType::ChatSession,
-        ] {
-            live.follow(what);
-        }
-        let at = within("/api/activity/snapshot");
-        async move { api::get(&at).await }
-    });
-    let bands = Memo::new(move |_| attention.ready().map(|it| Bands::of(&it)));
-    let asked = Memo::new(move |_| bands.get().map(|it| it.asked).unwrap_or_default());
-    let stopped = Memo::new(move |_| bands.get().map(|it| it.stopped).unwrap_or_default());
-    let to_read = Memo::new(move |_| bands.get().map(|it| it.to_read).unwrap_or_default());
-    let runner = Memo::new(move |_| {
-        let free = RunnerState {
-            status: RunnerStatus::Free,
-            busy_with: None,
-        };
-        attention.ready().map_or(free, |it| it.runner)
-    });
-    let waves = Memo::new(move |_| {
-        let threads = attention.ready().map(|it| it.threads).unwrap_or_default();
-        let of = |it: Thread| Some((it.plan?.id, it.waves));
-        threads
-            .into_iter()
-            .filter_map(of)
-            .collect::<HashMap<_, _>>()
-    });
-    let again = Callback::new(move |()| {
-        attention.again();
-        running.again();
-    });
-    let now = Memo::new(move |_| running.ready().map(apart));
-    let works = Memo::new(move |_| now.read().as_ref().map_or(0, |it| it.counts.total));
+    let here = Here::using();
+    let now = Now::read(false);
     let line = RwSignal::new(Line::Opening);
     // What an event of the journal does not name: what works says it, and what has ended since keeps its name.
     let known = RwSignal::new(Names::new());
     Effect::new(move |_| {
-        if let Some(now) = running.ready() {
+        if let Some(now) = now.snapshot() {
             known.update(|names| names.extend(names_in(now)));
         }
     });
@@ -94,15 +46,10 @@ pub fn Activity() -> impl IntoView {
     // What the page has, in one line; each word leads to its part.
     let sums = move || {
         let part = |to: &'static str, class: &'static str, n: usize, says: String| {
-            let goes = move |_| {
-                if let Some(part) = document().get_element_by_id(to) {
-                    part.scroll_into_view();
-                }
-            };
-            (n > 0).then(|| view! { <button type="button" class=format!("po-now-sum {class}") on:click=goes>{says}</button> })
+            (n > 0).then(|| view! { <button type="button" class=format!("po-now-sum {class}") on:click=move |_| goes_to(to)>{says}</button> })
         };
-        let (asks, stops) = (asked.read().len(), stopped.read().len());
-        let (goes, reads) = (works.get(), to_read.read().len());
+        let (asks, stops) = (now.asked.read().len(), now.stopped.read().len());
+        let (goes, reads) = (now.works.get(), now.to_read.read().len());
         view! {
             {part("asked", "po-now-sum--asked", asks, trn!("front.now.sum.asked.one", "front.now.sum.asked.other", asks))}
             {part("stopped", "", stops, trn!("front.now.sum.stopped.one", "front.now.sum.stopped.other", stops))}
@@ -110,65 +57,14 @@ pub fn Activity() -> impl IntoView {
             {part("to-read", "", reads, trn!("front.now.sum.read.one", "front.now.sum.read.other", reads))}
         }
     };
-    // Something could not be read: what is not there may only be unknown.
-    let missing = move || {
-        let errors = attention.ready()?.source_errors;
-        let what: Vec<_> = errors.into_iter().map(|it| it.source).collect();
-        let says = tr!("front.now.incomplete", what = what.join(", "));
-        (!what.is_empty()).then(|| view! { <p class="po-hint" role="status">{says}</p> })
-    };
-    let failed = move |why: Failure| view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> };
-    // What one types in an answer stays when something else changes: only another shape is drawn again.
-    let asking = Memo::new(move |_| attention.state.with(|it| Shape::of(it, |_| false)));
-    let going = Memo::new(move |_| {
-        let is_nothing = |it: &ActivitySnapshot| it.counts.total == 0;
-        running.state.with(|it| Shape::of(it, is_nothing))
-    });
-    let asks = move || {
-        match asking.get() {
-        Shape::Waiting => view! { <RowsToCome rows=2 /> }.into_any(),
-        Shape::Failed(why) => failed(why).into_any(),
-        Shape::Nothing | Shape::Something => view! {
-            {missing}
-            <Show when=move || !asked.read().is_empty()>
-                <Section title=tr!("front.now.asked") says=tr!("front.now.askedSays") count=Signal::derive(move || Some(asked.read().len()))>
-                    <ul class="po-waits" id="asked" aria-label=tr!("front.now.asked")>
-                        <For each=move || asked.get() key=|it| it.request.request_id.clone() let(it)><Request it=it again=again /></For>
-                    </ul>
-                </Section>
-            </Show>
-            <Show when=move || !stopped.read().is_empty()>
-                <Section title=tr!("front.now.stopped") count=Signal::derive(move || Some(stopped.read().len()))>
-                    <div id="stopped"><StoppedOnes all=stopped runner=runner again=again /></div>
-                </Section>
-            </Show>
-        }
-        .into_any(),
-    }
-    };
-    let goes = move || match going.get() {
-        Shape::Waiting => view! { <RowsToCome rows=3 /> }.into_any(),
-        Shape::Failed(why) => failed(why).into_any(),
-        Shape::Nothing => view! {
-            <Empty title=tr!("activity.hub.emptyTitle") says=tr!("activity.hub.emptyDescription") />
-        }
-        .into_any(),
-        Shape::Something => view! { <AllThatRuns now=now waves=waves /> }.into_any(),
-    };
     let workspace = move || here.slug.get();
     view! {
         <Page title=Concept::Activity.name() says=tr!("nomenclature.activity.description")
             action=ViewFnOnce::from(move || view! { <IsLive line=line /> })
             under=ViewFnOnce::from(move || view! { <p class="po-now-sums">{sums}</p> })>
-            {asks}
-            <Section title=tr!("front.now.running") count=Signal::derive(move || Some(works.get()).filter(|n| *n > 0))>
-                <div id="running">{goes}</div>
-            </Section>
-            <Show when=move || !to_read.read().is_empty()>
-                <Section title=tr!("front.now.toRead") says=tr!("front.now.toReadSays") count=Signal::derive(move || Some(to_read.read().len()))>
-                    <div id="to-read"><ToRead all=to_read again=again /></div>
-                </Section>
-            </Show>
+            {now.asks()}
+            {now.goes()}
+            {now.reads(usize::MAX)}
             <Section title=tr!("activity.hub.log")>
                 {move || view! { <Journal workspace=workspace() line=line names=names /> }}
             </Section>

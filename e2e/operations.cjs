@@ -24,7 +24,7 @@ async function run(browser) {
     const url = new URL(r.url())
     if (r.resourceType() === 'script' || url.pathname.startsWith('/assets/')) scripts.add(url.pathname)
   })
-  await page.goto('/workspace/convergence')
+  await page.goto('/workspace/convergence/overview')
   await page.locator('input[type=email]').fill(env.PO_TEST_EMAIL)
   await page.locator('input[type=password]').fill(env.PO_TEST_PASSWORD)
   const login = page.waitForResponse(r => r.url().endsWith('/auth/login'))

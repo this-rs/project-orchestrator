@@ -209,68 +209,122 @@ fn RunRow(run: PlanRunSeen, again: Callback<()>) -> impl IntoView {
 }
 
 /// The plans that one can start: those that were accepted, and those that were begun and that nothing carries out now.
-#[component]
-fn Ready(
+#[derive(Clone, Copy)]
+pub struct ToStart {
     plans: Paged<PlanSeen>,
-    /// The plans of the runs that go on.
-    #[prop(into)]
-    at_work: Signal<HashSet<Uuid>>,
+    pub all: Memo<Vec<PlanSeen>>,
+    /// How many there are, those that are not shown yet with them.
+    pub count: Signal<usize>,
     /// One is started: which one.
     starts: RwSignal<Option<PlanSeen>>,
-) -> impl IntoView {
-    let here = Here::using();
-    let done = how_far("plan", move || plans.ids());
-    let all = Memo::new(move |_| {
-        let at_work = at_work.read();
-        let known = plans.state.with(|state| match state {
-            Answer::Ready(pages) => pages.items.clone(),
-            _ => Vec::new(),
+}
+
+impl ToStart {
+    /// `but`: the plans that are carried out, or that are shown elsewhere on the page.
+    pub fn read(
+        words: impl Fn() -> String + Copy + Send + Sync + 'static,
+        but: impl Fn(Uuid) -> bool + Copy + Send + Sync + 'static,
+    ) -> Self {
+        let here = Here::using();
+        let plans: Paged<PlanSeen> = listed_at(READY, vec![EntityType::Plan], move || {
+            let query = vec![
+                ("workspace_slug", here.slug.get()),
+                ("status", "approved,in_progress".to_string()),
+                ("search", words()),
+            ];
+            ("/api/plans".to_string(), query)
         });
-        let waits = known.into_iter().filter(|it| !at_work.contains(&it.id));
-        waits.collect::<Vec<_>>()
-    });
-    let row = move |plan: PlanSeen| {
-        let (id, project) = (plan.id, plan.project_id);
-        let kept = StoredValue::new(plan.clone());
-        let label = tr!(
-            "front.automation.startOf",
-            name = plan.title.trim().to_string()
-        );
-        let (status, priority) = (plan.status.clone(), plan.priority);
-        view! {
-            <Row title=plan.title href=here.one(Concept::Plans, id) says=words::gist(&plan.description)
-                facts=ViewFnOnce::from(move || view! {
-                    {shown(&status)}
-                    <Priority of=Some(priority) />
-                    <Done of=of_it(done, id) />
-                    <InProject id=project />
-                })
-                menu=ViewFnOnce::from(move || view! {
-                    <button type="button" class="vw-bouton vw-bouton--petit po-row-does" aria-label=label
-                        on:click=move |_| starts.set(Some(kept.get_value()))>
-                        {icon(lu::LuPlay)}{tr!("siteOps.runTargetDialog.launch")}
-                    </button>
-                }) />
+        let all = Memo::new(move |_| {
+            let known = plans.state.with(|state| match state {
+                Answer::Ready(pages) => pages.items.clone(),
+                _ => Vec::new(),
+            });
+            let waits = known.into_iter().filter(|it| !but(it.id));
+            waits.collect::<Vec<_>>()
+        });
+        // Those that are left out are read with the others: they are not of what waits.
+        let count = Signal::derive(move || {
+            let shown = all.read().len();
+            let read = plans.ids().len();
+            plans.total().unwrap_or_default().saturating_sub(read) + shown
+        });
+        Self {
+            plans,
+            all,
+            count,
+            starts: RwSignal::new(None),
         }
-    };
-    // Those that work now are read with the others: they are not of what waits.
-    let count = Signal::derive(move || {
-        let shown = all.read().len();
-        let read = plans.ids().len();
-        plans.total().unwrap_or_default().saturating_sub(read) + shown
-    });
-    let are_more = Memo::new(move |_| plans.total().is_some_and(|all| plans.ids().len() < all));
-    view! {
-        <Show when=move || !all.read().is_empty()>
-            <ListGroup title=tr!("pipeline.dashboard.ready") says=tr!("pipeline.dashboard.readyDescription") count=count>
-                <Each of=all row=row />
-            </ListGroup>
+    }
+
+    /// `is_taken`: another plan runs, and only one does at a time.
+    pub fn rows(self, is_taken: Signal<bool>) -> impl IntoView {
+        let (here, plans, starts) = (Here::using(), self.plans, self.starts);
+        let done = how_far("plan", move || plans.ids());
+        let row = move |plan: PlanSeen| {
+            let (id, project) = (plan.id, plan.project_id);
+            let kept = StoredValue::new(plan.clone());
+            let label = tr!(
+                "front.automation.startOf",
+                name = plan.title.trim().to_string()
+            );
+            let (status, priority) = (plan.status.clone(), plan.priority);
+            view! {
+                <Row title=plan.title href=here.one(Concept::Plans, id) says=words::gist(&plan.description)
+                    facts=ViewFnOnce::from(move || view! {
+                        {shown(&status)}
+                        <Priority of=Some(priority) />
+                        <Done of=of_it(done, id) />
+                        <InProject id=project />
+                    })
+                    menu=ViewFnOnce::from(move || view! {
+                        <button type="button" class="vw-bouton vw-bouton--petit po-row-does" aria-label=label disabled=is_taken
+                            on:click=move |_| starts.set(Some(kept.get_value()))>
+                            {icon(lu::LuPlay)}{tr!("siteOps.runTargetDialog.launch")}
+                        </button>
+                    }) />
+            }
+        };
+        view! { <Each of=self.all row=row /> }
+    }
+
+    pub fn more(self) -> impl IntoView {
+        let plans = self.plans;
+        let are_more = Memo::new(move |_| plans.total().is_some_and(|all| plans.ids().len() < all));
+        view! {
             <Show when=move || are_more.get()>
                 <button type="button" class="vw-bouton vw-bouton--petit po-more" on:click=move |_| plans.more()>
                     {tr!("ui.loadMore.more")}
                 </button>
             </Show>
-        </Show>
+        }
+    }
+
+    /// How the one that is started is carried out, and by whom. It is looked at once it runs.
+    pub fn sheet(self) -> impl IntoView {
+        let (here, starts) = (Here::using(), self.starts);
+        let go = StoredValue::new_local(use_navigate());
+        move || {
+            let plan = starts.get()?;
+            let open = RwSignal::new(true);
+            Effect::new(move |_| {
+                if !open.get() {
+                    starts.set(None);
+                }
+            });
+            let slug = here
+                .projects
+                .known()
+                .and_then(|all| all.into_iter().find(|it| Some(it.id) == plan.project_id))
+                .map(|it| it.slug);
+            let page = here.one(Concept::Plans, plan.id);
+            let started = Callback::new(move |()| {
+                let to = format!("{}/runner", page.get_untracked());
+                go.try_with_value(|go| go(nav::within(&to), NavigateOptions::default()));
+            });
+            Some(
+                view! { <Start plan=plan.id title=plan.title project=slug open=open on_done=started /> },
+            )
+        }
     }
 }
 
@@ -325,15 +379,10 @@ pub fn Automation() -> impl IntoView {
         go_on.map(|it| it.plan_id).collect::<HashSet<_>>()
     });
 
-    let ready: Paged<PlanSeen> = listed_at(READY, vec![EntityType::Plan], move || {
-        let query = vec![
-            ("workspace_slug", here.slug.get()),
-            ("status", "approved,in_progress".to_string()),
-            ("search", looked_for.read().trim().to_string()),
-        ];
-        ("/api/plans".to_string(), query)
-    });
-    let starts = RwSignal::new(None::<PlanSeen>);
+    let ready = ToStart::read(
+        move || looked_for.read().trim().to_string(),
+        move |id| at_work.read().contains(&id),
+    );
 
     let statuses = RUN_IS.map(|it| Choice::new(it, run_is(it).1));
     let statuses = StoredValue::new(with_all(tr!("pipeline.dashboard.status.all"), statuses));
@@ -394,31 +443,14 @@ pub fn Automation() -> impl IntoView {
     // What only waits comes before what is over: it is what one can do here.
     let waits = move || {
         let is_it = status.read().is_empty() && !matches!(shape.get(), Shape::Waiting);
-        is_it.then(|| view! { <Ready plans=ready at_work=at_work starts=starts /> })
-    };
-    let go = StoredValue::new_local(use_navigate());
-    let start = move || {
-        let plan = starts.get()?;
-        let open = RwSignal::new(true);
-        Effect::new(move |_| {
-            if !open.get() {
-                starts.set(None);
-            }
-        });
-        let slug = here
-            .projects
-            .known()
-            .and_then(|all| all.into_iter().find(|it| Some(it.id) == plan.project_id))
-            .map(|it| it.slug);
-        // One that is started is looked at.
-        let page = here.one(Concept::Plans, plan.id);
-        let started = Callback::new(move |()| {
-            let to = format!("{}/runner", page.get_untracked());
-            go.try_with_value(|go| go(nav::within(&to), NavigateOptions::default()));
-        });
-        Some(
-            view! { <Start plan=plan.id title=plan.title project=slug open=open on_done=started /> },
-        )
+        is_it.then(|| view! {
+            <Show when=move || !ready.all.read().is_empty()>
+                <ListGroup title=tr!("pipeline.dashboard.ready") says=tr!("pipeline.dashboard.readyDescription") count=ready.count>
+                    {ready.rows(Signal::stored(false))}
+                </ListGroup>
+                {ready.more()}
+            </Show>
+        })
     };
     view! {
         <Page title=Concept::Automation.name() says=tr!("nomenclature.automation.description")
@@ -439,7 +471,7 @@ pub fn Automation() -> impl IntoView {
                 </button>
             </Show>
         </Page>
-        {start}
+        {ready.sheet()}
     }
 }
 

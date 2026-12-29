@@ -30,6 +30,34 @@ pub fn Gauges(all: Vec<Gauge>) -> impl IntoView {
     view! { <dl class="po-gauges">{all.into_iter().map(one).collect_view()}</dl> }
 }
 
+/// The parts of a whole, round what one reads of it. It says nothing that the words beside it do not.
+#[component]
+pub fn Ring(
+    /// How many each has, in the order in which they go round.
+    parts: Vec<(usize, Tone)>,
+    whole: usize,
+    children: Children,
+) -> impl IntoView {
+    // So long is its circle: a hundredth of it is one.
+    const RADIUS: f64 = 100.0 / std::f64::consts::TAU;
+    let mut from = 0.0;
+    let arc = |(n, tone): (usize, Tone)| {
+        let share = 100.0 * n as f64 / whole.max(1) as f64;
+        let (dash, start) = (format!("{share:.3} 100"), format!("{:.3}", -from));
+        from += share;
+        (n > 0).then(|| {
+            view! { <circle class=tone.class() cx="20" cy="20" r=RADIUS stroke-dasharray=dash stroke-dashoffset=start /> }
+        })
+    };
+    let arcs = parts.into_iter().map(arc).collect_view();
+    view! {
+        <div class="po-ring">
+            <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r=RADIUS />{arcs}</svg>
+            <b>{children()}</b>
+        </div>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

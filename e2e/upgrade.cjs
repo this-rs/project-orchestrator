@@ -47,10 +47,12 @@ async function verify(browser) {
   await page.locator('input[type=email]').fill(credentials.email)
   await page.locator('input[type=password]').fill(credentials.password)
   await page.locator('form button[type=submit]').click()
-  await link('/next' + workspace + '/overview', 'Upgrade')
+  await link('/next' + workspace + '/today', 'Upgrade')
   assert(wasm.some(path => path.startsWith('/next/')), 'missing Leptos WASM')
 
-  await legacy(workspace, '/next' + workspace + '/overview')
+  await legacy(workspace, '/next' + workspace + '/today')
+  await title('Today')
+  await legacy(workspace + '/overview', '/next' + workspace + '/overview')
   await title('Upgrade')
   await link('/next' + workspace + '/projects/fixture', 'Fixture')
 

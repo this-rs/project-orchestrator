@@ -14,14 +14,14 @@ With both frontends installed, mixed mode keeps React on the original paths and 
 | `/login`, `/workspace-selector` | `/next/` | Session state selects login or the picker. #1614 exercised password sign-in. |
 | `/auth/callback` | Original address | Serves the Leptos shell in place, keeping the provider code in the browser URL. A live OAuth flow remains unverified. |
 | `/setup` | `/next/` | A configured server redirects to the picker. On an unconfigured server Leptos shows the operator instructions and can recheck setup status. [First boot](../../e2e/firstboot.cjs) tests that the browser cannot write configuration. The native wizard is separate. |
-| `/today` | `/next/?open=today` | Select a workspace to open its day plan. The former global view spans workspaces. |
+| `/today` | `/next/?open=today` | Select a workspace to open its day. React's page spans workspaces: here, the day of a workspace says what waits in the others, and leads to them. |
 | `/settings` | `/next/settings` | #1616 personal model settings and server delegation limit; the address of the server for a phone, with the code to scan. Native desktop preferences remain outside scope. |
 | `/providers` | `/next/providers` | The list asks each provider how it is. One is added in one form (ten presets, among them the Anthropic API, which React does not offer): its key goes to the vault and is granted to it in the same press, then a trial says whether a model calls a tool. `/next/providers/:id` replaces `?instance=`: state and remedies, key and until when it is read, models, projects and conversations outside any that may use it, roles, edit, delete. Still in React: rate limits, aliases, model policy, routing, network tools, the core on its own model. [settings.cjs](../../e2e/settings.cjs) drives it. |
 | `/vault` | `/next/vault` | Making it, opening it, locking it; secrets by name, added, replaced and deleted; who may read each and until when, given and taken back; what agents ask for. No value is ever shown. A form that needs the vault asks for the passphrase itself. |
 | `/workspaces` | `/next/` | Opens the picker. React could open projects in the last workspace. |
-| `/workspaces/:slug` | `/next/workspace/:slug/overview` | Uses the supplied slug. The React legacy redirect relied on stored workspace state. |
+| `/workspaces/:slug` | `/next/workspace/:slug/today` | Uses the supplied slug. The React legacy redirect relied on stored workspace state. |
 | `/projects`, `/plans`, `/tasks`, `/notes`, `/milestones`, `/code` | `/next/?open=<section>` | The user chooses a workspace before opening that section. #1614 checked the `/plans` redirect. |
-| `/workspace/:slug` | `/next/workspace/:slug/overview` | React selected Today. #1614 checked Overview. The direct Leptos index `/next/workspace/:slug` selects Decisions. |
+| `/workspace/:slug` | `/next/workspace/:slug/today` | The day, as in React: the picker, the switch of workspace and the index `/next/workspace/:slug` open it too. |
 
 ## What `/next/` offers while both clients are installed
 
@@ -37,7 +37,7 @@ Read each suffix under `/workspace/:slug/` in React and `/next/workspace/:slug/`
 | `projects`, `projects/:projectSlug` | Projects, Project | Software and work project forms. Verify create and edit in each mode. |
 | `milestones`, `milestones/:milestoneId` | Objectives, ObjectiveOfWorkspace | Workspace objective status and plan links. |
 | `project-milestones/:milestoneId` | ObjectiveOfProject | Project milestones use a separate API. |
-| `today` | Today | The day of the account in the order one wants, what is in progress, the next task of each plan in progress, what is blocked and by what, the other tasks page by page. Reads cost what the day holds, not what the workspace does. Missing from React's page: live agents, plans to launch, charts, the ask bar. |
+| `today` | Today | At the level of React, and in its place in the menu. The day in one sentence, and where to begin: the assistants that wait for an answer, then what stopped and can go on, then what one planned; how far the plans that are followed are; what waits in the other workspaces. Requests are answered there, by the same cards as in Activity. The day in the order one wants, its next task begun there, what is done folded, and what is planned elsewhere counted. One list at a time of the rest: the next task of each plan in progress, what is in progress, the plans to start, what is blocked and by what, the other tasks. What goes on, and what is only to be read. A question asked there begins a conversation beside the page. Any other day by its date. Reads cost what the day holds, not what the workspace does. Not there: the core of the self, that React shows on this page too. [activity.cjs](../../e2e/activity.cjs) |
 | `trajectory` | Trajectory | Plan progress timeline. #1615 checks rendering. Analytics remain unverified. |
 | `architecture` | Architecture | Language and module counts, orphan detection. |
 | `documents` | Documents | Upload, download and deletion. Available parsers depend on binary features. |
