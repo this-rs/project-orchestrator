@@ -6191,11 +6191,11 @@ impl ChatManager {
                             match sessions.get(&session_id) {
                                 Some(session) => {
                                     let is_streaming = session.is_streaming.load(Ordering::SeqCst);
-                                    let text = session.streaming_text.lock().await.clone();
+                                    let text = session.streaming_text.lock().await;
                                     let events = session.streaming_events.lock().await.clone();
                                     Some(crate::events::StreamingSnapshot {
                                         is_streaming,
-                                        partial_text: text,
+                                        partial_text: text.clone(),
                                         events,
                                     })
                                 }
@@ -16572,7 +16572,7 @@ impl ChatManager {
     /// Get a snapshot of the current streaming state for mid-stream join.
     ///
     /// Returns `(is_streaming, accumulated_text, streaming_events)`.
-    /// - `accumulated_text`: all stream_delta text since the current stream started
+    /// - `accumulated_text`: what came word by word and is in none of the events yet, read with them
     /// - `streaming_events`: all structured events (ToolUse, ToolResult, AssistantText, etc.)
     ///   since the current stream started, excluding StreamDelta (which is in accumulated_text)
     ///
@@ -16580,19 +16580,18 @@ impl ChatManager {
     /// in-progress assistant turn, including tool calls.
     pub async fn get_streaming_snapshot(&self, session_id: &str) -> (bool, String, Vec<ChatEvent>) {
         if let Some(handle) = self.agent_runtime.get(session_id).await {
-            return (
-                handle.is_streaming.load(Ordering::SeqCst),
-                handle.streaming_text.lock().await.clone(),
-                handle.streaming_events.lock().await.clone(),
-            );
+            let is_streaming = handle.is_streaming.load(Ordering::SeqCst);
+            let text = handle.streaming_text.lock().await;
+            let events = handle.streaming_events.lock().await.clone();
+            return (is_streaming, text.clone(), events);
         }
         let sessions = self.active_sessions.read().await;
         match sessions.get(session_id) {
             Some(session) => {
                 let is_streaming = session.is_streaming.load(Ordering::SeqCst);
-                let text = session.streaming_text.lock().await.clone();
+                let text = session.streaming_text.lock().await;
                 let events = session.streaming_events.lock().await.clone();
-                (is_streaming, text, events)
+                (is_streaming, text.clone(), events)
             }
             None => (false, String::new(), Vec::new()),
         }
@@ -21085,10 +21084,13 @@ impl ChatManager {
                         msg = sub.next() => {
                             let Some(msg) = msg else { break };
                             let Some(reply_to) = msg.reply else { continue };
-                            let snapshot = crate::events::StreamingSnapshot {
-                                is_streaming: handle.is_streaming.load(Ordering::SeqCst),
-                                partial_text: handle.streaming_text.lock().await.clone(),
-                                events: handle.streaming_events.lock().await.clone(),
+                            let snapshot = {
+                                let text = handle.streaming_text.lock().await;
+                                crate::events::StreamingSnapshot {
+                                    is_streaming: handle.is_streaming.load(Ordering::SeqCst),
+                                    partial_text: text.clone(),
+                                    events: handle.streaming_events.lock().await.clone(),
+                                }
                             };
                             if let Ok(payload) = serde_json::to_vec(&snapshot) {
                                 let _ = nats.publish(&reply_to, payload).await;
