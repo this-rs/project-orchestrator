@@ -335,7 +335,12 @@ diagrams:
       - "backend:src/bin/mcp_server.rs"
   - name: po-mcp-federation
     owner: theotime
-    status: planned
+    status: verified
+    file: docs/diagrams/po-mcp-federation.mmd
+    # Arbitrage : l'etage du chat qui dit au modele quels outils d'autrui existent appartient
+    # a la federation, pas a po-chat-* : il ne fait que lire le registre, et il n'a de sens
+    # qu'avec lui. Les routes (src/modules/federation.rs) restent a po-modules, comme tous
+    # les domaines ; l'appel d'un outil distant (src/mcp/handlers.rs) reste a po-mcp.
     covers:
       - "backend:src/mcp_federation/**"
       - "backend:src/chat/stages/mcp_federation_stage.rs"
