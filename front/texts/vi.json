@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "Chưa xem tin nhắn nào kể từ khi máy chủ khởi động.",
  "front.routing.oldest": "Cũ nhất",
  "front.routing.onSays": "Khi tắt, nó không tìm gì và không thu thập gì.",
- "front.routing.onlyLooks": "Hiện tại nó chỉ đo: điều nó tìm thấy không thay đổi những gì trợ lý nhận được.",
+ "front.routing.onlyLooks": "Điều nó tìm thấy bổ sung công cụ cho trợ lý. Nó không bao giờ bớt đi, cũng không vượt qua quy tắc nào.",
  "front.routing.says": "Với mỗi tin nhắn, tìm trong các cuộc trò chuyện trước đây một cuộc tương tự đã kết thúc tốt.",
  "front.routing.sinceItStarted": "Kể từ khi máy chủ khởi động.",
  "front.routing.untilItStops": "Các thiết lập này có hiệu lực đến khi máy chủ dừng. Thiết lập lúc khởi động nằm trong cấu hình (neural_routing).",

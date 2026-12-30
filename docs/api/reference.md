@@ -3503,7 +3503,7 @@ What the conversations did, step by step, and the router that learns from it.
 | `GET /api/neural-routing/status` | `enabled`, `mode`, `policy_ready` (a trained model is there: without one, `full` does what `nn` does), `collecting`, `cpu_guard_paused`, `metrics` |
 | `GET /api/neural-routing/config` | Everything that it follows |
 | `PUT /api/neural-routing/config` | `enabled`, `mode`, `inference_timeout_ms`, `nn_fallback`, `collection_enabled`, `collection_buffer_size`, `nn_top_k`, `nn_min_similarity`, `nn_max_route_age_days`: what is not said does not change |
-| `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them |
+| `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them. On, each message is read once by the embedding provider: what is kept of the conversation carries it, and the tool groups that a conversation resembling it used are added to what the rules chose — never over them, and nothing is taken away |
 | `PUT /api/neural-routing/mode` | `{"mode": "nn"}` or `{"mode": "full"}` |
 
 What it is told lasts until the server stops: what it does when it starts is in `config.yaml` (`neural_routing`).

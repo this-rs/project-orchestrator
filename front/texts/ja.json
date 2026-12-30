@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "サーバーの起動以降、まだメッセージを調べていません。",
  "front.routing.oldest": "最も古いもの",
  "front.routing.onSays": "オフのときは何も探さず、何も収集しません。",
- "front.routing.onlyLooks": "今のところ計測だけです。見つけたものはアシスタントに渡す内容を変えません。",
+ "front.routing.onlyLooks": "見つけたものはアシスタントに渡す道具を増やします。減らすことも、規則を越えることもありません。",
  "front.routing.says": "メッセージごとに、似ていてうまくいった過去の会話を探します。",
  "front.routing.sinceItStarted": "サーバーの起動以降。",
  "front.routing.untilItStops": "この設定はサーバーが停止するまで有効です。起動時の値は構成（neural_routing）にあります。",

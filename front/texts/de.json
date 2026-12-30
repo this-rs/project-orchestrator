@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "Seit dem Start des Servers wurde keine Nachricht betrachtet.",
  "front.routing.oldest": "Höchstes Alter",
  "front.routing.onSays": "Ausgeschaltet sucht es nichts, und nichts wird gesammelt.",
- "front.routing.onlyLooks": "Vorerst misst es nur: Was es findet, ändert nicht, was ein Assistent bekommt.",
+ "front.routing.onlyLooks": "Was es findet, fügt dem, was ein Assistent bekommt, Werkzeuge hinzu. Es nimmt nie welche weg und übergeht keine Regel.",
  "front.routing.says": "Sucht zu jeder Nachricht unter den früheren Gesprächen ein ähnliches, das gut ausging.",
  "front.routing.sinceItStarted": "Seit dem Start des Servers.",
  "front.routing.untilItStops": "Diese Einstellungen gelten, bis der Server stoppt. Die beim Start stehen in seiner Konfiguration (neural_routing).",

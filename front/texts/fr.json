@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "Aucun message n’a été regardé depuis le démarrage du serveur.",
  "front.routing.oldest": "Ancienneté au plus",
  "front.routing.onSays": "Désactivé, il ne cherche rien et rien n’est collecté.",
- "front.routing.onlyLooks": "Pour l’instant, il ne fait que mesurer : ce qu’il trouve ne change pas ce qu’un assistant reçoit.",
+ "front.routing.onlyLooks": "Ce qu’il trouve ajoute des outils à ce que reçoit un assistant. Il n’en retire jamais, et ne passe aucune règle.",
  "front.routing.says": "À chaque message, cherche parmi les conversations passées celle qui lui ressemble et qui a bien fini.",
  "front.routing.sinceItStarted": "Depuis le démarrage du serveur.",
  "front.routing.untilItStops": "Ces réglages tiennent jusqu’à l’arrêt du serveur. Ceux du démarrage sont dans sa configuration (neural_routing).",

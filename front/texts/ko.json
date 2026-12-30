@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "서버가 시작된 이후 살펴본 메시지가 없습니다.",
  "front.routing.oldest": "최대 기간",
  "front.routing.onSays": "끄면 아무것도 찾지 않고 아무것도 수집하지 않습니다.",
- "front.routing.onlyLooks": "지금은 측정만 합니다. 찾은 내용이 어시스턴트가 받는 것을 바꾸지 않습니다.",
+ "front.routing.onlyLooks": "찾은 것은 어시스턴트가 받는 도구를 늘립니다. 줄이거나 규칙을 넘지 않습니다.",
  "front.routing.says": "메시지마다 비슷하면서 잘 끝난 과거 대화를 찾습니다.",
  "front.routing.sinceItStarted": "서버가 시작된 이후.",
  "front.routing.untilItStops": "이 설정은 서버가 멈출 때까지 유지됩니다. 시작 값은 구성(neural_routing)에 있습니다.",

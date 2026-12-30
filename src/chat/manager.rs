@@ -6912,6 +6912,66 @@ impl ChatManager {
         .await
     }
 
+    /// The tool groups that conversations resembling this one used. A suggestion drawn from
+    /// what went well before: nothing is taken from one that came to nothing, and the router
+    /// drops whatever the FSM does not allow. Nothing is taken away by it.
+    async fn what_worked_before(
+        &self,
+        router: &Arc<tokio::sync::RwLock<neural_routing_runtime::DualTrackRouter>>,
+        said: &[f32],
+    ) -> Vec<super::prompt_sections::ToolRefGroupId> {
+        use super::prompt_sections::ToolRefGroupId;
+        let router = router.read().await;
+        let at_most = router.config().inference.timeout_ms;
+        let looked = tokio::time::timeout(
+            std::time::Duration::from_millis(at_most),
+            neural_routing_runtime::Router::route(&*router, said),
+        )
+        .await;
+        let route = match looked {
+            Ok(Ok(Some(route))) => route,
+            Ok(Ok(None)) => {
+                tracing::debug!("no conversation resembles this one");
+                return Vec::new();
+            }
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "what was kept of the past could not be read");
+                return Vec::new();
+            }
+            Err(_) => {
+                tracing::debug!(
+                    at_most,
+                    "looking for a conversation like this one took too long"
+                );
+                return Vec::new();
+            }
+        };
+        // One that came to nothing is not a model to follow.
+        if route.source_reward <= 0.0 {
+            tracing::debug!(
+                reward = route.source_reward,
+                "the nearest conversation came to nothing: nothing taken from it"
+            );
+            return Vec::new();
+        }
+        let mut groups: Vec<ToolRefGroupId> = Vec::new();
+        for action in &route.actions {
+            if let Some(group) = ToolRefGroupId::of_tool(&action.action_type) {
+                if !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+        tracing::info!(
+            similarity = %format!("{:.3}", route.similarity),
+            reward = %format!("{:.2}", route.source_reward),
+            from = %route.source_trajectory_id,
+            groups = ?groups,
+            "a conversation like this one: what it used is offered to this one"
+        );
+        groups
+    }
+
     /// [`Self::build_system_prompt`] for a given audience (a child of a conversation,
     /// an engine with its own sub-agent words); the default audience is a root session
     /// on Claude Code and leaves the prompt as it always was.
@@ -7133,13 +7193,26 @@ impl ChatManager {
         let is_multi_project = !ctx.sibling_projects.is_empty();
 
         // ── Pre-compute message embedding for neural routing ─────────────
-        let message_embedding = if self
+        let use_neural = self
             .neural_routing_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            let builder = neural_routing_runtime::DecisionVectorBuilder::new();
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // What the message says, read once. The sections are described by vectors of the same
+        // kind, so the router can compare them; without this the router was handed a vector
+        // built from nothing, in which only a hash of the words moved.
+        let said = match (&self.embeddings, use_neural) {
+            (Some(provider), true) => match provider.embed_text(user_message).await {
+                Ok(said) => Some(said),
+                Err(e) => {
+                    debug!(error = %e, "the message could not be read: routing falls back on the heuristic");
+                    None
+                }
+            },
+            _ => None,
+        };
+        // What the router that looks for a conversation like this one is given.
+        let decided = said.as_ref().map(|said| {
             let ctx = neural_routing_runtime::DecisionContext {
-                query_embedding: vec![],
+                query_embedding: said.clone(),
                 touched_node_features: vec![],
                 previous_embeddings: vec![],
                 tool_name: "chat".to_string(),
@@ -7147,9 +7220,16 @@ impl ChatManager {
                 params_hash: 0,
                 session_meta: neural_routing_runtime::SessionMeta::default(),
             };
-            Some(builder.build(&ctx))
-        } else {
-            None
+            neural_routing_runtime::DecisionVectorBuilder::new().build(&ctx)
+        });
+
+        // What conversations like this one did, if any. It only adds tools the assistant may
+        // need: the router drops anything the FSM does not allow, and takes nothing away.
+        let from_the_past = match (&self.nn_router, &decided) {
+            (Some(router), Some(emb)) if !emb.is_empty() => {
+                self.what_worked_before(router, emb).await
+            }
+            _ => Vec::new(),
         };
 
         // ── Compose via FsmPromptComposer ───────────────────────────────
@@ -7169,8 +7249,9 @@ impl ChatManager {
             task_count,
             model: model.unwrap_or(""),
             context_window,
-            message_embedding: message_embedding.as_ref(),
+            message_embedding: said.as_ref(),
             external_tools_available,
+            from_the_past,
             cite_refs: self.refs_v1,
             scenes: self.scenes_for(audience),
             audience: audience.clone(),
@@ -7179,9 +7260,6 @@ impl ChatManager {
         // Use compose_with_record to get the routing decision for trajectory tracking.
         // When neural routing is enabled and a DualTrackRouter is configured, use it
         // instead of the default HeuristicRouter for config-driven router selection.
-        let use_neural = self
-            .neural_routing_enabled
-            .load(std::sync::atomic::Ordering::Relaxed);
         let (prompt, routing_record) = {
             let dtr_guard = self.dual_track_router.read().unwrap();
             if use_neural {
@@ -7217,7 +7295,10 @@ impl ChatManager {
                     tool_usages: vec![],
                     touched_entities: vec![],
                     timestamp_ms: 0,
-                    query_embedding: vec![],
+                    // What the message said, so that what is kept of this conversation can be
+                    // found again by one that resembles it. Left empty, every trajectory was
+                    // written with the same vector and none could be told from another.
+                    query_embedding: said.clone().unwrap_or_default(),
                     node_features: vec![],
                     protocol_run_id: None,
                     protocol_state: None,
@@ -7227,39 +7308,6 @@ impl ChatManager {
                     routing_record.selected_sections.len(),
                     routing_record.selected_tool_groups.len()
                 );
-            }
-        }
-
-        // Query NNRouter for trajectory-based action suggestions (populates dashboard metrics)
-        if let (Some(nn_router), Some(emb)) = (&self.nn_router, &message_embedding) {
-            let emb: &Vec<f32> = emb;
-            if !emb.is_empty() {
-                let router_guard = nn_router.read().await;
-                let at_most = router_guard.config().inference.timeout_ms;
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(at_most),
-                    neural_routing_runtime::Router::route(&*router_guard, emb),
-                )
-                .await
-                {
-                    Ok(Ok(Some(route))) => {
-                        tracing::info!(
-                            similarity = %format!("{:.3}", route.similarity),
-                            source_trajectory = %route.source_trajectory_id,
-                            actions = route.actions.len(),
-                            "NN route matched"
-                        );
-                    }
-                    Ok(Ok(None)) => {
-                        tracing::debug!("NN route: no match found");
-                    }
-                    Ok(Err(e)) => {
-                        tracing::debug!(error = %e, "NN route query failed");
-                    }
-                    Err(_) => {
-                        tracing::debug!(at_most, "NN route query timed out");
-                    }
-                }
             }
         }
 

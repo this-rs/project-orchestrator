@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "No message has been looked at since the server started.",
  "front.routing.oldest": "Oldest kept",
  "front.routing.onSays": "Off, it looks for nothing and nothing is collected.",
- "front.routing.onlyLooks": "For now it only measures: what it finds does not change what an assistant is given.",
+ "front.routing.onlyLooks": "What it finds adds tools to what an assistant is given. It never takes any away, and never passes a rule.",
  "front.routing.says": "For each message, looks among the past conversations for one that is alike and went well.",
  "front.routing.sinceItStarted": "Since the server started.",
  "front.routing.untilItStops": "These last until the server stops. What it starts with is in its configuration (neural_routing).",

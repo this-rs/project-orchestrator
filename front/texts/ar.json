@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "لم يُنظر في أي رسالة منذ بدء الخادم.",
  "front.routing.oldest": "أقصى قِدم",
  "front.routing.onSays": "عند إيقافه لا يبحث عن شيء ولا يُجمع شيء.",
- "front.routing.onlyLooks": "يقتصر الآن على القياس: ما يجده لا يغيّر ما يتلقاه المساعد.",
+ "front.routing.onlyLooks": "ما يجده يضيف أدوات إلى ما يتلقاه المساعد. لا ينقص منها أبدًا ولا يتجاوز أي قاعدة.",
  "front.routing.says": "يبحث لكل رسالة بين المحادثات السابقة عن محادثة مشابهة انتهت على خير.",
  "front.routing.sinceItStarted": "منذ بدء الخادم.",
  "front.routing.untilItStops": "تبقى هذه الإعدادات حتى يتوقف الخادم. إعدادات البدء في تهيئته (neural_routing).",

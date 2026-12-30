@@ -1428,7 +1428,7 @@
  "front.routing.nothingYet": "自服务器启动以来尚未查看任何消息。",
  "front.routing.oldest": "最长保留时间",
  "front.routing.onSays": "关闭后，它不查找任何内容，也不收集任何内容。",
- "front.routing.onlyLooks": "目前它只做测量：找到的内容不会改变助手收到的内容。",
+ "front.routing.onlyLooks": "它找到的内容会为助手增加工具，从不减少，也不会越过任何规则。",
  "front.routing.says": "对每条消息，在过去的对话中寻找相似且结果良好的一次。",
  "front.routing.sinceItStarted": "自服务器启动以来。",
  "front.routing.untilItStops": "这些设置在服务器停止前有效。启动时的设置在其配置中（neural_routing）。",
