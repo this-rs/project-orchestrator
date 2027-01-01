@@ -5235,13 +5235,23 @@ mod tests {
     }
 
     async fn mock_server_state_with_chat() -> OrchestratorState {
+        mock_server_state_with_chat_config(crate::chat::config::ChatConfig::default(), None).await
+    }
+
+    async fn mock_server_state_with_chat_config(
+        chat_config: crate::chat::config::ChatConfig,
+        provider: Option<Arc<dyn crate::chat::agent_runtime::ProviderSource>>,
+    ) -> OrchestratorState {
         let app_state = mock_app_state();
-        let chat_config = crate::chat::config::ChatConfig::default();
-        let chat_manager = Arc::new(crate::chat::ChatManager::new_without_memory(
+        let manager = crate::chat::ChatManager::new_without_memory(
             app_state.neo4j.clone(),
             app_state.meili.clone(),
             chat_config,
-        ));
+        );
+        let chat_manager = Arc::new(match provider {
+            Some(source) => manager.with_provider_source(source),
+            None => manager,
+        });
         let orchestrator = Arc::new(Orchestrator::new(app_state).await.unwrap());
         let watcher = Arc::new(tokio::sync::RwLock::new(FileWatcher::new(
             orchestrator.clone(),
@@ -5296,6 +5306,8 @@ mod tests {
     // ====================================================================
 
     use serde_json::json;
+
+    mod effort_live_tcp;
 
     async fn put_effort(
         app: &axum::Router,
