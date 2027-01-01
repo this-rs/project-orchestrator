@@ -217,25 +217,6 @@ pub fn NeuralRouting() -> impl IntoView {
     view! { <Page title=Concept::NeuralRouting.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
 }
 
-#[component]
-pub fn McpFederation() -> impl IntoView {
-    let read =
-        load::<Vec<op::Server>>("/api/mcp-federation/servers".into(), &[EntityType::Project]);
-    let body = show(read, |all| {
-        rows(all, |server| {
-            let info = format!(
-                "{} · {} · {} {}",
-                server.transport_type,
-                server.status,
-                server.tool_count,
-                tr!("front.ops.tools")
-            );
-            view! { <Row title=server.display_name says=info /> }
-        })
-    });
-    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
-}
-
 fn job(name: String, kind: &str) -> impl IntoView {
     let read = load::<op::Job>(
         format!("/api/admin/backfill-{kind}/status"),

@@ -99,9 +99,8 @@ pub fn client_info() -> serde_json::Value {
 pub fn initialize_params() -> serde_json::Value {
     serde_json::json!({
         "protocolVersion": MCP_PROTOCOL_VERSION,
-        "capabilities": {
-            "roots": { "listChanged": false },
-        },
+        // Nothing that a server could ask us: one that is told of `roots` asks for them at once, and waits.
+        "capabilities": {},
         "clientInfo": client_info(),
     })
 }
@@ -340,8 +339,7 @@ mod tests {
         assert!(params.get("protocolVersion").is_some());
         assert!(params.get("capabilities").is_some());
         assert!(params.get("clientInfo").is_some());
-        // capabilities should have roots
-        assert!(params["capabilities"]["roots"].is_object());
-        assert_eq!(params["capabilities"]["roots"]["listChanged"], false);
+        // What is announced is asked for: only what is answered is.
+        assert_eq!(params["capabilities"], serde_json::json!({}));
     }
 }

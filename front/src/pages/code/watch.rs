@@ -248,7 +248,7 @@ fn Numbers(it: CodeHealth, of: Of) -> impl IntoView {
         ),
     ];
     all.extend(coupling);
-    view! { <div class="po-code-numbers"><Gauges all=all /></div> }
+    view! { <div class="po-numbers"><Gauges all=all /></div> }
 }
 
 /// What is wrong in how the code holds together, folded: one opens what one works on.

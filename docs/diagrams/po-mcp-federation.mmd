@@ -1,0 +1,85 @@
+%% name: po-mcp-federation
+%% covers: backend:src/mcp_federation/** backend:src/chat/stages/mcp_federation_stage.rs
+%% verified: f3d09182
+%% ---
+%% PROUVE : les serveurs d'outils d'autrui — comment PO en branche un, ce qu'il
+%%   apprend de ses outils, ce qu'un appel traverse avant de l'atteindre, et ce que
+%%   la base en garde — tel que le code le fait au sha f3d09182 (relu le 2026-12-29,
+%%   y compris le decoupage de client.rs introduit par le meme commit).
+%% ---
+%% SOURCES LUES (backend@f3d09182) :
+%%   src/mcp_federation/mod.rs         — McpTransport (stdio | sse | streamable_http),
+%%                                       initialize_params, client_info, ExternalToolInfo
+%%   src/mcp_federation/client.rs      — trait McpClient, create_client, JSON-RPC, every_tool,
+%%                                       StreamableHttpMcpClient (POST, session, repli)
+%%   src/mcp_federation/client/program.rs   — StdioMcpClient : lancement, environnement,
+%%                                       dernieres paroles (Words), arret
+%%   src/mcp_federation/client/stream.rs    — SseMcpClient : flux ouvert, adresse d'envoi
+%%   src/mcp_federation/client/questions.rs — chaque reponse a qui l'a demandee
+%%   src/mcp_federation/client/events.rs    — text/event-stream decoupe comme il arrive
+%%   src/mcp_federation/registry.rs    — McpServerRegistry, connect/disconnect/reconnect/probe,
+%%                                       McpServerConnection, ServerStats, CallsSaid, ServerSummary
+%%   src/mcp_federation/discovery.rs   — ToolIntrospector : classify_tool, embed, find_similar_internal
+%%   src/mcp_federation/prober.rs      — ToolProber : n'essaie que ce qui lit
+%%   src/mcp_federation/security.rs    — McpSecurityPolicy (enforce), RateLimiter, SecurityEnforcer
+%%   src/mcp_federation/circuit_breaker.rs — Closed -> Open -> HalfOpen
+%%   src/mcp_federation/saved.rs       — ce que la base retient, rebranche au demarrage
+%%   src/chat/stages/mcp_federation_stage.rs — ce que le modele lit des outils d'autrui
+%%   (contexte, hors covers) src/modules/federation.rs — les routes ; src/mcp/handlers.rs
+%%   handle_external — l'appel d'un outil distant
+%% ---
+%% NON PROUVE ICI : le protocole MCP lui-meme ; ce que fait le serveur d'en face ;
+%%   l'ecran (front/src/pages/federation*) ; le coffre, qui ne tient pas encore les
+%%   valeurs confiees a un serveur (elles sont en clair dans transport_secrets).
+flowchart TB
+  subgraph brancher["Brancher un serveur — registry::connect"]
+    REQ["POST /api/mcp-federation/servers<br/>{server_id, display_name?, transport}"]
+    CREATE["create_client(transport)<br/>client.rs"]
+    STDIO["StdioMcpClient::spawn<br/>client/program.rs<br/>environnement d'un agent, jamais les<br/>secrets du serveur ; stderr garde"]
+    HTTP["StreamableHttpMcpClient<br/>POST JSON-RPC, Mcp-Session-Id"]
+    SSE["SseMcpClient<br/>client/stream.rs<br/>flux ouvert, adresse d'envoi"]
+    INIT["initialize (30 s)<br/>puis notifications/initialized"]
+    LIST["tools/list (15 s)<br/>every_tool : page par page"]
+    INTRO["ToolIntrospector::introspect<br/>discovery.rs"]
+    PROBE["ToolProber::probe_batch<br/>prober.rs — ce qui lit seulement"]
+    KEEP["registry.keep -> ServerSummary"]
+  end
+  REQ --> CREATE
+  CREATE --> STDIO & HTTP & SSE
+  STDIO & HTTP & SSE --> INIT --> LIST --> INTRO --> PROBE --> KEEP
+  HTTP -. "refus 404/405" .-> SSE
+
+  subgraph savoir["Ce qu'il sait de chaque outil — discovery.rs"]
+    CAT["classify_tool<br/>Query | Search | Create | Mutation | Delete | Unknown"]
+    EMB["embed : description + schema"]
+    SIM["find_similar_internal<br/>ceux de PO qui lui ressemblent"]
+    PROF["ToolProfile : forme de la reponse, latence<br/>— seulement si on l'a essaye"]
+  end
+  INTRO --> CAT & EMB & SIM
+  PROBE --> PROF
+
+  subgraph appel["Un assistant appelle un outil — mcp/handlers.rs handle_external"]
+    POLICY{"McpSecurityPolicy::enforce<br/>security.rs"}
+    REFUSE["refuse : change quelque chose<br/>(allow_mutations) ou serveur hors liste<br/>(allowed_servers) ou trop d'appels"]
+    BREAK{"CircuitBreaker::allow_request<br/>circuit_breaker.rs"}
+    OPEN["Open : trop d'echecs recents<br/>— rien n'est envoye"]
+    CALL["tools/call, au plus max(30 s, p95 x 3)"]
+    REC["stats.record_call + breaker<br/>CallsSaid : taux d'erreur, p50, p95"]
+  end
+  KEEP --> POLICY
+  POLICY -- "non" --> REFUSE
+  POLICY -- "oui" --> BREAK
+  BREAK -- "non" --> OPEN
+  BREAK -- "oui" --> CALL --> REC
+
+  subgraph dire["Ce que le modele en lit"]
+    STAGE["McpFederationStage<br/>rien quand aucun serveur n'est branche"]
+    PROMPT["section du prompt :<br/>serveur::outil, ce qu'il prend"]
+  end
+  KEEP --> STAGE --> PROMPT
+
+  subgraph garder["Ce que la base retient — saved.rs"]
+    NODE["McpServerNode : comment le joindre"]
+    BOOT["au demarrage : rebranche, 3 essais,<br/>30 s entre deux ; celui qui ne repond pas<br/>reste connu, status disconnected"]
+  end
+  KEEP --> NODE --> BOOT -. "connect" .-> CREATE

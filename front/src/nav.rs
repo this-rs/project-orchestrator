@@ -169,6 +169,7 @@ impl Concept {
                 | Code
                 | Architecture
                 | Deployments
+                | McpFederation
         )
     }
 

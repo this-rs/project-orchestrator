@@ -40,6 +40,7 @@ pub mod server;
 pub mod settings;
 pub mod skills;
 pub mod tasks;
+pub mod tool_servers;
 pub mod triggers;
 pub mod vault;
 pub mod workspaces;

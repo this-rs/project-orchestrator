@@ -172,31 +172,12 @@ pub async fn run(
     });
     spec.policy = ToolPolicy::new(PolicyMode::Trust);
     spec.max_turns = Some(1);
-    spec.env.inherit = child_env_inherit_names();
+    spec.env.inherit = crate::chat::manager::child_env_inherit_names();
     let session = provider.open(spec).await.map_err(anyhow::Error::new)?;
     let outcome =
         nexus_claude::agent::run_turn(session.as_ref(), TurnInput::text(turn.prompt)).await;
     let _ = session.close().await;
     outcome.map_err(anyhow::Error::new)
-}
-
-/// The variables a one-shot process inherits besides nexus' base allowlist: the tooling
-/// list and the operator's (`CHAT_CHILD_ENV_INHERIT`), never a server secret — the same
-/// list every agent session gets ([`crate::chat::manager::child_env_policy`]).
-fn child_env_inherit_names() -> Vec<String> {
-    use crate::chat::manager::{CHILD_ENV_INHERIT_VAR, CHILD_ENV_TOOLING, SERVER_ONLY_SECRETS};
-    let operator = std::env::var(CHILD_ENV_INHERIT_VAR).unwrap_or_default();
-    CHILD_ENV_TOOLING
-        .iter()
-        .map(|name| (*name).to_string())
-        .chain(
-            operator
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty() && !SERVER_ONLY_SECRETS.contains(name))
-                .map(str::to_string),
-        )
-        .collect()
 }
 
 #[cfg(test)]
