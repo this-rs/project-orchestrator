@@ -726,12 +726,1655 @@ jobs:
         # parser_tests and the service-free integration targets (see below) are in the SAME
         # invocation: as separate `cargo test --test ...` steps they compiled the non-test lib in a
         # second, serial pass (2 min 50 s measured 19/10/2026); here cargo builds both in parallel.
-        run: >-
-          cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
-          --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
-          --test prompt_completeness --test routing_metamorphic --test parity_chat
-          --test t04a_identite_et_ordre_rpc --test desktop_acl
-          --test neo4j_driver --test api_contract
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/po-unit-tests.log"
+          cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop \
+            --lib --test parser_tests --test p2p_integration --test p2p_http_exchange \
+            --test prompt_completeness --test routing_metamorphic --test parity_chat \
+            --test t04a_identite_et_ordre_rpc --test desktop_acl \
+            --test neo4j_driver --test api_contract 2>&1 | tee "$log"
+          # The live TCP witness must be discovered and actually pass. The
+          # workspace invocation alone would not detect a missing module.
+          esc=        env:
+          # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
+          # this step and fails it on any leak; its report is kept below.
+          PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
+
+      # T01 — qualification OFF (features par défaut, le build livré). Elle démontre :
+      # (1) le module Plan de This n'est PAS dans le graphe NORMAL compilé — sans activation
+      #     le montage n'existe pas ; le cadre (`this-rs`), lui, y est : il sert les domaines
+      #     de src/modules/. `cargo tree` DOIT réussir (un échec du tool n'est pas une
+      #     absence) : on capture sa sortie, on vérifie le code, que la liste n'est pas
+      #     vide et qu'elle contient bien le paquet racine, PUIS on cherche les deux ;
+      # (2) le défaut OFF, la cohérence du pin et le non-masquage de /mcp et /ws
+      #     (api::this_mount : les 8 cas ON moins `the_compiled_pin_builds_a_this_subtree`,
+      #     qui exige la feature) ;
+      # (3) le REST/MCP/WS historique (api::routes), inchangé ;
+      # (4) le lock n'a pas bougé APRÈS les tests.
+      # nextest ci-dessus joue déjà ces tests ; ce pas les NOMME et ajoute (1) et (4).
+      - name: Run the This-mount qualification (feature OFF)
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          tree="$RUNNER_TEMP/this-mount-off-tree.txt"
+          cargo tree --locked -p project-orchestrator -e normal --prefix none --format '{p}' > "$tree"
+          [ -s "$tree" ] || { echo "::error::cargo tree n'a rien rendu"; exit 1; }
+          grep -q '^project-orchestrator v' "$tree" || { echo "::error::cargo tree n'a pas listé le paquet racine"; exit 1; }
+          grep -q '^this-rs v' "$tree" || { echo "::error::this-rs n'est plus dans le graphe : qui sert src/modules/ ?"; exit 1; }
+          if grep -q '^this-module-plan v' "$tree"; then
+            echo "::error::le module Plan est dans le graphe sans la feature this-mount"; exit 1
+          fi
+          cargo test --locked --lib api::this_mount
+          cargo test --locked --lib api::routes
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock modifié par la qualification OFF"; exit 1; }
+
+      # T01 — le montage This est type-vérifié par clippy (--all-features) mais
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ces pas l'exécutent :
+      # (1) la couture + le pin + la preuve santé dans api::this_mount ;
+      # (2) le smoke du vrai composeur (routes). `--locked` valide le lock, et le
+      # `git diff --exit-code` atteste qu'aucun pas antérieur (nextest) ne l'a
+      # réécrit avant nous — sinon --locked passerait contre un lock modifié.
+      - name: Run the This-mount qualification (feature ON)
+        run: |
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          cargo test --locked --features this-mount --lib api::this_mount
+          cargo test --locked --features this-mount --lib the_real_composer_mounts_this_only_when_asked
+
+      - name: Keep the T9 evaluation report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-transverse-report
+          path: target/eval-transverse/report.json
+          if-no-files-found: ignore
+
+      # Integration targets that need no external service (in-process axum on
+      # random ports, pure logic), run by the nextest step above with the lib and parser_tests.
+      #   api_contract: what the API answers for the domains of src/modules/ (router and in-memory stores)
+      #   p2p_integration, p2p_http_exchange: P2P pipeline + two local axum servers
+      #   prompt_completeness: tool-reference/group coverage guard
+      #   routing_metamorphic: RoutingProvider invariance harness
+      #   desktop_acl: desktop command grants checked against the manifest
+      #   t04a_identite_et_ordre_rpc: T04a — identité métier + forme/corrélation des ids JSON-RPC (pur logiciel, aucun service)
+      #   neo4j_driver: what our copy of the Neo4j driver corrects (vendor/neo4rs/PATCH.md)
+      # Deliberately NOT run here (all #[ignore]d, need live resources):
+      #   mcp_federation_integration: real remote MCP servers over the network
+      # (cancel-tools / cancel-task end to end run in the lib step above: src/chat/cancel_e2e_tests.rs,
+      # against fake_claude, on both engines; no CLI, no key.)
+
+  # ==========================================================================
+  # Integration Tests - Requires Neo4j and Meilisearch
+  # ==========================================================================
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687
+          - 7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Neo4j..."
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.neo4j.ports['7474'] }} > /dev/null 2>&1; do sleep 2; done'
+          echo "Waiting for Meilisearch..."
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.meilisearch.ports['7700'] }}/health > /dev/null 2>&1; do sleep 2; done'
+          echo "All services are ready!"
+
+      # The marker of a TEST database: the writing suites refuse a Neo4j without it
+      # (tests/common/harness.rs), whatever port the service got. Written by the
+      # workflow that provisions the database, never by a test.
+      - name: Mark the Neo4j service as a test database
+        run: |
+          curl -sf -u neo4j:testpassword -H 'Content-Type: application/json' \
+            -X POST "http://localhost:${{ job.services.neo4j.ports['7474'] }}/db/neo4j/tx/commit" \
+            -d '{"statements":[{"statement":"MERGE (:__Harnais {name: \"ci\"})"}]}' > /dev/null
+
+      - name: Run integration tests
+        env:
+          NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          NEO4J_USER: neo4j
+          NEO4J_PASSWORD: testpassword
+          MEILISEARCH_URL: http://localhost:${{ job.services.meilisearch.ports['7700'] }}
+          MEILISEARCH_KEY: test-master-key
+        run: |
+          # harness_neo4j: the Cypher of the provider settings; REQUIRED here, so a
+          # missing Neo4j fails instead of passing silently.
+          # neural_routing_indexes: the offline guard that the startup path creates the
+          # vector index the NN router queries, plus the behavioural half against a real
+          # Neo4j (a stored trajectory is found above the 0.7 threshold). The offline half
+          # is the one that keeps the fix from being undone — it must run somewhere.
+          # neural_routing_sampler: the sampler that drives the graph for GNN training. Its
+          # pure half is tested in the domain crate; here is the half that only exists
+          # because something answers Cypher — hops, cache, unknown centre, stratified pick.
+          # store_conformance: the one GraphStore conformance suite, instantiated per backend
+          # (mock AND this Neo4j); REQUIRED, so its neo4j:: half never skips silently.
+          # anchor_sweeps_unscoped: the UNSCOPED anchor sweeps through the trait, one test
+          # alone in its binary (they write to every session: no parallel neighbour allowed).
+          # neo4j_integer_fidelity: what the server holds is what the driver reads (the
+          # integers -16..=-1 were read 240..=255, see vendor/neo4rs/PATCH.md) and a state
+          # without timeout stays without one. The only place the vendored driver is tested.
+          HARNESS_NEO4J_REQUIRED=1 cargo test --test integration_tests --test data_migrations \
+            --test workspace_tests --test neo4j_store_tests --test harness_neo4j \
+            --test anchor_sweeps_unscoped \
+            --test neo4j_note_consent --test neo4j_decision_project --test neural_routing_indexes \
+            --test neo4j_synapse_shadow --test store_conformance --test code_graph_stable_key \
+            --test file_paths --test neural_routing_sampler --test note_sweep \
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
+
+  # ==========================================================================
+  # Obrain backend — the one job that COMPILES AND RUNS the `obrain-backend`
+  # feature. Without it nothing executes src/obrain/: clippy --all-features
+  # compiles it, nextest runs the default features, and the assertion that counts
+  # the refused methods (tests/obrain_backend.rs) would protect nothing.
+  #
+  # No service: every base is a temporary directory, and the obrain conformance
+  # checks (every `obrain_*` module of tests/store_conformance.rs: one per ported
+  # domain, plus `obrain_transverse` for the cross-domain checks) need neither Neo4j
+  # nor Meilisearch (the `mock_*`/`neo4j_*` halves run in the jobs that have them).
+  # The filter was `obrain_project::` alone (10 tests): widened to `obrain_` (101
+  # tests measured on 23/11/2026: 97 per-domain, plus the 4 cross-domain checks
+  # of `obrain_transverse`) so the obrain leg of the conformance gate
+  # (docs/migration/GATES.md, G4) actually runs.
+  # The kill -9 and inter-process tests re-execute this test binary as their child.
+  # ==========================================================================
+  obrain-backend:
+    name: Obrain backend
+    runs-on: ubuntu-latest
+    # A cold build compiles both the integration binaries and the library test harness.
+    # 45 minutes most often: two builds of the whole library with its tests are most of it.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: Run the obrain backend tests and its share of the conformance suite
+        run: |
+          cargo test --features obrain-backend --test obrain_backend --test store_conformance \
+            --example obrain_mesures -- obrain_ with_the_feature an_unknown
+
+      # The task-and-step portage suite had no job at all, and it was measured
+      # red for a while without anybody seeing it (16/11/2026: three tests,
+      # including one that asserted the full flush per blob-sized write that
+      # obrain #172/#175 and the removal of `flush_complet` had just retired).
+      # A portage suite nothing runs is worse than no suite: it reads as
+      # coverage. No filter: every test of the file runs, and the compilation is
+      # already warm from the step above.
+      # `obrain_dates` rides along: it proves a migrated `ZonedDatetime` is READ
+      # (not replaced by `Utc::now()`), and the two suites are the same kind of
+      # guard — a portage behaviour nothing else asserts.
+      # THREE invocations, not one. In `cargo test <FILTER> --lib --test A --test B`
+      # the positional FILTER applies to EVERY target, so `storage::migrator`
+      # filtered out all of `obrain_taches` and `obrain_dates` (measured on
+      # 7beae326: 0 run, the rest "filtered out") while the step stayed green.
+      # Each step also checks that the tests really RAN: a green run that ran
+      # nothing is the failure this step exists to prevent.
+      - name: Run the migrator unit tests
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --lib storage:: 2>&1 | tee /tmp/migrator.log
+          grep -F 'a_legacy_rollback_never_serves_the_stale_obrain_base ... ok' /tmp/migrator.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/migrator.log
+      - name: Run the task-and-step portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_taches 2>&1 | tee /tmp/taches.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/taches.log
+      - name: Run the date portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_dates 2>&1 | tee /tmp/dates.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/dates.log
+      # The portage suites no other step names. Measured on 22/12/2026: `obrain_agents`,
+      # `obrain_analytics`, `obrain_memoire`, `obrain_neural` and `obrain_recherche` (123 tests)
+      # were run by NO job — nextest builds the default features, where
+      # `#![cfg(feature = "obrain-backend")]` empties them, and clippy only type-checks them.
+      # The list is DERIVED from the files, minus the ones run elsewhere: a new suite runs here
+      # by default, it cannot be forgotten. Elsewhere: the steps of this job, and
+      # `obrain-migrateur-reel` for the two that need a disposable Neo4j.
+      - name: Run every other obrain portage suite
+        run: |
+          set -o pipefail
+          ailleurs=" obrain_backend obrain_taches obrain_dates obrain_migrateur obrain_migrateur_tombstone "
+          lancees=0
+          for fichier in tests/obrain_*.rs; do
+            suite=$(basename "$fichier" .rs)
+            case "$ailleurs" in *" $suite "*) continue ;; esac
+            cargo test --locked --features obrain-backend --test "$suite" 2>&1 | tee "/tmp/$suite.log"
+            # A suite that ran nothing is the failure this step exists to prevent.
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "/tmp/$suite.log"
+            lancees=$((lancees + 1))
+          done
+          echo "$lancees suites"
+          test "$lancees" -ge 5
+      # C03: the cognitive-conversion witness runs here, whole (module tests included through
+      # `#[path]`). No nextest selector lists it, so a green CI proved nothing about it.
+      - name: Run the cognitive conversion witness
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test conversion_cognitive_temoin 2>&1 | tee /tmp/c03-temoin.log
+          # Exact count: a silently filtered or removed test fails the step.
+          grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
+
+      # Unit tests inside src/obrain are not included by the integration-test
+      # binaries above, nor by the default-feature unit test job. The filter is
+      # `obrain`, not `obrain::`: a test of a route or of the orchestrator over an
+      # obrain store lives in `src/api` or `src/orchestrator` and carries the word in
+      # its name (three were run by no job until 22/12/2026).
+      - name: Run the obrain library unit tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --lib obrain 2>&1 | tee /tmp/obrain-lib.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/obrain-lib.log
+
+      # Les deux côtés de la migration ensemble : une route servie par This lit une base Obrain. Seule,
+      # chaque feature garde ses propres contrôles (ce job, et « Unit Tests »).
+      - name: Run the This routes over an obrain base (both features)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend,this-mount --lib api::this_mount 2>&1 | tee /tmp/this-obrain.log
+          grep -E 'les_taches_d_un_plan_se_lisent_sur_obrain \.\.\. ok' /tmp/this-obrain.log
+
+  # ==========================================================================
+  # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch
+  # ==========================================================================
+  api-tests:
+    name: API Tests
+    # FULL tier only: a READY (non-draft) PR into main, pushes to main, nightly and manual runs.
+    # A DRAFT PR into main (an integration branch accumulating its lot) runs the fast tier only;
+    # "Ready for review" starts the full tier once.
+    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [build, lint]
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687:7687
+          - 7474:7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700:7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: build-artifacts
+          path: target/release/
+
+      - name: Make binaries executable
+        run: chmod +x target/release/orchestrator target/release/orch target/release/mcp_server
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Neo4j..."
+          timeout 60 bash -c 'until curl -sf http://localhost:7474 > /dev/null 2>&1; do sleep 2; done'
+          echo "Waiting for Meilisearch..."
+          timeout 60 bash -c 'until curl -sf http://localhost:7700/health > /dev/null 2>&1; do sleep 2; done'
+          echo "All services are ready!"
+
+      - name: Write CI config.yaml
+        run: |
+          printf '%s\n' \
+            'setup_completed: true' \
+            'server:' \
+            '  port: 8080' \
+            '  serve_frontend: false' \
+            'neo4j:' \
+            '  uri: "bolt://localhost:7687"' \
+            '  user: "neo4j"' \
+            '  password: "testpassword"' \
+            'meilisearch:' \
+            '  url: "http://localhost:7700"' \
+            '  key: "test-master-key"' \
+            > config.yaml
+
+      # The server loads its embedding model at startup (fastembed, `.fastembed_cache` in the
+      # working directory) and downloads it when it is not there. With no cache, every run
+      # fetched it from the network inside the health wait below: on 23/11/2026 this job ended
+      # `exit 124` four times out of six, on unrelated PRs, each time right after
+      # "NATS not configured" — the line a green run follows with "FastEmbed provider
+      # initialized" seven seconds later. Like the cargo caches, only main writes it.
+      - name: Restore the embedding model
+        id: embedding-model
+        uses: actions/cache/restore@v6
+        with:
+          path: .fastembed_cache
+          key: fastembed-model-${{ runner.os }}-multilingual-e5-base-${{ env.CACHE_VERSION }}
+
+      - name: Start server in background
+        env:
+          RUST_LOG: info
+        run: |
+          ./target/release/orchestrator serve --port 8080 &
+          echo "Waiting for server to start..."
+          # 300 s, not 60: a run that finds no cached model (the first one after the key
+          # changes, or before main has saved it) still has to download it and pass.
+          timeout 300 bash -c 'until curl -sf http://localhost:8080/health > /dev/null 2>&1; do sleep 1; done'
+          echo "Server is ready!"
+
+      - name: Save the embedding model (main only)
+        if: steps.embedding-model.outputs.cache-hit != 'true' && env.CACHE_SAVE == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .fastembed_cache
+          key: ${{ steps.embedding-model.outputs.cache-primary-key }}
+
+      - name: Run API tests
+        run: cargo test --test api_tests
+
+  # ==========================================================================
+  # Code Coverage - Generate and upload coverage report
+  # ==========================================================================
+  coverage:
+    name: Code Coverage
+    needs: [resolve-runner]
+    # FULL tier only: a READY (non-draft) PR into main, pushes to main, nightly and manual runs.
+    # A DRAFT PR into main (an integration branch accumulating its lot) runs the fast tier only;
+    # "Ready for review" starts the full tier once.
+    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    # On the self-hosted runner (ffs-n2, label in the repository variable CI_SELF_HOSTED_LABEL)
+    # when that variable is set, for pushes and for PRs from THIS repository only: the repository
+    # is public, a fork's code never runs on that machine. Nightly and `fresh` runs stay on a
+    # hosted runner, where a cold start is the point. Empty the variable to send every job back.
+    # One runner instance per job (<label>-build, -unit, -cov): cargo fingerprints the
+    # workspace crates by their absolute path, and each instance has its own work dir, so a
+    # job that moved to another instance recompiled the whole workspace (Build: 4 min 53 s
+    # on an empty commit, 19/10/2026).
+    runs-on: ${{ (vars.CI_SELF_HOSTED_LABEL != '' && needs.resolve-runner.outputs.cov == 'true' && github.event_name != 'schedule' && !inputs.fresh && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('{0}-cov', vars.CI_SELF_HOSTED_LABEL) || 'ubuntu-latest' }}
+    # Backstop: a hung test used to keep this job alive for 1-2 hours. Raised from 50 on
+    # 03/12/2026 because it was killing LEGITIMATE work: `rust-cache` is keyed on Cargo.lock,
+    # so any PR that touches a dependency (a security bump, a git-repo pin) rebuilds all 1007
+    # dependencies under instrumentation on a 2-core runner. Measured that day: warm cache
+    # 20 min 27 s on main, cold build cut at 50 min inside "Collect coverage — unit tests".
+    # 90 still catches a hung test, which is what this guard is for.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687
+          - 7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # Outside the workspace (`checkout` cleans it) and kept between runs: the point of the
+      # self-hosted runner is a warm, incremental target/ (measured on ffs-n2: the crate in
+      # 45 s incremental against 6 min 45 s from the cache on a hosted runner).
+      - name: Persistent target dir (self-hosted runner)
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=${RUNNER_TARGETS:?RUNNER_TARGETS missing, see the runner .env}/coverage" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: llvm-tools-preview
+
+      - uses: ./.github/actions/test-profile
+
+      # Instrumented builds are never incremental: test-profile turns incremental on for the
+      # self-hosted runner, and an incremental build under coverage keeps the mapping of
+      # superseded copies of each function, which count as missed lines (see the reset step).
+      - name: No incremental compilation under coverage
+        run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-cov-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: ${{ env.CACHE_SAVE == 'true' && env.CACHE_FRESH == '' }}
+          cache-workspace-crates: true
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Wait for services to be ready
+        run: |
+          timeout 90 bash -c 'until curl -sf http://localhost:${{ job.services.neo4j.ports['7474'] }} > /dev/null 2>&1; do sleep 2; done'
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.meilisearch.ports['7700'] }}/health > /dev/null 2>&1; do sleep 2; done'
+          echo "Neo4j + Meilisearch ready"
+
+      # The marker of a TEST database (tests/common/harness.rs): see the integration job.
+      - name: Mark the Neo4j service as a test database
+        run: |
+          curl -sf -u neo4j:testpassword -H 'Content-Type: application/json' \
+            -X POST "http://localhost:${{ job.services.neo4j.ports['7474'] }}/db/neo4j/tx/commit" \
+            -d '{"statements":[{"statement":"MERGE (:__Harnais {name: \"ci\"})"}]}' > /dev/null
+
+      # Coverage is collected in SEVERAL runs whose profraw data is then MERGED
+      # into a single lcov (`--no-report` accumulates, `llvm-cov report` merges).
+      # One run cannot do it: the unit tests span the whole workspace while the
+      # Neo4j/Meilisearch suites are per-test-target, and a single invocation
+      # would hide one behind the other.
+      #
+      # `clean --workspace` first, so stale profraw from the cargo cache cannot
+      # inflate the numbers.
+      # `--workspace` on EVERY runner. The self-hosted runner used to remove only the profiles and
+      # keep the instrumented build for the incremental state (#893): since then main's report
+      # counts the same hits over many more lines (src/chat/manager.rs 23 840 -> 32 711 coverable
+      # lines, 92 % -> 63 %), and every patch touching that file reads as uncovered. An
+      # incremental build under instrumentation keeps the coverage mapping of superseded copies
+      # of the functions; they are never executed, so they count as missed lines. `--workspace`
+      # removes the workspace crates' artifacts (the dependencies stay warm).
+      - name: Reset coverage profile data
+        run: cargo llvm-cov clean --workspace
+
+      # (1) Unit tests, whole workspace (member crates carry their own suites).
+      # `test_large_index_performance` is a wall-clock assertion that does not
+      # hold under llvm-cov instrumentation — skipped here, still run by the
+      # Unit Tests job. See docs/COVERAGE.md. `the_same_scenario_on_both_engines_
+      # gives_the_parity_matrix` (multi-engine scenario, Codex column stalls ~90s
+      # under instrumentation — documented FLAKY-PARITE) is skipped here too.
+      - name: Build the nexus fake servers used by the agent e2e tests
+        uses: ./.github/actions/nexus-fakes
+
+      # PARITY_NEO4J_URI here (this job has the Neo4j service) is what makes the
+      # one lib test that needs a real Neo4j, neo4j::mock::cross_project_parity,
+      # actually run; HARNESS_NEO4J_REQUIRED turns a missing Neo4j into a
+      # failure. Its own variable, not NEO4J_URI: the config tests of lib.rs
+      # clear NEO4J_* in the same process while tests run in parallel.
+      # AGENT_IDENTITY_NEO4J_URI does the same for neo4j::chat::agent_identity_neo4j
+      # (the durable self, its model facet and the facet→self migration): without
+      # it, HARNESS_NEO4J_REQUIRED turns that suite's skip into a failure.
+      # The Unit Tests job has no Neo4j and neither variable: it skips.
+      - name: Collect coverage — unit tests (workspace)
+        env:
+          PARITY_NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          PARITY_NEO4J_USER: neo4j
+          PARITY_NEO4J_PASSWORD: testpassword
+          AGENT_IDENTITY_NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          HARNESS_NEO4J_REQUIRED: "1"
+        run: |
+          cargo llvm-cov --no-report --no-fail-fast \
+            --workspace --exclude project-orchestrator-desktop --lib \
+            -- --skip test_large_index_performance \
+               --skip the_same_scenario_on_both_engines_gives_the_parity_matrix
+
+      # (2) No service needed: the parser, and the contract of the API (it is what plays src/modules/).
+      - name: Collect coverage — parser tests, contract of the API
+        run: cargo llvm-cov --no-report --no-fail-fast --test parser_tests --test api_contract
+
+      # (3) The suites that talk to the REAL Neo4j provisioned above. This is
+      # what makes src/neo4j/* measurable instead of excluded: every GraphStore
+      # method here runs against Neo4j, so its lines count.
+      - name: Collect coverage — Neo4j integration suites
+        env:
+          NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          NEO4J_USER: neo4j
+          NEO4J_PASSWORD: testpassword
+          MEILISEARCH_URL: http://localhost:${{ job.services.meilisearch.ports['7700'] }}
+          MEILISEARCH_KEY: test-master-key
+        # harness_neo4j: the anchors, provider settings and lineage of src/neo4j/chat.rs
+        # (with neo4j_store_tests for the rest of the file). REQUIRED, so a missing
+        # Neo4j fails instead of uploading a 0 %.
+        run: |
+          HARNESS_NEO4J_REQUIRED=1 cargo llvm-cov --no-report --no-fail-fast \
+            --test integration_tests \
+            --test data_migrations \
+            --test workspace_tests \
+            --test neo4j_store_tests \
+            --test harness_neo4j \
+            --test anchor_sweeps_unscoped \
+            --test neo4j_decision_project \
+            --test self_graph \
+            --test code_graph_stable_key \
+            --test file_paths \
+            --test neural_routing_sampler \
+            --test store_conformance \
+            --test note_sweep \
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
+
+      # (4) Merge every run above into one lcov.
+      - name: Merge coverage runs into a single lcov
+        run: cargo llvm-cov report --lcov --output-path lcov.info
+
+      # Blocking gate for src/refs (see scripts/lcov_gate.rs): Codecov is advisory
+      # here, and a file no test binary compiles never shows up in the report, so
+      # this reads the directory from disk. Fails the job - and the PR - when a
+      # file is absent from the report or under its threshold. No `ignore` entry.
+      - name: Blocking coverage gate - src/refs
+        run: |
+          rustc --test scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate_test"
+          "$RUNNER_TEMP/lcov_gate_test"
+          rustc -O scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate"
+          "$RUNNER_TEMP/lcov_gate" lcov.info --dir src/refs --min 90 \
+            --exact src/refs/access.rs \
+            --exact src/refs/validate.rs \
+            --exact src/refs/registry.rs
+
+      # Same blocking contract for the rate-limit decision (RL2/RL3). The three
+      # files named `--exact` are the DECISION — the counters, the classifier and
+      # the provider table — and a line of them that no test executes is a rule
+      # nobody proved. `store.rs` writes a file and `mod.rs` only re-exports, so
+      # the directory minimum covers them. No `ignore` entry.
+      - name: Blocking coverage gate - src/chat/provider/limits
+        run: |
+          rustc -O scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate_limits"
+          "$RUNNER_TEMP/lcov_gate_limits" lcov.info --dir src/chat/provider/limits --min 90 \
+            --exact src/chat/provider/limits/ledger.rs \
+            --exact src/chat/provider/limits/classify.rs \
+            --exact src/chat/provider/limits/profiles.rs \
+            --exact src/chat/provider/limits/breaker.rs \
+            --exact src/chat/provider/limits/admission.rs
+
+      # Guard: the merged report must actually contain the Neo4j lines. Without
+      # it, a silently skipped integration suite (backends_available() returning
+      # false) would upload a report that looks fine while covering nothing.
+      - name: Assert the merged lcov covers src/neo4j
+        run: |
+          python3 scripts/assert_lcov_covers.py lcov.info \
+            src/neo4j/workspace.rs \
+            src/neo4j/milestone.rs \
+            src/neo4j/constraint.rs \
+            src/neo4j/release.rs \
+            src/neo4j/commit.rs \
+            src/neo4j/decision.rs \
+            src/neo4j/user.rs \
+            src/neo4j/traits.rs \
+            src/neo4j/client.rs \
+            src/neo4j/chat.rs
+
+      # Codecov's `patch` status is ADVISORY here (`require_ci_to_pass: false`,
+      # `fail_ci_if_error: false`) and it reports ONE percentage, never the lines
+      # behind it. This applies the SAME bar before the upload — the target read
+      # from `codecov.yml` (95 %, threshold 0 %) — and NAMES every uncovered line
+      # of the diff, so a red patch status stops being an unexplained number.
+      # Calibration: on PR #1048 the gate measured 29/32 instrumented lines, i.e.
+      # 90.62 %, the exact figure codecov printed for that commit.
+      - name: Patch coverage of this PR's diff (the bar codecov applies)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          # The gate diffs the PR against its base, which needs the merge base: a
+          # depth-1 checkout has no history at all (`--unshallow` on a complete
+          # clone is an error, hence the test).
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --unshallow origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          else
+            git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          fi
+          rustc --test scripts/patch_coverage.rs -o "$RUNNER_TEMP/patch_coverage_test"
+          "$RUNNER_TEMP/patch_coverage_test"
+          rustc -O scripts/patch_coverage.rs -o "$RUNNER_TEMP/patch_coverage"
+          "$RUNNER_TEMP/patch_coverage" lcov.info \
+            --base "origin/${BASE}" --min 95 --repo .
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          fail_ci_if_error: false
+          verbose: true
+
+  # ==========================================================================
+  # Test timing - which tests make the suite slow (nightly / on demand only)
+  # ==========================================================================
+  # The lib suite is ~6,600 tests and ~16 minutes of EXECUTION (compilation is
+  # the smaller part), and `cargo test` prints no per-test time on stable. This
+  # runs it once with the timing report (RUSTC_BOOTSTRAP enables the libtest flag
+  # on the pinned stable toolchain) and writes the slowest tests to the job
+  # summary, so the next speed-up is chosen from a measure, not from a guess.
+  test-timing:
+    name: Test timing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Build the nexus fake servers used by the agent e2e tests
+        uses: ./.github/actions/nexus-fakes
+
+      - name: Run the lib suite with per-test times
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo test --workspace --exclude project-orchestrator-desktop --lib -- \
+            -Z unstable-options --report-time 2>&1 | tee timing.log
+
+      - name: Slowest tests
+        if: always()
+        run: |
+          {
+            echo "### Slowest 40 tests"
+            echo '```'
+            grep -aE '^test .* <[0-9.]+s>' timing.log \
+              | sed -E 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>$/\2 \1/' \
+              | sort -rn | head -40
+            echo '```'
+            echo "### Total time by module (top 15)"
+            echo '```'
+            grep -aE '^test .* <[0-9.]+s>' timing.log \
+              | sed -E 's/^test ([^ ]+) \.\.\. [a-z]+ <([0-9.]+)s>$/\2 \1/' \
+              | awk '{ n=split($2,p,"::"); m=p[1]"::"p[2]; t[m]+=$1 } END { for (k in t) printf "%.1f %s\n", t[k], k }' \
+              | sort -rn | head -15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
+  # Cache prune - one entry per profile, so the profiles stop evicting each other
+  # ==========================================================================
+  # GitHub keeps 10 GB of cache per repository and evicts the least recently used entries.
+  # Every push to main whose Cargo.lock/Cargo.toml hash differs writes NEW entries next to the
+  # old ones; measured 19/10/2026: 11.7 GB in 4 entries (three of them ci-test/ci-cov), every
+  # ci-release, ci-clippy and ci-desktop entry evicted. After the jobs that save, keep only the
+  # newest entry of each profile written by main. PRs never save, so they have nothing to prune.
+  cache-prune:
+    name: Cache prune
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, lint, desktop, unit-tests, coverage]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh cache list --repo "$REPO" --ref refs/heads/main --limit 100 \
+              --sort created_at --order desc --json id,key,createdAt,sizeInBytes > caches.json
+          # The family of an entry: the cargo profile (v0-rust-ci-<profile>-...) or the nexus fake
+          # servers (nexus-fakes-..., one entry per pinned nexus revision, see
+          # .github/actions/nexus-fakes). The newest entry of each family is kept.
+          FAMILY='def family: if test("^v0-rust-ci-[a-z]+-") then capture("^v0-rust-(?<p>ci-[a-z]+)-").p
+                               elif test("^nexus-fakes-") then "nexus-fakes" else empty end;
+                  [.[] | select(.key | family) ] | group_by(.key | family)'
+          jq -r "$FAMILY"' | map(max_by(.createdAt)) | .[] | "  \(.key) \(.sizeInBytes)"' caches.json \
+            | sed '1i\
+          Keeping:' || true
+          jq -r "$FAMILY"' | map(sort_by(.createdAt) | reverse | .[1:][]) | .[]
+                 | "\(.id) \(.key) \(.sizeInBytes)"' caches.json > stale.txt
+          echo "Deleting:"; cat stale.txt
+          while read -r id key size; do
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::could not delete $key"
+          done < stale.txt
+\033'
+          sed -E "s/${esc}\\[[0-9;]*m//g" "$log" > "$log.clean"
+          passes="$(grep -Ec '^[[:space:]]*PASS[[:space:]]+.*modules::chats::tests::effort_live_tcp::live_tcp_effort_requested_applied_and_next_turn_with_real_router[[:space:]]*        env:
+          # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
+          # this step and fails it on any leak; its report is kept below.
+          PO_EVAL_REPORT: ${{ github.workspace }}/target/eval-transverse/report.json
+
+      # T01 — qualification OFF (features par défaut, le build livré). Elle démontre :
+      # (1) le module Plan de This n'est PAS dans le graphe NORMAL compilé — sans activation
+      #     le montage n'existe pas ; le cadre (`this-rs`), lui, y est : il sert les domaines
+      #     de src/modules/. `cargo tree` DOIT réussir (un échec du tool n'est pas une
+      #     absence) : on capture sa sortie, on vérifie le code, que la liste n'est pas
+      #     vide et qu'elle contient bien le paquet racine, PUIS on cherche les deux ;
+      # (2) le défaut OFF, la cohérence du pin et le non-masquage de /mcp et /ws
+      #     (api::this_mount : les 8 cas ON moins `the_compiled_pin_builds_a_this_subtree`,
+      #     qui exige la feature) ;
+      # (3) le REST/MCP/WS historique (api::routes), inchangé ;
+      # (4) le lock n'a pas bougé APRÈS les tests.
+      # nextest ci-dessus joue déjà ces tests ; ce pas les NOMME et ajoute (1) et (4).
+      - name: Run the This-mount qualification (feature OFF)
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          tree="$RUNNER_TEMP/this-mount-off-tree.txt"
+          cargo tree --locked -p project-orchestrator -e normal --prefix none --format '{p}' > "$tree"
+          [ -s "$tree" ] || { echo "::error::cargo tree n'a rien rendu"; exit 1; }
+          grep -q '^project-orchestrator v' "$tree" || { echo "::error::cargo tree n'a pas listé le paquet racine"; exit 1; }
+          grep -q '^this-rs v' "$tree" || { echo "::error::this-rs n'est plus dans le graphe : qui sert src/modules/ ?"; exit 1; }
+          if grep -q '^this-module-plan v' "$tree"; then
+            echo "::error::le module Plan est dans le graphe sans la feature this-mount"; exit 1
+          fi
+          cargo test --locked --lib api::this_mount
+          cargo test --locked --lib api::routes
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock modifié par la qualification OFF"; exit 1; }
+
+      # T01 — le montage This est type-vérifié par clippy (--all-features) mais
+      # jamais JOUÉ ici (ce job tourne en features par défaut). Ces pas l'exécutent :
+      # (1) la couture + le pin + la preuve santé dans api::this_mount ;
+      # (2) le smoke du vrai composeur (routes). `--locked` valide le lock, et le
+      # `git diff --exit-code` atteste qu'aucun pas antérieur (nextest) ne l'a
+      # réécrit avant nous — sinon --locked passerait contre un lock modifié.
+      - name: Run the This-mount qualification (feature ON)
+        run: |
+          git diff --exit-code -- Cargo.lock || { echo "::error::Cargo.lock a dérivé du lock commité"; exit 1; }
+          cargo test --locked --features this-mount --lib api::this_mount
+          cargo test --locked --features this-mount --lib the_real_composer_mounts_this_only_when_asked
+
+      - name: Keep the T9 evaluation report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-transverse-report
+          path: target/eval-transverse/report.json
+          if-no-files-found: ignore
+
+      # Integration targets that need no external service (in-process axum on
+      # random ports, pure logic), run by the nextest step above with the lib and parser_tests.
+      #   api_contract: what the API answers for the domains of src/modules/ (router and in-memory stores)
+      #   p2p_integration, p2p_http_exchange: P2P pipeline + two local axum servers
+      #   prompt_completeness: tool-reference/group coverage guard
+      #   routing_metamorphic: RoutingProvider invariance harness
+      #   desktop_acl: desktop command grants checked against the manifest
+      #   t04a_identite_et_ordre_rpc: T04a — identité métier + forme/corrélation des ids JSON-RPC (pur logiciel, aucun service)
+      #   neo4j_driver: what our copy of the Neo4j driver corrects (vendor/neo4rs/PATCH.md)
+      # Deliberately NOT run here (all #[ignore]d, need live resources):
+      #   mcp_federation_integration: real remote MCP servers over the network
+      # (cancel-tools / cancel-task end to end run in the lib step above: src/chat/cancel_e2e_tests.rs,
+      # against fake_claude, on both engines; no CLI, no key.)
+
+  # ==========================================================================
+  # Integration Tests - Requires Neo4j and Meilisearch
+  # ==========================================================================
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687
+          - 7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Neo4j..."
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.neo4j.ports['7474'] }} > /dev/null 2>&1; do sleep 2; done'
+          echo "Waiting for Meilisearch..."
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.meilisearch.ports['7700'] }}/health > /dev/null 2>&1; do sleep 2; done'
+          echo "All services are ready!"
+
+      # The marker of a TEST database: the writing suites refuse a Neo4j without it
+      # (tests/common/harness.rs), whatever port the service got. Written by the
+      # workflow that provisions the database, never by a test.
+      - name: Mark the Neo4j service as a test database
+        run: |
+          curl -sf -u neo4j:testpassword -H 'Content-Type: application/json' \
+            -X POST "http://localhost:${{ job.services.neo4j.ports['7474'] }}/db/neo4j/tx/commit" \
+            -d '{"statements":[{"statement":"MERGE (:__Harnais {name: \"ci\"})"}]}' > /dev/null
+
+      - name: Run integration tests
+        env:
+          NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          NEO4J_USER: neo4j
+          NEO4J_PASSWORD: testpassword
+          MEILISEARCH_URL: http://localhost:${{ job.services.meilisearch.ports['7700'] }}
+          MEILISEARCH_KEY: test-master-key
+        run: |
+          # harness_neo4j: the Cypher of the provider settings; REQUIRED here, so a
+          # missing Neo4j fails instead of passing silently.
+          # neural_routing_indexes: the offline guard that the startup path creates the
+          # vector index the NN router queries, plus the behavioural half against a real
+          # Neo4j (a stored trajectory is found above the 0.7 threshold). The offline half
+          # is the one that keeps the fix from being undone — it must run somewhere.
+          # neural_routing_sampler: the sampler that drives the graph for GNN training. Its
+          # pure half is tested in the domain crate; here is the half that only exists
+          # because something answers Cypher — hops, cache, unknown centre, stratified pick.
+          # store_conformance: the one GraphStore conformance suite, instantiated per backend
+          # (mock AND this Neo4j); REQUIRED, so its neo4j:: half never skips silently.
+          # anchor_sweeps_unscoped: the UNSCOPED anchor sweeps through the trait, one test
+          # alone in its binary (they write to every session: no parallel neighbour allowed).
+          # neo4j_integer_fidelity: what the server holds is what the driver reads (the
+          # integers -16..=-1 were read 240..=255, see vendor/neo4rs/PATCH.md) and a state
+          # without timeout stays without one. The only place the vendored driver is tested.
+          HARNESS_NEO4J_REQUIRED=1 cargo test --test integration_tests --test data_migrations \
+            --test workspace_tests --test neo4j_store_tests --test harness_neo4j \
+            --test anchor_sweeps_unscoped \
+            --test neo4j_note_consent --test neo4j_decision_project --test neural_routing_indexes \
+            --test neo4j_synapse_shadow --test store_conformance --test code_graph_stable_key \
+            --test file_paths --test neural_routing_sampler --test note_sweep \
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
+
+  # ==========================================================================
+  # Obrain backend — the one job that COMPILES AND RUNS the `obrain-backend`
+  # feature. Without it nothing executes src/obrain/: clippy --all-features
+  # compiles it, nextest runs the default features, and the assertion that counts
+  # the refused methods (tests/obrain_backend.rs) would protect nothing.
+  #
+  # No service: every base is a temporary directory, and the obrain conformance
+  # checks (every `obrain_*` module of tests/store_conformance.rs: one per ported
+  # domain, plus `obrain_transverse` for the cross-domain checks) need neither Neo4j
+  # nor Meilisearch (the `mock_*`/`neo4j_*` halves run in the jobs that have them).
+  # The filter was `obrain_project::` alone (10 tests): widened to `obrain_` (101
+  # tests measured on 23/11/2026: 97 per-domain, plus the 4 cross-domain checks
+  # of `obrain_transverse`) so the obrain leg of the conformance gate
+  # (docs/migration/GATES.md, G4) actually runs.
+  # The kill -9 and inter-process tests re-execute this test binary as their child.
+  # ==========================================================================
+  obrain-backend:
+    name: Obrain backend
+    runs-on: ubuntu-latest
+    # A cold build compiles both the integration binaries and the library test harness.
+    # 45 minutes most often: two builds of the whole library with its tests are most of it.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: Run the obrain backend tests and its share of the conformance suite
+        run: |
+          cargo test --features obrain-backend --test obrain_backend --test store_conformance \
+            --example obrain_mesures -- obrain_ with_the_feature an_unknown
+
+      # The task-and-step portage suite had no job at all, and it was measured
+      # red for a while without anybody seeing it (16/11/2026: three tests,
+      # including one that asserted the full flush per blob-sized write that
+      # obrain #172/#175 and the removal of `flush_complet` had just retired).
+      # A portage suite nothing runs is worse than no suite: it reads as
+      # coverage. No filter: every test of the file runs, and the compilation is
+      # already warm from the step above.
+      # `obrain_dates` rides along: it proves a migrated `ZonedDatetime` is READ
+      # (not replaced by `Utc::now()`), and the two suites are the same kind of
+      # guard — a portage behaviour nothing else asserts.
+      # THREE invocations, not one. In `cargo test <FILTER> --lib --test A --test B`
+      # the positional FILTER applies to EVERY target, so `storage::migrator`
+      # filtered out all of `obrain_taches` and `obrain_dates` (measured on
+      # 7beae326: 0 run, the rest "filtered out") while the step stayed green.
+      # Each step also checks that the tests really RAN: a green run that ran
+      # nothing is the failure this step exists to prevent.
+      - name: Run the migrator unit tests
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --lib storage:: 2>&1 | tee /tmp/migrator.log
+          grep -F 'a_legacy_rollback_never_serves_the_stale_obrain_base ... ok' /tmp/migrator.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/migrator.log
+      - name: Run the task-and-step portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_taches 2>&1 | tee /tmp/taches.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/taches.log
+      - name: Run the date portage tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --test obrain_dates 2>&1 | tee /tmp/dates.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/dates.log
+      # The portage suites no other step names. Measured on 22/12/2026: `obrain_agents`,
+      # `obrain_analytics`, `obrain_memoire`, `obrain_neural` and `obrain_recherche` (123 tests)
+      # were run by NO job — nextest builds the default features, where
+      # `#![cfg(feature = "obrain-backend")]` empties them, and clippy only type-checks them.
+      # The list is DERIVED from the files, minus the ones run elsewhere: a new suite runs here
+      # by default, it cannot be forgotten. Elsewhere: the steps of this job, and
+      # `obrain-migrateur-reel` for the two that need a disposable Neo4j.
+      - name: Run every other obrain portage suite
+        run: |
+          set -o pipefail
+          ailleurs=" obrain_backend obrain_taches obrain_dates obrain_migrateur obrain_migrateur_tombstone "
+          lancees=0
+          for fichier in tests/obrain_*.rs; do
+            suite=$(basename "$fichier" .rs)
+            case "$ailleurs" in *" $suite "*) continue ;; esac
+            cargo test --locked --features obrain-backend --test "$suite" 2>&1 | tee "/tmp/$suite.log"
+            # A suite that ran nothing is the failure this step exists to prevent.
+            grep -E 'test result: ok\. [1-9][0-9]* passed' "/tmp/$suite.log"
+            lancees=$((lancees + 1))
+          done
+          echo "$lancees suites"
+          test "$lancees" -ge 5
+      # C03: the cognitive-conversion witness runs here, whole (module tests included through
+      # `#[path]`). No nextest selector lists it, so a green CI proved nothing about it.
+      - name: Run the cognitive conversion witness
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend --test conversion_cognitive_temoin 2>&1 | tee /tmp/c03-temoin.log
+          # Exact count: a silently filtered or removed test fails the step.
+          grep -E 'test result: ok\. 17 passed; 0 failed' /tmp/c03-temoin.log
+
+      # Unit tests inside src/obrain are not included by the integration-test
+      # binaries above, nor by the default-feature unit test job. The filter is
+      # `obrain`, not `obrain::`: a test of a route or of the orchestrator over an
+      # obrain store lives in `src/api` or `src/orchestrator` and carries the word in
+      # its name (three were run by no job until 22/12/2026).
+      - name: Run the obrain library unit tests
+        run: |
+          set -o pipefail
+          cargo test --features obrain-backend --lib obrain 2>&1 | tee /tmp/obrain-lib.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed' /tmp/obrain-lib.log
+
+      # Les deux côtés de la migration ensemble : une route servie par This lit une base Obrain. Seule,
+      # chaque feature garde ses propres contrôles (ce job, et « Unit Tests »).
+      - name: Run the This routes over an obrain base (both features)
+        run: |
+          set -o pipefail
+          cargo test --locked --features obrain-backend,this-mount --lib api::this_mount 2>&1 | tee /tmp/this-obrain.log
+          grep -E 'les_taches_d_un_plan_se_lisent_sur_obrain \.\.\. ok' /tmp/this-obrain.log
+
+  # ==========================================================================
+  # API Tests - Downloads pre-built binary, requires Neo4j and Meilisearch
+  # ==========================================================================
+  api-tests:
+    name: API Tests
+    # FULL tier only: a READY (non-draft) PR into main, pushes to main, nightly and manual runs.
+    # A DRAFT PR into main (an integration branch accumulating its lot) runs the fast tier only;
+    # "Ready for review" starts the full tier once.
+    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [build, lint]
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687:7687
+          - 7474:7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700:7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: build-artifacts
+          path: target/release/
+
+      - name: Make binaries executable
+        run: chmod +x target/release/orchestrator target/release/orch target/release/mcp_server
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Neo4j..."
+          timeout 60 bash -c 'until curl -sf http://localhost:7474 > /dev/null 2>&1; do sleep 2; done'
+          echo "Waiting for Meilisearch..."
+          timeout 60 bash -c 'until curl -sf http://localhost:7700/health > /dev/null 2>&1; do sleep 2; done'
+          echo "All services are ready!"
+
+      - name: Write CI config.yaml
+        run: |
+          printf '%s\n' \
+            'setup_completed: true' \
+            'server:' \
+            '  port: 8080' \
+            '  serve_frontend: false' \
+            'neo4j:' \
+            '  uri: "bolt://localhost:7687"' \
+            '  user: "neo4j"' \
+            '  password: "testpassword"' \
+            'meilisearch:' \
+            '  url: "http://localhost:7700"' \
+            '  key: "test-master-key"' \
+            > config.yaml
+
+      # The server loads its embedding model at startup (fastembed, `.fastembed_cache` in the
+      # working directory) and downloads it when it is not there. With no cache, every run
+      # fetched it from the network inside the health wait below: on 23/11/2026 this job ended
+      # `exit 124` four times out of six, on unrelated PRs, each time right after
+      # "NATS not configured" — the line a green run follows with "FastEmbed provider
+      # initialized" seven seconds later. Like the cargo caches, only main writes it.
+      - name: Restore the embedding model
+        id: embedding-model
+        uses: actions/cache/restore@v6
+        with:
+          path: .fastembed_cache
+          key: fastembed-model-${{ runner.os }}-multilingual-e5-base-${{ env.CACHE_VERSION }}
+
+      - name: Start server in background
+        env:
+          RUST_LOG: info
+        run: |
+          ./target/release/orchestrator serve --port 8080 &
+          echo "Waiting for server to start..."
+          # 300 s, not 60: a run that finds no cached model (the first one after the key
+          # changes, or before main has saved it) still has to download it and pass.
+          timeout 300 bash -c 'until curl -sf http://localhost:8080/health > /dev/null 2>&1; do sleep 1; done'
+          echo "Server is ready!"
+
+      - name: Save the embedding model (main only)
+        if: steps.embedding-model.outputs.cache-hit != 'true' && env.CACHE_SAVE == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .fastembed_cache
+          key: ${{ steps.embedding-model.outputs.cache-primary-key }}
+
+      - name: Run API tests
+        run: cargo test --test api_tests
+
+  # ==========================================================================
+  # Code Coverage - Generate and upload coverage report
+  # ==========================================================================
+  coverage:
+    name: Code Coverage
+    needs: [resolve-runner]
+    # FULL tier only: a READY (non-draft) PR into main, pushes to main, nightly and manual runs.
+    # A DRAFT PR into main (an integration branch accumulating its lot) runs the fast tier only;
+    # "Ready for review" starts the full tier once.
+    if: (github.base_ref == 'main' && !github.event.pull_request.draft) || github.ref == 'refs/heads/main'
+    # On the self-hosted runner (ffs-n2, label in the repository variable CI_SELF_HOSTED_LABEL)
+    # when that variable is set, for pushes and for PRs from THIS repository only: the repository
+    # is public, a fork's code never runs on that machine. Nightly and `fresh` runs stay on a
+    # hosted runner, where a cold start is the point. Empty the variable to send every job back.
+    # One runner instance per job (<label>-build, -unit, -cov): cargo fingerprints the
+    # workspace crates by their absolute path, and each instance has its own work dir, so a
+    # job that moved to another instance recompiled the whole workspace (Build: 4 min 53 s
+    # on an empty commit, 19/10/2026).
+    runs-on: ${{ (vars.CI_SELF_HOSTED_LABEL != '' && needs.resolve-runner.outputs.cov == 'true' && github.event_name != 'schedule' && !inputs.fresh && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && format('{0}-cov', vars.CI_SELF_HOSTED_LABEL) || 'ubuntu-latest' }}
+    # Backstop: a hung test used to keep this job alive for 1-2 hours. Raised from 50 on
+    # 03/12/2026 because it was killing LEGITIMATE work: `rust-cache` is keyed on Cargo.lock,
+    # so any PR that touches a dependency (a security bump, a git-repo pin) rebuilds all 1007
+    # dependencies under instrumentation on a 2-core runner. Measured that day: warm cache
+    # 20 min 27 s on main, cold build cut at 50 min inside "Collect coverage — unit tests".
+    # 90 still catches a hung test, which is what this guard is for.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    services:
+      neo4j:
+        image: ghcr.io/this-rs/ci-mirror/neo4j:5.26.31@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_PLUGINS: '["apoc"]'
+        ports:
+          - 7687
+          - 7474
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
+          --health-start-period 30s
+      meilisearch:
+        image: ghcr.io/this-rs/ci-mirror/meilisearch:v1.34.3@sha256:82767d2afc4fb6c3e4ebadb134ca6ef5687c894ae9e152928619393b1f331681
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        env:
+          MEILI_MASTER_KEY: test-master-key
+          MEILI_NO_ANALYTICS: true
+        ports:
+          - 7700
+        options: >-
+          --health-cmd "curl -sf http://localhost:7700/health || exit 1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # Outside the workspace (`checkout` cleans it) and kept between runs: the point of the
+      # self-hosted runner is a warm, incremental target/ (measured on ffs-n2: the crate in
+      # 45 s incremental against 6 min 45 s from the cache on a hosted runner).
+      - name: Persistent target dir (self-hosted runner)
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=${RUNNER_TARGETS:?RUNNER_TARGETS missing, see the runner .env}/coverage" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: llvm-tools-preview
+
+      - uses: ./.github/actions/test-profile
+
+      # Instrumented builds are never incremental: test-profile turns incremental on for the
+      # self-hosted runner, and an incremental build under coverage keeps the mapping of
+      # superseded copies of each function, which count as missed lines (see the reset step).
+      - name: No incremental compilation under coverage
+        run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-cov-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: ${{ env.CACHE_SAVE == 'true' && env.CACHE_FRESH == '' }}
+          cache-workspace-crates: true
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Wait for services to be ready
+        run: |
+          timeout 90 bash -c 'until curl -sf http://localhost:${{ job.services.neo4j.ports['7474'] }} > /dev/null 2>&1; do sleep 2; done'
+          timeout 60 bash -c 'until curl -sf http://localhost:${{ job.services.meilisearch.ports['7700'] }}/health > /dev/null 2>&1; do sleep 2; done'
+          echo "Neo4j + Meilisearch ready"
+
+      # The marker of a TEST database (tests/common/harness.rs): see the integration job.
+      - name: Mark the Neo4j service as a test database
+        run: |
+          curl -sf -u neo4j:testpassword -H 'Content-Type: application/json' \
+            -X POST "http://localhost:${{ job.services.neo4j.ports['7474'] }}/db/neo4j/tx/commit" \
+            -d '{"statements":[{"statement":"MERGE (:__Harnais {name: \"ci\"})"}]}' > /dev/null
+
+      # Coverage is collected in SEVERAL runs whose profraw data is then MERGED
+      # into a single lcov (`--no-report` accumulates, `llvm-cov report` merges).
+      # One run cannot do it: the unit tests span the whole workspace while the
+      # Neo4j/Meilisearch suites are per-test-target, and a single invocation
+      # would hide one behind the other.
+      #
+      # `clean --workspace` first, so stale profraw from the cargo cache cannot
+      # inflate the numbers.
+      # `--workspace` on EVERY runner. The self-hosted runner used to remove only the profiles and
+      # keep the instrumented build for the incremental state (#893): since then main's report
+      # counts the same hits over many more lines (src/chat/manager.rs 23 840 -> 32 711 coverable
+      # lines, 92 % -> 63 %), and every patch touching that file reads as uncovered. An
+      # incremental build under instrumentation keeps the coverage mapping of superseded copies
+      # of the functions; they are never executed, so they count as missed lines. `--workspace`
+      # removes the workspace crates' artifacts (the dependencies stay warm).
+      - name: Reset coverage profile data
+        run: cargo llvm-cov clean --workspace
+
+      # (1) Unit tests, whole workspace (member crates carry their own suites).
+      # `test_large_index_performance` is a wall-clock assertion that does not
+      # hold under llvm-cov instrumentation — skipped here, still run by the
+      # Unit Tests job. See docs/COVERAGE.md. `the_same_scenario_on_both_engines_
+      # gives_the_parity_matrix` (multi-engine scenario, Codex column stalls ~90s
+      # under instrumentation — documented FLAKY-PARITE) is skipped here too.
+      - name: Build the nexus fake servers used by the agent e2e tests
+        uses: ./.github/actions/nexus-fakes
+
+      # PARITY_NEO4J_URI here (this job has the Neo4j service) is what makes the
+      # one lib test that needs a real Neo4j, neo4j::mock::cross_project_parity,
+      # actually run; HARNESS_NEO4J_REQUIRED turns a missing Neo4j into a
+      # failure. Its own variable, not NEO4J_URI: the config tests of lib.rs
+      # clear NEO4J_* in the same process while tests run in parallel.
+      # AGENT_IDENTITY_NEO4J_URI does the same for neo4j::chat::agent_identity_neo4j
+      # (the durable self, its model facet and the facet→self migration): without
+      # it, HARNESS_NEO4J_REQUIRED turns that suite's skip into a failure.
+      # The Unit Tests job has no Neo4j and neither variable: it skips.
+      - name: Collect coverage — unit tests (workspace)
+        env:
+          PARITY_NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          PARITY_NEO4J_USER: neo4j
+          PARITY_NEO4J_PASSWORD: testpassword
+          AGENT_IDENTITY_NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          HARNESS_NEO4J_REQUIRED: "1"
+        run: |
+          cargo llvm-cov --no-report --no-fail-fast \
+            --workspace --exclude project-orchestrator-desktop --lib \
+            -- --skip test_large_index_performance \
+               --skip the_same_scenario_on_both_engines_gives_the_parity_matrix
+
+      # (2) No service needed: the parser, and the contract of the API (it is what plays src/modules/).
+      - name: Collect coverage — parser tests, contract of the API
+        run: cargo llvm-cov --no-report --no-fail-fast --test parser_tests --test api_contract
+
+      # (3) The suites that talk to the REAL Neo4j provisioned above. This is
+      # what makes src/neo4j/* measurable instead of excluded: every GraphStore
+      # method here runs against Neo4j, so its lines count.
+      - name: Collect coverage — Neo4j integration suites
+        env:
+          NEO4J_URI: bolt://localhost:${{ job.services.neo4j.ports['7687'] }}
+          NEO4J_USER: neo4j
+          NEO4J_PASSWORD: testpassword
+          MEILISEARCH_URL: http://localhost:${{ job.services.meilisearch.ports['7700'] }}
+          MEILISEARCH_KEY: test-master-key
+        # harness_neo4j: the anchors, provider settings and lineage of src/neo4j/chat.rs
+        # (with neo4j_store_tests for the rest of the file). REQUIRED, so a missing
+        # Neo4j fails instead of uploading a 0 %.
+        run: |
+          HARNESS_NEO4J_REQUIRED=1 cargo llvm-cov --no-report --no-fail-fast \
+            --test integration_tests \
+            --test data_migrations \
+            --test workspace_tests \
+            --test neo4j_store_tests \
+            --test harness_neo4j \
+            --test anchor_sweeps_unscoped \
+            --test neo4j_decision_project \
+            --test self_graph \
+            --test code_graph_stable_key \
+            --test file_paths \
+            --test neural_routing_sampler \
+            --test store_conformance \
+            --test note_sweep \
+            --test neo4j_integer_fidelity \
+            --test mcp_native_channel
+
+      # (4) Merge every run above into one lcov.
+      - name: Merge coverage runs into a single lcov
+        run: cargo llvm-cov report --lcov --output-path lcov.info
+
+      # Blocking gate for src/refs (see scripts/lcov_gate.rs): Codecov is advisory
+      # here, and a file no test binary compiles never shows up in the report, so
+      # this reads the directory from disk. Fails the job - and the PR - when a
+      # file is absent from the report or under its threshold. No `ignore` entry.
+      - name: Blocking coverage gate - src/refs
+        run: |
+          rustc --test scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate_test"
+          "$RUNNER_TEMP/lcov_gate_test"
+          rustc -O scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate"
+          "$RUNNER_TEMP/lcov_gate" lcov.info --dir src/refs --min 90 \
+            --exact src/refs/access.rs \
+            --exact src/refs/validate.rs \
+            --exact src/refs/registry.rs
+
+      # Same blocking contract for the rate-limit decision (RL2/RL3). The three
+      # files named `--exact` are the DECISION — the counters, the classifier and
+      # the provider table — and a line of them that no test executes is a rule
+      # nobody proved. `store.rs` writes a file and `mod.rs` only re-exports, so
+      # the directory minimum covers them. No `ignore` entry.
+      - name: Blocking coverage gate - src/chat/provider/limits
+        run: |
+          rustc -O scripts/lcov_gate.rs -o "$RUNNER_TEMP/lcov_gate_limits"
+          "$RUNNER_TEMP/lcov_gate_limits" lcov.info --dir src/chat/provider/limits --min 90 \
+            --exact src/chat/provider/limits/ledger.rs \
+            --exact src/chat/provider/limits/classify.rs \
+            --exact src/chat/provider/limits/profiles.rs \
+            --exact src/chat/provider/limits/breaker.rs \
+            --exact src/chat/provider/limits/admission.rs
+
+      # Guard: the merged report must actually contain the Neo4j lines. Without
+      # it, a silently skipped integration suite (backends_available() returning
+      # false) would upload a report that looks fine while covering nothing.
+      - name: Assert the merged lcov covers src/neo4j
+        run: |
+          python3 scripts/assert_lcov_covers.py lcov.info \
+            src/neo4j/workspace.rs \
+            src/neo4j/milestone.rs \
+            src/neo4j/constraint.rs \
+            src/neo4j/release.rs \
+            src/neo4j/commit.rs \
+            src/neo4j/decision.rs \
+            src/neo4j/user.rs \
+            src/neo4j/traits.rs \
+            src/neo4j/client.rs \
+            src/neo4j/chat.rs
+
+      # Codecov's `patch` status is ADVISORY here (`require_ci_to_pass: false`,
+      # `fail_ci_if_error: false`) and it reports ONE percentage, never the lines
+      # behind it. This applies the SAME bar before the upload — the target read
+      # from `codecov.yml` (95 %, threshold 0 %) — and NAMES every uncovered line
+      # of the diff, so a red patch status stops being an unexplained number.
+      # Calibration: on PR #1048 the gate measured 29/32 instrumented lines, i.e.
+      # 90.62 %, the exact figure codecov printed for that commit.
+      - name: Patch coverage of this PR's diff (the bar codecov applies)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          # The gate diffs the PR against its base, which needs the merge base: a
+          # depth-1 checkout has no history at all (`--unshallow` on a complete
+          # clone is an error, hence the test).
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --unshallow origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          else
+            git fetch --no-tags origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+          fi
+          rustc --test scripts/patch_coverage.rs -o "$RUNNER_TEMP/patch_coverage_test"
+          "$RUNNER_TEMP/patch_coverage_test"
+          rustc -O scripts/patch_coverage.rs -o "$RUNNER_TEMP/patch_coverage"
+          "$RUNNER_TEMP/patch_coverage" lcov.info \
+            --base "origin/${BASE}" --min 95 --repo .
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
+          fail_ci_if_error: false
+          verbose: true
+
+  # ==========================================================================
+  # Test timing - which tests make the suite slow (nightly / on demand only)
+  # ==========================================================================
+  # The lib suite is ~6,600 tests and ~16 minutes of EXECUTION (compilation is
+  # the smaller part), and `cargo test` prints no per-test time on stable. This
+  # runs it once with the timing report (RUSTC_BOOTSTRAP enables the libtest flag
+  # on the pinned stable toolchain) and writes the slowest tests to the job
+  # summary, so the next speed-up is chosen from a measure, not from a guess.
+  test-timing:
+    name: Test timing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-test-${{ env.CACHE_VERSION }}${{ env.CACHE_FRESH }}"
+          save-if: false
+          cache-workspace-crates: true
+
+      - name: Build the nexus fake servers used by the agent e2e tests
+        uses: ./.github/actions/nexus-fakes
+
+      - name: Run the lib suite with per-test times
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo test --workspace --exclude project-orchestrator-desktop --lib -- \
+            -Z unstable-options --report-time 2>&1 | tee timing.log
+
+      - name: Slowest tests
+        if: always()
+        run: |
+          {
+            echo "### Slowest 40 tests"
+            echo '```'
+            grep -aE '^test .* <[0-9.]+s>' timing.log \
+              | sed -E 's/^test (.*) \.\.\. [a-z]+ <([0-9.]+)s>$/\2 \1/' \
+              | sort -rn | head -40
+            echo '```'
+            echo "### Total time by module (top 15)"
+            echo '```'
+            grep -aE '^test .* <[0-9.]+s>' timing.log \
+              | sed -E 's/^test ([^ ]+) \.\.\. [a-z]+ <([0-9.]+)s>$/\2 \1/' \
+              | awk '{ n=split($2,p,"::"); m=p[1]"::"p[2]; t[m]+=$1 } END { for (k in t) printf "%.1f %s\n", t[k], k }' \
+              | sort -rn | head -15
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================================================
+  # Cache prune - one entry per profile, so the profiles stop evicting each other
+  # ==========================================================================
+  # GitHub keeps 10 GB of cache per repository and evicts the least recently used entries.
+  # Every push to main whose Cargo.lock/Cargo.toml hash differs writes NEW entries next to the
+  # old ones; measured 19/10/2026: 11.7 GB in 4 entries (three of them ci-test/ci-cov), every
+  # ci-release, ci-clippy and ci-desktop entry evicted. After the jobs that save, keep only the
+  # newest entry of each profile written by main. PRs never save, so they have nothing to prune.
+  cache-prune:
+    name: Cache prune
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [build, lint, desktop, unit-tests, coverage]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded cache entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh cache list --repo "$REPO" --ref refs/heads/main --limit 100 \
+              --sort created_at --order desc --json id,key,createdAt,sizeInBytes > caches.json
+          # The family of an entry: the cargo profile (v0-rust-ci-<profile>-...) or the nexus fake
+          # servers (nexus-fakes-..., one entry per pinned nexus revision, see
+          # .github/actions/nexus-fakes). The newest entry of each family is kept.
+          FAMILY='def family: if test("^v0-rust-ci-[a-z]+-") then capture("^v0-rust-(?<p>ci-[a-z]+)-").p
+                               elif test("^nexus-fakes-") then "nexus-fakes" else empty end;
+                  [.[] | select(.key | family) ] | group_by(.key | family)'
+          jq -r "$FAMILY"' | map(max_by(.createdAt)) | .[] | "  \(.key) \(.sizeInBytes)"' caches.json \
+            | sed '1i\
+          Keeping:' || true
+          jq -r "$FAMILY"' | map(sort_by(.createdAt) | reverse | .[1:][]) | .[]
+                 | "\(.id) \(.key) \(.sizeInBytes)"' caches.json > stale.txt
+          echo "Deleting:"; cat stale.txt
+          while read -r id key size; do
+            gh cache delete "$id" --repo "$REPO" || echo "::warning::could not delete $key"
+          done < stale.txt
+ "$log.clean" || true)"
+          if [ "$passes" != 1 ]; then
+            echo "::error::live TCP effort witness did not pass exactly once"
+            exit 1
+          fi
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
