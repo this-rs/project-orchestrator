@@ -22,6 +22,7 @@ mod selection;
 mod sheet;
 mod size;
 mod status;
+mod switch;
 pub mod things;
 pub mod words;
 
@@ -47,3 +48,4 @@ pub use selection::{RemoveAll, Selection, Tick, TickedBar};
 pub use sheet::{Field, Form, Sheet, TextArea};
 pub use size::{size, span};
 pub use status::{Priority, Status, StatusChoice, Tone, shown, stands};
+pub use switch::{Switch, Switches};

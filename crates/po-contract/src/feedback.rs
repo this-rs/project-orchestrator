@@ -72,3 +72,11 @@ pub struct CreateFeedbackRequest {
     #[serde(default)]
     pub session_id: Option<Uuid>,
 }
+
+/// What people thought of the work, all together.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+pub struct Judged {
+    pub total_feedback_count: usize,
+    #[serde(default)]
+    pub avg_score: f64,
+}

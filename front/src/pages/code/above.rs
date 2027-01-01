@@ -152,7 +152,7 @@ fn laid_out(it: Architecture, one: Option<Of>, projects: Vec<Of>) -> impl IntoVi
     };
     let modules = it.modules.into_iter().map(module).collect_view();
     view! {
-        <div class="po-code-numbers"><Gauges all=numbers /></div>
+        <div class="po-numbers"><Gauges all=numbers /></div>
         <Section title=tr!("code.architectureTab.keyFiles") says=tr!("code.architectureTab.keyFilesDescription")>
             <Rows label=tr!("code.architectureTab.keyFiles")>{keys}</Rows>
         </Section>

@@ -103,6 +103,30 @@ impl Default for ServerStats {
     }
 }
 
+/// What is said of its calls: what was counted, and what one reads of it.
+#[derive(Debug, Clone, Serialize)]
+pub struct CallsSaid {
+    #[serde(flatten)]
+    pub counted: ServerStats,
+    /// In milliseconds. None: nobody called it yet.
+    pub latency_p50: Option<u64>,
+    pub latency_p95: Option<u64>,
+    /// From 0 to 1.
+    pub error_rate: f64,
+}
+
+impl From<ServerStats> for CallsSaid {
+    fn from(counted: ServerStats) -> Self {
+        let was_called = !counted.latency_samples.is_empty();
+        Self {
+            latency_p50: was_called.then(|| counted.latency_p50()),
+            latency_p95: was_called.then(|| counted.latency_p95()),
+            error_rate: counted.error_rate(),
+            counted,
+        }
+    }
+}
+
 fn percentile(samples: &[u64], pct: usize) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -152,7 +176,7 @@ pub struct ServerSummary {
     pub transport_type: String,
     pub tool_count: usize,
     pub connected_at: DateTime<Utc>,
-    pub stats: ServerStats,
+    pub stats: CallsSaid,
     pub circuit_breaker_state: CircuitState,
     pub server_name: Option<String>,
     /// For the base: the API does not say it.
@@ -423,7 +447,7 @@ impl McpServerConnection {
             transport_type: self.client.transport_name().to_string(),
             tool_count: self.discovered_tools.len(),
             connected_at: self.connected_at,
-            stats: self.stats.clone(),
+            stats: self.stats.clone().into(),
             circuit_breaker_state: self.circuit_breaker.state(),
             server_name: self.server_name.clone(),
             protocol_version: self.server_protocol_version.clone(),
@@ -462,16 +486,21 @@ impl Introduction {
         } = config;
         info!(server_id = %server_id, transport = client.transport_name(), "Connecting to MCP server");
 
+        // What it said meanwhile tells what it waits for.
+        let too_long = |what: &str| match client.last_words() {
+            Some(said) => anyhow!("{what}: {said}"),
+            None => anyhow!("{what}"),
+        };
         let itself = tokio::time::timeout(TO_INTRODUCE_ITSELF, client.initialize())
             .await
-            .map_err(|_| anyhow!("Initialize handshake timed out (30s)"))?
+            .map_err(|_| too_long("Initialize handshake timed out (30s)"))?
             .map_err(|e| anyhow!("Initialize handshake failed: {}", e))?;
         if let Err(e) = client.initialized_notification().await {
             debug!(error = %e, "Failed to send initialized notification (non-fatal)");
         }
         let tools = tokio::time::timeout(TO_LIST_ITS_TOOLS, client.tools_list())
             .await
-            .map_err(|_| anyhow!("tools/list timed out (15s)"))?
+            .map_err(|_| too_long("tools/list timed out (15s)"))?
             .map_err(|e| anyhow!("tools/list failed: {}", e))?;
 
         // Classified, compared with those of PO, and tried when they only read.
@@ -680,7 +709,7 @@ mod tests {
             transport_type: "stdio".to_string(),
             tool_count: 5,
             connected_at: Utc::now(),
-            stats: ServerStats::new(),
+            stats: ServerStats::new().into(),
             circuit_breaker_state: CircuitState::Closed,
             server_name: Some("TestMCP".to_string()),
             protocol_version: None,

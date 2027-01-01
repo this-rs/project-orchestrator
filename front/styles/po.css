@@ -883,11 +883,11 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
 .po-code-closer h3 > small { margin-inline-start: 7px; color: var(--po-ink-3); font-weight: 400; }
 .po-code-closer .po-section:first-child { margin-top: 0; }
 .po-code-closer .po-hint { margin: 0; }
-.po-code-numbers { margin-top: 16px; }
-.po-code-numbers > .po-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; background: var(--po-line); }
-.po-code-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-card); }
-.po-code-numbers dd { order: -1; margin: 0; font-size: 20px; font-weight: 600; line-height: 26px; text-align: start; }
-.po-code-numbers p { margin: 0; overflow-wrap: anywhere; }
+.po-numbers { margin-top: 16px; }
+.po-numbers > .po-gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 1px; overflow: hidden; background: var(--po-line); }
+.po-numbers > .po-gauges > div { display: flex; flex-direction: column; gap: 2px; border: 0; background: var(--po-card); }
+.po-numbers dd { order: -1; margin: 0; font-size: 20px; font-weight: 600; line-height: 26px; text-align: start; }
+.po-numbers p { margin: 0; overflow-wrap: anywhere; }
 .po-code-asked { margin-top: 16px; }
 .po-code-list--first > .po-rows > :nth-child(n + 9) { display: none; }
 
@@ -954,3 +954,50 @@ ol.po-code-steps > li::before { flex: none; min-width: 18px; color: var(--po-ink
 .po-place > .po-icon { flex: none; width: 12px; height: 12px; }
 .po-place-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 10px 0 0; }
 .po-config { margin: 0; padding: 12px 14px; overflow: auto; border: 1px solid var(--po-line); border-radius: 10px; background: var(--po-card); color: var(--po-ink-2); font: 12px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+/* A tool server: what one types is said again as it was understood. */
+.po-mcp-read { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.po-mcp-read > code { padding: 1px 6px; border-radius: 5px; background: var(--po-raised); color: var(--po-ink-2); overflow-wrap: anywhere; }
+.po-mcp-values { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.po-mcp-values > legend { padding: 0 0 6px; color: var(--po-ink-2); font-size: 13px; font-weight: 500; }
+.po-mcp-pair { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 8px; width: 100%; }
+.po-mcp-pair > * { min-width: 0; }
+.po-mcp-failed { margin: 12px 0 0; padding: 10px 14px; border-inline-start: 2px solid var(--po-danger); font-size: 13px; line-height: 20px; }
+.po-mcp-failed > strong { color: var(--po-danger); font-weight: 500; }
+.po-mcp-failed > p { margin: 2px 0 0; color: var(--po-ink-2); }
+/* What a program said before it stopped: several lines, of any length. */
+.po-mcp-failed > p, .po-mcp-why { white-space: pre-line; overflow-wrap: anywhere; }
+
+/* The trajectory: a project, its plans, and the tasks of a plan, each a step in from the other. */
+.po-way { border: 1px solid var(--po-line); border-radius: 12px; background: var(--po-card); }
+.po-way + .po-way { margin-top: 12px; }
+.po-way > summary { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; min-height: 48px; padding: 8px 14px; cursor: pointer; list-style: none; }
+.po-way > summary::-webkit-details-marker { display: none; }
+.po-way > summary::before { content: ""; flex: none; width: 6px; height: 6px; border: solid var(--po-ink-3); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .12s; }
+.po-way[open] > summary::before { transform: rotate(45deg); }
+[dir="rtl"] .po-way:not([open]) > summary::before { transform: rotate(135deg); }
+.po-way > summary { font-size: 13px; }
+.po-way-name { font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.po-way-opens { display: grid; place-items: center; width: 32px; height: 32px; margin-inline-start: auto; border-radius: 8px; color: var(--po-ink-3); }
+.po-way-opens:hover { color: var(--po-ink); background: var(--po-raised); }
+.po-way > .po-rows { border: 0; border-top: 1px solid var(--po-line); border-radius: 0; background: none; }
+.po-way > p { margin: 0; padding: 4px 14px 12px; }
+.po-way > .po-way-over { margin: 0; padding: 8px 14px; border-top: 1px solid var(--po-line); }
+.po-way-over { margin-top: 12px; }
+.po-way-over h3 { display: inline; margin: 0; font-size: 12px; font-weight: 500; }
+.po-way-unfold { position: relative; z-index: 1; display: grid; place-items: center; width: 28px; height: 28px; margin: -4px 0; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--po-ink-3); cursor: pointer; }
+.po-way-unfold:hover { color: var(--po-ink); background: var(--po-raised); }
+.po-way-unfold > svg { transition: transform .12s; }
+.po-way-unfold[aria-expanded="true"] > svg { transform: rotate(90deg); }
+.po-way-tasks { padding: 2px 14px 12px; padding-inline-start: 52px; list-style: none; }
+.po-way-tasks ul { margin: 0; padding: 0; padding-inline-start: 12px; border-inline-start: 1px solid var(--po-line); list-style: none; }
+.po-way-tasks li > a { display: flex; align-items: center; gap: 8px; min-height: 32px; color: var(--po-ink-2); font-size: 13px; text-decoration: none; }
+.po-way-tasks li > a:hover { color: var(--po-ink); }
+.po-way-tasks bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.po-way-task--over > a { color: var(--po-ink-3); }
+
+/* What is on or off: its name and what it changes, then the switch. */
+.po-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; padding: 12px 16px; }
+.po-switch-row + .po-switch-row { border-top: 1px solid var(--po-line); }
+.po-switch-row strong { font-weight: 500; }
+.po-switch-row p { max-width: 65ch; margin: 2px 0 0; color: var(--po-ink-3); font-size: 13px; line-height: 20px; }

@@ -151,6 +151,7 @@ impl Concept {
             self,
             Today
                 | Overview
+                | Trajectory
                 | Decisions
                 | Notes
                 | Proposals
@@ -169,6 +170,8 @@ impl Concept {
                 | Code
                 | Architecture
                 | Deployments
+                | McpFederation
+                | NeuralRouting
         )
     }
 

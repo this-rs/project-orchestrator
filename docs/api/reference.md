@@ -572,10 +572,10 @@ The MCP servers that this one is plugged into: their tools are given to the agen
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | /api/mcp-federation/servers | Those that are plugged in, and those that are known and did not answer (`status: "disconnected"`) |
-| POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should |
-| GET | /api/mcp-federation/servers/{id} | One of them |
+| GET | /api/mcp-federation/servers/{id} | One of them. `stats` says how many calls and errors, `error_rate` (0 to 1), and `latency_p50`, `latency_p95` in milliseconds, null while nobody called it |
+| POST | /api/mcp-federation/servers | Plugs one in: `{server_id, display_name?, transport}`, with `command`, `args`, `env` (`stdio`) or `url`, `headers` (`sse`, `streamable_http`). 201; 409 if this name is taken; **502 with the reason** if it does not answer as it should: for a program, what it said on its error output. A program gets the variables of `env`, and of those of PO the ones that an agent gets (`CHAT_CHILD_ENV_INHERIT` adds to them) |
 | DELETE | /api/mcp-federation/servers/{id} | Takes it out, and forgets it |
-| GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, and those of PO that look like it. None while it is disconnected |
+| GET | /api/mcp-federation/servers/{id}/tools | Its tools: what each takes, whether it only reads, those of PO that look like it, and the rule by which an assistant that calls it is refused (`refused_by`: `allow_mutations`, `allowed_servers`, or null). None while it is disconnected |
 | POST | /api/mcp-federation/servers/{id}/probe | Tries again those of its tools that only read: `{server_id, probed, total}` |
 | POST | /api/mcp-federation/servers/{id}/reconnect | Plugs it in again, the way it was. While the new one has not answered, the one that is there stays |
 
@@ -3500,10 +3500,10 @@ What the conversations did, step by step, and the router that learns from it.
 | `GET /api/trajectories/stats` | How many, and what they were worth |
 | `GET /api/trajectories/{id}` | One, with its steps |
 | `POST /api/trajectories/similar` | `{"embedding": [256 numbers], "top_k" (10, at most 100), "min_similarity" (0.7)}` |
-| `GET /api/neural-routing/status` | `enabled`, `mode`, `collecting`, `cpu_guard_paused`, `metrics` |
+| `GET /api/neural-routing/status` | `enabled`, `mode`, `policy_ready` (a trained model is there: without one, `full` does what `nn` does), `collecting`, `cpu_guard_paused`, `metrics` |
 | `GET /api/neural-routing/config` | Everything that it follows |
 | `PUT /api/neural-routing/config` | `enabled`, `mode`, `inference_timeout_ms`, `nn_fallback`, `collection_enabled`, `collection_buffer_size`, `nn_top_k`, `nn_min_similarity`, `nn_max_route_age_days`: what is not said does not change |
-| `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them |
+| `POST /api/neural-routing/enable`, `/disable` | The router, the conversations that ask it, and what is collected of them. On, each message is read once by the embedding provider: what is kept of the conversation carries it, and the tool groups that a conversation resembling it used are added to what the rules chose — never over them, and nothing is taken away |
 | `PUT /api/neural-routing/mode` | `{"mode": "nn"}` or `{"mode": "full"}` |
 
 What it is told lasts until the server stops: what it does when it starts is in `config.yaml` (`neural_routing`).

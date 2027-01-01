@@ -78,6 +78,9 @@ pub struct RoutingContext {
     /// Computed async by the caller, passed here for sync routing.
     /// `None` if embeddings are unavailable → DualTrackRouter falls back to heuristics.
     pub message_embedding: Option<Vec<f32>>,
+    /// The tool groups that conversations resembling this one used. A suggestion, nothing more:
+    /// it adds, never takes away, and never passes what the FSM allows.
+    pub from_the_past: Vec<ToolRefGroupId>,
 }
 
 // Default is derived — all fields have natural defaults (0, false, empty, None).
@@ -92,6 +95,8 @@ pub struct RoutingContext {
 pub struct RoutingDecision {
     /// Selected base prompt sections, filtered and ordered.
     pub sections: Vec<BasePromptSection>,
+    /// Those of `tool_groups` that only the past asked for.
+    pub from_the_past: Vec<ToolRefGroupId>,
     /// Selected tool reference groups.
     pub tool_groups: Vec<ToolRefGroupId>,
     /// Per-section hints (weights and optional token budgets).
@@ -213,7 +218,25 @@ impl RoutingProvider for HeuristicRouter {
             fsm_available_tools: ctx.fsm_available_tools.clone(),
             user_intent_keywords: vec![ctx.user_message.clone()],
         };
-        let tool_groups = select_tool_groups(&tool_group_ctx);
+        let mut tool_groups = select_tool_groups(&tool_group_ctx);
+
+        // ── What conversations like this one used ─────────────────────
+        // Added to what the rules chose, never over them: a group the FSM does not allow stays
+        // out whatever the past did, and nothing the rules chose is dropped.
+        let mut from_the_past = Vec::new();
+        for group in &ctx.from_the_past {
+            let allowed = ctx.fsm_available_tools.is_empty()
+                || matches!(group, ToolRefGroupId::Core | ToolRefGroupId::Knowledge)
+                || group.tool_names().iter().any(|tool| {
+                    ctx.fsm_available_tools
+                        .iter()
+                        .any(|allowed| allowed == tool)
+                });
+            if allowed && !tool_groups.contains(group) {
+                tool_groups.push(*group);
+                from_the_past.push(*group);
+            }
+        }
 
         // HeuristicRouter produces no per-section hints — all included
         // sections have equal weight (1.0).
@@ -221,6 +244,7 @@ impl RoutingProvider for HeuristicRouter {
             sections,
             tool_groups,
             section_hints: vec![],
+            from_the_past,
         }
     }
 }
@@ -240,6 +264,9 @@ pub struct RoutingDecisionRecord {
     pub selected_sections: Vec<String>,
     /// Which tool groups were included (by ID).
     pub selected_tool_groups: Vec<String>,
+    /// Those of them that only a conversation resembling this one asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from_the_past: Vec<String>,
     /// Per-section weights from the router (empty for HeuristicRouter).
     pub section_weights: Vec<(String, f32)>,
     /// Scaffolding level at decision time.
@@ -366,6 +393,11 @@ impl RoutingDecision {
             selected_sections: self.sections.iter().map(|s| s.id.to_string()).collect(),
             selected_tool_groups: self
                 .tool_groups
+                .iter()
+                .map(|g| format!("{:?}", g))
+                .collect(),
+            from_the_past: self
+                .from_the_past
                 .iter()
                 .map(|g| format!("{:?}", g))
                 .collect(),
@@ -565,6 +597,20 @@ impl RoutingProvider for DualTrackRouter {
             Some(emb) if !emb.is_empty() => emb,
             _ => return baseline,
         };
+        // Two vectors of different lengths are not comparable: `cosine_similarity` says 0 for
+        // every section, which reads as "they are all worth the same" and quietly turns the
+        // weighted assembly on with nothing to tell sections apart. Say so and keep to the
+        // heuristic, which at least decides on something.
+        if let Some(centroid) = self.centroids.first() {
+            if centroid.embedding.len() != message_emb.len() {
+                tracing::warn!(
+                    sections = centroid.embedding.len(),
+                    message = message_emb.len(),
+                    "the message and the sections are not in the same space: routing by the heuristic alone"
+                );
+                return baseline;
+            }
+        }
 
         // ── Step 2: Score each heuristic-selected section ─────────────
         let mut section_hints = Vec::new();
@@ -593,6 +639,7 @@ impl RoutingProvider for DualTrackRouter {
             sections,
             tool_groups: baseline.tool_groups,
             section_hints,
+            from_the_past: baseline.from_the_past,
         }
     }
 }
@@ -672,6 +719,80 @@ mod tests {
         assert!(decision
             .tool_groups
             .contains(&ToolRefGroupId::CodeExploration));
+    }
+
+    /// A message read by the provider, as `build_system_prompt_for` hands it over. That it
+    /// carries what the message says is measured in `neural-routing-core`; here, that two
+    /// different messages do not come out with the same sections.
+    fn said(text: &str) -> Vec<f32> {
+        let mut v = vec![0.0_f32; 768];
+        for word in text.split_whitespace() {
+            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+            for byte in word.bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+            v[(hash as usize) % 768] += 1.0;
+        }
+        v
+    }
+
+    /// Two vectors of different lengths are not comparable. `cosine_similarity` says 0 for each
+    /// section, which comes out as the same weight for all of them and turns on an assembly that
+    /// has nothing to tell them apart. PO handed exactly such a vector — 256 dimensions against
+    /// the 768 the sections are described in — for every message.
+    #[tokio::test]
+    async fn a_vector_of_another_space_does_not_weigh_the_sections() {
+        let provider = crate::embeddings::mock::MockEmbeddingProvider::new(768);
+        let router = DualTrackRouter::build(&provider, 0.6, 0.4).await.unwrap();
+        let ctx = RoutingContext {
+            scaffolding_level: 2,
+            user_message: "why does this function return the wrong error".into(),
+            message_embedding: Some(vec![0.1; 256]),
+            ..RoutingContext::default()
+        };
+        let decision = router.route(&ctx);
+        assert!(
+            decision.section_hints.is_empty(),
+            "sections weighed on a comparison that cannot be made"
+        );
+        assert_eq!(
+            decision.sections.len(),
+            HeuristicRouter.route(&ctx).sections.len()
+        );
+    }
+
+    /// A score that is always the same says nothing, and no section can be told from another.
+    #[tokio::test]
+    async fn two_messages_do_not_get_the_same_sections() {
+        let provider = crate::embeddings::mock::MockEmbeddingProvider::new(768);
+        let router = DualTrackRouter::build(&provider, 0.6, 0.4).await.unwrap();
+        let weights = |message: &str| {
+            let ctx = RoutingContext {
+                scaffolding_level: 2,
+                has_active_plan: false,
+                has_active_protocol: false,
+                task_count: 0,
+                is_multi_project: false,
+                external_tools_available: false,
+                fsm_available_tools: Vec::new(),
+                user_message: message.to_string(),
+                detected_intent: None,
+                message_embedding: Some(said(message)),
+                from_the_past: Vec::new(),
+            };
+            router
+                .route(&ctx)
+                .section_hints
+                .iter()
+                .map(|hint| (hint.section_id, hint.weight))
+                .collect::<Vec<_>>()
+        };
+        let code = weights("why does this function return the wrong error");
+        let holidays = weights("plan next week's holidays with my family");
+        assert_ne!(
+            code, holidays,
+            "every section weighs the same, whatever is asked"
+        );
     }
 
     #[test]
@@ -947,6 +1068,7 @@ mod tests {
         let record = RoutingDecisionRecord {
             selected_sections: vec!["identity_role".into(), "data_model".into()],
             selected_tool_groups: vec!["Core".into()],
+            from_the_past: Vec::new(),
             section_weights: vec![("identity_role".into(), 0.9)],
             scaffolding_level: 3,
             used_embeddings: true,
@@ -1184,6 +1306,7 @@ mod tests {
             sections: vec![],
             tool_groups: vec![],
             section_hints: hints(&[1.0, 1.0, 1.0]),
+            from_the_past: Vec::new(),
         };
         assert!(decision.trajectory_confidence() < 1e-9);
 
@@ -1191,6 +1314,7 @@ mod tests {
             sections: vec![],
             tool_groups: vec![],
             section_hints: hints(&[1.0, 0.0, 0.0]),
+            from_the_past: Vec::new(),
         };
         assert!((decision.trajectory_confidence() - 1.0).abs() < 1e-12);
     }

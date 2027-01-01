@@ -12,12 +12,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, trace, warn};
 
 use super::McpTransport;
+
+mod events;
+mod program;
+mod questions;
+mod stream;
+
+pub use program::StdioMcpClient;
+pub use stream::SseMcpClient;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Client trait
@@ -83,6 +89,12 @@ pub trait McpClient: Send + Sync + std::fmt::Debug {
 
     /// Get the transport type name for logging.
     fn transport_name(&self) -> &'static str;
+
+    /// What the server said last beside its answers, when that can be heard: a program that waits for something else
+    /// than us, a download or a sign-in, says so there.
+    fn last_words(&self) -> Option<String> {
+        None
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -101,7 +113,6 @@ pub async fn create_client(transport: &McpTransport) -> Result<Box<dyn McpClient
             Ok(Box::new(client))
         }
         McpTransport::Sse { url, headers } => {
-            // SSE uses the same HTTP client but with different endpoint conventions
             let client = SseMcpClient::new(url, headers.clone());
             Ok(Box::new(client))
         }
@@ -125,12 +136,11 @@ struct JsonRpcRequest {
 /// JSON-RPC 2.0 response (server → client).
 #[derive(Debug, Deserialize)]
 struct JsonRpcClientResponse {
-    #[allow(dead_code)]
-    jsonrpc: String,
     result: Option<Value>,
     error: Option<JsonRpcClientError>,
-    #[allow(dead_code)]
     id: Option<Value>,
+    /// On the same line, a server also asks and tells: such a message names a method, and answers nothing.
+    method: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,40 +183,56 @@ fn parse_response(response: JsonRpcClientResponse) -> Result<Value> {
         .ok_or_else(|| anyhow!("JSON-RPC response has neither result nor error"))
 }
 
-/// Parse a JSON-RPC response from an SSE event stream body.
-///
-/// Scans `data:` lines for a valid JSON-RPC response. Per MCP 2025-03 spec,
-/// the server may send the response as one or more SSE events with `data:` prefixed
-/// JSON-RPC messages.
+/// The answer that an event holds, or nothing: a server also says there how far it is, and what it logs.
+fn answer_in(event: &str) -> Option<Result<Value>> {
+    let mut whole_then_lines = std::iter::once(event).chain(event.lines());
+    whole_then_lines.find_map(|message| {
+        let said = serde_json::from_str::<JsonRpcClientResponse>(message).ok()?;
+        let answers = said.method.is_none() && (said.result.is_some() || said.error.is_some());
+        answers.then(|| parse_response(said))
+    })
+}
+
+fn no_answer(method: &str) -> anyhow::Error {
+    anyhow!("No valid JSON-RPC response found in SSE stream for {method}")
+}
+
+/// Parse a JSON-RPC response from the body of an SSE event stream.
 fn parse_sse_body(body: &str, method: &str) -> Result<Value> {
-    for line in body.lines() {
-        let data = if let Some(d) = line.strip_prefix("data: ") {
-            d.trim()
-        } else if let Some(d) = line.strip_prefix("data:") {
-            d.trim()
-        } else {
-            continue;
-        };
+    let (mut cut, mut events) = (events::Cut::default(), Vec::new());
+    cut.push(body.as_bytes(), &mut events);
+    // The last one may lack the empty line that ends it.
+    cut.push(b"\n\n", &mut events);
+    let answer = events.iter().find_map(|event| answer_in(&event.data));
+    answer.unwrap_or_else(|| Err(no_answer(method)))
+}
 
-        if data.is_empty() {
-            continue;
-        }
-
-        if let Ok(response) = serde_json::from_str::<JsonRpcClientResponse>(data) {
-            return parse_response(response);
+/// The answer among the events of a stream. It is read until there: the server may keep the stream open.
+async fn answer_of(stream: reqwest::Response, method: &str) -> Result<Value> {
+    let mut events = events::Events::of(stream);
+    while let Some(event) = events.next().await? {
+        if let Some(answer) = answer_in(&event.data) {
+            return answer;
         }
     }
+    Err(no_answer(method))
+}
 
-    Err(anyhow!(
-        "No valid JSON-RPC response found in SSE stream for {}",
-        method
-    ))
+/// What a server says with a refusal, as far as it helps: not a whole page.
+fn said_with(refusal: &str) -> String {
+    const AT_MOST: usize = 500;
+    let refusal = refusal.trim();
+    if refusal.is_empty() || refusal.starts_with('<') {
+        return String::new();
+    }
+    let mut said: String = refusal.chars().take(AT_MOST).collect();
+    if said.len() < refusal.len() {
+        said.push('…');
+    }
+    format!(": {said}")
 }
 
 /// Parse a response body based on its Content-Type.
-///
-/// Shared by `StreamableHttpMcpClient` and `SseMcpClient` to avoid duplicating
-/// the JSON-vs-SSE dispatch logic.
 fn parse_body(body: &str, content_type: &str, method: &str) -> Result<Value> {
     if content_type.contains("text/event-stream") {
         parse_sse_body(body, method)
@@ -228,51 +254,37 @@ fn parse_body(body: &str, content_type: &str, method: &str) -> Result<Value> {
     }
 }
 
-/// Discover the SSE message endpoint from a legacy SSE stream.
-///
-/// GET `{base_url}/sse` → look for a `data:` line containing a URL (the message endpoint).
-/// Returns the resolved absolute URL.
-///
-/// Shared by `StreamableHttpMcpClient::try_legacy_sse_fallback` and
-/// `SseMcpClient::discover_endpoint`.
-async fn discover_sse_message_url(
-    http: &reqwest::Client,
-    base_url: &str,
-    headers: &HashMap<String, String>,
-) -> Result<Option<String>> {
-    let sse_url = format!("{}/sse", base_url);
-    debug!(url = %sse_url, "Connecting to SSE endpoint for discovery");
+fn initialized() -> Value {
+    serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+}
 
-    let mut builder = http.get(&sse_url);
-    for (k, v) in headers {
-        builder = builder.header(k, v);
-    }
+fn call_of(name: &str, arguments: Option<Value>) -> JsonRpcRequest {
+    let arguments = arguments.unwrap_or_else(|| serde_json::json!({}));
+    let params = serde_json::json!({ "name": name, "arguments": arguments });
+    make_request("tools/call", Some(params))
+}
 
-    let resp = builder
-        .send()
-        .await
-        .with_context(|| "SSE endpoint discovery failed")?;
-    let body = resp.text().await?;
-
-    // Parse SSE events looking for a data: line with a URL
-    for line in body.lines() {
-        if let Some(data) = line.strip_prefix("data: ") {
-            let trimmed = data.trim();
-            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                return Ok(Some(trimmed.to_string()));
-            } else if trimmed.starts_with('/') {
-                // Relative URL — resolve against base
-                let resolved = reqwest::Url::parse(base_url)
-                    .ok()
-                    .and_then(|u| u.join(trimmed).ok())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|| format!("{}{}", base_url, trimmed));
-                return Ok(Some(resolved));
-            }
+/// Every tool of a server, which may give them page by page.
+async fn every_tool<A>(ask: impl Fn(JsonRpcRequest) -> A) -> Result<Vec<McpToolDef>>
+where
+    A: std::future::Future<Output = Result<Value>>,
+{
+    /// A server that always has another page is not followed for ever.
+    const PAGES: usize = 100;
+    let mut tools = Vec::new();
+    let mut params = None;
+    for _ in 0..PAGES {
+        let mut page = ask(make_request("tools/list", params)).await?;
+        if let Some(listed) = page.get_mut("tools") {
+            tools.extend(serde_json::from_value::<Vec<McpToolDef>>(listed.take())?);
+        }
+        let next = page.get("nextCursor").and_then(Value::as_str);
+        match next.filter(|next| !next.is_empty()) {
+            Some(next) => params = Some(serde_json::json!({ "cursor": next })),
+            None => break,
         }
     }
-
-    Ok(None)
+    Ok(tools)
 }
 
 /// Apply custom headers to an HTTP request builder.
@@ -284,213 +296,6 @@ fn apply_headers(
         builder = builder.header(k, v);
     }
     builder
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Stdio transport
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// MCP client communicating via stdin/stdout of a spawned child process.
-#[derive(Debug)]
-pub struct StdioMcpClient {
-    /// Child process (kept alive; killed on drop via the guard).
-    child: Mutex<Child>,
-    /// Stdin writer.
-    stdin: Mutex<tokio::process::ChildStdin>,
-    /// Stdout reader (buffered, one JSON-RPC message per line).
-    stdout: Mutex<BufReader<tokio::process::ChildStdout>>,
-}
-
-/// Directories where user-installed tools (`npx`, `uvx`, `node`…) usually live.
-/// A service started by launchd/systemd only gets a minimal `PATH`
-/// (`/usr/bin:/bin:…`), so `npx` is not found and every stdio server fails to spawn.
-const EXTRA_PATH_DIRS: &[&str] = &["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"];
-const EXTRA_HOME_DIRS: &[&str] = &[
-    ".local/bin",
-    ".cargo/bin",
-    ".volta/bin",
-    ".bun/bin",
-    ".deno/bin",
-];
-
-/// `base` PATH followed by the well-known tool directories that are missing from it.
-/// The base order is kept first so an explicit configuration always wins.
-pub(crate) fn augmented_path(base: Option<&str>, home: Option<&str>) -> String {
-    let mut dirs: Vec<String> = base
-        .unwrap_or("")
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(str::to_string)
-        .collect();
-    let extras = EXTRA_PATH_DIRS.iter().map(|d| d.to_string()).chain(
-        home.into_iter()
-            .flat_map(|h| EXTRA_HOME_DIRS.iter().map(move |d| format!("{h}/{d}"))),
-    );
-    for d in extras {
-        if !dirs.contains(&d) {
-            dirs.push(d);
-        }
-    }
-    dirs.join(":")
-}
-
-impl StdioMcpClient {
-    /// Spawn the child process.
-    pub async fn spawn(
-        command: &str,
-        args: &[String],
-        env: &HashMap<String, String>,
-    ) -> Result<Self> {
-        debug!(command, ?args, "Spawning MCP server (stdio)");
-
-        // The child's PATH: the one configured for this server, else ours, widened with
-        // the usual tool directories (see `augmented_path`).
-        let base_path = env
-            .get("PATH")
-            .cloned()
-            .or_else(|| std::env::var("PATH").ok());
-        let path = augmented_path(base_path.as_deref(), std::env::var("HOME").ok().as_deref());
-
-        let mut cmd = Command::new(command);
-        cmd.args(args)
-            .envs(env)
-            .env("PATH", &path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn MCP server: {}", command))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture stdin of MCP server"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("Failed to capture stdout of MCP server"))?;
-
-        Ok(Self {
-            child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
-            stdout: Mutex::new(BufReader::new(stdout)),
-        })
-    }
-
-    /// Send a JSON-RPC request and read the response.
-    async fn send_request(&self, req: JsonRpcRequest) -> Result<Value> {
-        let req_id = req.id;
-        let method = req.method.clone();
-
-        // Serialize + newline
-        let mut payload = serde_json::to_vec(&req)?;
-        payload.push(b'\n');
-
-        trace!(id = req_id, method = %method, "→ stdio request");
-
-        // Write
-        {
-            let mut stdin = self.stdin.lock().await;
-            stdin.write_all(&payload).await?;
-            stdin.flush().await?;
-        }
-
-        // Read response line
-        let mut line = String::new();
-        {
-            let mut stdout = self.stdout.lock().await;
-            let n = stdout.read_line(&mut line).await?;
-            if n == 0 {
-                return Err(anyhow!("MCP server closed stdout (method: {})", method));
-            }
-        }
-
-        trace!(id = req_id, "← stdio response ({} bytes)", line.len());
-
-        let response: JsonRpcClientResponse = serde_json::from_str(line.trim())
-            .with_context(|| format!("Failed to parse JSON-RPC response for {}", method))?;
-
-        parse_response(response)
-    }
-
-    /// Send a notification (no response expected).
-    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<()> {
-        // Notifications have no `id` field in JSON-RPC 2.0
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params.unwrap_or(Value::Object(Default::default())),
-        });
-
-        let mut bytes = serde_json::to_vec(&payload)?;
-        bytes.push(b'\n');
-
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await?;
-
-        trace!(method, "→ stdio notification");
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl McpClient for StdioMcpClient {
-    async fn initialize(&self) -> Result<InitializeResult> {
-        let params = super::initialize_params();
-        let result = self
-            .send_request(make_request("initialize", Some(params)))
-            .await?;
-        let init: InitializeResult = serde_json::from_value(result)?;
-        Ok(init)
-    }
-
-    async fn initialized_notification(&self) -> Result<()> {
-        self.send_notification("notifications/initialized", None)
-            .await
-    }
-
-    async fn tools_list(&self) -> Result<Vec<McpToolDef>> {
-        let result = self.send_request(make_request("tools/list", None)).await?;
-        // Response is { tools: [...] }
-        let tools_val = result.get("tools").cloned().unwrap_or(Value::Array(vec![]));
-        let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
-        Ok(tools)
-    }
-
-    async fn call_tool(&self, name: &str, arguments: Option<Value>) -> Result<Value> {
-        let params = serde_json::json!({
-            "name": name,
-            "arguments": arguments.unwrap_or(Value::Object(Default::default())),
-        });
-        self.send_request(make_request("tools/call", Some(params)))
-            .await
-    }
-
-    async fn ping(&self) -> Result<()> {
-        self.send_request(make_request("ping", None)).await?;
-        Ok(())
-    }
-
-    async fn shutdown(&self) -> Result<()> {
-        // Try graceful shutdown, then kill
-        if let Err(e) = self
-            .send_notification("notifications/cancelled", None)
-            .await
-        {
-            debug!(error = %e, "Failed to send shutdown notification (server may have exited)");
-        }
-        let mut child = self.child.lock().await;
-        let _ = child.kill().await;
-        Ok(())
-    }
-
-    fn transport_name(&self) -> &'static str {
-        "stdio"
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -510,9 +315,8 @@ pub struct StreamableHttpMcpClient {
     http: reqwest::Client,
     /// Session ID assigned by the server during initialize (MCP 2025-03).
     session_id: Mutex<Option<String>>,
-    /// Legacy SSE fallback: if initialize POST gets 4xx, we discover the old SSE
-    /// message endpoint and redirect all subsequent requests there.
-    fallback_message_url: Mutex<Option<String>>,
+    /// Set when the server turns out to speak the first protocol: it is asked through this one from then on.
+    legacy: OnceCell<SseMcpClient>,
 }
 
 impl StreamableHttpMcpClient {
@@ -522,25 +326,15 @@ impl StreamableHttpMcpClient {
             headers,
             http: reqwest::Client::new(),
             session_id: Mutex::new(None),
-            fallback_message_url: Mutex::new(None),
-        }
-    }
-
-    /// Get the effective POST URL (fallback URL if SSE legacy mode is active).
-    async fn effective_url(&self) -> String {
-        if let Some(ref url) = *self.fallback_message_url.lock().await {
-            url.clone()
-        } else {
-            self.url.clone()
+            legacy: OnceCell::new(),
         }
     }
 
     /// Build an HTTP POST request with common headers (Accept, Session-Id, user headers).
     async fn build_post(&self, body: &impl Serialize) -> reqwest::RequestBuilder {
-        let url = self.effective_url().await;
         let mut builder = self
             .http
-            .post(&url)
+            .post(&self.url)
             .header("Accept", "application/json, text/event-stream")
             .json(body);
 
@@ -552,54 +346,14 @@ impl StreamableHttpMcpClient {
         apply_headers(builder, &self.headers)
     }
 
-    /// Attempt legacy SSE endpoint discovery (MCP 2024-11-05 backward compatibility).
-    ///
-    /// Uses the shared `discover_sse_message_url` helper to find the message endpoint,
-    /// then POSTs the initialize request there.
-    async fn try_legacy_sse_fallback(&self, params: Value) -> Result<InitializeResult> {
-        debug!("Attempting legacy SSE endpoint discovery");
-
-        let discovered = discover_sse_message_url(&self.http, &self.url, &self.headers).await?;
-        let msg_url = discovered.unwrap_or_else(|| format!("{}/message", self.url));
-        debug!(message_url = %msg_url, "Discovered legacy SSE message endpoint");
-        *self.fallback_message_url.lock().await = Some(msg_url.clone());
-
-        // POST the initialize request to the discovered message endpoint
-        let req = make_request("initialize", Some(params));
-        let builder = apply_headers(
-            self.http
-                .post(&msg_url)
-                .header("Accept", "application/json, text/event-stream")
-                .json(&req),
-            &self.headers,
-        );
-
-        let resp = builder
-            .send()
-            .await
-            .with_context(|| "Legacy SSE initialize POST failed")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "Legacy SSE initialize failed: HTTP {} — {}",
-                status,
-                body
-            ));
-        }
-
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let body = resp.text().await?;
-
-        let result = parse_body(&body, &content_type, "initialize")?;
-        let init: InitializeResult = serde_json::from_value(result)?;
-        Ok(init)
+    /// A server of the first protocol answers on a stream, and refuses what it is asked here.
+    async fn as_legacy(&self, refused: anyhow::Error) -> Result<InitializeResult> {
+        debug!(error = %refused, "Not a streamable HTTP server: trying the first protocol");
+        let legacy = SseMcpClient::new(&self.url, self.headers.clone());
+        let itself = legacy.initialize().await;
+        let itself = itself.map_err(|why| anyhow!("{refused:#}, and {why:#}"))?;
+        let _ = self.legacy.set(legacy);
+        Ok(itself)
     }
 
     /// Send a JSON-RPC request, returning both the parsed value and response headers.
@@ -637,10 +391,8 @@ impl StreamableHttpMcpClient {
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(anyhow!(
-                "HTTP {} from MCP server (method: {}): {}",
-                status,
-                method,
-                body,
+                "HTTP {status} from MCP server (method: {method}){}",
+                said_with(&body)
             ));
         }
 
@@ -651,6 +403,9 @@ impl StreamableHttpMcpClient {
             .unwrap_or("")
             .to_lowercase();
         let headers = resp.headers().clone();
+        if stream::is_a_stream(&resp) {
+            return Ok((answer_of(resp, &method).await?, headers));
+        }
 
         let body = resp.text().await?;
         trace!(method = %method, content_type = %content_type, "← HTTP response ({} bytes)", body.len());
@@ -690,8 +445,10 @@ impl StreamableHttpMcpClient {
 #[async_trait::async_trait]
 impl McpClient for StreamableHttpMcpClient {
     async fn initialize(&self) -> Result<InitializeResult> {
-        let params = super::initialize_params();
-        let req = make_request("initialize", Some(params.clone()));
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.initialize().await;
+        }
+        let req = make_request("initialize", Some(super::initialize_params()));
 
         match self.post_rpc_with_headers(req).await {
             Ok((result, headers)) => {
@@ -708,11 +465,7 @@ impl McpClient for StreamableHttpMcpClient {
                 // MCP backward compatibility: if POST returns 4xx (404/405),
                 // fall back to legacy SSE transport discovery
                 if err_str.contains("HTTP 404") || err_str.contains("HTTP 405") {
-                    debug!(
-                        error = %err_str,
-                        "Streamable HTTP initialize failed with 4xx, trying legacy SSE fallback"
-                    );
-                    self.try_legacy_sse_fallback(params).await
+                    self.as_legacy(e).await
                 } else {
                     Err(e)
                 }
@@ -721,13 +474,11 @@ impl McpClient for StreamableHttpMcpClient {
     }
 
     async fn initialized_notification(&self) -> Result<()> {
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.initialized_notification().await;
+        }
         // MCP 2025-03: notifications get 202 Accepted with no body
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-        });
-
-        let builder = self.build_post(&payload).await;
+        let builder = self.build_post(&initialized()).await;
         let resp = builder.send().await;
 
         if let Ok(resp) = resp {
@@ -740,27 +491,30 @@ impl McpClient for StreamableHttpMcpClient {
     }
 
     async fn tools_list(&self) -> Result<Vec<McpToolDef>> {
-        let result = self.post_rpc(make_request("tools/list", None)).await?;
-        let tools_val = result.get("tools").cloned().unwrap_or(Value::Array(vec![]));
-        let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
-        Ok(tools)
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.tools_list().await;
+        }
+        every_tool(|request| self.post_rpc(request)).await
     }
 
     async fn call_tool(&self, name: &str, arguments: Option<Value>) -> Result<Value> {
-        let params = serde_json::json!({
-            "name": name,
-            "arguments": arguments.unwrap_or(Value::Object(Default::default())),
-        });
-        self.post_rpc(make_request("tools/call", Some(params)))
-            .await
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.call_tool(name, arguments).await;
+        }
+        self.post_rpc(call_of(name, arguments)).await
     }
 
     async fn ping(&self) -> Result<()> {
-        self.post_rpc(make_request("ping", None)).await?;
-        Ok(())
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.ping().await;
+        }
+        self.post_rpc(make_request("ping", None)).await.map(drop)
     }
 
     async fn shutdown(&self) -> Result<()> {
+        if let Some(legacy) = self.legacy.get() {
+            return legacy.shutdown().await;
+        }
         // MCP 2025-03: if we have a session, send HTTP DELETE to terminate it
         let sid = self.session_id.lock().await.clone();
         if let Some(ref session_id) = sid {
@@ -795,192 +549,11 @@ impl McpClient for StreamableHttpMcpClient {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// SSE transport (legacy MCP)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// MCP client over SSE (legacy).
-///
-/// Convention: the SSE endpoint is at `{url}/sse` (GET, server→client events).
-/// Client→server messages go to `{url}/message` (POST).
-/// The server sends an `endpoint` event first with the message URL.
-///
-/// For simplicity, we implement a request-response pattern:
-/// POST the request, then parse the next SSE `message` event as the response.
-/// This works for simple servers but does NOT support streaming responses.
-#[derive(Debug)]
-pub struct SseMcpClient {
-    base_url: String,
-    headers: HashMap<String, String>,
-    http: reqwest::Client,
-    /// The message endpoint URL (received from the SSE `endpoint` event).
-    /// If not yet known, we derive it from base_url.
-    message_url: Mutex<Option<String>>,
-}
-
-impl SseMcpClient {
-    pub fn new(url: &str, headers: HashMap<String, String>) -> Self {
-        let base = url.trim_end_matches('/').to_string();
-        Self {
-            base_url: base,
-            headers,
-            http: reqwest::Client::new(),
-            message_url: Mutex::new(None),
-        }
-    }
-
-    /// Get or derive the message URL.
-    async fn get_message_url(&self) -> String {
-        let lock = self.message_url.lock().await;
-        if let Some(ref url) = *lock {
-            url.clone()
-        } else {
-            // Default convention: POST to base_url/message
-            format!("{}/message", self.base_url)
-        }
-    }
-
-    /// Connect to the SSE endpoint to discover the message URL.
-    ///
-    /// Uses the shared `discover_sse_message_url` helper.
-    async fn discover_endpoint(&self) -> Result<()> {
-        if let Some(url) =
-            discover_sse_message_url(&self.http, &self.base_url, &self.headers).await?
-        {
-            debug!(message_url = %url, "Discovered SSE message endpoint");
-            *self.message_url.lock().await = Some(url);
-        } else {
-            debug!("No endpoint event found, using default /message");
-        }
-        Ok(())
-    }
-
-    /// POST a JSON-RPC request to the message endpoint.
-    async fn post_message(&self, req: JsonRpcRequest) -> Result<Value> {
-        let url = self.get_message_url().await;
-        let method = req.method.clone();
-        trace!(method = %method, url = %url, "→ SSE POST request");
-
-        let builder = apply_headers(self.http.post(&url).json(&req), &self.headers);
-
-        let resp = builder.send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("HTTP {} (method: {}): {}", status, method, body));
-        }
-
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let body = resp.text().await?;
-
-        parse_body(&body, &content_type, &method)
-    }
-}
-
-#[async_trait::async_trait]
-impl McpClient for SseMcpClient {
-    async fn initialize(&self) -> Result<InitializeResult> {
-        // First, try to discover the message endpoint via SSE
-        if let Err(e) = self.discover_endpoint().await {
-            warn!(error = %e, "SSE endpoint discovery failed, using defaults");
-        }
-
-        let params = super::initialize_params();
-        let result = self
-            .post_message(make_request("initialize", Some(params)))
-            .await?;
-        let init: InitializeResult = serde_json::from_value(result)?;
-        Ok(init)
-    }
-
-    async fn initialized_notification(&self) -> Result<()> {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-        });
-        let url = self.get_message_url().await;
-        let builder = apply_headers(self.http.post(&url).json(&payload), &self.headers);
-        let _ = builder.send().await;
-        Ok(())
-    }
-
-    async fn tools_list(&self) -> Result<Vec<McpToolDef>> {
-        let result = self.post_message(make_request("tools/list", None)).await?;
-        let tools_val = result.get("tools").cloned().unwrap_or(Value::Array(vec![]));
-        let tools: Vec<McpToolDef> = serde_json::from_value(tools_val)?;
-        Ok(tools)
-    }
-
-    async fn call_tool(&self, name: &str, arguments: Option<Value>) -> Result<Value> {
-        let params = serde_json::json!({
-            "name": name,
-            "arguments": arguments.unwrap_or(Value::Object(Default::default())),
-        });
-        self.post_message(make_request("tools/call", Some(params)))
-            .await
-    }
-
-    async fn ping(&self) -> Result<()> {
-        self.post_message(make_request("ping", None)).await?;
-        Ok(())
-    }
-
-    async fn shutdown(&self) -> Result<()> {
-        // SSE connections are ephemeral on our side
-        Ok(())
-    }
-
-    fn transport_name(&self) -> &'static str {
-        "sse"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
-
-    #[test]
-    fn test_augmented_path_adds_homebrew_to_minimal_launchd_path() {
-        let p = augmented_path(Some("/usr/bin:/bin:/usr/sbin:/sbin"), Some("/Users/x"));
-        let dirs: Vec<&str> = p.split(':').collect();
-        assert_eq!(&dirs[..4], ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
-        assert!(dirs.contains(&"/opt/homebrew/bin"));
-        assert!(dirs.contains(&"/Users/x/.local/bin"));
-    }
-
-    #[test]
-    fn test_augmented_path_keeps_configured_order_and_does_not_duplicate() {
-        let p = augmented_path(Some("/opt/homebrew/bin:/custom"), None);
-        let dirs: Vec<&str> = p.split(':').collect();
-        assert_eq!(dirs[0], "/opt/homebrew/bin");
-        assert_eq!(
-            dirs.iter().filter(|d| **d == "/opt/homebrew/bin").count(),
-            1
-        );
-        assert!(!dirs.iter().any(|d| d.contains(".local")));
-    }
-
-    #[test]
-    fn test_augmented_path_without_base() {
-        let p = augmented_path(None, None);
-        assert!(p.starts_with("/opt/homebrew/bin"));
-        assert!(!p.starts_with(':'));
-    }
-
-    #[tokio::test]
-    async fn test_spawn_finds_command_outside_the_parent_path() {
-        // `sh` lives in /bin; the child PATH is widened, never narrowed.
-        let ok =
-            StdioMcpClient::spawn("sh", &["-c".into(), "exit 0".into()], &HashMap::new()).await;
-        assert!(ok.is_ok());
-    }
 
     #[test]
     fn test_make_request() {
@@ -1000,10 +573,10 @@ mod tests {
     #[test]
     fn test_parse_success_response() {
         let response = JsonRpcClientResponse {
-            jsonrpc: "2.0".to_string(),
             result: Some(serde_json::json!({"tools": []})),
             error: None,
             id: Some(Value::Number(1.into())),
+            method: None,
         };
         let result = parse_response(response).unwrap();
         assert!(result.get("tools").is_some());
@@ -1012,7 +585,6 @@ mod tests {
     #[test]
     fn test_parse_error_response() {
         let response = JsonRpcClientResponse {
-            jsonrpc: "2.0".to_string(),
             result: None,
             error: Some(JsonRpcClientError {
                 code: -32601,
@@ -1020,6 +592,7 @@ mod tests {
                 data: None,
             }),
             id: Some(Value::Number(1.into())),
+            method: None,
         };
         let err = parse_response(response).unwrap_err();
         assert!(err.to_string().contains("-32601"));
@@ -1086,7 +659,6 @@ mod tests {
     #[test]
     fn test_create_client_sse() {
         let client = SseMcpClient::new("https://example.com/sse", HashMap::new());
-        assert_eq!(client.base_url, "https://example.com/sse");
         assert_eq!(client.transport_name(), "sse");
     }
 
@@ -1113,7 +685,6 @@ mod tests {
     #[test]
     fn test_parse_response_error() {
         let response = JsonRpcClientResponse {
-            jsonrpc: "2.0".to_string(),
             result: None,
             error: Some(JsonRpcClientError {
                 code: -32600,
@@ -1121,6 +692,7 @@ mod tests {
                 data: None,
             }),
             id: Some(Value::Number(42.into())),
+            method: None,
         };
         let err = parse_response(response).unwrap_err();
         assert!(err.to_string().contains("-32600"));
@@ -1130,10 +702,10 @@ mod tests {
     #[test]
     fn test_parse_response_no_result_no_error() {
         let response = JsonRpcClientResponse {
-            jsonrpc: "2.0".to_string(),
             result: None,
             error: None,
             id: Some(Value::Number(1.into())),
+            method: None,
         };
         let err = parse_response(response).unwrap_err();
         assert!(
@@ -1324,7 +896,7 @@ mod tests {
     }
 
     // ========================================================================
-    // StreamableHttpMcpClient construction & effective_url
+    // StreamableHttpMcpClient construction
     // ========================================================================
 
     #[test]
@@ -1336,29 +908,11 @@ mod tests {
     #[test]
     fn test_streamable_http_client_initial_state() {
         let client = StreamableHttpMcpClient::new("https://example.com/mcp", HashMap::new());
-        // session_id and fallback_message_url start as None
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             assert!(client.session_id.lock().await.is_none());
-            assert!(client.fallback_message_url.lock().await.is_none());
+            assert!(client.legacy.get().is_none());
         });
-    }
-
-    #[tokio::test]
-    async fn test_effective_url_without_fallback() {
-        let client = StreamableHttpMcpClient::new("https://example.com/mcp", HashMap::new());
-        assert_eq!(client.effective_url().await, "https://example.com/mcp");
-    }
-
-    #[tokio::test]
-    async fn test_effective_url_with_fallback() {
-        let client = StreamableHttpMcpClient::new("https://example.com/mcp", HashMap::new());
-        *client.fallback_message_url.lock().await =
-            Some("https://example.com/legacy/message".to_string());
-        assert_eq!(
-            client.effective_url().await,
-            "https://example.com/legacy/message"
-        );
     }
 
     #[tokio::test]
@@ -1411,7 +965,7 @@ mod tests {
     // Wiremock-based async tests (post_rpc, initialize, shutdown, etc.)
     // ========================================================================
 
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn json_rpc_ok(result: Value) -> String {
@@ -1660,187 +1214,6 @@ mod tests {
 
     // ── initialize with legacy SSE fallback ─────────────────────────────
 
-    #[tokio::test]
-    async fn test_initialize_fallback_on_405() {
-        let server = MockServer::start().await;
-
-        // First POST to / returns 405
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(ResponseTemplate::new(405).set_body_string("Method Not Allowed"))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // GET /sse returns a data: line with relative message endpoint
-        Mock::given(method("GET"))
-            .and(path("/sse"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw("data: /message\n\n", "text/event-stream"),
-            )
-            .mount(&server)
-            .await;
-
-        // POST /message returns initialize result
-        Mock::given(method("POST"))
-            .and(path("/message"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(json_rpc_ok(init_result_json()), "application/json"),
-            )
-            .mount(&server)
-            .await;
-
-        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
-        let init = client.initialize().await.unwrap();
-        assert_eq!(init.protocol_version, "2025-03-26");
-        // Fallback URL should be set
-        assert!(client.fallback_message_url.lock().await.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_initialize_fallback_on_404() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/sse"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                format!("data: {}/message\n\n", server.uri()),
-                "text/event-stream",
-            ))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/message"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(json_rpc_ok(init_result_json()), "application/json"),
-            )
-            .mount(&server)
-            .await;
-
-        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
-        let init = client.initialize().await.unwrap();
-        assert_eq!(init.server_info.unwrap().name, "mock-server");
-    }
-
-    #[tokio::test]
-    async fn test_legacy_fallback_sse_init_fails() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(ResponseTemplate::new(405))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/sse"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_raw("data: /message\n\n", "text/event-stream"),
-            )
-            .mount(&server)
-            .await;
-
-        Mock::given(method("POST"))
-            .and(path("/message"))
-            .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
-            .mount(&server)
-            .await;
-
-        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
-        let err = client.initialize().await.unwrap_err();
-        assert!(err.to_string().contains("502"));
-    }
-
-    #[tokio::test]
-    async fn test_legacy_fallback_no_url_in_sse_uses_default() {
-        let server = MockServer::start().await;
-
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(ResponseTemplate::new(405))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // SSE body with no URL data lines
-        Mock::given(method("GET"))
-            .and(path("/sse"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw("event: ping\n: comment\n\n", "text/event-stream"),
-            )
-            .mount(&server)
-            .await;
-
-        // Default fallback is /message
-        Mock::given(method("POST"))
-            .and(path("/message"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(json_rpc_ok(init_result_json()), "application/json"),
-            )
-            .mount(&server)
-            .await;
-
-        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
-        let init = client.initialize().await.unwrap();
-        assert_eq!(init.protocol_version, "2025-03-26");
-    }
-
-    #[tokio::test]
-    async fn test_legacy_fallback_with_relative_url_and_headers() {
-        let server = MockServer::start().await;
-
-        // First POST to / returns 405
-        Mock::given(method("POST"))
-            .and(path("/"))
-            .respond_with(ResponseTemplate::new(405))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        // GET /sse returns a relative URL
-        Mock::given(method("GET"))
-            .and(path("/sse"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw("data: /api/message\n\n", "text/event-stream"),
-            )
-            .mount(&server)
-            .await;
-
-        // POST to the resolved relative URL
-        Mock::given(method("POST"))
-            .and(path("/api/message"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(json_rpc_ok(init_result_json()), "application/json"),
-            )
-            .mount(&server)
-            .await;
-
-        // Use headers to cover the for loop in try_legacy_sse_fallback
-        let mut headers = HashMap::new();
-        headers.insert("X-Api-Key".to_string(), "test-key".to_string());
-        let client = StreamableHttpMcpClient::new(&server.uri(), headers);
-        let init = client.initialize().await.unwrap();
-        assert_eq!(init.protocol_version, "2025-03-26");
-        // Verify fallback URL was resolved from relative path
-        let fallback = client.fallback_message_url.lock().await.clone().unwrap();
-        assert!(fallback.contains("/api/message"));
-    }
-
     // ── initialized_notification ────────────────────────────────────────
 
     #[tokio::test]
@@ -2056,29 +1429,28 @@ mod tests {
         assert_eq!(client.transport_name(), "streamable_http");
     }
 
-    // ── SseMcpClient — post_message SSE fallback ────────────────────────
-
+    /// How far it is, what it logs, then the answer: and the stream may stay open after it.
     #[tokio::test]
-    async fn test_sse_client_post_message_sse_body_fallback() {
+    async fn the_answer_is_found_among_what_a_stream_says() {
         let server = MockServer::start().await;
-
-        // Server responds with SSE format (not JSON) to the message endpoint
-        let sse_body = format!(
-            "data: {}\n\n",
-            json_rpc_ok(serde_json::json!({"tools": [{"name": "sse_tool"}]}))
+        let said = format!(
+            "data: {}\n\ndata: {}\n\n",
+            serde_json::json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {}}),
+            json_rpc_ok(serde_json::json!({"content": "done"}))
         );
         Mock::given(method("POST"))
-            .and(path("/message"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(said, "text/event-stream"))
             .mount(&server)
             .await;
+        let client = StreamableHttpMcpClient::new(&server.uri(), HashMap::new());
+        let answer = client.call_tool("slow", None).await.unwrap();
+        assert_eq!(answer["content"], "done");
+    }
 
-        let client = SseMcpClient::new(&server.uri(), HashMap::new());
-        // post_message tries JSON parse first, fails, then falls back to parse_sse_body
-        let result = client
-            .post_message(make_request("tools/list", None))
-            .await
-            .unwrap();
-        assert!(result.get("tools").is_some());
+    #[test]
+    fn a_refusal_is_said_but_not_its_page() {
+        assert_eq!(said_with(" no such key "), ": no such key");
+        assert_eq!(said_with("<!DOCTYPE html><html>…"), "");
+        assert_eq!(said_with(&"é".repeat(600)).chars().count(), 2 + 500 + 1);
     }
 }

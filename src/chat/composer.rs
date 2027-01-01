@@ -190,6 +190,9 @@ pub struct ComposerInput<'a> {
     pub message_embedding: Option<&'a Vec<f32>>,
     /// Whether external MCP servers are connected (triggers External tool group).
     pub external_tools_available: bool,
+    /// The tool groups that conversations resembling this one used: a suggestion that adds to
+    /// what the rules chose, and never passes them.
+    pub from_the_past: Vec<super::prompt_sections::ToolRefGroupId>,
     /// `refs_v1` is on: teach the agent to cite entities as `#kind:uuid`.
     /// Off (the default) the prompt is unchanged byte for byte.
     pub cite_refs: bool,
@@ -353,6 +356,7 @@ impl FsmPromptComposer {
             user_message: input.user_message.to_string(),
             detected_intent: None, // Future: from enrichment hints
             message_embedding: input.message_embedding.cloned(),
+            from_the_past: input.from_the_past.clone(),
         };
 
         // ── Step 2: Route — get section + tool group decisions ────────
@@ -704,6 +708,7 @@ impl FsmPromptComposer {
             user_message: input.user_message.to_string(),
             detected_intent: None,
             message_embedding: input.message_embedding.cloned(),
+            from_the_past: input.from_the_past.clone(),
         };
         router.route(&routing_ctx).tool_groups.len()
     }

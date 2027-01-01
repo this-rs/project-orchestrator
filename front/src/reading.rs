@@ -1,5 +1,6 @@
 //! What a screen reads of the server, and reads again when it changes.
 
+use gloo_timers::callback::Interval;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use this_app::convergence::{Generation, Prefix};
@@ -350,6 +351,17 @@ pub(crate) async fn until<T: Known, F: Future<Output = Asked<Pages<T>>>>(
         offset: Some(0),
         revision,
     })
+}
+
+/// Asks again every so often, while somebody looks: for what the server says no event of.
+pub fn again_every(ms: u32, asks: impl Fn() + 'static) {
+    let every = Interval::new(ms, move || {
+        if !document().hidden() {
+            asks();
+        }
+    });
+    // It goes with whoever asked for it.
+    StoredValue::new_local(every);
 }
 
 #[cfg(test)]

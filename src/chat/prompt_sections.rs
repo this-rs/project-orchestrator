@@ -1709,6 +1709,18 @@ impl ToolRefGroupId {
         }
     }
 
+    /// The group a tool belongs to. A tool of another server is named `server::tool`, and they
+    /// are all reached through the one tool of the `External` group.
+    pub fn of_tool(tool: &str) -> Option<Self> {
+        if tool.contains("::") {
+            return Some(Self::External);
+        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|group| group.tool_names().contains(&tool))
+    }
+
     /// Display name for the group header.
     pub fn display_name(&self) -> &'static str {
         match self {

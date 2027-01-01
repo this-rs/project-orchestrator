@@ -209,23 +209,24 @@ impl DecisionVectorBuilder {
         let mut vector = Vec::with_capacity(TOTAL_DIM);
 
         // Block 1: query_embedding (64d)
-        let query_block = self.build_query_block(&ctx.query_embedding);
+        let query_block = weighed(self.build_query_block(&ctx.query_embedding));
         vector.extend_from_slice(&query_block);
 
         // Block 2: graph_state (64d)
-        let graph_block = self.build_graph_block(&ctx.touched_node_features);
+        let graph_block = weighed(self.build_graph_block(&ctx.touched_node_features));
         vector.extend_from_slice(&graph_block);
 
         // Block 3: history (64d)
-        let history_block = self.build_history_block(&ctx.previous_embeddings);
+        let history_block = weighed(self.build_history_block(&ctx.previous_embeddings));
         vector.extend_from_slice(&history_block);
 
         // Block 4: tool_context (32d)
-        let tool_block = self.build_tool_block(&ctx.tool_name, &ctx.action_name, ctx.params_hash);
+        let tool_block =
+            weighed(self.build_tool_block(&ctx.tool_name, &ctx.action_name, ctx.params_hash));
         vector.extend_from_slice(&tool_block);
 
         // Block 5: session_metadata (32d)
-        let session_block = self.build_session_block(&ctx.session_meta);
+        let session_block = weighed(self.build_session_block(&ctx.session_meta));
         vector.extend_from_slice(&session_block);
 
         debug_assert_eq!(vector.len(), TOTAL_DIM);
@@ -239,7 +240,7 @@ impl DecisionVectorBuilder {
     /// Block 1: Project 768d query embedding → 64d.
     fn build_query_block(&self, query_embedding: &[f32]) -> Vec<f32> {
         if query_embedding.is_empty() {
-            return sentinel_vector(QUERY_DIM, SENTINEL_SEED);
+            return vec![0.0; QUERY_DIM];
         }
         self.query_projection.project(query_embedding)
     }
@@ -249,7 +250,7 @@ impl DecisionVectorBuilder {
     /// We expand each node's 6d features into a 64d space via tiling + position encoding.
     fn build_graph_block(&self, node_features: &[NodeFeatures]) -> Vec<f32> {
         if node_features.is_empty() {
-            return sentinel_vector(GRAPH_DIM, SENTINEL_SEED.wrapping_add(1));
+            return vec![0.0; GRAPH_DIM];
         }
 
         // Mean-pool raw features (6d)
@@ -292,7 +293,7 @@ impl DecisionVectorBuilder {
     /// If they're already 768d source embeddings, we use the history projection.
     fn build_history_block(&self, previous_embeddings: &[Vec<f32>]) -> Vec<f32> {
         if previous_embeddings.is_empty() {
-            return sentinel_vector(HISTORY_DIM, SENTINEL_SEED.wrapping_add(2));
+            return vec![0.0; HISTORY_DIM];
         }
 
         let mut mean = vec![0.0_f32; HISTORY_DIM];
@@ -434,6 +435,23 @@ pub struct SessionMeta {
 // ---------------------------------------------------------------------------
 
 /// L2 normalize a vector in-place.
+/// A block weighs one, or nothing when it has nothing to say.
+///
+/// A block with no input used to be filled with a fixed pseudo-random unit vector, so that an
+/// absent block weighed as much as a present one. A message of a conversation has three of them
+/// — no graph touched, no history, no session yet — and they are the same for every message:
+/// they left the message a tenth of the vector's length and the same neighbours whatever was
+/// asked. Nothing stands in for what is not there, and what is there is not drowned.
+fn weighed(mut block: Vec<f32>) -> Vec<f32> {
+    let norm = block.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut block {
+            *x /= norm;
+        }
+    }
+    block
+}
+
 fn l2_normalize(v: &mut [f32]) {
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 1e-10 {
@@ -470,6 +488,10 @@ pub fn sentinel_vector(dim: usize, seed: u64) -> Vec<f32> {
 }
 
 /// Seed used for the sentinel vector (deterministic, reproducible).
+/// Kept for [`sentinel_vector`], which a host still uses to stand in for a whole vector it
+/// does not have (`collector.rs`). The builder's own blocks no longer use it: a block with
+/// nothing to say weighs nothing (see [`weighed`]).
+#[allow(dead_code)]
 const SENTINEL_SEED: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
 /// Simple deterministic hash for strings (FNV-1a).
@@ -718,5 +740,141 @@ mod tests {
         let r2 = p2.project(&input);
 
         assert_eq!(r1, r2, "Same seed should produce identical projections");
+    }
+}
+
+#[cfg(test)]
+mod carries {
+    use super::*;
+
+    /// A stand-in for a text embedding: words placed in a space of their own. Two sentences that
+    /// share words are near, two that share none are far — which is all a projection has to keep.
+    fn said(text: &str) -> Vec<f32> {
+        let mut v = vec![0.0_f32; SOURCE_EMBED_DIM];
+        for word in text.split_whitespace() {
+            v[(simple_hash(word) as usize) % SOURCE_EMBED_DIM] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut v {
+            *x /= norm;
+        }
+        v
+    }
+
+    /// The vector PO hands the router, `fed` being what it puts in `query_embedding`.
+    fn built(message: &str, fed: Vec<f32>) -> Vec<f32> {
+        DecisionVectorBuilder::new().build(&DecisionContext {
+            query_embedding: fed,
+            touched_node_features: vec![],
+            previous_embeddings: vec![],
+            tool_name: "chat".to_string(),
+            action_name: message.to_string(),
+            params_hash: 0,
+            session_meta: SessionMeta::default(),
+        })
+    }
+
+    fn near(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    /// Three pairs that say the same thing, then three that have nothing in common.
+    const PAIRS: [[&str; 2]; 6] = [
+        [
+            "where does the authentication of the server fail",
+            "where does the authentication of the server break",
+        ],
+        [
+            "add a test for the parser of dates",
+            "add a test for the reader of dates",
+        ],
+        [
+            "the build is slow since yesterday",
+            "the build is slower since yesterday",
+        ],
+        [
+            "where does the authentication of the server fail",
+            "plan next week holidays with my family",
+        ],
+        [
+            "add a test for the parser of dates",
+            "what is the weather like in Antibes tomorrow",
+        ],
+        [
+            "the build is slow since yesterday",
+            "a present for my sister",
+        ],
+    ];
+
+    fn how_near(fed: impl Fn(&str) -> Vec<f32>) -> (f32, f32) {
+        let scored: Vec<f32> = PAIRS
+            .iter()
+            .map(|[a, b]| near(&built(a, fed(a)), &built(b, fed(b))))
+            .collect();
+        let (alike, apart) = scored.split_at(3);
+        let mean = |all: &[f32]| all.iter().sum::<f32>() / all.len() as f32;
+        (mean(alike), mean(apart))
+    }
+
+    /// A block that has nothing to say weighs nothing, and one that has something weighs as
+    /// much as any other: no absent block can drown the one that speaks. Before, an empty block
+    /// stood in a unit-length sentinel and the message itself came in at a quarter of that.
+    #[test]
+    fn a_block_weighs_what_it_has_to_say() {
+        let b = DecisionVectorBuilder::new();
+        let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+
+        for empty in [
+            b.build_query_block(&[]),
+            b.build_graph_block(&[]),
+            b.build_history_block(&[]),
+        ] {
+            assert_eq!(
+                norm(&weighed(empty)),
+                0.0,
+                "a block with nothing weighs nothing"
+            );
+        }
+        let fed =
+            weighed(b.build_query_block(&said("where the authentication of the server fails")));
+        assert!(
+            (norm(&fed) - 1.0).abs() < 1e-5,
+            "a block with something weighs one: {}",
+            norm(&fed)
+        );
+
+        // In the finished vector, the two blocks that have something weigh the same.
+        let whole = built("", said("where the authentication of the server fails"));
+        let block = |from: usize, len: usize| norm(&whole[from..from + len]);
+        let query = block(0, QUERY_DIM);
+        let tool = block(QUERY_DIM + GRAPH_DIM + HISTORY_DIM, TOOL_DIM);
+        assert!(
+            query > 0.0 && (query - tool).abs() < 1e-5,
+            "query {query} vs tool {tool}"
+        );
+        for (from, len) in [(QUERY_DIM, GRAPH_DIM), (QUERY_DIM + GRAPH_DIM, HISTORY_DIM)] {
+            assert_eq!(
+                block(from, len),
+                0.0,
+                "an absent block weighs nothing in the vector"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_vector_carries_is_what_it_was_fed() {
+        let (alike, apart) = how_near(said);
+        println!("fed the message: alike {alike:.4}, apart {apart:.4}");
+        assert!(
+            alike > apart + 0.05,
+            "the projection loses what two messages have in common: {alike:.4} against {apart:.4}"
+        );
+
+        let (alike, apart) = how_near(|_| Vec::new());
+        println!("fed nothing:     alike {alike:.4}, apart {apart:.4}");
+        assert!(
+            alike < apart + 0.05,
+            "left empty, it should keep nothing: {alike:.4} against {apart:.4}"
+        );
     }
 }
