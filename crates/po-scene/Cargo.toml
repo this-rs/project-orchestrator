@@ -3,6 +3,7 @@ name = "po-scene"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
 description = "The 3D scenes that an agent describes in a conversation, checked, laid out, and told at any moment to who draws them"
 
 [features]
