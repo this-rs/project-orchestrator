@@ -726,12 +726,23 @@ jobs:
         # parser_tests and the service-free integration targets (see below) are in the SAME
         # invocation: as separate `cargo test --test ...` steps they compiled the non-test lib in a
         # second, serial pass (2 min 50 s measured 19/10/2026); here cargo builds both in parallel.
-        run: >-
-          cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop
-          --lib --test parser_tests --test p2p_integration --test p2p_http_exchange
-          --test prompt_completeness --test routing_metamorphic --test parity_chat
-          --test t04a_identite_et_ordre_rpc --test desktop_acl
-          --test neo4j_driver --test api_contract
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/po-unit-tests.log"
+          cargo nextest run --profile ci --workspace --exclude project-orchestrator-desktop \
+            --lib --test parser_tests --test p2p_integration --test p2p_http_exchange \
+            --test prompt_completeness --test routing_metamorphic --test parity_chat \
+            --test t04a_identite_et_ordre_rpc --test desktop_acl \
+            --test neo4j_driver --test api_contract 2>&1 | tee "$log"
+          # The live TCP witness must be discovered and actually pass. The
+          # workspace invocation alone would not detect a missing module.
+          esc="$(printf '\033')"
+          sed -E "s/${esc}\\[[0-9;]*m//g" "$log" > "$log.clean"
+          passes="$(grep -Ec '^[[:space:]]*PASS[[:space:]]+.*modules::chats::tests::effort_live_tcp::live_tcp_effort_requested_applied_and_next_turn_with_real_router[[:space:]]*$' "$log.clean" || true)"
+          if [ "$passes" != 1 ]; then
+            echo "::error::live TCP effort witness did not pass exactly once"
+            exit 1
+          fi
         env:
           # T9: the offline transverse evaluation (src/chat/eval_transverse.rs) runs in
           # this step and fails it on any leak; its report is kept below.
