@@ -113,6 +113,7 @@ impl RouterClient {
         if let Some(t) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
+        builder = builder.header(crate::chat::envelope::THROUGH_TOOLS_HEADER, "true");
         if let Some(sid) = self.session_id.as_deref() {
             builder = builder.header("X-Session-Id", sid);
         }

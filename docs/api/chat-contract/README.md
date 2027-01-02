@@ -6,9 +6,9 @@ Ne modifiez aucun fichier de ce dossier à la main, sauf ce README.
 ## Contenu
 
 - `server-events.json` : chaque variante de `ChatEvent` (`src/chat/types.rs`), sous `events.<tag>`.
-- `client-messages.json` : chaque variante de `WsChatClientMessage` (`src/api/ws_chat_handler.rs`), sous `messages.<tag>`.
-- `control-frames.json` : les trames construites à la main par le handler WS (`frames.<tag>`), et
-  `event_envelope`, les champs `seq` / `replaying` / `created_at` que le handler ajoute aux événements
+- `client-messages.json` : chaque variante de `Asks` (`src/modules/live/conversation.rs`), sous `messages.<tag>`.
+- `control-frames.json` : les trames que la socket construit elle-même (`frames.<tag>`), et
+  `event_envelope`, les champs `seq` / `replaying` / `created_at` qu'elle ajoute aux événements
   (`created_at` : secondes depuis l'epoch, millisecondes en fraction, comme l'historique REST).
 - `SHA256SUMS` : une ligne `<sha256>  <fichier>` par fichier JSON (format `shasum -a 256`).
 
@@ -31,7 +31,7 @@ handler change, mettez à jour `control_frames()` dans le module.
 
 - `set_auto_continue` (client) : accepté et **ignoré** depuis la décision 7b95342a (12/10/2026) —
   l'auto-continue est toujours actif, plafonné à 5 continuations d'affilée, sur les deux moteurs.
-  Le handler journalise en debug et répond `auto_continue_state_changed` avec l'état réel. Un
+  La socket répond `auto_continue_state_changed` avec l'état réel. Un
   frontend à jour ne l'envoie plus ; il reste au contrat pour ne pas refuser les anciens.
 - `auto_continue_state_changed` (serveur) : toujours envoyé une fois à la connexion (après
   `replay_complete`, `seq: 0`) et en réponse à `set_auto_continue`, pour les anciens frontends

@@ -1,0 +1,167 @@
+%% name: po-this-mount
+%% covers: backend:src/api/this_mount.rs backend:src/api/this_mount/** backend:src/api/this_task_descripteur.rs
+%% verified: f68c07eb
+%% ---
+%% PROUVE : où et quand l'arbre This est monté à côté d'Axum (lot T01, O-THISRS-1, PR #1354) :
+%%   éteint par défaut, deux fois (feature Cargo `this-mount`, puis variable `PO_THIS_MOUNT`) ;
+%%   monté sous `/_framework` par `nest`, AVANT `attach_frontend`, donc devant le repli SPA ;
+%%   les routes REST, MCP et WebSocket de PO restent servies par PO, montage ou non.
+%%   Relu d'abord contre feat/t01-this-mount-pr (74cbad0c), puis RE-relu à e0814a93 (lot T02 1,
+%%   #1362) : this_mount.rs, routes.rs et pins.toml y sont identiques à 432f59666 (tête de #1354),
+%%   et les lignes this-mount / this-rs de Cargo.toml aussi (seul obrain-cognitive, C05, s'ajoute).
+%%   Le test des écritures de lien a été EXÉCUTÉ et vert : CI 46223684227 (succès, sha 432f59666,
+%%   job Unit Tests, `link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing ... ok`).
+%%   Lot T02 1 (this_task_descripteur.rs) : le descripteur effectif de `task` et la lecture scopée
+%%   gardée ; le catalogue de This reste VIDE (aucun module enregistré).
+%%   Lot T02 5a (#1392, route_projet.rs) : le sous-arbre porte sa PREMIÈRE route métier,
+%%   GET /_framework/projects/{project_id}/tasks, montée par `merge` APRÈS ServerBuilder::build
+%%   — donc hors des couches de This — et sous les couches D1 de PO. RE-relu à f68c07eb, où
+%%   route_projet.rs existe et où les témoins cités ci-dessous sont écrits. Les fichiers du
+%%   montage ont UN propriétaire : cette entrée, dont le covers est un glob sur le répertoire.
+%%   Lot T02 5b (catalogue.rs, auth_sous_arbre.rs) : la DEUXIÈME route du sous-arbre,
+%%   GET /_framework/catalogue/plan, publie la PROJECTION du descripteur du module Plan ; les
+%%   deux couches D1 sont extraites dans auth_sous_arbre et partagées par les deux routes.
+%%   QUALIFIÉ le 30/11/2026, LOCALEMENT (macOS, Rust 1.95.0, toolchain du projet), sur les
+%%   QUATRE blobs Rust de 722 : 31 témoins du montage (dont 14 pour le catalogue) + 1
+%%   composeur + 7 en OFF, tous verts, 0 échec et 0 ignoré ; le hook normal (7c2fb8a9) est
+%%   vert sur la même source. La CI LINUX de la future PR catalogue reste À QUALIFIER :
+%%   aucune ligne ci-dessous ne vaut preuve d'intégration. Le glob de covers attribue un
+%%   propriétaire aux fichiers ; il ne prouve rien du comportement — c'est le texte ci-dessous
+%%   qui dit ce que la projection publie et ce qu'elle refuse de publier.
+%% ---
+%% SOURCES LUES :
+%%   src/api/this_mount.rs (enabled_from, mount_if, mount_if_enabled_with, build_this_subtree,
+%%   not_found_in_this_subtree, tests), src/api/routes.rs (create_router_with_gate,
+%%   create_router_with_gate_configured, test the_real_composer_mounts_this_only_when_asked),
+%%   Cargo.toml (feature this-mount, dépendance optionnelle this-rs), pins.toml ([repo.this]) ;
+%%   src/api/this_task_descripteur.rs (surcharger_task, descripteur_effectif, schema_task,
+%%   extraire_plan, AutoriteTaches, autoriser, lire_requete_typee, tri_depuis_cles, pagination),
+%%   tests/t02_queryschema_tri.rs, tests/t02_filtre_hote.rs, tests/t02_host_lecture.rs
+%%   (exécutés 34/34 au sha 5e973c42 avec le port scopé, rapport du coordinateur, plan bf3ab074) ;
+%%   src/api/this_mount/route_projet.rs (CHEMIN_TACHES, REFUS_SANS_AUTH, schema_effectif,
+%%   LecteurStore, ProjetExplicite, Etat/Params, routeur, exiger_auth_configuree, lister) et son
+%%   module de tests (banc du mock : LecteurBanc, deux projets, trois plans dont un lié par
+%%   HAS_PLAN seul), relus à f68c07eb ;
+%%   src/api/this_mount/catalogue.rs (CHEMIN_CATALOGUE, REFUS_SANS_AUTH, ENTITE_REFERENCE,
+%%   VUE_LISTE, TRIABLES, projeter, schema_projete, surface, verifier, servi,
+%%   Projection::{construire, schema, document}, routeur, servir) et
+%%   src/api/this_mount/auth_sous_arbre.rs (AuthConfiguree, exiger_auth_configuree, couches_d1),
+%%   lus à e65e282ec puis corrigés (filtres, Request du banc, tri de l'attendu) ; leurs 14
+%%   témoins sont QUALIFIÉS — exécutés et verts sur la cible
+%%   `--features this-mount --lib api::this_mount`, 31 au total avec les 17 anciens.
+%% ---
+%% NON ETABLI :
+%%   le sous-arbre This n'hérite PAS de la garde de lecture seule, de la trace ni du CORS de PO
+%%   (le `nest` arrive après ces couches). Voulu pour ce lot (catalogue vide, aucune route d'entité) mais à REVOIR avant que T02 branche un store métier ; le test ci-dessous le
+%%   constate (santé This 200 garde levée) sans le justifier pour la suite ;
+%%   le build par défaut (OFF) n'est prouvé ici que par ses tests et par le graphe Cargo ; le
+%%   verdict CI du pas OFF n'est pas relevé dans ce diagramme ;
+%%   les routes de LIEN en écriture (POST, PUT, DELETE) EXISTENT dans le sous-arbre au pin 99e58ed4
+%%   (server/router.rs, build_link_routes, monté même sans entité) : seul le refus par défaut de
+%%   l'autorisation de This (armée par défaut, abstention = refus) les empêche d'écrire. Le test
+%%   (feature ON) est vert en CI au sha 432f59666 ; il prouve le refus, pas une garde PO dédiée ;
+%%   le module T02 n'est enregistré dans AUCUN catalogue : ni route d'entité, ni EntityFetcher ;
+%%   la route PO n'est PAS le montage REST de This : c'est un sous-routeur Axum `merge` qui porte
+%%   ses propres couches ; un catalogue This (EntityFetcher/creator, /_this) reste à faire ;
+%%   les témoins HTTP de la route tournent sur le BANC du mock (LecteurBanc), pas contre Neo4j ni
+%%   Obrain : les deux adaptateurs réels gardent leurs témoins propres (t02_neo4j_typed_sort,
+%%   t02_adapter_plan_read) ; le verdict CI du pas ON sur cette tête n'est pas relevé ici ;
+%%   aucun droit PAR PROJET n'existe chez PO (mesuré) : la route n'en invente pas, et le projet
+%%   du chemin n'est qu'une portée attestée par le store (relation projet–plan), pas une ACL ;
+%%   T02.5b est QUALIFIÉ LOCALEMENT (macOS, Rust 1.95.0) : ses 14 témoins sont verts, avec le
+%%   reste du montage (31 + 1 composeur + 7 OFF, 0 échec, 0 ignoré) et le hook normal ; ce que
+%%   la CI LINUX de la future PR catalogue prouvera — ou non — reste À QUALIFIER ;
+%%   le catalogue PO n'est PAS un module This : aucun module enregistré, /_this non publié,
+%%   OpenAPI non exposé — et l'OpenAPI du pin annoncerait encore 5 CRUD par entité malgré le
+%%   Deny, raison pour laquelle il n'est pas monté dans cette tranche ;
+%%   les champs de base en lecture seule (id, type, created_at, updated_at, deleted_at)
+%%   restent filtrables DANS le descripteur publié : check refuse leur overlay
+%%   (base_field_redeclared, check.rs:432). La réduction à `plan` Eq vit donc dans le SCHÉMA,
+%%   et c'est le bloc `query` qui publie la surface réellement acceptée — le descripteur seul
+%%   ne le dit pas, et le taire serait exactement le mensonge que ce lot devait fermer ;
+%%   une vue DÉCLARÉE ne prouve pas son rendu : this-ui reçoit un Snapshot de l'hôte et ne
+%%   charge aucune ligne ; aucun écran n'est monté par ce lot ;
+%%   T02 devra brancher explicitement le principal PO, le scope, la garde d'écriture, le CORS et la
+%%   trace sur ses routes métier : le sous-arbre ne les hérite pas ;
+%%   `fence_writes` de This n'est armé que sous la feature `obrain` avec un store : absent ici ;
+%%   l'erreur nommée de build_this_subtree sans la feature : aucun test ne l'exerce (lue dans le code) ;
+%%   la CI rejoue les tests ON et OFF sur le SHA publié ; ce diagramme n'en tient pas lieu.
+%% ---
+%% LEGENDE
+%%   ✅ vérifié (le nœud dit par quel test)  ⚪ autre domaine  ⚠️ limite connue ou non couvert par un test
+
+flowchart TD
+    subgraph legend["Légende"]
+        direction LR
+        L1["✅ vérifié par test"]
+        L2["⚪ autre domaine"]
+        L3["⚠️ limite connue ou non couvert"]
+    end
+
+    ROUTER["⚪ create_router_with_gate (routes.rs) : lit l'interrupteur et délègue à create_router_with_gate_configured"]
+    LAYERS["⚪ routes PO REST, /mcp, /ws/* puis couches : garde lecture seule, trace, CORS"]
+    FEATURE{"feature Cargo this-mount compilée ?"}
+    OFFC["⚠️ non : this-rs n'est pas dans le graphe Cargo (cargo tree -i this-rs ne le trouve pas) ;<br/>build_this_subtree rend une erreur nommée : AUCUN test ne l'exerce ;<br/>le pin reste unique entre Cargo.toml, pins.toml et THIS_PIN ;<br/>test: the_pin_is_unique_across_manifest_and_constant"]
+    ENV{"PO_THIS_MOUNT = 1, true ou yes ?"}
+    OFFR["✅ non : routeur rendu tel quel, le SPA répond sur /_framework/health ;<br/>test: the_mount_is_off_unless_explicitly_asked_for, an_off_mount_leaves_the_router_identical"]
+    BUILD["✅ oui : build_this_subtree (ServerBuilder, InMemoryLinkService, catalogue vide) ;<br/>échec de construction : warn et routeur PO inchangé ;<br/>test: the_compiled_pin_builds_a_this_subtree (feature ON)"]
+    NEST["✅ nest sous /_framework, AVANT attach_frontend ;<br/>GET /_framework/health 200, route inconnue 404 sans repli SPA ;<br/>test: a_mounted_subtree_answers_its_public_health, an_unknown_route_in_the_this_subtree_is_404_and_not_the_spa"]
+    PREFIX["✅ /_this reste au framework, hors du préfixe monté : le SPA répond ;<br/>test: the_mount_does_not_claim_this_s_own_prefix"]
+    SPA["⚪ attach_frontend : repli SPA pour tout le reste"]
+    COEX["✅ POST /mcp et GET /ws/events : réponses identiques avec ou sans montage ;<br/>endpoint OAuth public 200 MCP actif, montage ou non ;<br/>test: mcp_and_ws_are_not_masked_by_the_mount, the_real_composer_mounts_this_only_when_asked (feature ON)"]
+    LINKW["⚠️ routes de lien POST, PUT, DELETE présentes même catalogue vide (build_link_routes, pin 99e58ed4) ;<br/>refusées par l'autorisation de This : 403, x-this-rs-authz: deny-abstain, aucun lien écrit ;<br/>test: link_writes_under_the_mount_are_refused_by_this_authorization_and_write_nothing (vert, CI 46223684227)"]
+    T02DESC["✅ descripteur effectif de task (this_task_descripteur.rs) : name hérité non triable ni filtrable, plan filtrable Eq seul ;<br/>une seule valeur pour le catalogue et le QuerySchema ;<br/>test: un_seul_descripteur_pour_le_catalogue_et_le_schema, effectif_refuse_name_en_400_tri_et_filtre"]
+    T02READ["✅ lire_requete_typee : check, extraire_plan, tri, pagination (400) puis AutoriteTaches (403) puis UN appel scopé (404 ou page et total) ;<br/>le projet vient de l'autorité, jamais de la requête ;<br/>test: t02_filtre_hote (un_plan_d_un_autre_projet_est_404_avec_un_seul_appel_scope, la_page_2_triee_rend_le_vrai_total_en_un_seul_appel_scope)"]
+    T02STORE["⚪ PlanStore::list_plan_tasks_scoped (Obrain, Neo4j) : autre domaine"]
+    T02ROUTE["✅ PREMIÈRE route métier du sous-arbre : GET /_framework/projects/{project_id}/tasks (route_projet.rs) ;<br/>merge APRÈS ServerBuilder::build, donc hors des couches de This : elle porte les siennes ;<br/>test: le_vrai_composeur_monte_la_route_a_cote_de_la_sante_this (feature ON)"]
+    T02AUTH["✅ JWT PO obligatoire : 401 sans jeton ; 401 NOMMÉ si auth_config est absent<br/>(ce mode laisserait passer l'appelant anonyme) ; aucun appel au store ;<br/>test: refus_sans_jwt_et_sans_configuration_auth_avant_tout_appel_store"]
+    T02D1["✅ la route : parse_legacy (forme, schéma, filtre, tri, page) => 400 SANS toucher le store ;<br/>puis le PROJET DU CHEMIN (ProjetExplicite) — jamais dérivé du plan, aucun droit par projet inventé ;<br/>puis UN appel ; store muet ou couple incohérent => 404 this.entity.not_found ;<br/>test: requetes_invalides_refusees_avant_tout_appel_store, parent_absent_ou_couple_projet_plan_incoherent_rend_404_apres_un_seul_appel"]
+    T02PAGE["✅ forme de g_list : data + pagination{page, limit, total, total_pages} ;<br/>total exact, page tranchée du MÊME ensemble ordonné ; page 0 -> 1, limite bornée à 100 ;<br/>test: page_total_et_ordre_sont_ceux_du_port_ligne_a_ligne, normalisation_de_g_list_page_zero_vaut_un_et_la_limite_est_bornee_a_cent"]
+    T02CATALOGUE["⚠️ le catalogue de build_this_subtree reste VIDE : aucun module enregistré, donc ni route d'entité ni /_this publié ;<br/>la route PO est un sous-routeur Axum, pas une entité This ; EntityFetcher/creator et catalogue = lot suivant"]
+    C5BROUTE["✅ 2e route du sous-arbre : GET /_framework/catalogue/plan (catalogue.rs) ;<br/>MÊME porte D1 que la lecture, extraite dans auth_sous_arbre::couches_d1 (refus nommé si auth_config manque, puis require_auth) ;<br/>test: sans_configuration_d_authentification_le_catalogue_refuse_par_son_nom, le_montage_pose_les_deux_routes_et_la_sante_this_reste_publique"]
+    C5BPROJ["✅ projection PO DÉCLARATIVE depuis UN appel à PlanModule::manifest() -> descripteur_effectif -> projeter ;<br/>garde task et plan (task.plan le référence) et la vue liste taches ;<br/>retire step, decision, constraint, les actions, les opérations métier et la vue formulaire ;<br/>test: la_projection_ne_garde_que_task_et_plan_la_vue_liste_et_des_deny_explicites"]
+    C5BCHECK["✅ double contrôle : check(Compiled) ET resolve(&[&d], &[]) ;<br/>check ne voit pas un Ref de champ orphelin — resolve rend this.module.reference_unknown si plan manque ;<br/>test: resolve_est_le_seul_a_voir_la_reference_orpheline"]
+    C5BPOL["✅ les DIX Operation::STANDARD sont écrites : Deny partout, sauf task/List = Authenticated ; plan = tout Deny ;<br/>au pin une opération OMISE vaut Authenticated : aucun défaut ne subsiste ;<br/>métadonnées seulement, PAS un contrôle d'accès (la porte reste D1 + le store) ;<br/>constaté par le même témoin que la projection"]
+    C5BSERVED["✅ served = UNE entrée : task/List sur le chemin COMPLET (chemin_servi = préfixe du sous-arbre + constante CHEMIN_TACHES), paramètre de chemin project_id, filtre REQUIS plan Eq UUID NON NUL ;<br/>plan = structure de RÉFÉRENCE, aucune donnée de plan servie ; aucun CRUD annoncé ;<br/>test: served_exige_un_uuid_non_nul_et_query_est_derive_du_schema, served_ne_declare_que_task_list_avec_la_portee_complete_et_sans_doublon ;<br/>et le témoin HTTP appelle EXACTEMENT ce chemin annoncé"]
+    C5BQUERY["✅ query : surface DÉRIVÉE du schéma effectif (aucune liste écrite à la main) — UN seul champ filtrable, plan Eq, et les quatre triables ;<br/>réponse mesurée au fait que le DESCRIPTEUR ne peut pas retirer les filtres implicites des champs de base ;<br/>test: served_exige_un_uuid_non_nul_et_query_est_derive_du_schema, le_catalogue_ne_publie_que_plan_eq_et_refuse_id_et_dates"]
+    C5BSCHEMA["✅ un seul schéma EFFECTIF : route et catalogue dérivent de la MÊME projection ;<br/>réduit à plan Eq (id, created_at, updated_at, deleted_at restent filtrables DANS le descripteur — check refuse leur overlay, base_field_redeclared — mais PAS dans le schéma) ;<br/>triables exactement priority, due_date, created_at, updated_at ; status, name et plan non triables ;<br/>test: le_schema_de_la_route_est_celui_du_catalogue_et_les_triables_sont_les_quatre, les_filtres_hors_portee_sont_refuses_avant_le_store_et_plan_eq_passe"]
+    C5BNO["⚠️ ce que la tranche ne fait PAS — et ne prétend pas prouver : aucun module This enregistré, aucun /_this, aucun OpenAPI exposé, aucune route CRUD inventée, aucun rendu de vue ;<br/>la projection est DÉCLARATIVE : elle décrit une surface, elle ne sert aucune ligne de plan"]
+    GAP["⚠️ le sous-arbre This ne passe pas par la garde lecture seule de PO ;<br/>garde levée : écriture PO 503, santé This 200 ;<br/>test: the_real_composer_mounts_this_only_when_asked (constat, pas une justification)"]
+
+    ROUTER --> LAYERS --> FEATURE
+    FEATURE -- non --> OFFC --> NEST_SKIP["routeur inchangé"]
+    FEATURE -- oui --> ENV
+    ENV -- non --> OFFR --> NEST_SKIP
+    ENV -- oui --> BUILD --> NEST --> SPA
+    NEST_SKIP --> SPA
+    NEST --> PREFIX
+    LAYERS --> COEX
+    NEST --> GAP
+    NEST --> LINKW
+    T02DESC --> T02READ --> T02STORE
+    NEST --> T02ROUTE
+    T02ROUTE --> T02AUTH --> T02D1
+    T02D1 --> T02PAGE
+    T02D1 -->|UN appel scopé| T02STORE
+    T02D1 -.->|la route délègue au lecteur partagé| T02READ
+    T02DESC -.->|même surcharge, même schéma| T02READ
+    BUILD -.->|catalogue vide : aucun module enregistré| T02CATALOGUE
+
+    NEST --> C5BROUTE
+    C5BROUTE --> C5BPROJ
+    C5BPROJ --> C5BCHECK
+    C5BPROJ --> C5BPOL
+    C5BPROJ --> C5BSCHEMA
+    C5BPROJ --> C5BQUERY
+    C5BQUERY -.->|même schéma, autre lecture| C5BSCHEMA
+    C5BCHECK --> C5BSERVED
+    C5BPROJ --> C5BSERVED
+    C5BSERVED -.-> C5BNO
+    C5BSCHEMA -.->|même projection que la route de lecture| T02D1
+
+    classDef limite fill:#fff3cd,stroke:#b58105
+    class C5BNO limite
+
+    style GAP fill:#fff3cd,stroke:#b58105
+    style LINKW fill:#fff3cd,stroke:#b58105
+    style T02CATALOGUE fill:#fff3cd,stroke:#b58105

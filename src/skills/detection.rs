@@ -752,7 +752,7 @@ pub async fn detect_skills_pipeline(
         .await
         .ok()
         .flatten()
-        .map(|p| p.root_path);
+        .and_then(|p| p.expanded_root_path());
 
     // Step 0: Auto-anchor notes to files mentioned in their content.
     // This ensures all notes have fresh LINKED_TO relations before clustering,

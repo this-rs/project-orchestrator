@@ -8,11 +8,12 @@ use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
 use crate::protocol::{
-    Protocol, ProtocolCategory, ProtocolRun, ProtocolState, ProtocolTransition, RunStatus,
+    Holds, Protocol, ProtocolRun, ProtocolState, ProtocolTransition, ProtocolsWanted, RunStatus,
     RuntimeState, StateVisit,
 };
 use anyhow::{Context, Result};
 use neo4rs::query;
+use std::collections::HashMap;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -285,23 +286,26 @@ impl Neo4jClient {
             .await
             .context("Failed to upsert protocol")?;
 
-        // Link to skill if present
-        if let Some(skill_id) = &protocol.skill_id {
-            let link_q = query(
-                r#"
-                MATCH (proto:Protocol {id: $protocol_id})
-                MATCH (s:Skill {id: $skill_id})
-                MERGE (proto)-[:BELONGS_TO_SKILL]->(s)
-                "#,
-            )
-            .param("protocol_id", protocol.id.to_string())
-            .param("skill_id", skill_id.to_string());
-
-            // Best-effort: don't fail if skill doesn't exist
-            let _ = self.graph.run(link_q).await;
-        }
-
-        Ok(())
+        // The edge says what the property says: it leaves the skill that the protocol is not of any more, whose notes
+        // it went on reaching.
+        let link_q = query(
+            r#"
+            MATCH (proto:Protocol {id: $protocol_id})
+            OPTIONAL MATCH (proto)-[former:BELONGS_TO_SKILL]->(other:Skill)
+            WHERE $skill_id IS NULL OR other.id <> $skill_id
+            WITH proto, collect(former) AS formers
+            FOREACH (former IN formers | DELETE former)
+            WITH proto
+            MATCH (s:Skill {id: $skill_id})
+            MERGE (proto)-[:BELONGS_TO_SKILL]->(s)
+            "#,
+        )
+        .param("protocol_id", protocol.id.to_string())
+        .param("skill_id", protocol.skill_id.map(|id| id.to_string()));
+        self.graph
+            .run(link_q)
+            .await
+            .context("Failed to link the protocol to its skill")
     }
 
     /// Get a protocol by ID.
@@ -323,95 +327,115 @@ impl Neo4jClient {
         }
     }
 
-    /// List protocols for a project with optional category filter and pagination.
-    pub async fn list_protocols(
+    /// A page of the protocols that are wanted, and how many there are in all.
+    pub async fn list_protocols_among(
         &self,
-        project_id: Option<Uuid>,
-        category: Option<ProtocolCategory>,
+        wanted: &ProtocolsWanted<'_>,
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<Protocol>, usize)> {
-        // Count query
-        let count_cypher = if category.is_some() {
-            r#"
-            MATCH (proto:Protocol {protocol_category: $category})
-            WHERE (proto.project_id = $project_id
-               OR ($project_id IS NOT NULL AND proto.project_id IS NULL)
-               OR ($project_id IS NULL AND proto.project_id IS NULL))
-            RETURN count(proto) AS total
-            "#
-        } else {
-            r#"
+        const WANTED: &str = r#"
             MATCH (proto:Protocol)
-            WHERE (proto.project_id = $project_id
-               OR ($project_id IS NOT NULL AND proto.project_id IS NULL)
-               OR ($project_id IS NULL AND proto.project_id IS NULL))
-            RETURN count(proto) AS total
-            "#
+            WHERE (proto.project_id IS NULL OR proto.project_id IN $projects)
+              AND ($category = '' OR proto.protocol_category = $category)
+              AND (NOT $by_itself OR coalesce(proto.trigger_mode, 'manual') <> 'manual')
+              AND ($words = ''
+                OR toLower(proto.name) CONTAINS $words
+                OR toLower(coalesce(proto.description, '')) CONTAINS $words)
+            "#;
+        let projects: Vec<String> = wanted.projects.iter().map(Uuid::to_string).collect();
+        let category = wanted.category.map(|it| it.to_string()).unwrap_or_default();
+        let asked = |rest: &str| {
+            query(&format!("{WANTED}{rest}"))
+                .param("projects", projects.clone())
+                .param("category", category.clone())
+                .param("by_itself", wanted.by_itself)
+                .param("words", wanted.words.to_lowercase())
         };
-
-        let mut count_q =
-            query(count_cypher).param("project_id", project_id.map(|id| id.to_string()));
-        if let Some(ref cat) = category {
-            count_q = count_q.param("category", cat.to_string());
-        }
-
-        let mut count_result = self.graph.execute(count_q).await?;
-        let total: usize = if let Some(row) = count_result.next().await? {
-            row.get::<i64>("total").unwrap_or(0) as usize
-        } else {
-            0
+        let counted = self.graph.execute(asked("RETURN count(proto) AS total"));
+        let total: i64 = match counted.await?.next().await? {
+            Some(row) => row.get("total")?,
+            None => 0,
         };
-
         if total == 0 {
             return Ok((vec![], 0));
         }
-
-        // List query
-        let list_cypher = if category.is_some() {
+        let page = asked(
             r#"
-            MATCH (proto:Protocol {protocol_category: $category})
-            WHERE (proto.project_id = $project_id
-               OR ($project_id IS NOT NULL AND proto.project_id IS NULL)
-               OR ($project_id IS NULL AND proto.project_id IS NULL))
             RETURN proto
             ORDER BY proto.updated_at DESC, proto.id DESC
             SKIP $offset LIMIT $limit
-            "#
-        } else {
-            r#"
-            MATCH (proto:Protocol)
-            WHERE (proto.project_id = $project_id
-               OR ($project_id IS NOT NULL AND proto.project_id IS NULL)
-               OR ($project_id IS NULL AND proto.project_id IS NULL))
-            RETURN proto
-            ORDER BY proto.updated_at DESC, proto.id DESC
-            SKIP $offset LIMIT $limit
-            "#
-        };
-
-        let mut list_q = query(list_cypher)
-            .param("project_id", project_id.map(|id| id.to_string()))
+            "#,
+        );
+        let page = page
             .param("offset", offset as i64)
             .param("limit", limit as i64);
-        if let Some(ref cat) = category {
-            list_q = list_q.param("category", cat.to_string());
-        }
-
-        let mut result = self.graph.execute(list_q).await?;
+        let mut result = self.graph.execute(page).await?;
         let mut protocols = Vec::new();
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("proto")?;
             match Self::node_to_protocol(&node) {
                 Ok(protocol) => protocols.push(protocol),
                 Err(e) => {
-                    let id_hint = node.get::<String>("id").unwrap_or_default();
-                    warn!("Skipping corrupted Protocol node (id={}): {}", id_hint, e);
+                    let id: String = node.get("id").unwrap_or_default();
+                    warn!(protocol_id = %id, error = %e, "Skipping malformed Protocol node");
                 }
             }
         }
+        Ok((protocols, total as usize))
+    }
 
-        Ok((protocols, total))
+    /// What each of these is made of, and how it went last.
+    pub async fn what_protocols_hold(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, Holds>> {
+        let ids: Vec<String> = protocols.iter().map(Uuid::to_string).collect();
+        let q = query(
+            r#"
+            MATCH (p:Protocol) WHERE p.id IN $ids
+            OPTIONAL MATCH (s:ProtocolState {protocol_id: p.id})
+            WITH p, count(s) AS states,
+                 count(CASE WHEN coalesce(s.sub_protocol_id, '') <> '' THEN 1 END) AS subs
+            OPTIONAL MATCH (t:ProtocolTransition {protocol_id: p.id})
+            WITH p, states, subs, count(t) AS transitions
+            CALL {
+                WITH p
+                OPTIONAL MATCH (r:ProtocolRun {protocol_id: p.id})
+                RETURN r ORDER BY r.started_at DESC, r.id DESC LIMIT 1
+            }
+            RETURN p.id AS id, states, subs, transitions, r AS run
+            "#,
+        );
+        let mut result = self.graph.execute(q.param("ids", ids)).await?;
+        let mut held = HashMap::new();
+        while let Some(row) = result.next().await? {
+            let id: String = row.get("id")?;
+            let count = |name| row.get::<i64>(name).map(|n| n as usize);
+            // None was ever started: there is no node.
+            let run = row.get::<neo4rs::Node>("run").ok();
+            let run = run
+                .map(|node| Self::node_to_protocol_run(&node))
+                .transpose()?;
+            let holds = Holds {
+                states: count("states")?,
+                transitions: count("transitions")?,
+                sub_protocols: count("subs")?,
+                last_run: run.map(|run| run.in_short()),
+            };
+            held.insert(id.parse()?, holds);
+        }
+        Ok(held)
+    }
+
+    /// What each of these is called.
+    pub async fn protocol_names(&self, protocols: &[Uuid]) -> Result<HashMap<Uuid, String>> {
+        let ids: Vec<String> = protocols.iter().map(Uuid::to_string).collect();
+        let q = query("MATCH (p:Protocol) WHERE p.id IN $ids RETURN p.id AS id, p.name AS name");
+        let mut result = self.graph.execute(q.param("ids", ids)).await?;
+        let mut names = HashMap::new();
+        while let Some(row) = result.next().await? {
+            let (id, name): (String, String) = (row.get("id")?, row.get("name")?);
+            names.insert(id.parse()?, name);
+        }
+        Ok(names)
     }
 
     /// Delete a protocol and all its states, transitions, and relationships.
@@ -573,7 +597,7 @@ impl Neo4jClient {
             r#"
             MATCH (s:ProtocolState {protocol_id: $protocol_id})
             RETURN s
-            ORDER BY s.state_type, s.name
+            ORDER BY s.state_type, s.name, s.id ASC
             "#,
         )
         .param("protocol_id", protocol_id.to_string());
@@ -832,9 +856,10 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (proto:Protocol {id: $protocol_id})
-            WHERE $is_child = true OR NOT EXISTS {
+            WHERE $beside = true OR NOT EXISTS {
                 MATCH (existing:ProtocolRun {protocol_id: $protocol_id, status: 'running'})
-                WHERE existing.parent_run_id IS NULL OR existing.parent_run_id = ''
+                WHERE (existing.parent_run_id IS NULL OR existing.parent_run_id = '')
+                  AND NOT coalesce(existing.triggered_by, '') STARTS WITH $of_an_rfc
             }
             CREATE (r:ProtocolRun {
                 id: $id,
@@ -887,7 +912,8 @@ impl Neo4jClient {
         .param("triggered_by", run.triggered_by.clone())
         .param("depth", run.depth as i64)
         .param("version", run.version as i64)
-        .param("is_child", run.parent_run_id.is_some())
+        .param("beside", !run.is_exclusive())
+        .param("of_an_rfc", crate::protocol::rfc::OF_AN_RFC)
         .param("runner_managed", run.runner_managed);
 
         let mut result = self
@@ -1057,9 +1083,9 @@ impl Neo4jClient {
             "MATCH (r:ProtocolRun)"
         };
         let join = if project_id.is_some() {
-            "MATCH (proto:Protocol {id: r.protocol_id}) WHERE proto.project_id = $project_id"
+            "MATCH (proto:Protocol {id: r.protocol_id}) WHERE coalesce(r.project_id, proto.project_id) = $project_id"
         } else if workspace_slug.is_some() {
-            "MATCH (proto:Protocol {id: r.protocol_id}) WHERE proto.project_id IN [(w:Workspace {slug: $workspace_slug})<-[:BELONGS_TO_WORKSPACE]-(p:Project) | p.id]"
+            "MATCH (proto:Protocol {id: r.protocol_id}) WHERE coalesce(r.project_id, proto.project_id) IN [(w:Workspace {slug: $workspace_slug})<-[:BELONGS_TO_WORKSPACE]-(p:Project) | p.id]"
         } else {
             ""
         };
@@ -1184,7 +1210,7 @@ impl Neo4jClient {
             r#"
             MATCH (child:ProtocolRun)-[:CHILD_OF]->(parent:ProtocolRun {id: $parent_id})
             RETURN child
-            ORDER BY child.started_at ASC
+            ORDER BY child.started_at ASC, child.id ASC
             "#,
         )
         .param("parent_id", parent_run_id.to_string());
@@ -1228,7 +1254,7 @@ impl Neo4jClient {
             WITH root, collect(DISTINCT descendant) AS descendants
             UNWIND ([root] + descendants) AS r
             RETURN DISTINCT r
-            ORDER BY r.depth ASC, r.started_at ASC
+            ORDER BY r.depth ASC, r.started_at ASC, r.id ASC
             "#,
         )
         .param("root_id", root_run_id.to_string());
@@ -1471,7 +1497,7 @@ impl Neo4jClient {
                 e.id AS entity_id,
                 rel.produced_at AS produced_at,
                 CASE WHEN e:Note THEN coalesce(e.content, '') ELSE coalesce(e.description, '') END AS summary
-            ORDER BY rel.produced_at ASC
+            ORDER BY rel.produced_at ASC, e.id ASC
             "#,
         )
         .param("run_id", run_id.to_string());
@@ -1547,7 +1573,7 @@ impl Neo4jClient {
             WHERE r.project_id = $project_id
                OR (r.project_id IS NULL AND p.project_id = $project_id)
             RETURN r.id AS run_id
-            ORDER BY r.started_at DESC
+            ORDER BY r.started_at DESC, r.id DESC
             LIMIT 1
             "#,
         )
@@ -1569,7 +1595,7 @@ impl Neo4jClient {
             r#"
             MATCH (t:PersistedReasoningTree)-[:REASONING_FOR]->(r:ProtocolRun {id: $run_id})
             RETURN t.id AS tree_id
-            ORDER BY t.persisted_at DESC
+            ORDER BY t.persisted_at DESC, t.id DESC
             LIMIT 1
             "#,
         )
@@ -1596,7 +1622,7 @@ impl Neo4jClient {
             WHERE r.project_id = $project_id
                OR (r.project_id IS NULL AND p.project_id = $project_id)
             RETURN r
-            ORDER BY r.completed_at DESC
+            ORDER BY r.completed_at DESC, r.id DESC
             LIMIT $limit
             "#,
         )

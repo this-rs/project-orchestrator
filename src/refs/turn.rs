@@ -157,9 +157,19 @@ async fn session_scope(graph: &dyn GraphStore, id: uuid::Uuid) -> anyhow::Result
             .get_project_by_slug(slug)
             .await?
             .ok_or_else(|| anyhow::anyhow!("project of the session is gone"))?;
+        let own = graph.get_project_workspace(project.id).await?;
+        // Opened on a whole workspace, a session still has a project: the one whose folder it runs in, inferred from its
+        // `cwd` so that it has a context (`create_session`). It says where it works, and not where it is held: what one
+        // names of another project of that workspace is read too.
+        if own
+            .as_ref()
+            .is_some_and(|own| scope.workspace == Some(own.id))
+        {
+            return Ok(scope);
+        }
         scope.project = Some(project.id);
-        if let Some(ws) = graph.get_project_workspace(project.id).await? {
-            scope.workspace = Some(ws.id);
+        if let Some(own) = own {
+            scope.workspace = Some(own.id);
         }
     }
     Ok(scope)
@@ -947,6 +957,21 @@ The user attached these items to their message with #. Each line is a pointer (n
         assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
         let mine = session_in(&w, None, Some("po")).await;
         assert_eq!(status_of_plan_a_in(&mine, &w).await, RefStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn a_session_of_a_workspace_reads_all_its_projects_whatever_folder_it_runs_in() {
+        let w = world().await;
+        // `beta` is the project of its folder. It is in no workspace: it does not open those of this one.
+        let s = session_in(&w, Some("beta"), Some("po")).await;
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
+        // It is in this one: the workspace is what was asked for, and not that project alone.
+        let added = w.graph.add_project_to_workspace(w.ws.id, w.b).await;
+        added.unwrap();
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::Ok);
+        // Opened on that project, it is held to it.
+        let s = session_in(&w, Some("beta"), None).await;
+        assert_eq!(status_of_plan_a_in(&s, &w).await, RefStatus::NotFound);
     }
 
     #[tokio::test]

@@ -742,9 +742,11 @@ pub async fn execute_evolution(
                             warn!(absorbed = %absorbed.id, error = %e, "Failed to remove members from absorbed skill during merge");
                         }
 
-                        // Archive the absorbed skill
+                        // Archive the absorbed skill: it holds nothing any more
                         let mut archived = absorbed.clone();
                         archived.status = crate::skills::SkillStatus::Archived;
+                        archived.note_count = 0;
+                        archived.decision_count = 0;
                         archived.updated_at = Utc::now();
                         graph_store.update_skill(&archived).await?;
 
@@ -772,8 +774,9 @@ pub async fn execute_evolution(
                     }
 
                     // Update survivor metrics
-                    let (members, _) = graph_store.get_skill_members(survivor_id).await?;
-                    survivor.note_count = members.len() as i64;
+                    let (notes, decisions) = graph_store.get_skill_members(survivor_id).await?;
+                    survivor.note_count = notes.len() as i64;
+                    survivor.decision_count = decisions.len() as i64;
                     survivor.cohesion = candidate.cohesion.clamp(0.0, 1.0);
                     survivor.coverage = candidate.size as i64;
                     survivor.version += 1;

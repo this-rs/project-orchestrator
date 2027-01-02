@@ -279,8 +279,8 @@ fn strict_fixture() {
 
 #[test]
 fn auth_ok_features_fixture_is_what_the_server_builds() {
-    use project_orchestrator::api::ws_auth::auth_ok_frame;
     use project_orchestrator::auth::jwt::Claims;
+    use project_orchestrator::modules::live::auth_ok;
     let f = fixture("auth_ok_features.json");
     let claims = Claims {
         sub: f["auth_ok_on"]["user"]["id"].as_str().unwrap().into(),
@@ -293,14 +293,14 @@ fn auth_ok_features_fixture_is_what_the_server_builds() {
         jti: None,
     };
     assert_eq!(
-        auth_ok_frame(
+        auth_ok(
             &claims,
             project_orchestrator::refs::flag::features(true).as_deref()
         ),
         f["auth_ok_on"]
     );
     assert_eq!(
-        auth_ok_frame(
+        auth_ok(
             &claims,
             project_orchestrator::refs::flag::features(false).as_deref()
         ),

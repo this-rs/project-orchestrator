@@ -66,9 +66,14 @@ impl Query {
         mut connection: ManagedConnection,
     ) -> Result<DetachedRowStream, backoff::Error<Error>> {
         let request = BoltRequest::run(db, &self.query, self.params.clone());
-        Self::try_execute(request, fetch_size, &mut connection)
-            .await
-            .map(|stream| DetachedRowStream::new(stream, connection))
+        let mut stream = Self::try_execute(request, fetch_size, &mut connection).await?;
+        // The server does the work when the rows are asked for, and says then that it could not: a deadlock, for one.
+        // Nobody has seen a row yet, and what the query had written is undone.
+        match stream.first_rows(&mut connection).await {
+            Ok(()) => Ok(DetachedRowStream::new(stream, connection)),
+            Err(error) if was_in_the_way(&error) => Err(backoff::Error::transient(error)),
+            Err(error) => Err(backoff::Error::permanent(error)),
+        }
     }
 
     pub(crate) async fn execute_mut<'conn>(
@@ -144,6 +149,12 @@ fn wrap_error<T>(resp: Result<BoltResponse>, req: &str) -> QueryResult<T> {
     } else {
         Err(backoff::Error::permanent(error))
     }
+}
+
+/// Another transaction made this one fail. The other transient errors are not run again here: a query that needs more
+/// memory than the server gives would need it each time.
+fn was_in_the_way(error: &Error) -> bool {
+    matches!(error, Error::Neo4j(e) if e.code().starts_with("Neo.TransientError.Transaction."))
 }
 
 fn unwrap_backoff(err: backoff::Error<Error>) -> Error {

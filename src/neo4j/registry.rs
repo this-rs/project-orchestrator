@@ -99,10 +99,12 @@ impl super::client::Neo4jClient {
             conditions.push("ps.trust_score >= $min_trust".to_string());
         }
 
-        if tags.is_some() {
-            // tags are stored as JSON array string — use CONTAINS for simple matching
-            // For production, consider a dedicated Tags relationship
-            conditions.push("ALL(tag IN $filter_tags WHERE ps.tags_json CONTAINS tag)".to_string());
+        // The tags are stored as the text of a JSON list: each is looked for as it is written there,
+        // with its quotes, so that `graph` does not match `graphics`.
+        let filter_tags = tags.unwrap_or_default().iter().map(serde_json::to_string);
+        let filter_tags = filter_tags.collect::<Result<Vec<String>, _>>()?;
+        if !filter_tags.is_empty() {
+            conditions.push("ALL(tag IN $filter_tags WHERE ps.tags CONTAINS tag)".to_string());
         }
 
         let where_clause = if conditions.is_empty() {
@@ -123,10 +125,7 @@ impl super::client::Neo4jClient {
         if let Some(mt) = min_trust {
             count_query = count_query.param("min_trust", mt);
         }
-        if let Some(t) = tags {
-            let tags_list: Vec<String> = t.to_vec();
-            count_query = count_query.param("filter_tags", tags_list);
-        }
+        count_query = count_query.param("filter_tags", filter_tags.clone());
 
         let mut count_result = self.graph.execute(count_query).await?;
         let total: usize = if let Some(row) = count_result.next().await? {
@@ -144,7 +143,7 @@ impl super::client::Neo4jClient {
         let data_cypher = format!(
             "MATCH (ps:PublishedSkill) {}
              RETURN ps
-             ORDER BY ps.trust_score DESC, ps.published_at DESC
+             ORDER BY ps.trust_score DESC, ps.published_at DESC, ps.id DESC
              SKIP $offset LIMIT $limit",
             where_clause
         );
@@ -158,10 +157,7 @@ impl super::client::Neo4jClient {
         if let Some(mt) = min_trust {
             data_query = data_query.param("min_trust", mt);
         }
-        if let Some(t) = tags {
-            let tags_list: Vec<String> = t.to_vec();
-            data_query = data_query.param("filter_tags", tags_list);
-        }
+        data_query = data_query.param("filter_tags", filter_tags);
 
         let mut data_result = self.graph.execute(data_query).await?;
         let mut items = Vec::new();
@@ -201,7 +197,7 @@ fn parse_published_skill_node(node: &Node) -> Result<PublishedSkill> {
     let name: String = node.get("name")?;
     let description: String = node.get("description").unwrap_or_default();
 
-    let tags_json: String = node.get("tags_json").unwrap_or_else(|_| "[]".to_string());
+    let tags_json: String = node.get("tags").unwrap_or_else(|_| "[]".to_string());
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
 
     let package_json: String = node.get("package_json")?;

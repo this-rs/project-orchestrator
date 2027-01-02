@@ -205,9 +205,12 @@ note(action: \"list_rfcs\", project_id: \"...\")
 
 ### Advancing an RFC:
 ```
-note(action: \"advance_rfc\", note_id, trigger: \"propose\")  # → proposed
-note(action: \"advance_rfc\", note_id, trigger: \"accept\")   # → accepted
-note(action: \"advance_rfc\", note_id, trigger: \"implement\") # → implemented
+note(action: \"advance_rfc\", note_id, trigger: \"propose\")        # → proposed
+note(action: \"advance_rfc\", note_id, trigger: \"submit_review\")  # → under_review
+note(action: \"advance_rfc\", note_id, trigger: \"accept\")         # → accepted
+note(action: \"advance_rfc\", note_id, trigger: \"start_planning\") # → planning
+note(action: \"advance_rfc\", note_id, trigger: \"start_work\")     # → in_progress
+note(action: \"advance_rfc\", note_id, trigger: \"complete\")       # → implemented
 ```",
   importance: "high",
   tags: ["workflow", "rfc", "coordination", "foundation"])

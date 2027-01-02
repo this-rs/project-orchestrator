@@ -26,6 +26,9 @@ fn test_config() -> Config {
         meilisearch_url: meili.url,
         meilisearch_key: meili.key,
         nats_url: None,
+        events_transport: "nats".into(),
+        events_journal_path: None,
+        events_max_events: project_orchestrator::events::chat_transport::DEFAULT_MAX_EVENTS,
         workspace_path: ".".into(),
         server_port: 8080,
         server_bind_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -61,6 +64,10 @@ fn test_config() -> Config {
         registry_remote_url: None,
         documents_storage_dir: None,
         storage_backend: project_orchestrator::storage::DEFAULT_BACKEND.to_string(),
+        storage_obrain_path: None,
+        storage_migration: project_orchestrator::StorageMigrationConfig::default(),
+        read_only: false,
+        storage_obrain_create: false,
         log: Default::default(),
         neural_routing: Default::default(),
         config_yaml_path: None,
@@ -350,7 +357,6 @@ async fn test_meilisearch_decision_indexing() {
         id: format!("decision-{}", Uuid::new_v4()),
         description: "Use async/await for all I/O operations".to_string(),
         rationale: "Better performance and resource utilization".to_string(),
-        task_id: Some(Uuid::new_v4().to_string()),
         agent: "test-agent".to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         tags: vec!["architecture".to_string(), "async".to_string()],
@@ -579,11 +585,6 @@ async fn test_neo4j_task_update_status_and_assign() {
         .update_task_status(task.id, TaskStatus::Completed)
         .await
         .unwrap();
-    // assign_task exercises the assignment write path (relationship-based, not
-    // necessarily reflected in the TaskNode.assigned_to scalar) — assert it
-    // succeeds rather than asserting the scalar round-trips.
-    state.neo4j.assign_task(task.id, "agent-7").await.unwrap();
-
     let got = state.neo4j.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(got.status, TaskStatus::Completed);
 
@@ -1995,8 +1996,8 @@ async fn test_release_status_round_trips_snake_case_and_filter_is_bound() {
         .update_release(
             rel.id,
             Some(ReleaseStatus::Released),
-            None,
-            None,
+            DateChange::Left,
+            DateChange::Left,
             None,
             None,
         )
@@ -2423,12 +2424,10 @@ async fn test_meili_filters_escape_payloads_and_stay_valid() {
     }
 
     // --- decisions --------------------------------------------------------
-    let task_id = Uuid::new_v4().to_string();
     let decision = DecisionDocument {
         id: format!("dec-{tag}"),
         description: "bind the filters".to_string(),
         rationale: "injection fixture".to_string(),
-        task_id: Some(task_id.clone()),
         agent: "test".to_string(),
         timestamp: chrono::Utc::now().to_rfc3339(),
         tags: vec![],
@@ -2483,11 +2482,6 @@ async fn test_meili_filters_escape_payloads_and_stay_valid() {
             .delete_decisions_for_project(payload)
             .await
             .unwrap_or_else(|e| panic!("delete_decisions_for_project({payload:?}): {e}"));
-        state
-            .meili
-            .delete_decisions_for_task(payload)
-            .await
-            .unwrap_or_else(|e| panic!("delete_decisions_for_task({payload:?}): {e}"));
         state
             .meili
             .delete_notes_for_project(payload)

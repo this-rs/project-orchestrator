@@ -118,10 +118,6 @@ impl SearchStore for MeiliClient {
         self.delete_decisions_for_project(project_slug).await
     }
 
-    async fn delete_decisions_for_task(&self, task_id: &str) -> Result<()> {
-        self.delete_decisions_for_task(task_id).await
-    }
-
     // ========================================================================
     // Note indexing
     // ========================================================================

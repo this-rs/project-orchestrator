@@ -98,8 +98,29 @@ pub struct TrajectoryFilter {
     pub offset: Option<usize>,
 }
 
+impl TrajectoryFilter {
+    /// Where the page starts, and how many trajectories it holds: 50 unless it says, 200 at most.
+    pub fn page(&self) -> (usize, usize) {
+        (self.offset.unwrap_or(0), self.limit.unwrap_or(50).min(200))
+    }
+
+    /// Whether this trajectory is one of those that it asks for. A bound is kept.
+    pub fn keeps(&self, t: &Trajectory) -> bool {
+        fn within<T: PartialOrd>(value: &T, from: &Option<T>, to: &Option<T>) -> bool {
+            from.as_ref().is_none_or(|from| value >= from)
+                && to.as_ref().is_none_or(|to| value <= to)
+        }
+        self.session_id
+            .as_ref()
+            .is_none_or(|id| *id == t.session_id)
+            && within(&t.total_reward, &self.min_reward, &self.max_reward)
+            && within(&t.created_at, &self.from_date, &self.to_date)
+            && within(&t.step_count, &self.min_steps, &self.max_steps)
+    }
+}
+
 /// Statistics about stored trajectories.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrajectoryStats {
     pub total_count: usize,
     pub avg_reward: f64,

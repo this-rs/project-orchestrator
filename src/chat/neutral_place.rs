@@ -39,15 +39,9 @@ pub(crate) const DIR_NAME: &str = "chat-neutral";
 
 /// Root of every neutral directory.
 pub fn root() -> PathBuf {
-    let app = match dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        Some(c) => c.join("ProjectOrchestrator"),
-        #[cfg(not(target_os = "windows"))]
-        Some(c) => c.join("project-orchestrator"),
-        None => dirs::home_dir()
-            .map(|h| h.join(".project-orchestrator"))
-            .unwrap_or_else(|| std::env::temp_dir().join("project-orchestrator")),
-    };
+    // Without any home, never where the server was started: that can be a repository.
+    let app =
+        crate::app_dir::find().unwrap_or_else(|| std::env::temp_dir().join("project-orchestrator"));
     app.join(DIR_NAME)
 }
 

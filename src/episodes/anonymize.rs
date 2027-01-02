@@ -134,17 +134,16 @@ static RE_H10_EMAIL: LazyLock<Regex> =
 
 /// H11: Corporate/internal domains.
 static RE_H11_CORP_DOMAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[a-zA-Z0-9-]+\.(?:holdings|internal|corp|local)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b[a-zA-Z0-9_-]+\.(?:holdings|internal|corp|local)\b").unwrap());
 
-/// H12: UUIDs (8-4-4-4-12 hex).
+/// H12: UUIDs (8-4-4-4-12 hex), even in a longer name (`parent_550e8400-…`).
 static RE_H12_UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+    Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         .unwrap()
 });
 
-/// H13: Git SHAs (40-character hex strings).
-static RE_H13_GIT_SHA: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{40}\b").unwrap());
+/// H13: Git SHAs (40 hex characters, or 64), even in a longer name.
+static RE_H13_GIT_SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9a-fA-F]{40,}").unwrap());
 
 // --- H14: Code entity names ---
 
@@ -1058,6 +1057,16 @@ mod tests {
         let (result, report) = anonymize(content).unwrap();
         assert!(result.contains("<commit:0>"));
         assert!(report.patterns_applied.contains(&"H13-git-sha".to_string()));
+    }
+
+    #[test]
+    fn what_stands_in_a_longer_name_is_hidden_too() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let content = format!("parent_{uuid}_x on db_main.internal, built_{sha}");
+        let (result, _) = anonymize(&content).unwrap();
+        let hidden = "parent_<uuid:0>_x on <corp-domain>, built_<commit:0>";
+        assert_eq!(result, hidden);
     }
 
     // --- Combined tests ---

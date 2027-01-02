@@ -1,0 +1,44 @@
+%% name: po-app-dir
+%% covers: backend:src/app_dir.rs
+%% verified: bdf20469
+%% ---
+%% PROUVE : où un PO garde ce qui n'est pas dans sa base, et comment deux PO d'un même compte vivent côte à côte sans
+%%   rien se prendre. Un seul endroit le décide (src/app_dir.rs), au lieu de neuf.
+%% ---
+%% SOURCES LUES :
+%%   src/app_dir.rs (told, of_the_account, find, get, is_beside), src/lib.rs (load_yaml_with_path, l'étape claude_mcp),
+%%   src/{logging,identity/mod,vault/store,auth/token_file,documents/store}.rs,
+%%   src/chat/{neutral_place,lasting_rules,provider/transcripts}.rs, src/runner/ephemeral_worktree.rs,
+%%   src/chat/provider/nexus_tools.rs (HostPlaces, deny_paths_for),
+%%   scripts/launchd/{po-next,essai-po-next}.sh, .github/workflows/po-next-mac.yml
+%% ---
+%% MESURE QUI A MOTIVÉ `PO_APP_DIR` : le 28/12/2026, un second PO posé sans lui a réécrit ~/.claude/mcp.json vers lui
+%%   (essai-po-next.sh, étape « rien d'autre n'a bougé »). Avec lui, le fichier est le même avant et après.
+%% ---
+%% NON ETABLI :
+%%   l'application de bureau ne lit pas PO_APP_DIR : elle est toujours le premier PO ;
+%%   Bash n'est pas enfermé : la liste des lieux refusés ne vaut que pour les outils de fichiers.
+%% ---
+%% LEGENDE
+%%   ✅ vérifié (le nœud dit par quel test)  ⚪ autre domaine
+
+flowchart TD
+    subgraph legend["Légende"]
+        direction LR
+        L1["✅ vérifié par test"]
+        L2["⚪ autre domaine"]
+    end
+
+    DIT{"PO_APP_DIR dit-il un dossier ?"}
+    DIT -- "non : le PO du compte" --> COMPTE["✅ celui de la plateforme, sinon ~/.project-orchestrator ;<br/>test: the_directory_of_the_account_is_the_platforms_then_the_home"]
+    DIT -- "oui : un PO à côté" --> SIEN["✅ ce dossier-là, rendu absolu ;<br/>test: a_directory_told_is_taken_whole_and_an_empty_one_is_none,<br/>a_relative_directory_is_taken_from_where_the_server_was_started"]
+
+    COMPTE --> GARDE
+    SIEN --> GARDE["config.yaml, identité, coffre, documents, transcriptions, journaux,<br/>jetons et règles des sessions, dossiers où elles travaillent"]
+
+    SIEN --> INVITE["is_beside : il est l'invité de la machine"]
+    INVITE --> CLAUDE["l'entrée project-orchestrator de Claude Code reste au premier ;<br/>ses sessions ont la leur par leur canal privé"]
+    INVITE --> REFUS["✅ les outils de fichiers de ses sessions n'atteignent les secrets ni de l'un ni de l'autre ;<br/>test: the_deny_list_names_the_secrets_and_spares_the_neutral_directory"]
+
+    SIEN -.-> POSE["⚪ scripts/launchd/po-next.sh : ~/.po-next, son port, son service launchd"]
+    POSE -.-> ESSAI["⚪ essai-po-next.sh, sur un Mac de la CI : posé, repris, mis à jour, enlevé ;<br/>ce qui est à l'autre PO est le même avant et après"]

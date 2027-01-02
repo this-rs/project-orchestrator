@@ -243,6 +243,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "update",
             "delete",
             "add_task",
+            "remove_task",
             "add_commit",
             "remove_commit",
         ],
@@ -255,6 +256,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "update",
             "delete",
             "add_task",
+            "remove_task",
             "link_plan",
             "unlink_plan",
         ],
@@ -267,7 +269,13 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "get_commit_files",
             "get_file_history",
         ],
-        &["create", "link_to_task", "link_to_plan"],
+        &[
+            "create",
+            "link_to_task",
+            "unlink_from_task",
+            "link_to_plan",
+            "unlink_from_plan",
+        ],
     ),
     (
         "note",
@@ -332,6 +340,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "update",
             "delete",
             "add_task",
+            "remove_task",
             "link_plan",
             "unlink_plan",
         ],
@@ -339,7 +348,13 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
     (
         "resource",
         &["list", "get"],
-        &["create", "update", "delete", "link_to_project"],
+        &[
+            "create",
+            "update",
+            "delete",
+            "link_to_project",
+            "unlink_from_project",
+        ],
     ),
     (
         "component",
@@ -351,6 +366,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "add_dependency",
             "remove_dependency",
             "map_to_project",
+            "unmap_from_project",
         ],
     ),
     (
@@ -367,6 +383,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "team_status",
             "list_anchors",
             "list_anchored_sessions",
+            "look_at_scene",
         ],
         &[
             "delete_session",
@@ -376,6 +393,7 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "run_subagent",
             "add_discussed",
             "associate_with",
+            "dissociate_from",
             "team_message",
             "add_anchor",
             "update_anchor",
@@ -391,7 +409,13 @@ pub(crate) const ACTION_CLASSES: &[(&str, &[&str], &[&str])] = &[
             "compare",
             "find_overlapping",
         ],
-        &["create", "add_entity", "auto_build", "delete"],
+        &[
+            "create",
+            "add_entity",
+            "remove_entity",
+            "auto_build",
+            "delete",
+        ],
     ),
     (
         "code",
@@ -565,6 +589,7 @@ const ALLOWED_ROUTE_PREFIXES: &[&str] = &[
     "/api/resources",
     "/api/runner",
     "/api/runs",
+    "/api/scenes",
     "/api/skills",
     "/api/steps",
     "/api/tasks",
@@ -636,6 +661,8 @@ const CLOSED_ROUTE_PREFIXES: &[&str] = &[
     // revising what was assimilated is a person's act, not a restricted token's
     "/api/epistemic",
     "/api/feedback",
+    // the diagrams that the screens draw; no tool asks for one
+    "/api/figures",
     "/api/graph",
     "/api/hooks",
     "/api/progress",
@@ -644,6 +671,8 @@ const CLOSED_ROUTE_PREFIXES: &[&str] = &[
     "/api/refs",
     "/api/registry",
     "/api/rfcs",
+    // where a phone finds this server: a person's settings read it, no tool asks for it
+    "/api/server",
     "/api/setup-status",
     "/api/version",
     "/api/wake",
@@ -694,6 +723,8 @@ const READ_ONLY_POST_ROUTES: &[(&str, &str, &str)] = &[
     ("/api/plans/*/runs/predict", "plan", "predict_run"),
     ("/api/plans/*/tasks/*/build_prompt", "task", "build_prompt"),
     ("/api/code/similar", "code", "find_similar"),
+    // it draws a scene, and keeps nothing of it
+    ("/api/scenes/picture", "chat", "look_at_scene"),
     (
         "/api/code/plan-implementation",
         "code",
@@ -1157,15 +1188,21 @@ mod tests {
 
     // ── the route table is classified, completely and without dead entries ──
 
-    /// Every `/api` path literal of the router.
+    /// Every `(METHOD, /api path)` that PO serves, by hand or by this-rs: the generated inventory. The CI refuses
+    /// one that is not up to date (`cargo xtask parity --check`).
+    fn router_routes() -> Vec<(Method, String)> {
+        let inventory = include_str!("../../docs/parity/inventory.tsv");
+        let routes = inventory.lines().filter_map(|line| {
+            let mut fields = line.split('\t');
+            let (kind, path, method) = (fields.next()?, fields.next()?, fields.next()?);
+            (kind == "R" && path.starts_with("/api/"))
+                .then(|| (method.parse().unwrap(), path.to_string()))
+        });
+        routes.collect()
+    }
+
     fn router_paths() -> Vec<String> {
-        let src = include_str!("../api/routes.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let mut paths: Vec<String> = regex::Regex::new(r#""(/api/[^"\s]*)""#)
-            .unwrap()
-            .captures_iter(production)
-            .map(|c| c[1].to_string())
-            .collect();
+        let mut paths: Vec<String> = router_routes().into_iter().map(|(_, path)| path).collect();
         paths.sort();
         paths.dedup();
         paths
@@ -1208,34 +1245,13 @@ mod tests {
         );
     }
 
-    /// Every `(METHOD, /api path)` of the router: the text after each `.route(` up to
-    /// the next one names the path and, with `get(`/`post(`/... , its methods.
-    fn router_routes() -> Vec<(Method, String)> {
-        let src = include_str!("../api/routes.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
-        let path_re = regex::Regex::new(r#"^\s*"(/api/[^"\s]*)""#).unwrap();
-        let method_re = regex::Regex::new(r"\b(get|post|put|patch|delete)\(").unwrap();
-        let mut routes = Vec::new();
-        for chunk in production.split(".route(").skip(1) {
-            let Some(path) = path_re.captures(chunk).map(|c| c[1].to_string()) else {
-                continue;
-            };
-            for m in method_re.captures_iter(chunk) {
-                let method = Method::from_bytes(m[1].to_uppercase().as_bytes()).unwrap();
-                if !routes.contains(&(method.clone(), path.clone())) {
-                    routes.push((method, path.clone()));
-                }
-            }
-        }
-        routes
-    }
-
     #[test]
     fn the_scan_reads_the_methods_of_the_router() {
         let routes = router_routes();
         let has = |m: Method, p: &str| routes.contains(&(m, p.to_string()));
         assert!(routes.len() > 400, "{}", routes.len());
         assert!(has(Method::POST, "/api/notes"));
+        assert!(has(Method::POST, "/api/environments/{id}/deployments"));
         assert!(has(Method::POST, "/api/reason"));
         assert!(has(Method::DELETE, "/api/decisions/{decision_id}/affects"));
     }
@@ -1290,7 +1306,7 @@ mod tests {
                 routes
                     .iter()
                     .any(|(m, p)| *m == Method::POST && route_matches_exactly(pattern, p)),
-                "`POST {pattern}` matches no POST route of routes.rs: a dead entry"
+                "`POST {pattern}` matches no POST route: a dead entry"
             );
             assert!(
                 is_read_action(tool, action),
@@ -1323,7 +1339,7 @@ mod tests {
         for pattern in ALLOWED_ROUTE_PREFIXES.iter().chain(CLOSED_ROUTE_PREFIXES) {
             assert!(
                 paths.iter().any(|p| prefix_len(pattern, p).is_some()),
-                "`{pattern}` matches no route of routes.rs: a dead entry"
+                "`{pattern}` matches no route: a dead entry"
             );
         }
     }
@@ -1482,6 +1498,7 @@ mod tests {
             "/api/documents",
             "/api/epistemic",
             "/api/feedback",
+            "/api/figures",
             "/api/graph",
             "/api/hooks",
             "/api/progress",
@@ -1490,6 +1507,7 @@ mod tests {
             "/api/retrieval-ledger",
             "/api/registry",
             "/api/rfcs",
+            "/api/server/addresses",
             "/api/setup-status",
             "/api/version",
             "/api/wake",

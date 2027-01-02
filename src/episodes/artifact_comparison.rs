@@ -123,7 +123,7 @@ pub struct PortabilityComparison {
 
 /// Compare an enriched artifact with a the-source distilled artifact.
 pub fn compare_artifacts(
-    enriched: &crate::api::episode_handlers::EnrichedArtifact,
+    enriched: &crate::episodes::artifact::EnrichedArtifact,
     the_source: &DistilledArtifactV1,
 ) -> ArtifactComparisonReport {
     let enriched_json = serde_json::to_string(enriched).unwrap_or_default();
@@ -300,12 +300,12 @@ pub fn generate_fake_the_source(trace_count: usize) -> DistilledArtifactV1 {
 pub fn generate_fake_enriched(
     edge_count: usize,
     episode_count: usize,
-) -> crate::api::episode_handlers::EnrichedArtifact {
+) -> crate::episodes::artifact::EnrichedArtifact {
     use crate::episodes::*;
 
     let mut structure = Vec::with_capacity(edge_count);
     for i in 0..edge_count {
-        structure.push(crate::api::episode_handlers::ArtifactEdge {
+        structure.push(crate::episodes::artifact::ArtifactEdge {
             source: format!("src/module_{}/file_{}.rs", i / 10, i),
             target: format!(
                 "src/module_{}/file_{}.rs",
@@ -420,13 +420,13 @@ pub fn generate_fake_enriched(
         });
     }
 
-    crate::api::episode_handlers::EnrichedArtifact {
+    crate::episodes::artifact::EnrichedArtifact {
         schema_version: 1,
         exported_at: chrono::Utc::now(),
         source_project: "project-orchestrator-backend".to_string(),
         structure,
         episodes,
-        stats: crate::api::episode_handlers::ArtifactStats {
+        stats: crate::episodes::artifact::ArtifactStats {
             edge_count,
             episode_count,
             episodes_with_lessons,

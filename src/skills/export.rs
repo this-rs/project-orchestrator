@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::episodes::distill_models::SharingConsent;
 use crate::identity::InstanceIdentity;
 use crate::neo4j::traits::GraphStore;
 #[allow(unused_imports)]
@@ -26,7 +27,7 @@ use crate::utils::paths::sanitize_pattern;
 ///
 /// Steps:
 /// 1. Load the skill by ID
-/// 2. Load member notes and decisions via `get_skill_members`
+/// 2. Load member notes and decisions via `get_skill_members`: what somebody denied stays
 /// 3. Convert to portable format (strip internal IDs)
 /// 4. Assemble the SkillPackage with metadata
 /// 5. Sign with the instance identity (if provided)
@@ -50,10 +51,13 @@ pub async fn export_skill(
         .ok_or_else(|| anyhow::anyhow!("Skill not found: {}", skill_id))?;
 
     // 2. Load members
-    let (notes, decisions) = graph_store
+    let (mut notes, mut decisions) = graph_store
         .get_skill_members(skill_id)
         .await
         .context("Failed to load skill members")?;
+    // What somebody said not to share, or took back, does not leave with the skill.
+    notes.retain(|note| note.sharing_consent != SharingConsent::ExplicitDeny);
+    decisions.retain(|decision| decision.sharing_consent != SharingConsent::ExplicitDeny);
 
     // 2b. Load project root_path for path sanitization
     let project_root = match skill.project_id {

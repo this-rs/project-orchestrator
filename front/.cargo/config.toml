@@ -1,0 +1,3 @@
+# The types of what a component draws are forgotten at its edge: a tenth less to download, and a shorter build.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "erase_components"]

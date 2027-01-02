@@ -204,6 +204,7 @@ src/
 └── workspace/     # Multi-project workspace support
 
 tests/
+├── api_contract.rs      # What the API answers for the domains of src/modules/ (no server, mock stores)
 ├── api_tests.rs         # REST API integration tests
 ├── workspace_tests.rs   # Workspace integration tests
 ├── integration_tests.rs # Database integration tests
@@ -230,9 +231,9 @@ tests/
 
 ### Adding a New REST Endpoint
 
-1. Add the handler in `src/api/handlers.rs` or the appropriate handler file (`auth_handlers.rs`, `chat_handlers.rs`, `note_handlers.rs`, `workspace_handlers.rs`, etc.)
-2. Register the route in `src/api/routes.rs` (mark as public or protected)
-3. Add integration tests in `tests/api_tests.rs`
+1. If its domain is in `src/modules/` (served by this-rs), add the route and its operation to that module, and what it must answer to `tests/api_contract.rs`. The next two steps are for a domain that is not there yet
+2. Add the handler in `src/api/handlers.rs` or the appropriate handler file (`auth_handlers.rs`, `chat_handlers.rs`, etc.), and register its route in `src/api/routes.rs` (mark as public or protected)
+3. Add its tests in `src/api/<feature>_tests.rs` (router of `test_helpers`, mock stores)
 4. If adding an MCP tool, also update `src/mcp/tools.rs` and `src/mcp/handlers.rs`
 
 ## Reporting Issues

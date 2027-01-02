@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "regles_version": "d05-hors-graphe-v1",
+  "note": "Chaque temoin du manifeste est couvert par au moins un cas (un temoin peut servir deux scenarios : le redemarrage relit le meme fichier perdu). Le verificateur refuse un artefact non couvert et un cas qui nomme un artefact absent.",
+  "cas": [
+    {
+      "nom": "session-ancienne-reprenable",
+      "artefacts": [
+        "transcription-native/tx-temoin-0001",
+        "document-blob/doc-1",
+        "piece-jointe-message/doc-1"
+      ],
+      "lecture": "Une session ancienne dont la transcription, le blob et la puce concordent reprend : les trois sont en 'reprise'."
+    },
+    {
+      "nom": "fichier-absent",
+      "artefacts": [
+        "transcription-native/tx-temoin-0002",
+        "piece-jointe-message/doc-2"
+      ],
+      "lecture": "Le jeton nomme un fichier qui n'est plus la, et une puce pointe un blob disparu : 'incompatible', raison 'fichier-absent', nommee."
+    },
+    {
+      "nom": "redemarrage-sans-effet-double",
+      "artefacts": [
+        "transcription-native/tx-temoin-0002"
+      ],
+      "lecture": "Un hote qui garde les transcriptions en memoire perd le fichier au redemarrage. Deux passes de verification donnent le meme verdict : rien ne devient 'reprise' par repetition."
+    },
+    {
+      "nom": "instance-disparue",
+      "artefacts": [
+        "transcription-native/tx-temoin-0003"
+      ],
+      "lecture": "Fichier present et conforme, mais l'instance de provider n'est plus declaree : lisible seule, 'instance-absente'."
+    },
+    {
+      "nom": "hash-divergent",
+      "artefacts": [
+        "transcription-native/tx-temoin-0004"
+      ],
+      "lecture": "Les octets ne sont plus ceux qui ont ete enregistres : 'incompatible', 'hash-divergent', jamais une reprise."
+    },
+    {
+      "nom": "reconstitution",
+      "artefacts": [
+        "repertoire-neutre/session-S3-neutre",
+        "cache-modele-embeddings/modele-multilingual-e5-base"
+      ],
+      "lecture": "Un repertoire neutre et un cache de modele se reconstruisent depuis leur source : 'reconstitution'."
+    },
+    {
+      "nom": "secret",
+      "artefacts": [
+        "cle-identite/instance-temoin",
+        "coffre-secrets/vault:temoin-openai"
+      ],
+      "lecture": "La cle d'identite et la valeur du coffre ne se copient ni ne s'empreignent : 'incompatible', 'secret-hors-manifeste'."
+    },
+    {
+      "nom": "hors-propriete",
+      "artefacts": [
+        "journal-obrain-wal/wal-base-temoin",
+        "conversation-cli/legacy-7c1e4a",
+        "artefact-validation/validation-temoin"
+      ],
+      "lecture": "Le WAL d'obrain, la conversation du CLI et la sortie temporaire d'un outil ne sont pas a PO : lecture seule ou refus nomme, jamais une reprise."
+    },
+    {
+      "nom": "orphelin",
+      "artefacts": [],
+      "fichiers_orphelins": [
+        "native-transcripts/native-temoin/tx-orphelin-0009.json"
+      ],
+      "lecture": "Un fichier present qu'aucune entree ne nomme est 'orphelin', en lecture seule : il ne peut jamais etre une reprise attestee."
+    }
+  ]
+}

@@ -444,16 +444,16 @@ pub const SECTION_TREE_SITTER: &str = r#"### Tree-sitter & Code Synchronization
 - **Required before any code exploration**: if `last_synced` is absent, run `project(action: "sync")` first; otherwise, commit sync maintains freshness automatically
 - Exploration tools available after sync:
   - `code(action: "search", query)` / `code(action: "search_project", project_slug, query)` — semantic search
-  - `code(action: "get_file_symbols", file_path)` — functions, structs, traits in a file
+  - `code(action: "get_file_symbols", file_path, project_slug)` — functions, structs, traits, enums in a file
   - `code(action: "find_references", symbol)` — all usages of a symbol
-  - `code(action: "get_file_dependencies", file_path)` — imports and dependents
-  - `code(action: "get_call_graph", function)` — call graph
+  - `code(action: "get_file_dependencies", file_path, project_slug)` — imports and dependents
+  - `code(action: "get_call_graph", function, depth?, direction?)` — call graph
   - `code(action: "analyze_impact", target)` — impact of a modification
   - `code(action: "get_architecture")` — overview (most connected files)
   - `code(action: "find_trait_implementations", trait_name)` — trait implementations
   - `code(action: "find_type_traits", type_name)` — traits implemented by a type
   - `code(action: "get_impl_blocks", type_name)` — impl blocks for a type
-  - `code(action: "find_similar_code", code_snippet)` — similar code"#;
+  - `code(action: "find_similar", snippet)` — similar code"#;
 
 /// §5 — Git Workflow
 pub const SECTION_GIT_WORKFLOW: &str = r#"## 4. Git Workflow
@@ -730,12 +730,12 @@ note(action: "create", project_id, note_type: "rfc", content: "...", importance:
 - **Alternatives**: Other options considered and why they were rejected
 - **Impact**: Affected files, components, breaking changes, migration path
 
-**RFC lifecycle**: `draft` → `proposed` → `accepted` → `implemented` (or `rejected`)
+**RFC lifecycle**: `draft` → `proposed` → `under_review` → `accepted` → `planning` → `in_progress` → `implemented` (or `rejected`, `superseded`)
 
 **RFC MCP actions:**
 - `note(action: "list_rfcs", project_id)` — list all RFCs with their current lifecycle state
 - `note(action: "get_rfc_status", note_id)` — get detailed RFC status (current state, protocol run)
-- `note(action: "advance_rfc", note_id, trigger)` — fire a lifecycle transition (e.g., trigger: "propose", "accept", "implement", "reject")
+- `note(action: "advance_rfc", note_id, trigger)` — one state further: `propose`, `submit_review`, `accept`, `start_planning`, `start_work`, `complete`; else `revise`, `replan`, `reject`, `supersede`. The answer tells the `available_transitions`
 
 **Rules:**
 - Check `list_rfcs` during warm-up — never start work that conflicts with an in-flight RFC
@@ -917,20 +917,20 @@ Episodes are cognitive snapshots collected from protocol runs or chat sessions: 
 Beyond basic GDS metrics, the system offers deeper structural tools:
 
 **Context Cards** — pre-computed contextual profiles per file:
-- `code(action: "get_context_card", project_slug, file_path)` — get card (dependencies, co-changers, notes, decisions, hotspot score)
+- `code(action: "get_context_card", project_slug, file_path)` — get card (centrality, community, imports and calls both ways, co-changers)
 - `code(action: "refresh_context_cards", project_slug)` — refresh all cards after significant changes
 
 **Structural DNA & Twins** — file fingerprinting based on graph topology:
 - `code(action: "get_structural_profile", project_slug, file_path)` — get DNA profile
-- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find similar files by DNA cosine
+- `code(action: "find_structural_twins", project_slug, file_path, top_n)` — find the files that look the most like one (surroundings, name, size)
 - `code(action: "cluster_dna", project_slug, n_clusters)` — K-means clustering on DNA vectors
 - `code(action: "find_cross_project_twins", workspace_slug, file_path, source_project_slug)` — twins across projects
 
-**Stress Testing** — simulate failures to find fragile points:
-- `code(action: "stress_test_node", project_slug, target_id)` — simulate node removal
-- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — simulate edge removal
-- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — cascade failure simulation
-- `code(action: "find_bridges", project_slug)` — find single points of failure
+**Stress Testing** — simulate losses to find fragile points (`target_id`, `from_id`, `to_id`: file paths):
+- `code(action: "stress_test_node", project_slug, target_id)` — what losing a file leaves alone
+- `code(action: "stress_test_edge", project_slug, from_id, to_id)` — whether two parts of the code hold together by one import
+- `code(action: "stress_test_cascade", project_slug, target_id, max_iterations)` — what a file takes with it: the files that nothing else imports, and so on
+- `code(action: "find_bridges", project_slug)` — the imports that alone hold two parts of the code together
 
 **Homeostasis & Drift** — graph stability over time:
 - `code(action: "get_homeostasis", project_slug)` — stability/instability metrics
@@ -1048,9 +1048,9 @@ pub const SECTION_BP_PERSONAS_COMPACT: &str = r#"### Personas & Advanced Feature
 - Episodes feed pattern recognition for future similar situations
 
 **Structural Analysis Advanced:**
-- Context Cards: `get_context_card` (dependencies, co-changers, notes, hotspot), `refresh_context_cards` (after changes)
-- Structural DNA & Twins: `get_structural_profile` (fingerprint), `find_structural_twins` (DNA cosine similarity), `cluster_dna` (K-means), `find_cross_project_twins` (workspace-wide)
-- Stress Testing: `stress_test_node/edge/cascade` (simulate failures), `find_bridges` (single points of failure)
+- Context Cards: `get_context_card` (centrality, imports, calls, co-changers), `refresh_context_cards` (after changes)
+- Structural DNA & Twins: `get_structural_profile` (DNA), `find_structural_twins` (files that look alike), `cluster_dna` (K-means), `find_cross_project_twins` (workspace-wide)
+- Stress Testing: `stress_test_node/edge/cascade` (simulate losses), `find_bridges` (imports that alone hold two parts together)
 - Homeostasis & Drift: `get_homeostasis` (stability metrics), `get_structural_drift` (evolution tracking)
 - Link Prediction: `predict_missing_links` (discover missing edges), `check_link_plausibility` (specific link check)
 
@@ -1588,6 +1588,50 @@ The body is JSON data only; an unknown field refuses the scene:
 - mech: drawers, dependency-graph, parallel-lanes, knowledge-graph, local-vault, skill-cartridge, stair-procedure, consent-gate, model-selector, reach-devices.
 - tone: green, indigo, amber, red, violet, sky. build.mode: parallel, sequential, waves.
 - One object: {"title":"...","ast":NODE}. NODE kinds: use (ref: agent, screen, chip, flag, arrow, server, document, node, step), group (children), slab (size), sphere or ring (r), puck or cone (r, h), tube (to, r), lathe (profile, seg), capsule (r, h), torus (r, t), repeat (shape, positions 1-128 — the shape counts once); optional at, rot, tone, mat, motion. Vectors [x,y,z]; sizes 0.01-6; at most 8 levels, 160 shapes. Prefer a mech."#;
+
+/// The same for the screens in Leptos (`front/`), which also lay a thing out from what it is made of. The contract is the
+/// crate `po-scene`, which draws it: `tests::the_scenes_of_the_leptos_screens_are_told_as_they_are_read`.
+pub const SECTION_SCENES: &str = r#"## 3D scenes
+
+The interface draws a fenced `iso-scene` block (JSON only, at most one per answer) as a 3D scene that the person turns and touches. Use one when the shape of something says more than prose, never for plain text, and still say it in words.
+
+**The code of a project**: name it, the server gives its folders, its files, how much each holds, how often it changes and what imports what. The person opens the folders one after the other. `{"title":"Where the chat lives","structure":{"code":{"project":"<slug>","folder":"src/chat"},"chosen":"src/chat/manager.rs"}}`
+
+- folder and chosen (what is lit first, with its imports) are paths from the root of the project; both are optional.
+
+**What something else is made of** — a data model, services, a budget, a part of the code that you group your own way: its real parts, what holds what, what goes to what, how much there is of each. Read them with your tools first; never make up a number.
+
+```iso-scene
+{"title":"src/ by size and churn","structure":{
+ "measures":{"size":"lines","height":"commits in 90 days","weight":"imports"},
+ "things":[
+  {"id":"chat"},
+  {"id":"manager","label":"manager.rs","in":"chat","size":15120,"height":82},
+  {"id":"composer","label":"composer.rs","in":"chat","size":2140,"height":17},
+  {"id":"neo4j"},
+  {"id":"plan","label":"plan.rs","in":"neo4j","size":2210,"height":9}],
+ "links":[{"from":"manager","to":"plan","weight":14}]}}
+```
+
+- things (1 to 400): id, label (≤ 60 chars), in (the id of what holds it, 6 levels), size, height, heat (how warm its colour is), tone, text (said when it is touched).
+- links (at most 600): from, to, weight, flow (true: something is seen going there).
+- measures: of what size, height, heat and weight are, with the unit. Each one that is used must be said.
+- chosen: the id of what is lit first, with its links.
+- as: city (what holds others is the ground; size is the area, height the height), layers (what comes from others is after them; no cycle), web (what is linked is near). Normally omit it: what you give decides.
+- Put the small ones together ("42 others") rather than leave them out without a word.
+
+**How something goes**, when it has no parts to show: 2 to 5 symbolic machines, `{"title":"Release","stations":[{"mech":"dependency-graph","tone":"violet","label":"Plan"},{"mech":"parallel-lanes","label":"Build","after":[0]}]}`
+
+- mech: drawers, dependency-graph, parallel-lanes, knowledge-graph, local-vault, skill-cartridge, stair-procedure, consent-gate, model-selector, reach-devices. after: the indices that it waits for.
+- tone: green, indigo, amber, red, violet, sky.
+
+**One object**, in its own shape: {"title":"...","ast":NODE}. NODE kinds: use (ref: agent, screen, chip, flag, arrow, server, document, node, step), group (children), slab (size), sphere or ring (r), puck or cone (r, h), tube (to, r), lathe (profile, seg), capsule (r, h), torus (r, t), repeat (shape, positions 1-128); optional at, rot, tone, mat, name. Vectors [x,y,z]; sizes 0.01-6; at most 8 levels, 160 shapes.
+
+**A plan of Project Orchestrator, as it goes**: {"live":{"plan":"<uuid>"}} and nothing else.
+
+**Look at it before you give it**: `chat(action: "look_at_scene", scene: "<the JSON>")` gives you the picture as the person will first see it, with a number for each name, and says what cannot be seen from there (around and over, in degrees, go round it). Does it show what you are about to say? If what matters is hidden, too small or lost among the rest, correct the scene and look again, then answer with the block. A live plan needs no look.
+
+An unknown field, a wrong name or a number out of its bounds refuses the scene."#;
 
 // ============================================================================
 // Tool Reference Groups — selective rendering of TOOL_REFERENCE
@@ -3753,6 +3797,65 @@ mod tests {
         assert!(section.contains(&format!("{MAX_SHAPES} shapes")));
         // Concise: about 410 tokens (cl100k), well under 2 000 characters.
         assert!(section.len() < 1_700, "{} chars", section.len());
+    }
+
+    /// All that the section says of a scene is read by the crate that draws it: there is no copy of its contract here.
+    #[test]
+    fn the_scenes_of_the_leptos_screens_are_told_as_they_are_read() {
+        use po_scene::{read, Told};
+        let section = SECTION_SCENES;
+        let shown = section
+            .split_once("```iso-scene\n")
+            .and_then(|(_, rest)| rest.split_once("\n```"))
+            .map(|it| it.0)
+            .expect("an example");
+        assert!(
+            matches!(read(shown), Ok(Told::Structure(_))),
+            "{:?}",
+            read(shown)
+        );
+        let one = section
+            .split('`')
+            .find(|it| it.starts_with(r#"{"title":"Release""#))
+            .expect("machines");
+        assert!(matches!(read(one), Ok(Told::Show(_))), "{:?}", read(one));
+        let code = section
+            .split('`')
+            .find(|it| it.contains(r#""structure":{"code""#))
+            .expect("the code of a project");
+        let Ok(Told::Code(code)) = read(code) else {
+            panic!("{:?}", read(code));
+        };
+        assert_eq!(
+            (&*code.folder, &*code.chosen),
+            ("src/chat", "src/chat/manager.rs")
+        );
+        // The tool that it sends to is one that there is.
+        let looks = crate::mcp::tools::all_tools();
+        let chat = looks.iter().find(|it| it.name == "chat").unwrap();
+        let actions = chat.input_schema.properties.as_ref().unwrap()["action"]["enum"].to_string();
+        assert!(section.contains("look_at_scene") && actions.contains("look_at_scene"));
+        let after = |name: &str| {
+            let list = section.split_once(name).expect(name).1;
+            list.split_once('.').map_or(list, |it| it.0).split(", ")
+        };
+        for mech in after("- mech: ") {
+            let scene = format!(r#"{{"title":"T","stations":[{{"mech":"{mech}"}}]}}"#);
+            assert!(read(&scene).is_ok(), "{mech}: {:?}", read(&scene));
+        }
+        for tone in after("- tone: ") {
+            let things = format!(r#"{{"structure":{{"things":[{{"id":"a","tone":"{tone}"}}]}}}}"#);
+            assert!(read(&things).is_ok(), "{tone}: {:?}", read(&things));
+        }
+        for how in ["city", "layers", "web"] {
+            assert!(section.contains(how));
+            let things = format!(r#"{{"structure":{{"as":"{how}","things":[{{"id":"a"}}]}}}}"#);
+            assert!(read(&things).is_ok(), "{how}: {:?}", read(&things));
+        }
+        let live = r#"{"live":{"plan":"5e3c2a10-0000-4000-8000-000000000001"}}"#;
+        assert!(matches!(read(live), Ok(Told::Plan(_))));
+        // About 1 000 tokens, in each conversation: no more.
+        assert!(section.len() < 4_400, "{} characters", section.len());
     }
 
     #[test]

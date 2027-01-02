@@ -9,7 +9,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use crate::api::attention::{
+use crate::cockpit::attention::{
     ResumePreview, RunnerOccupant, RunnerState as AttentionRunnerState, RunnerStatus, TaskRef,
 };
 use crate::neo4j::models::TaskStatus;

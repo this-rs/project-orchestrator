@@ -19,6 +19,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::anonymize::{scan_for_l3, AnonymizationStage, ConfidentialReplacer};
+
 /// Comment une session s'est terminée, dit une fois.
 ///
 /// `close_reason` valait `"closed"` partout : une fermeture par une personne, une
@@ -432,23 +434,28 @@ impl Episode {
     /// Strips all UUIDs, replaces absolute paths with patterns,
     /// and converts timestamps to relative durations.
     pub fn to_portable(&self) -> PortableEpisode {
+        // What starts a run can carry an identifier, and a name can be anything: what holds a secret says nothing.
+        let unnamed = |text: &String| {
+            let kept = scan_for_l3(text).and_then(|_| ConfidentialReplacer.apply(text));
+            kept.unwrap_or_default()
+        };
         PortableEpisode {
             schema_version: 1,
             stimulus: PortableStimulus {
-                request: self.stimulus.request.clone(),
+                request: unnamed(&self.stimulus.request),
                 trigger: self.stimulus.trigger.clone(),
             },
             process: PortableProcess {
                 had_reasoning_tree: self.process.reasoning_tree_id.is_some(),
-                states_visited: self.process.states_visited.clone(),
+                states_visited: self.process.states_visited.iter().map(unnamed).collect(),
                 state_visits: self
                     .process
                     .state_visits
                     .iter()
                     .map(|sv| PortableStateVisitRecord {
-                        state_name: sv.state_name.clone(),
+                        state_name: unnamed(&sv.state_name),
                         duration_ms: sv.duration_ms,
-                        trigger: sv.trigger.clone(),
+                        trigger: sv.trigger.as_ref().map(unnamed),
                     })
                     .collect(),
                 duration_ms: self.process.duration_ms,
@@ -468,8 +475,8 @@ impl Episode {
                 evidence_count: self.validation.evidence_count,
             },
             lesson: self.lesson.as_ref().map(|l| PortableLesson {
-                abstract_pattern: l.abstract_pattern.clone(),
-                domain_tags: l.domain_tags.clone(),
+                abstract_pattern: unnamed(&l.abstract_pattern),
+                domain_tags: l.domain_tags.iter().map(unnamed).collect(),
                 portability_layer: l.portability_layer,
                 confidence: l.confidence,
             }),

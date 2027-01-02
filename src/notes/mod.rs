@@ -81,7 +81,9 @@ pub const SKILL_EVOLUTION_AUTHOR: &str = "skill-evolution";
 
 pub use hashing::*;
 pub use lifecycle::*;
-pub use manager::{BackfillProgress, NoteManager, SynapseBackfillProgress, SynapseConfig};
+pub use manager::{
+    BackfillProgress, HoldsSecrets, NoteManager, SynapseBackfillProgress, SynapseConfig,
+};
 pub use models::*;
 pub use witness::{CodeRef, ExternalRef, Witness, WitnessKind, WitnessValidationError};
 

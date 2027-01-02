@@ -48,7 +48,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!("Failed to create step: Task {task_id} not found in Neo4j");
+            anyhow::bail!(Missing::new("Task", task_id));
         }
         Ok(())
     }

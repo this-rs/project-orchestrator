@@ -10,11 +10,11 @@ pub mod helpers;
 pub mod languages;
 pub mod noise_filter;
 
-use crate::meilisearch::indexes::CodeDocument;
+use crate::meilisearch::indexes::{CodeDocument, SearchedFile, SearchedSymbol};
 use crate::neo4j::models::*;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Language, Parser};
 
@@ -314,69 +314,41 @@ impl CodeParser {
         project_id: &str,
         project_slug: &str,
     ) -> CodeDocument {
-        // Collect all docstrings
-        let mut docstrings = Vec::new();
-
-        for func in &parsed.functions {
-            if let Some(ref doc) = func.docstring {
-                docstrings.push(doc.clone());
-            }
-        }
-        for s in &parsed.structs {
-            if let Some(ref doc) = s.docstring {
-                docstrings.push(doc.clone());
-            }
-        }
-        for t in &parsed.traits {
-            if let Some(ref doc) = t.docstring {
-                docstrings.push(doc.clone());
-            }
-        }
-        for e in &parsed.enums {
-            if let Some(ref doc) = e.docstring {
-                docstrings.push(doc.clone());
-            }
-        }
-
-        // Build function signatures
-        let signatures: Vec<String> = parsed
-            .functions
+        let functions = parsed.functions.iter().map(SearchedSymbol::function);
+        let structs = parsed.structs.iter();
+        let structs = structs.map(|s| (s.line_start, &s.name, &s.docstring));
+        let traits = parsed.traits.iter();
+        let traits = traits.map(|t| (t.line_start, &t.name, &t.docstring));
+        let enums = parsed.enums.iter();
+        let enums = enums.map(|e| (e.line_start, &e.name, &e.docstring));
+        let types = structs.chain(traits).chain(enums);
+        let types =
+            types.map(|(line, name, doc)| SearchedSymbol::of_type(line, name, doc.as_deref()));
+        let symbols: Vec<SearchedSymbol<'_>> = functions.chain(types).collect();
+        let kept: HashSet<&str> = symbols.iter().map(|s| s.name).collect();
+        let others = parsed
+            .symbols
             .iter()
-            .map(|f| {
-                let params = f
-                    .params
-                    .iter()
-                    .map(|p| {
-                        if let Some(ref t) = p.type_name {
-                            format!("{}: {}", p.name, t)
-                        } else {
-                            p.name.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ret = f
-                    .return_type
-                    .as_ref()
-                    .map(|r| format!(" -> {}", r))
-                    .unwrap_or_default();
-                let async_kw = if f.is_async { "async " } else { "" };
-                format!("{}fn {}({}){}", async_kw, f.name, params, ret)
-            })
-            .collect();
-
-        CodeDocument {
-            id: crate::meilisearch::client::MeiliClient::path_to_id(&parsed.path),
-            path: parsed.path.clone(),
-            language: parsed.language.clone(),
-            symbols: parsed.symbols.clone(),
-            docstrings: docstrings.join("\n\n"),
-            signatures,
-            imports: parsed.imports.iter().map(|i| i.path.clone()).collect(),
-            project_id: project_id.to_string(),
-            project_slug: project_slug.to_string(),
-        }
+            .filter(|name| !kept.contains(name.as_str()));
+        let file = SearchedFile {
+            path: &parsed.path,
+            language: &parsed.language,
+            others: others.cloned().collect(),
+            symbols,
+            imports: parsed
+                .imports
+                .iter()
+                .map(|i| (i.line, i.path.clone()))
+                .collect(),
+        };
+        CodeDocument::of(file, project_id, project_slug)
     }
+}
+
+/// Whether the files of this language name more than what the graph keeps of them: the variables, the
+/// outputs, the locals, the modules and the providers of Terraform are in their search document alone.
+pub fn names_more_than_the_graph_keeps(language: &str) -> bool {
+    language == "hcl"
 }
 
 /// Result of parsing a file

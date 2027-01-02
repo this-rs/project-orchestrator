@@ -26,6 +26,7 @@ use project_orchestrator::neo4j::traits::*;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::trajectories::*;
 use neural_routing_runtime::{Trajectory, TrajectoryNode, TrajectoryStore};
 use project_orchestrator::neo4j::trajectory_store::Neo4jTrajectoryStore;
 use uuid::Uuid;
@@ -38,7 +39,7 @@ use uuid::Uuid;
 fn startup_creates_the_vector_index_the_nn_router_queries() {
     // The chain is lib.rs → storage backend → neo4j::trajectory::open → ensure_indexes
     // (the storage refactor moved the call out of lib.rs; the guard follows it).
-    let storage = include_str!("../src/storage.rs");
+    let storage = include_str!("../src/storage/mod.rs");
     let trajectory = include_str!("../src/neo4j/trajectory.rs");
     assert!(
         storage.contains("trajectory::open("),
@@ -186,4 +187,15 @@ async fn a_stored_trajectory_is_found_once_the_index_exists() {
         "a trajectory stored with the same 256d embedding must be returned by \
          search_similar(min_similarity = 0.7)"
     );
+}
+
+/// What the contract says, asked of obrain too (`tests/obrain_trajectories.rs`).
+#[tokio::test]
+async fn the_trajectories_are_kept_by_neo4j() {
+    let Some(store) = store().await else { return };
+    store.ensure_indexes().await.unwrap();
+    check_a_trajectory_is_kept_whole(&*store).await;
+    check_the_trajectories_are_listed(&*store).await;
+    check_the_nearest_trajectories_are_found(&*store).await;
+    check_the_trajectories_are_counted(&*store).await;
 }

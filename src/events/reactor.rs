@@ -39,9 +39,10 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::trigger::EventTrigger;
-use super::types::{CrudAction, CrudEvent, EntityType, EventEmitter};
+use super::types::{CrudAction, CrudEvent, EntityType};
 #[allow(unused_imports)]
 use crate::neo4j::GraphStore;
+use crate::protocol::hooks::Driver;
 
 /// Type alias for async reaction handler functions.
 ///
@@ -155,13 +156,10 @@ impl ReactorCounters {
     }
 }
 
-/// Trigger support context — holds the Neo4j store and event bus needed
-/// to evaluate and fire persistent EventTriggers.
+/// What the persistent EventTriggers are read from, and what drives the protocols that they start.
 struct TriggerSupport {
-    /// Neo4j graph store for loading triggers
     neo4j: Arc<dyn GraphStore>,
-    /// Event bus for emitting trigger-fired events
-    event_bus: Arc<dyn EventEmitter>,
+    driver: Driver,
 }
 
 /// Start the protocol run a fired [`EventTrigger`] points at.
@@ -176,6 +174,63 @@ async fn start_trigger_run(
     let triggered_by = format!("trigger:{}", trigger.name);
     crate::protocol::engine::start_run(store, trigger.protocol_id, None, None, Some(&triggered_by))
         .await
+}
+
+/// The project of what an event tells of. Many do not say it: it is read then, as long as the thing is there.
+async fn project_of(store: &dyn GraphStore, event: &CrudEvent) -> anyhow::Result<Option<Uuid>> {
+    if let Some(said) = &event.project_id {
+        return Ok(said.parse().ok());
+    }
+    let Ok(id) = event.entity_id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    let of_task = |task: Uuid| async move {
+        let project = store.get_project_for_task(task).await?;
+        anyhow::Ok(project.map(|project| project.id))
+    };
+    Ok(match event.entity_type {
+        EntityType::Project => Some(id),
+        EntityType::Plan => store.get_plan(id).await?.and_then(|it| it.project_id),
+        EntityType::Task => of_task(id).await?,
+        EntityType::Step => match store.get_step_parent_task_id(id).await? {
+            Some(task) => of_task(task).await?,
+            None => None,
+        },
+        EntityType::Decision => {
+            let its = store.get_decision_project_id(id).await?;
+            its.and_then(|its| its.parse().ok())
+        }
+        EntityType::Note => store.get_note(id).await?.and_then(|it| it.project_id),
+        EntityType::Milestone => store.get_milestone(id).await?.map(|it| it.project_id),
+        EntityType::Release => store.get_release(id).await?.map(|it| it.project_id),
+        EntityType::ProtocolRun => match store.get_protocol_run(id).await? {
+            Some(run) if run.project_id.is_some() => run.project_id,
+            Some(run) => {
+                let protocol = store.get_protocol(run.protocol_id).await?;
+                protocol.and_then(|protocol| protocol.project_id)
+            }
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+/// Whether this event is what a run of the protocol of this trigger does: a trigger that answered to it would start that
+/// protocol again each time it ends, for ever.
+async fn is_of_its_own(store: &dyn GraphStore, trigger: &EventTrigger, event: &CrudEvent) -> bool {
+    if event.entity_type != EntityType::ProtocolRun {
+        return false;
+    }
+    let Ok(run) = event.entity_id.parse() else {
+        return false;
+    };
+    match store.get_protocol_run(run).await {
+        Ok(run) => run.is_some_and(|run| run.protocol_id == trigger.protocol_id),
+        Err(error) => {
+            warn!(%run, %error, "EventReactor: the run of an event could not be read");
+            true
+        }
+    }
 }
 
 /// The EventReactor — subscribes to the event bus and dispatches to handlers.
@@ -287,16 +342,47 @@ impl EventReactor {
                         }
                     }
 
+                    // A trigger that one writes, turns off or removes is so from now on, not at the next refresh.
+                    // What a trigger that fired tells says what it answered to: nothing changed then.
+                    if let Some(support) = &self.trigger_support {
+                        if event.entity_type == EntityType::Trigger
+                            && event.payload.get("matched_event").is_none()
+                        {
+                            Self::refresh_triggers(&*support.neo4j, &self.triggers).await;
+                        }
+                    }
+
                     // Check persistent EventTriggers (if enabled)
                     // Anti-recursion guard: skip if the event was emitted by a trigger
                     if self.trigger_support.is_some() && event.entity_type != EntityType::Trigger {
                         let triggers = self.triggers.read().await;
+                        // Read once, and only when a trigger that would answer is of one project.
+                        let mut its_project = None;
                         for trigger in triggers.iter() {
                             if !trigger.enabled {
                                 continue;
                             }
-                            if !trigger.matches(&event) {
+                            if !trigger.answers_to(&event) {
                                 continue;
+                            }
+                            if let Some(support) = &self.trigger_support {
+                                if trigger.project_scope.is_some() {
+                                    if its_project.is_none() {
+                                        let its = project_of(&*support.neo4j, &event).await;
+                                        let its = its.unwrap_or_else(|error| {
+                                            warn!(entity = %event.entity_id, %error,
+                                                "EventReactor: the project of an event could not be read");
+                                            None
+                                        });
+                                        its_project = Some(its);
+                                    }
+                                    if its_project.flatten() != trigger.project_scope {
+                                        continue;
+                                    }
+                                }
+                                if is_of_its_own(&*support.neo4j, trigger, &event).await {
+                                    continue;
+                                }
                             }
 
                             // Check cooldown
@@ -353,8 +439,7 @@ impl EventReactor {
                                         crate::protocol::hooks::spawn_protocol_runner(
                                             Arc::clone(&support.neo4j),
                                             run.id,
-                                            Arc::clone(&support.event_bus),
-                                            None,
+                                            support.driver.clone(),
                                         );
                                         (Some(run.id.to_string()), None)
                                     }
@@ -382,7 +467,7 @@ impl EventReactor {
                                         "entity_id": event.entity_id,
                                     }
                                 });
-                                support.event_bus.emit_created(
+                                support.driver.events.emit_created(
                                     EntityType::Trigger,
                                     &trigger.id.to_string(),
                                     payload,
@@ -477,12 +562,8 @@ impl ReactorBuilder {
     /// When enabled, the reactor will periodically load EventTriggers from Neo4j
     /// and evaluate them against incoming events, in addition to the in-memory
     /// ReactionRules.
-    pub fn with_trigger_support(
-        mut self,
-        neo4j: Arc<dyn GraphStore>,
-        event_bus: Arc<dyn EventEmitter>,
-    ) -> Self {
-        self.trigger_support = Some(Arc::new(TriggerSupport { neo4j, event_bus }));
+    pub fn with_trigger_support(mut self, neo4j: Arc<dyn GraphStore>, driver: Driver) -> Self {
+        self.trigger_support = Some(Arc::new(TriggerSupport { neo4j, driver }));
         self
     }
 
@@ -506,6 +587,13 @@ impl ReactorBuilder {
 mod tests {
     use super::*;
     use crate::events::EventEmitter;
+    use crate::protocol::executor::test_keeper::Asked;
+
+    fn driver(events: Arc<dyn EventEmitter>) -> Driver {
+        let keeper = Asked::keeper();
+        Driver { events, keeper }
+    }
+
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
     use std::sync::atomic::AtomicUsize;
@@ -716,10 +804,7 @@ mod tests {
             bus.subscribe(),
             Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
         )
-        .with_trigger_support(
-            store.clone() as Arc<dyn GraphStore>,
-            bus.clone() as Arc<dyn EventEmitter>,
-        )
+        .with_trigger_support(store.clone(), driver(bus.clone()))
         .build();
         let handle = tokio::spawn(reactor.run());
 
@@ -779,10 +864,7 @@ mod tests {
             bus.subscribe(),
             Arc::new(()) as Arc<dyn std::any::Any + Send + Sync>,
         )
-        .with_trigger_support(
-            store.clone() as Arc<dyn GraphStore>,
-            bus.clone() as Arc<dyn EventEmitter>,
-        )
+        .with_trigger_support(store.clone(), driver(bus.clone()))
         .build();
         let handle = tokio::spawn(reactor.run());
         bus.emit_created(EntityType::Task, "t1", serde_json::Value::Null, None);
@@ -800,5 +882,150 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Protocol not found"));
+    }
+
+    /// A protocol that has nothing to do, and a trigger that starts it.
+    async fn a_trigger_of(
+        store: &crate::neo4j::mock::MockGraphStore,
+        entity: Option<&str>,
+    ) -> EventTrigger {
+        use crate::protocol::{Protocol, ProtocolState};
+
+        let start = ProtocolState::start(Uuid::new_v4(), "Start");
+        let mut protocol = Protocol::new(None, "a protocol", start.id);
+        protocol.id = start.protocol_id;
+        store.upsert_protocol(&protocol).await.unwrap();
+        store.upsert_protocol_state(&start).await.unwrap();
+        let now = chrono::Utc::now();
+        let trigger = EventTrigger {
+            id: Uuid::new_v4(),
+            name: "a trigger".into(),
+            protocol_id: protocol.id,
+            entity_type_pattern: entity.map(str::to_string),
+            action_pattern: None,
+            payload_conditions: None,
+            cooldown_secs: 0,
+            enabled: true,
+            project_scope: None,
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_event_trigger(&trigger).await.unwrap();
+        trigger
+    }
+
+    /// The next thing that a trigger says of an event that it answered to.
+    async fn answers(fired: &mut broadcast::Receiver<CrudEvent>) -> CrudEvent {
+        loop {
+            let event = fired.recv().await.unwrap();
+            if event.payload.get("matched_event").is_some() {
+                return event;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trigger_that_is_turned_off_or_written_is_so_at_once() {
+        let store = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let first = a_trigger_of(&store, Some("task")).await;
+        let bus = Arc::new(crate::events::EventBus::default());
+        let mut fired = bus.subscribe();
+        let context: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let (reactor, _) = ReactorBuilder::new(bus.subscribe(), context)
+            .with_trigger_support(store.clone(), driver(bus.clone()))
+            .build();
+        let handle = tokio::spawn(reactor.run());
+        bus.emit_created(EntityType::Task, "t1", serde_json::Value::Null, None);
+        let it = answers(&mut fired).await;
+        assert_eq!(it.entity_id, first.id.to_string());
+
+        let off =
+            store.update_event_trigger(first.id, Some(false), None, None, None, None, None, None);
+        assert!(off.await.unwrap());
+        let nothing = serde_json::Value::Null;
+        bus.emit_updated(
+            EntityType::Trigger,
+            &first.id.to_string(),
+            nothing.clone(),
+            None,
+        );
+        bus.emit_created(EntityType::Task, "t2", nothing.clone(), None);
+        // Another is written: it is the only one that answers, to what comes after it.
+        let second = a_trigger_of(&store, Some("task")).await;
+        bus.emit_created(
+            EntityType::Trigger,
+            &second.id.to_string(),
+            nothing.clone(),
+            None,
+        );
+        bus.emit_created(EntityType::Task, "t3", nothing, None);
+        let it = answers(&mut fired).await;
+        handle.abort();
+        assert_eq!(it.entity_id, second.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_trigger_does_not_answer_to_the_runs_that_it_starts() {
+        let store = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let every = a_trigger_of(&store, None).await;
+        let own = start_trigger_run(&*store, &every).await.unwrap();
+        let other = a_trigger_of(&store, Some("nothing that happens")).await;
+        let other = start_trigger_run(&*store, &other).await.unwrap();
+        let bus = Arc::new(crate::events::EventBus::default());
+        let mut fired = bus.subscribe();
+        let context: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let (reactor, counters) = ReactorBuilder::new(bus.subscribe(), context)
+            .with_trigger_support(store.clone(), driver(bus.clone()))
+            .build();
+        let handle = tokio::spawn(reactor.run());
+        for run in [own.id, other.id] {
+            let nothing = serde_json::Value::Null;
+            bus.emit_updated(EntityType::ProtocolRun, &run.to_string(), nothing, None);
+        }
+        let it = answers(&mut fired).await;
+        handle.abort();
+        let to = &it.payload["matched_event"]["entity_id"];
+        assert_eq!(to, &serde_json::json!(other.id.to_string()));
+        assert_eq!(counters.triggers_fired.load(Ordering::Relaxed), 1);
+    }
+
+    /// The events of the tasks, the plans, the milestones… do not say their project: a trigger of one project never
+    /// answered to them.
+    #[tokio::test]
+    async fn a_trigger_of_a_project_answers_to_what_is_of_it() {
+        use crate::test_helpers::{test_plan, test_project_named, test_task};
+
+        let store = Arc::new(crate::neo4j::mock::MockGraphStore::new());
+        let [mine, other] = ["mine", "other"].map(test_project_named);
+        let mut tasks = Vec::new();
+        for project in [&other, &mine] {
+            store.create_project(project).await.unwrap();
+            let (mut plan, task) = (test_plan(), test_task());
+            plan.project_id = Some(project.id);
+            store.create_plan(&plan).await.unwrap();
+            store.create_task(plan.id, &task).await.unwrap();
+            tasks.push(task.id);
+        }
+        let mut trigger = a_trigger_of(&store, Some("task")).await;
+        store.delete_event_trigger(trigger.id).await.unwrap();
+        trigger.project_scope = Some(mine.id);
+        store.create_event_trigger(&trigger).await.unwrap();
+
+        let bus = Arc::new(crate::events::EventBus::default());
+        let mut fired = bus.subscribe();
+        let context: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let (reactor, counters) = ReactorBuilder::new(bus.subscribe(), context)
+            .with_trigger_support(store.clone(), driver(bus.clone()))
+            .build();
+        let handle = tokio::spawn(reactor.run());
+        for task in &tasks {
+            let nothing = serde_json::Value::Null;
+            bus.emit_updated(EntityType::Task, &task.to_string(), nothing, None);
+        }
+        let it = answers(&mut fired).await;
+        handle.abort();
+        let to = &it.payload["matched_event"]["entity_id"];
+        assert_eq!(to, &serde_json::json!(tasks[1].to_string()));
+        assert_eq!(counters.triggers_fired.load(Ordering::Relaxed), 1);
     }
 }

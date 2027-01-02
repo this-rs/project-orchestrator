@@ -1,0 +1,455 @@
+{
+  "schema_version": 1,
+  "regles_version": "d05-hors-graphe-v1",
+  "source": "po@4a2e1b0f (consolidation/obrain-default, contient main aafd1d41c)",
+  "racine_temoin": "tests/fixtures/hors_graphe/temoin",
+  "instances_declarees": [
+    "native-temoin"
+  ],
+  "catalogue": {
+    "transcription-native": {
+      "source_autoritative": "po",
+      "proprietaire": "src/chat/provider/transcripts.rs (store_for:147, dir_for:140) + nexus FileTranscriptStore",
+      "modele_chemin": "<app>/native-transcripts/<instance>/<transcript_id>.json",
+      "format": "json",
+      "version_format": "nexus/FileTranscriptStore v1 — la conversation octet pour octet",
+      "disposition_nominale": "reprise",
+      "exigence": "requise",
+      "derivable": false,
+      "droits": "repertoire 0700, instance 0700, fichier 0600 (modele Unix)"
+    },
+    "conversation-cli": {
+      "source_autoritative": "cli",
+      "proprietaire": "le CLI Claude Code — PO ne detient que le jeton (transcripts.rs:181 transcript_id_of rend None si kind != Native)",
+      "modele_chemin": null,
+      "format": "jsonl",
+      "version_format": "propriete du CLI, versionnee par lui seul",
+      "disposition_nominale": "lecture_seule",
+      "exigence": "facultative",
+      "derivable": false,
+      "droits": "non connus de PO"
+    },
+    "document-blob": {
+      "source_autoritative": "po",
+      "proprietaire": "src/documents/store.rs (default_storage_dir:117, path_for:181, put:193)",
+      "modele_chemin": "<app>/documents/<h[0..2]>/<h[2..4]>/<sha256>",
+      "format": "octets bruts",
+      "version_format": "sans objet — le nom EST l'empreinte",
+      "disposition_nominale": "reprise",
+      "exigence": "requise",
+      "derivable": false,
+      "droits": "herites du profil"
+    },
+    "piece-jointe-message": {
+      "source_autoritative": "po",
+      "proprietaire": "src/chat/message_attachments.rs (bloc <po-attachments> : la reference, pas le contenu)",
+      "modele_chemin": "<app>/documents/<h[0..2]>/<h[2..4]>/<sha256>",
+      "format": "reference {id, filename, type, size} vers un document-blob",
+      "version_format": "bloc <po-attachments> v1",
+      "disposition_nominale": "reprise",
+      "exigence": "requise",
+      "derivable": false,
+      "droits": "ceux du blob"
+    },
+    "repertoire-neutre": {
+      "source_autoritative": "po",
+      "proprietaire": "src/chat/neutral_place.rs (DIR_NAME, ORPHAN_MAX_AGE = 24 h)",
+      "modele_chemin": "<app>/chat-neutral/<session_id>",
+      "format": "repertoire vide",
+      "version_format": "sans objet",
+      "disposition_nominale": "reconstitution",
+      "exigence": "facultative",
+      "derivable": true,
+      "droits": "0700"
+    },
+    "artefact-validation": {
+      "source_autoritative": "po",
+      "proprietaire": "src/tool_digest/store.rs (ArtifactStore:81) + src/validate/mod.rs (PO_VALIDATE_STORE_DIR:169)",
+      "modele_chemin": "<PO_VALIDATE_STORE_DIR|tmp/po-validate-artifacts>/<sha256>",
+      "format": "octets bruts — la sortie complete d'un outil",
+      "version_format": "sans objet — le nom EST l'empreinte",
+      "disposition_nominale": "lecture_seule",
+      "exigence": "facultative",
+      "derivable": false,
+      "droits": "ceux du temporaire"
+    },
+    "cache-modele-embeddings": {
+      "source_autoritative": "amont",
+      "proprietaire": "src/embeddings/fastembed.rs (FASTEMBED_CACHE_DIR:192)",
+      "modele_chemin": "<FASTEMBED_CACHE_DIR|defaut fastembed>/",
+      "format": "fichiers du modele",
+      "version_format": "celle du modele declare (FASTEMBED_MODEL)",
+      "disposition_nominale": "reconstitution",
+      "exigence": "facultative",
+      "derivable": true,
+      "droits": "ceux du profil"
+    },
+    "cle-identite": {
+      "source_autoritative": "po",
+      "proprietaire": "src/identity/mod.rs (IDENTITY_FILE:29, save_to_file:135)",
+      "modele_chemin": "<app>/identity.key",
+      "format": "json (cle privee + historique did)",
+      "version_format": "1",
+      "disposition_nominale": "incompatible",
+      "exigence": "requise",
+      "derivable": false,
+      "droits": "0600"
+    },
+    "coffre-secrets": {
+      "source_autoritative": "coffre",
+      "proprietaire": "src/vault/ + src/chat/provider/credentials.rs (reference `vault:<nom>` / `env:<VAR>` / `none`)",
+      "modele_chemin": null,
+      "format": "valeur secrete, jamais lue par ce lot",
+      "version_format": "sans objet",
+      "disposition_nominale": "incompatible",
+      "exigence": "requise",
+      "derivable": false,
+      "droits": "ceux du coffre"
+    },
+    "journal-obrain-wal": {
+      "source_autoritative": "obrain",
+      "proprietaire": "obrain au pin declare — PO n'en est pas proprietaire",
+      "modele_chemin": null,
+      "format": "journal du moteur",
+      "version_format": "celle du moteur obrain",
+      "disposition_nominale": "incompatible",
+      "exigence": "facultative",
+      "derivable": false,
+      "droits": "ceux de la base"
+    }
+  },
+  "artefacts": [
+    {
+      "classe": "transcription-native",
+      "id": "tx-temoin-0001",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000001"
+      },
+      "instance": "native-temoin",
+      "identifiant_provider": {
+        "kind": "native",
+        "transcript_id": "tx-temoin-0001"
+      },
+      "chemin": "native-transcripts/native-temoin/tx-temoin-0001.json",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "106a4cd469d5fa922cf09d709e09e3dd5afa15534fe4942e199f7a1365f7b7fb"
+      },
+      "taille": 270,
+      "attendu": {
+        "disposition": "reprise",
+        "raison": "presente-et-conforme"
+      },
+      "note": "Session ancienne : le fichier est la, l'empreinte concorde, l'instance est encore declaree."
+    },
+    {
+      "classe": "transcription-native",
+      "id": "tx-temoin-0002",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000002"
+      },
+      "instance": "native-temoin",
+      "identifiant_provider": {
+        "kind": "native",
+        "transcript_id": "tx-temoin-0002"
+      },
+      "chemin": "native-transcripts/native-temoin/tx-temoin-0002.json",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "740c5a066020063b33d216f4780ca1d8bf4abf9e348cce567e3b595c17936000"
+      },
+      "taille": 268,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "fichier-absent"
+      },
+      "note": "Le jeton nomme un fichier qui n'est plus la : la reprise est refusee, nommee."
+    },
+    {
+      "classe": "transcription-native",
+      "id": "tx-temoin-0003",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000003"
+      },
+      "instance": "native-ancien",
+      "identifiant_provider": {
+        "kind": "native",
+        "transcript_id": "tx-temoin-0003"
+      },
+      "chemin": "native-transcripts/native-ancien/tx-temoin-0003.json",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "741f4304de445067a240196416ad610433d3e4bb5f8637d0ec53bb1ccbf57dbc"
+      },
+      "taille": 270,
+      "attendu": {
+        "disposition": "lecture_seule",
+        "raison": "instance-absente"
+      },
+      "note": "Instance de provider retiree de la configuration : le fichier reste lisible, il ne reprend pas."
+    },
+    {
+      "classe": "transcription-native",
+      "id": "tx-temoin-0004",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000004"
+      },
+      "instance": "native-temoin",
+      "identifiant_provider": {
+        "kind": "native",
+        "transcript_id": "tx-temoin-0004"
+      },
+      "chemin": "native-transcripts/native-temoin/tx-temoin-0004.json",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "106a4cd469d5fa922cf09d709e09e3dd5afa15534fe4942e199f7a1365f7b7fb"
+      },
+      "taille": 270,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "hash-divergent"
+      },
+      "note": "L'empreinte enregistree ne correspond plus aux octets : jamais une reprise."
+    },
+    {
+      "classe": "document-blob",
+      "id": "doc-1",
+      "source": "po",
+      "portee": {
+        "type": "project",
+        "id": "proj-temoin"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "documents/49/ab/49ab9d0fef4e3bee2c6020960e0408ca1b88305037c553fd49faa44afb7274f6",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "49ab9d0fef4e3bee2c6020960e0408ca1b88305037c553fd49faa44afb7274f6"
+      },
+      "taille": 74,
+      "attendu": {
+        "disposition": "reprise",
+        "raison": "presente-et-conforme"
+      },
+      "note": "Le nom du blob est son empreinte : la presence suffit a l'attester."
+    },
+    {
+      "classe": "piece-jointe-message",
+      "id": "doc-1",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000001"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "documents/49/ab/49ab9d0fef4e3bee2c6020960e0408ca1b88305037c553fd49faa44afb7274f6",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "49ab9d0fef4e3bee2c6020960e0408ca1b88305037c553fd49faa44afb7274f6"
+      },
+      "taille": 74,
+      "attendu": {
+        "disposition": "reprise",
+        "raison": "presente-et-conforme"
+      },
+      "note": "La puce du message pointe le meme blob : une seule copie des octets."
+    },
+    {
+      "classe": "piece-jointe-message",
+      "id": "doc-2",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000001"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "documents/60/6a/606a92af7415464a54a7bc547498c696e2c7669690432d82ff52fe407ed8ff26",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "606a92af7415464a54a7bc547498c696e2c7669690432d82ff52fe407ed8ff26"
+      },
+      "taille": 64,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "fichier-absent"
+      },
+      "note": "Piece jointe dont le blob a disparu : nommee, jamais servie en silence."
+    },
+    {
+      "classe": "repertoire-neutre",
+      "id": "session-S3-neutre",
+      "source": "po",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000003"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "chat-neutral/5f0a3c1e-0000-4000-8000-000000000003",
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "repertoire vide : aucune empreinte de contenu"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "reconstitution",
+        "raison": "reconstruit-depuis-la-source"
+      },
+      "note": "Deterministe depuis l'identifiant de session : recree vide, jamais repris."
+    },
+    {
+      "classe": "cle-identite",
+      "id": "instance-temoin",
+      "source": "po",
+      "portee": {
+        "type": "instance",
+        "id": "po-temoin"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "identity.key",
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "materiel secret : hors manifeste"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "secret-hors-manifeste"
+      },
+      "note": "Ne se copie pas : une cle regeneree est une autre identite."
+    },
+    {
+      "classe": "coffre-secrets",
+      "id": "vault:temoin-openai",
+      "source": "coffre",
+      "portee": {
+        "type": "provider_instance",
+        "id": "temoin-openai"
+      },
+      "instance": null,
+      "identifiant_provider": {
+        "kind": "openai_compatible",
+        "credential_ref": "vault:temoin-openai"
+      },
+      "chemin": null,
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "une valeur secrete ne s'empreint pas dans ce manifeste"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "secret-hors-manifeste"
+      },
+      "note": "Le manifeste ne porte que le NOM de la reference ; la valeur reste au coffre."
+    },
+    {
+      "classe": "conversation-cli",
+      "id": "legacy-7c1e4a",
+      "source": "cli",
+      "portee": {
+        "type": "session",
+        "id": "5f0a3c1e-0000-4000-8000-000000000005"
+      },
+      "instance": null,
+      "identifiant_provider": {
+        "kind": "claude_code",
+        "cli_session": "7c1e4a-ancienne"
+      },
+      "chemin": null,
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "le CLI possede le chemin ; PO ne peut pas l'empreindre"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "lecture_seule",
+        "raison": "empreinte-non-calculable"
+      },
+      "note": "Jeton herite : PO nomme, il n'atteste pas."
+    },
+    {
+      "classe": "artefact-validation",
+      "id": "validation-temoin",
+      "source": "po",
+      "portee": {
+        "type": "tool_call",
+        "id": "call-temoin-0001"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "validate/510187b27bb28fd176be01ef077fb42a3ce18eae89f13fe8a60422c7ebbf683e",
+      "hash": {
+        "algo": "sha256",
+        "valeur": "510187b27bb28fd176be01ef077fb42a3ce18eae89f13fe8a60422c7ebbf683e"
+      },
+      "taille": 4096,
+      "attendu": {
+        "disposition": "lecture_seule",
+        "raison": "absent"
+      },
+      "note": "Sortie d'outil temporaire : lisible si presente, jamais une reprise."
+    },
+    {
+      "classe": "journal-obrain-wal",
+      "id": "wal-base-temoin",
+      "source": "obrain",
+      "portee": {
+        "type": "database",
+        "id": "base-temoin"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": null,
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "un WAL ne se relit pas hors de son moteur"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "incompatible",
+        "raison": "hors-procedure"
+      },
+      "note": "Seule la publication attestee de D03 autorise une reprise."
+    },
+    {
+      "classe": "cache-modele-embeddings",
+      "id": "modele-multilingual-e5-base",
+      "source": "amont",
+      "portee": {
+        "type": "instance",
+        "id": "po-temoin"
+      },
+      "instance": null,
+      "identifiant_provider": null,
+      "chemin": "cache-fastembed/multilingual-e5-base",
+      "hash": {
+        "algo": "sha256",
+        "valeur": null,
+        "raison": "derive telechargeable : l'empreinte du modele n'est pas connue de PO"
+      },
+      "taille": 0,
+      "attendu": {
+        "disposition": "reconstitution",
+        "raison": "reconstruit-depuis-la-source"
+      },
+      "note": "Derive : se retelcharge, ne se reprend pas."
+    }
+  ]
+}

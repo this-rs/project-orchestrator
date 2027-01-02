@@ -463,7 +463,7 @@ impl Neo4jClient {
     /// `main` on 2026-11-23 (run 45267830143, the `store_conformance` check
     /// `check_project_scoped_suffix_lookup_filters_before_limit`), and it reaches
     /// production as a 500 on `analyze_impact` with a relative target
-    /// (`src/api/code_handlers.rs`).
+    /// (`src/modules/impact.rs`).
     ///
     /// The shape is what has to stay out of reach, not one guessed precondition:
     /// a suffix on the property carrying a uniqueness constraint, with `ORDER BY`
@@ -581,7 +581,7 @@ impl Neo4jClient {
                    f.path AS file_path,
                    s.visibility AS visibility,
                    s.line_start AS line_start
-            ORDER BY f.path, s.line_start
+            ORDER BY f.path, s.line_start, s.id ASC
             LIMIT $limit
             "#,
         )
@@ -613,9 +613,11 @@ impl Neo4jClient {
     ) -> Result<Vec<(String, String, String)>> {
         let q = query(
             r#"
-            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)-[:CONTAINS]->(child)
-                  -[r:EXTENDS|IMPLEMENTS]->(parent)<-[:CONTAINS]-(f2:File)<-[:CONTAINS]-(p)
+            MATCH (p:Project {id: $project_id})-[:CONTAINS]->(:File)-[:CONTAINS]->(child)
+                  -[r:EXTENDS|IMPLEMENTS]->(parent)
             WHERE (child:Struct OR child:Trait) AND (parent:Struct OR parent:Trait)
+            // Apart: one `MATCH` follows no edge twice, and would lose the parents of the same file.
+            MATCH (p)-[:CONTAINS]->(:File)-[:CONTAINS]->(parent)
             RETURN child.id AS source_id, parent.id AS target_id, type(r) AS rel_type
             "#,
         )
@@ -1035,7 +1037,7 @@ impl Neo4jClient {
     /// - "serde::Serialize" -> ("Serialize", "serde")
     /// - "std::fmt::Display" -> ("Display", "std")
     /// - "tokio::io::AsyncRead" -> ("AsyncRead", "tokio")
-    fn parse_trait_path(trait_path: &str) -> (String, String) {
+    pub(crate) fn parse_trait_path(trait_path: &str) -> (String, String) {
         let parts: Vec<&str> = trait_path.split("::").collect();
 
         if parts.len() == 1 {
@@ -1920,7 +1922,7 @@ impl Neo4jClient {
         )
         .param("items", items);
 
-        let _ = self.graph.run(q).await;
+        self.graph.run(q).await?;
         Ok(())
     }
 
@@ -1982,7 +1984,7 @@ impl Neo4jClient {
                 .param("items", items)
                 .param("project_id", pid.to_string());
 
-                let _ = self.graph.run(q).await;
+                self.graph.run(q).await?;
             }
         }
 
@@ -2013,7 +2015,7 @@ impl Neo4jClient {
             )
             .param("items", items);
 
-            let _ = self.graph.run(q).await;
+            self.graph.run(q).await?;
         }
 
         Ok(())
@@ -2083,18 +2085,11 @@ impl Neo4jClient {
 
         let mut resolved: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        // Phase 1 failure is not fatal — Phase 2 will try all calls
         for chunk in items.chunks(BATCH_SIZE) {
             let q = query(phase1_cypher).param("items", chunk.to_vec());
-            if let Ok(mut result) = self.graph.execute(q).await {
-                while let Ok(Some(row)) = result.next().await {
-                    if let (Ok(caller), Ok(callee)) = (
-                        row.get::<String>("resolved_caller"),
-                        row.get::<String>("resolved_callee"),
-                    ) {
-                        resolved.insert((caller, callee));
-                    }
-                }
+            let mut result = self.graph.execute(q).await?;
+            while let Some(row) = result.next().await? {
+                resolved.insert((row.get("resolved_caller")?, row.get("resolved_callee")?));
             }
         }
 
@@ -2134,9 +2129,7 @@ impl Neo4jClient {
                         let q = query(cypher)
                             .param("items", chunk.to_vec())
                             .param("project_id", pid_str.clone());
-                        if let Err(e) = self.graph.run(q).await {
-                            tracing::warn!("batch_create_call_relationships Phase 2 (project) chunk failed: {}", e);
-                        }
+                        self.graph.run(q).await?;
                     }
                 }
                 None => {
@@ -2154,12 +2147,7 @@ impl Neo4jClient {
                         "#;
                     for chunk in unresolved.chunks(BATCH_SIZE) {
                         let q = query(cypher).param("items", chunk.to_vec());
-                        if let Err(e) = self.graph.run(q).await {
-                            tracing::warn!(
-                                "batch_create_call_relationships Phase 2 (global) chunk failed: {}",
-                                e
-                            );
-                        }
+                        self.graph.run(q).await?;
                     }
                 }
             }
@@ -2212,15 +2200,9 @@ impl Neo4jClient {
             std::collections::HashSet::new();
         for chunk in items.chunks(BATCH_SIZE) {
             let q = query(phase1_cypher).param("items", chunk.to_vec());
-            if let Ok(mut result) = self.graph.execute(q).await {
-                while let Ok(Some(row)) = result.next().await {
-                    if let (Ok(name), Ok(file)) = (
-                        row.get::<String>("resolved"),
-                        row.get::<String>("resolved_file"),
-                    ) {
-                        resolved.insert((name, file));
-                    }
-                }
+            let mut result = self.graph.execute(q).await?;
+            while let Some(row) = result.next().await? {
+                resolved.insert((row.get("resolved")?, row.get("resolved_file")?));
             }
         }
 
@@ -2254,12 +2236,7 @@ impl Neo4jClient {
                 "#;
             for chunk in unresolved.chunks(BATCH_SIZE) {
                 let q = query(phase2_cypher).param("items", chunk.to_vec());
-                if let Err(e) = self.graph.run(q).await {
-                    tracing::warn!(
-                        "batch_create_extends_relationships Phase 2 chunk failed: {}",
-                        e
-                    );
-                }
+                self.graph.run(q).await?;
             }
         }
 
@@ -2292,7 +2269,7 @@ impl Neo4jClient {
             })
             .collect();
 
-        if let Err(e) = run_unwind_in_chunks(
+        run_unwind_in_chunks(
             &self.graph,
             items,
             r#"
@@ -2306,10 +2283,7 @@ impl Neo4jClient {
             }
             "#,
         )
-        .await
-        {
-            tracing::warn!("batch_create_implements_relationships failed: {}", e);
-        }
+        .await?;
         Ok(())
     }
 
@@ -2766,6 +2740,7 @@ impl Neo4jClient {
             r#"
             MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN DISTINCT t.name AS name
+            ORDER BY name
             "#,
         )
         .param("type_name", type_name);
@@ -2788,8 +2763,8 @@ impl Neo4jClient {
             OPTIONAL MATCH (i)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN i.id AS impl_id,
                    i.file_path AS file_path,
-                   i.start_line AS start_line,
-                   i.end_line AS end_line,
+                   i.line_start AS start_line,
+                   i.line_end AS end_line,
                    t.name AS trait_name,
                    t.is_external AS is_external
             "#,
@@ -2833,14 +2808,13 @@ impl Neo4jClient {
         // Parents (traverse EXTENDS upward)
         let q_parents = query(&format!(
             r#"
-            MATCH path = (child)-[:EXTENDS*1..{}]->(ancestor)
-            WHERE child.name = $type_name
+            MATCH path = (child:Struct {{name: $type_name}})-[:EXTENDS*1..{}]->(ancestor)
             WITH ancestor, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT ancestor.name AS name,
-                   ancestor.path AS path,
+                   ancestor.file_path AS path,
                    depth
-            ORDER BY depth ASC
+            ORDER BY depth ASC, path ASC, name ASC
             "#,
             max_depth
         ))
@@ -2863,14 +2837,13 @@ impl Neo4jClient {
         // Children (traverse EXTENDS downward — reverse direction)
         let q_children = query(&format!(
             r#"
-            MATCH path = (descendant)-[:EXTENDS*1..{}]->(parent)
-            WHERE parent.name = $type_name
+            MATCH path = (descendant)-[:EXTENDS*1..{}]->(parent:Struct {{name: $type_name}})
             WITH descendant, length(path) AS depth
             WHERE depth <= $max_depth
             RETURN DISTINCT descendant.name AS name,
-                   descendant.path AS path,
+                   descendant.file_path AS path,
                    depth
-            ORDER BY depth ASC
+            ORDER BY depth ASC, path ASC, name ASC
             "#,
             max_depth
         ))
@@ -2901,13 +2874,12 @@ impl Neo4jClient {
     pub async fn find_subclasses(&self, class_name: &str) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH path = (child)-[:EXTENDS*1..10]->(parent)
-            WHERE parent.name = $class_name
+            MATCH path = (child)-[:EXTENDS*1..10]->(parent:Struct {name: $class_name})
             WITH child, length(path) AS depth
             RETURN DISTINCT child.name AS name,
-                   child.path AS path,
+                   child.file_path AS path,
                    depth
-            ORDER BY depth ASC, name ASC
+            ORDER BY depth ASC, name ASC, path ASC
             "#,
         )
         .param("class_name", class_name);
@@ -2935,12 +2907,10 @@ impl Neo4jClient {
     ) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH (type)-[:IMPLEMENTS]->(iface)
-            WHERE iface.name = $interface_name
+            MATCH (type)-[:IMPLEMENTS]->(iface:Trait {name: $interface_name})
             RETURN DISTINCT type.name AS name,
-                   type.path AS path,
-                   labels(type) AS labels
-            ORDER BY name ASC
+                   type.file_path AS path
+            ORDER BY name ASC, path ASC
             "#,
         )
         .param("interface_name", interface_name);
@@ -2975,7 +2945,7 @@ impl Neo4jClient {
                    p.entry_point_id AS entry_point,
                    p.terminal_id AS terminal,
                    step_count
-            ORDER BY step_count DESC
+            ORDER BY step_count DESC, p.id DESC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -3008,18 +2978,18 @@ impl Neo4jClient {
             MATCH (p:Process {id: $process_id})
             OPTIONAL MATCH (p)-[s:STEP_IN_PROCESS]->(f:Function)
             WITH p, f, s
-            ORDER BY s.order ASC
+            ORDER BY s.step ASC, f.id ASC
             RETURN p.id AS id,
                    p.label AS label,
                    p.process_type AS process_type,
                    p.entry_point_id AS entry_point,
                    p.terminal_id AS terminal,
-                   collect({
+                   collect(CASE WHEN f IS NOT NULL THEN {
                        function_id: f.id,
                        name: f.name,
                        file_path: f.file_path,
-                       order: s.order
-                   }) AS steps
+                       order: s.step
+                   } END) AS steps
             "#,
         )
         .param("process_id", process_id);
@@ -3051,10 +3021,7 @@ impl Neo4jClient {
         }
     }
 
-    /// Get scored entry points for a project.
-    ///
-    /// Entry points are functions with in_degree=0 on the CALLS graph,
-    /// or functions matching framework/naming patterns.
+    /// The functions of the files of a project that nothing calls and that call others: those that call the most first.
     pub async fn get_entry_points(
         &self,
         project_id: uuid::Uuid,
@@ -3062,24 +3029,16 @@ impl Neo4jClient {
     ) -> Result<Vec<serde_json::Value>> {
         let q = query(
             r#"
-            MATCH (f:Function)
-            WHERE f.project_id = $project_id OR
-                  EXISTS {
-                      MATCH (file:File {project_id: $project_id})
-                      WHERE f.file_path = file.path
-                  }
-            OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
-            WITH f, count(caller) AS in_degree
-            WHERE in_degree = 0
-            OPTIONAL MATCH (f)-[:CALLS]->(callee:Function)
-            WITH f, in_degree, count(callee) AS out_degree
-            WHERE out_degree > 0
+            MATCH (:File {project_id: $project_id})-[:CONTAINS]->(f:Function)
+            WHERE NOT EXISTS { (:Function)-[:CALLS]->(f) }
+            MATCH (f)-[:CALLS]->(callee:Function)
+            WITH f, count(DISTINCT callee) AS out_degree
             RETURN f.name AS name,
                    f.file_path AS file_path,
                    f.id AS id,
-                   in_degree,
+                   0 AS in_degree,
                    out_degree
-            ORDER BY out_degree DESC
+            ORDER BY out_degree DESC, f.id DESC
             LIMIT $limit
             "#,
         )
@@ -3133,7 +3092,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:File {path: $path})-[:CONTAINS]->(func:Function)
             RETURN func
-            ORDER BY func.line_start
+            ORDER BY func.line_start, func.id ASC
             "#,
         )
         .param("path", path);
@@ -3143,37 +3102,23 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("func")?;
-            let name: String = node.get("name")?;
-            let is_async: bool = node.get("is_async").unwrap_or(false);
-            let visibility: String = node.get("visibility").unwrap_or_default();
-            let is_public = visibility == "public";
-            let line: i64 = node.get("line_start").unwrap_or(0);
-            let complexity: i64 = node.get("complexity").unwrap_or(1);
-            let docstring: Option<String> = node.get("docstring").ok();
-            let params: Vec<String> = node.get("params").unwrap_or_default();
-            let return_type: String = node.get("return_type").unwrap_or_default();
-            let async_prefix = if is_async { "async " } else { "" };
-            let signature = format!(
-                "{}fn {}({}){}",
-                async_prefix,
-                name,
-                params.join(", "),
-                if return_type.is_empty() {
-                    String::new()
-                } else {
-                    format!(" -> {}", return_type)
-                }
-            );
-
-            functions.push(FunctionSummaryNode {
-                name,
-                signature,
-                line: line as u32,
-                is_async,
-                is_public,
-                complexity: complexity as u32,
-                docstring,
-            });
+            let text = |key: &str| node.get::<String>(key).ok().filter(|t| !t.is_empty());
+            let params = text("params").and_then(|p| serde_json::from_str(&p).ok());
+            functions.push(FunctionSummaryNode::of(&FunctionNode {
+                name: node.get("name")?,
+                visibility: Visibility::from_stored(&text("visibility").unwrap_or_default()),
+                params: params.unwrap_or_default(),
+                return_type: text("return_type"),
+                generics: Vec::new(),
+                is_async: node.get("is_async").unwrap_or(false),
+                is_unsafe: node.get("is_unsafe").unwrap_or(false),
+                complexity: unsigned(node.get::<i64>("complexity").unwrap_or(1), u32::MAX),
+                file_path: path.to_string(),
+                line_start: unsigned(node.get::<i64>("line_start").unwrap_or(0), u32::MAX),
+                line_end: unsigned(node.get::<i64>("line_end").unwrap_or(0), u32::MAX),
+                docstring: text("docstring"),
+                owner: None,
+            }));
         }
 
         Ok(functions)
@@ -3185,7 +3130,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:File {path: $path})-[:CONTAINS]->(s:Struct)
             RETURN s
-            ORDER BY s.line_start
+            ORDER BY s.line_start, s.id ASC
             "#,
         )
         .param("path", path);
@@ -3195,17 +3140,14 @@ impl Neo4jClient {
 
         while let Some(row) = result.next().await? {
             let node: neo4rs::Node = row.get("s")?;
-            let name: String = node.get("name")?;
             let visibility: String = node.get("visibility").unwrap_or_default();
-            let is_public = visibility == "public";
-            let line: i64 = node.get("line_start").unwrap_or(0);
             let docstring: Option<String> = node.get("docstring").ok();
 
             structs.push(StructSummaryNode {
-                name,
-                line: line as u32,
-                is_public,
-                docstring,
+                name: node.get("name")?,
+                line: unsigned(node.get::<i64>("line_start").unwrap_or(0), u32::MAX),
+                is_public: Visibility::from_stored(&visibility) == Visibility::Public,
+                docstring: docstring.filter(|d| !d.is_empty()),
             });
         }
 
@@ -3216,9 +3158,9 @@ impl Neo4jClient {
     pub async fn get_file_import_paths_list(&self, path: &str) -> Result<Vec<String>> {
         let q = query(
             r#"
-            MATCH (f:File {path: $path})-[:CONTAINS]->(i:Import)
+            MATCH (f:File {path: $path})-[:HAS_IMPORT]->(i:Import)
             RETURN i.path AS path
-            ORDER BY i.line
+            ORDER BY i.line, i.id ASC
             "#,
         )
         .param("path", path);
@@ -3235,7 +3177,8 @@ impl Neo4jClient {
         Ok(imports)
     }
 
-    /// Find references to a symbol (function callers, struct importers, file importers).
+    /// Find references to a symbol (function callers, struct importers, file importers), each once and by
+    /// file then by line: who ranks them gives the same rank to the same one each time.
     /// When project_id is provided, results are scoped to the same project.
     pub async fn find_symbol_references(
         &self,
@@ -3254,10 +3197,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
                 WHERE caller IS NOT NULL
                   AND EXISTS { MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }
-                RETURN 'call' AS ref_type,
+                RETURN DISTINCT 'call' AS ref_type,
                        caller.file_path AS file_path,
                        caller.line_start AS line,
                        caller.name AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3269,10 +3213,11 @@ impl Neo4jClient {
                 MATCH (f:Function {name: $name})
                 OPTIONAL MATCH (caller:Function)-[:CALLS]->(f)
                 WHERE caller IS NOT NULL
-                RETURN 'call' AS ref_type,
+                RETURN DISTINCT 'call' AS ref_type,
                        caller.file_path AS file_path,
                        caller.line_start AS line,
                        caller.name AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3304,10 +3249,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (i:Import)-[:IMPORTS_SYMBOL]->(s)
                 WHERE i IS NOT NULL
                   AND EXISTS { MATCH (:File {path: i.file_path})<-[:CONTAINS]-(p) }
-                RETURN 'import' AS ref_type,
+                RETURN DISTINCT 'import' AS ref_type,
                        i.file_path AS file_path,
                        i.line AS line,
                        i.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3319,10 +3265,11 @@ impl Neo4jClient {
                 MATCH (s:Struct {name: $name})
                 OPTIONAL MATCH (i:Import)-[:IMPORTS_SYMBOL]->(s)
                 WHERE i IS NOT NULL
-                RETURN 'import' AS ref_type,
+                RETURN DISTINCT 'import' AS ref_type,
                        i.file_path AS file_path,
                        i.line AS line,
                        i.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3356,10 +3303,11 @@ impl Neo4jClient {
                 OPTIONAL MATCH (importer:File)-[:IMPORTS]->(f)
                 WHERE importer IS NOT NULL
                   AND EXISTS { MATCH (importer)<-[:CONTAINS]-(p) }
-                RETURN 'file_import' AS ref_type,
+                RETURN DISTINCT 'file_import' AS ref_type,
                        importer.path AS file_path,
                        0 AS line,
                        f.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3373,10 +3321,11 @@ impl Neo4jClient {
                 MATCH (f:File {path: s.file_path})
                 OPTIONAL MATCH (importer:File)-[:IMPORTS]->(f)
                 WHERE importer IS NOT NULL
-                RETURN 'file_import' AS ref_type,
+                RETURN DISTINCT 'file_import' AS ref_type,
                        importer.path AS file_path,
                        0 AS line,
                        f.path AS context
+                ORDER BY file_path, line, context
                 LIMIT $limit
                 "#,
             )
@@ -3433,7 +3382,7 @@ impl Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let q = match project_id {
             Some(pid) => query(&format!(
                 r#"
@@ -3441,6 +3390,7 @@ impl Neo4jClient {
                 MATCH (caller:Function)-[:CALLS*1..{}]->(f)
                 WHERE EXISTS {{ MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
                 RETURN DISTINCT caller.name AS name, caller.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3451,6 +3401,7 @@ impl Neo4jClient {
                 MATCH (f:Function {{name: $name}})
                 MATCH (caller:Function)-[:CALLS*1..{}]->(f)
                 RETURN DISTINCT caller.name AS name, caller.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3461,8 +3412,8 @@ impl Neo4jClient {
         let mut callers = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let Ok(name) = row.get::<String>("name") {
-                callers.push(name);
+            if let (Ok(name), Ok(file)) = (row.get("name"), row.get("file")) {
+                callers.push((name, file));
             }
         }
 
@@ -3476,7 +3427,7 @@ impl Neo4jClient {
         function_name: &str,
         depth: u32,
         project_id: Option<Uuid>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<(String, String)>> {
         let q = match project_id {
             Some(pid) => query(&format!(
                 r#"
@@ -3484,6 +3435,7 @@ impl Neo4jClient {
                 MATCH (f)-[:CALLS*1..{}]->(callee:Function)
                 WHERE EXISTS {{ MATCH (callee)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p) }}
                 RETURN DISTINCT callee.name AS name, callee.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3494,6 +3446,7 @@ impl Neo4jClient {
                 MATCH (f:Function {{name: $name}})
                 MATCH (f)-[:CALLS*1..{}]->(callee:Function)
                 RETURN DISTINCT callee.name AS name, callee.file_path AS file
+                ORDER BY file, name
                 "#,
                 depth
             ))
@@ -3504,8 +3457,8 @@ impl Neo4jClient {
         let mut callees = Vec::new();
 
         while let Some(row) = result.next().await? {
-            if let Ok(name) = row.get::<String>("name") {
-                callees.push(name);
+            if let (Ok(name), Ok(file)) = (row.get("name"), row.get("file")) {
+                callees.push((name, file));
             }
         }
 
@@ -3614,7 +3567,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:File)
             RETURN f.language AS language, count(f) AS count
-            ORDER BY count DESC
+            ORDER BY count DESC, language ASC
             "#,
         );
 
@@ -3635,6 +3588,70 @@ impl Neo4jClient {
         Ok(stats)
     }
 
+    /// The files of a project, or all of them, by path: how much each holds, and whether it is linked to others.
+    pub async fn describe_files(&self, project_id: Option<Uuid>) -> Result<Vec<FileShapeNode>> {
+        let of_project = match project_id {
+            Some(_) => "WHERE f.project_id = $project_id",
+            None => "",
+        };
+        let q = query(&format!(
+            "MATCH (f:File) {of_project}
+             RETURN f.path AS path, f.project_id AS project_id, coalesce(f.language, '') AS language,
+                    COUNT {{ (f)-[:CONTAINS]->(:Function) }} AS functions,
+                    COUNT {{ (f)-[:CONTAINS]->(:Struct) }} AS structs,
+                    EXISTS {{ (f)-[:IMPORTS]-(:File) }} AS linked
+             ORDER BY path"
+        ))
+        .param(
+            "project_id",
+            project_id.map(|id| id.to_string()).unwrap_or_default(),
+        );
+        let rows = self.execute_with_params(q).await?;
+        let shape = |row: &neo4rs::Row| -> Result<FileShapeNode> {
+            let count = |of: &str| -> Result<usize> { Ok(row.get::<i64>(of)?.max(0) as usize) };
+            let project_id = row.get::<String>("project_id").ok();
+            Ok(FileShapeNode {
+                path: row.get("path")?,
+                project_id: project_id.and_then(|id| id.parse().ok()),
+                language: row.get("language")?,
+                functions: count("functions")?,
+                structs: count("structs")?,
+                linked: row.get("linked")?,
+            })
+        };
+        rows.iter().map(shape).collect()
+    }
+
+    /// Where the functions of this name are, by path then by line: those that a project contains, when one is given.
+    pub async fn find_functions(
+        &self,
+        name: &str,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<FunctionPlaceNode>> {
+        let of_project = match project_id {
+            Some(_) => "<-[:CONTAINS]-(:File)<-[:CONTAINS]-(:Project {id: $project_id})",
+            None => "",
+        };
+        let q = query(&format!(
+            "MATCH (f:Function {{name: $name}}){of_project}
+             RETURN DISTINCT f.file_path AS file_path, coalesce(f.line_start, 0) AS line
+             ORDER BY file_path, line"
+        ))
+        .param("name", name)
+        .param(
+            "project_id",
+            project_id.map(|id| id.to_string()).unwrap_or_default(),
+        );
+        let rows = self.execute_with_params(q).await?;
+        let place = |row: &neo4rs::Row| -> Result<FunctionPlaceNode> {
+            Ok(FunctionPlaceNode {
+                file_path: row.get("file_path")?,
+                line: unsigned(row.get::<i64>("line")?, u32::MAX),
+            })
+        };
+        rows.iter().map(place).collect()
+    }
+
     /// Get language stats for a specific project
     pub async fn get_language_stats_for_project(
         &self,
@@ -3645,7 +3662,7 @@ impl Neo4jClient {
             MATCH (f:File)
             WHERE f.project_id = $project_id
             RETURN f.language AS language, count(f) AS count
-            ORDER BY count DESC
+            ORDER BY count DESC, language ASC
             "#,
         )
         .param("project_id", project_id.to_string());
@@ -3673,7 +3690,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:File)<-[:IMPORTS]-(importer:File)
             RETURN f.path AS path, count(importer) AS imports
-            ORDER BY imports DESC
+            ORDER BY imports DESC, f.path ASC
             LIMIT $limit
             "#,
         )
@@ -3705,7 +3722,7 @@ impl Neo4jClient {
             RETURN f.path AS path, imports, dependents, imports + dependents AS connections,
                    f.pagerank AS pagerank, f.betweenness AS betweenness,
                    f.community_label AS community_label, f.community_id AS community_id
-            ORDER BY COALESCE(f.pagerank, 0) DESC, connections DESC
+            ORDER BY COALESCE(f.pagerank, 0) DESC, connections DESC, f.path ASC
             LIMIT $limit
             "#,
         )
@@ -3747,7 +3764,7 @@ impl Neo4jClient {
             RETURN f.path AS path, imports, dependents, imports + dependents AS connections,
                    f.pagerank AS pagerank, f.betweenness AS betweenness,
                    f.community_label AS community_label, f.community_id AS community_id
-            ORDER BY COALESCE(f.pagerank, 0) DESC, connections DESC
+            ORDER BY COALESCE(f.pagerank, 0) DESC, connections DESC, f.path ASC
             LIMIT $limit
             "#,
         )
@@ -3774,35 +3791,38 @@ impl Neo4jClient {
         Ok(files)
     }
 
-    /// Get aggregated symbol names for a file (functions, structs, traits, enums)
+    /// The names of what a file declares, by kind, once each.
+    ///
+    /// Each kind is collected apart: matched one after the other, a file of 500 functions, 100 structs and 30 enums made a
+    /// million and a half rows to say 630 names.
     pub async fn get_file_symbol_names(&self, path: &str) -> Result<FileSymbolNamesNode> {
         let q = query(
             r#"
             MATCH (f:File {path: $path})
-            OPTIONAL MATCH (f)-[:CONTAINS]->(func:Function)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(st:Struct)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(tr:Trait)
-            OPTIONAL MATCH (f)-[:CONTAINS]->(en:Enum)
-            RETURN
-                collect(DISTINCT func.name) AS functions,
-                collect(DISTINCT st.name) AS structs,
-                collect(DISTINCT tr.name) AS traits,
-                collect(DISTINCT en.name) AS enums
+            RETURN [(f)-[:CONTAINS]->(s:Function) | s.name] AS functions,
+                   [(f)-[:CONTAINS]->(s:Struct) | s.name] AS structs,
+                   [(f)-[:CONTAINS]->(s:Trait) | s.name] AS traits,
+                   [(f)-[:CONTAINS]->(s:Enum) | s.name] AS enums
             "#,
         )
         .param("path", path);
 
         let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            Ok(FileSymbolNamesNode {
-                functions: row.get("functions").unwrap_or_default(),
-                structs: row.get("structs").unwrap_or_default(),
-                traits: row.get("traits").unwrap_or_default(),
-                enums: row.get("enums").unwrap_or_default(),
-            })
-        } else {
-            anyhow::bail!("File not found: {}", path)
-        }
+        let Some(row) = result.next().await? else {
+            return Ok(FileSymbolNamesNode::default());
+        };
+        let names = |kind: &str| -> Result<Vec<String>> {
+            let mut names: Vec<String> = row.get(kind)?;
+            names.sort_unstable();
+            names.dedup();
+            Ok(names)
+        };
+        Ok(FileSymbolNamesNode {
+            functions: names("functions")?,
+            structs: names("structs")?,
+            traits: names("traits")?,
+            enums: names("enums")?,
+        })
     }
 
     /// Get the number of callers for a function by name.
@@ -3874,6 +3894,7 @@ impl Neo4jClient {
             MATCH (i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait {name: $trait_name})
             MATCH (i)-[:IMPLEMENTS_FOR]->(type)
             RETURN type.name AS type_name, i.file_path AS file_path, i.line_start AS line
+            ORDER BY file_path, line, type_name
             "#,
         )
         .param("trait_name", trait_name);
@@ -3904,13 +3925,14 @@ impl Neo4jClient {
     ) -> Result<Vec<TypeTraitInfoNode>> {
         let q = query(
             r#"
-            MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)
+            MATCH (i:Impl {for_type: $type_name})-[:IMPLEMENTS_FOR]->(type {name: $type_name})
             OPTIONAL MATCH (i)-[:IMPLEMENTS_TRAIT]->(t:Trait)
             RETURN t.name AS trait_name,
                    t.full_path AS full_path,
                    t.file_path AS file_path,
                    t.is_external AS is_external,
                    t.source AS source
+            ORDER BY trait_name, coalesce(full_path, ''), coalesce(file_path, '')
             "#,
         )
         .param("type_name", type_name);
@@ -3940,12 +3962,14 @@ impl Neo4jClient {
     ) -> Result<Vec<ImplBlockDetailNode>> {
         let q = query(
             r#"
-            MATCH (type {name: $type_name})<-[:IMPLEMENTS_FOR]-(i:Impl)
-            OPTIONAL MATCH (i:Impl)-[:IMPLEMENTS_TRAIT]->(t:Trait)
+            MATCH (i:Impl {for_type: $type_name})-[:IMPLEMENTS_FOR]->(type {name: $type_name})
+            WITH DISTINCT i
             OPTIONAL MATCH (f:File {path: i.file_path})-[:CONTAINS]->(func:Function)
             WHERE func.line_start >= i.line_start AND func.line_end <= i.line_end
+            WITH i, func ORDER BY func.line_start
             RETURN i.file_path AS file_path, i.line_start AS line_start, i.line_end AS line_end,
                    i.trait_name AS trait_name, collect(func.name) AS methods
+            ORDER BY file_path, line_start, trait_name
             "#,
         )
         .param("type_name", type_name);
@@ -4020,7 +4044,8 @@ impl Neo4jClient {
     /// 1. **IMPORTS** — files that import (directly or transitively) the target file
     /// 2. **CALLS**  — files whose functions call functions defined in the target file
     ///
-    /// Returns a deduplicated list of file paths (excluding the target itself).
+    /// Returns a deduplicated list of file paths (excluding the target itself), in order: who ranks them
+    /// gives the same rank to the same file each time.
     pub async fn find_impacted_files(
         &self,
         file_path: &str,
@@ -4043,7 +4068,7 @@ impl Neo4jClient {
                 WITH import_paths + call_paths AS all_paths
                 UNWIND all_paths AS path
                 WITH path WHERE path IS NOT NULL
-                RETURN DISTINCT path
+                RETURN DISTINCT path ORDER BY path
                 "#,
                 depth
             ))
@@ -4063,7 +4088,7 @@ impl Neo4jClient {
                 WITH import_paths + call_paths AS all_paths
                 UNWIND all_paths AS path
                 WITH path WHERE path IS NOT NULL
-                RETURN DISTINCT path
+                RETURN DISTINCT path ORDER BY path
                 "#,
                 depth
             ))
@@ -4078,61 +4103,6 @@ impl Neo4jClient {
         }
 
         Ok(paths)
-    }
-
-    /// Find all functions that call a given function
-    pub async fn find_callers(
-        &self,
-        function_id: &str,
-        project_id: Option<Uuid>,
-    ) -> Result<Vec<FunctionNode>> {
-        let q = match project_id {
-            Some(pid) => query(
-                r#"
-                MATCH (caller:Function)-[:CALLS]->(f:Function {id: $id})
-                WHERE EXISTS {
-                    MATCH (caller)<-[:CONTAINS]-(:File)<-[:CONTAINS]-(p:Project {id: $project_id})
-                }
-                RETURN caller
-                "#,
-            )
-            .param("id", function_id)
-            .param("project_id", pid.to_string()),
-            None => query(
-                r#"
-                MATCH (caller:Function)-[:CALLS]->(f:Function {id: $id})
-                RETURN caller
-                "#,
-            )
-            .param("id", function_id),
-        };
-
-        let mut result = self.graph.execute(q).await?;
-        let mut functions = Vec::new();
-
-        while let Some(row) = result.next().await? {
-            let node: neo4rs::Node = row.get("caller")?;
-            functions.push(FunctionNode {
-                name: node.get("name")?,
-                visibility: Visibility::Private, // Simplified for now
-                params: vec![],
-                return_type: node.get("return_type").ok(),
-                generics: vec![],
-                is_async: node.get("is_async").unwrap_or(false),
-                is_unsafe: node.get("is_unsafe").unwrap_or(false),
-                complexity: unsigned(node.get::<i64>("complexity").unwrap_or(0), u32::MAX),
-                file_path: node.get("file_path")?,
-                line_start: unsigned(node.get::<i64>("line_start")?, u32::MAX),
-                line_end: unsigned(node.get::<i64>("line_end")?, u32::MAX),
-                docstring: node.get("docstring").ok(),
-                owner: node
-                    .get::<String>("owner_type")
-                    .ok()
-                    .map(|t| SymbolOwner::new(t, node.get::<String>("owner_trait").ok())),
-            });
-        }
-
-        Ok(functions)
     }
 
     /// Batch upsert Process nodes using UNWIND + MERGE.
@@ -4371,7 +4341,8 @@ impl Neo4jClient {
             WITH f, p, count(DISTINCT n) AS note_count
             OPTIONAL MATCH (d:Decision)-[:AFFECTS]->(f)
             WHERE d.status IN ['proposed', 'accepted']
-            WITH f, p, note_count + count(DISTINCT d) AS target_count
+            WITH f, p, note_count, count(DISTINCT d) AS decision_count
+            WITH f, p, note_count + decision_count AS target_count
 
             // Find max knowledge count across all files in the project
             OPTIONAL MATCH (p)-[:CONTAINS]->(af:File)
@@ -4380,7 +4351,8 @@ impl Neo4jClient {
             WITH f, target_count, af, count(DISTINCT an) AS af_note_count
             OPTIONAL MATCH (ad:Decision)-[:AFFECTS]->(af)
             WHERE ad.status IN ['proposed', 'accepted']
-            WITH target_count, af_note_count + count(DISTINCT ad) AS af_total
+            WITH target_count, af, af_note_count, count(DISTINCT ad) AS af_decision_count
+            WITH target_count, af_note_count + af_decision_count AS af_total
             WITH target_count, max(af_total) AS max_count
 
             RETURN target_count,
@@ -4434,14 +4406,14 @@ impl Neo4jClient {
             MATCH (f:File {path: $path})<-[:CONTAINS]-(p:Project {id: $project_id})
             MATCH (f)-[r:CO_CHANGED]-(co:File)
             WHERE EXISTS { MATCH (co)<-[:CONTAINS]-(p) }
-            WITH f, co ORDER BY r.count DESC LIMIT 10
+            WITH f, co ORDER BY r.count DESC, f.path, co.path LIMIT 10
 
             // For each co-changer, find shortest structural path (IMPORTS|CALLS between files)
             OPTIONAL MATCH sp = shortestPath((f)-[:IMPORTS|CALLS*1..5]-(co))
             WITH co.path AS co_path,
                  CASE WHEN sp IS NOT NULL THEN 1.0 / length(sp) ELSE 0.0 END AS proximity
             RETURN co_path, proximity
-            ORDER BY proximity DESC
+            ORDER BY proximity DESC, co_path ASC
             "#,
         )
         .param("path", file_path)
@@ -4479,31 +4451,8 @@ impl Neo4jClient {
         use crate::graph::models::{BridgeRawEdge, BridgeRawNode};
         use std::collections::HashSet;
 
-        // Build relationship pattern from whitelisted types
-        let allowed = [
-            "IMPORTS",
-            "CALLS",
-            "CO_CHANGED",
-            "CO_CHANGED_TRANSITIVE",
-            "EXTENDS",
-            "IMPLEMENTS",
-        ];
-        let rel_pattern = if relation_types.is_empty() {
-            "IMPORTS".to_string()
-        } else {
-            let filtered: Vec<&str> = relation_types
-                .iter()
-                .filter_map(|t| {
-                    let upper = t.to_uppercase();
-                    allowed.iter().find(|a| **a == upper).copied()
-                })
-                .collect();
-            if filtered.is_empty() {
-                "IMPORTS".to_string()
-            } else {
-                filtered.join("|")
-            }
-        };
+        // Whitelisted: safe to interpolate.
+        let rel_pattern = crate::graph::topology::bridge_relations(relation_types).join("|");
 
         // max_hops is a validated u32 (1..=5), safe for format!
         // Relationship types are whitelisted above, no injection risk
@@ -4591,59 +4540,42 @@ impl Neo4jClient {
         Ok((nodes, edges))
     }
 
-    /// Compute average multi-signal impact score for top-10 files by PageRank.
-    /// Single Cypher query that approximates the 5-signal fusion:
-    ///   structural (normalized degree), co_change (churn_score), knowledge (knowledge_density),
-    ///   pagerank (cc_pagerank normalized), bridge (cc_betweenness normalized).
-    /// Default weights: structural=0.35, co_change=0.25, knowledge=0.15, pagerank=0.10, bridge=0.15
+    /// The mean score of the most central files of a project: see [`multi_signal`].
+    ///
+    /// [`multi_signal`]: crate::graph::scores::multi_signal
     pub async fn get_avg_multi_signal_score(&self, project_id: impl Into<String>) -> Result<f64> {
-        let project_id = project_id.into();
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:CONTAINS]->(f:File)
             WHERE f.cc_pagerank IS NOT NULL
-            WITH collect(f) AS all_files,
-                 max(f.cc_pagerank) AS max_pr,
-                 max(f.cc_betweenness) AS max_bt
-            // No GDS data → return 0
-            WITH all_files, max_pr, max_bt
-            WHERE size(all_files) > 0
-            UNWIND all_files AS f
-            WITH f, max_pr, max_bt
-            ORDER BY f.cc_pagerank DESC LIMIT 10
-
-            // Count structural connections (IMPORTS in/out)
-            OPTIONAL MATCH (f)-[:IMPORTS]->(imp_out:File)
-            WITH f, max_pr, max_bt, count(DISTINCT imp_out) AS out_deg
-            OPTIONAL MATCH (imp_in:File)-[:IMPORTS]->(f)
-            WITH f, max_pr, max_bt, out_deg + count(DISTINCT imp_in) AS total_degree
-
-            // Normalize each signal to 0-1
-            WITH f, max_pr, max_bt,
-                 CASE WHEN total_degree >= 20 THEN 1.0
-                      ELSE toFloat(total_degree) / 20.0 END AS structural,
-                 coalesce(f.churn_score, 0.0) AS co_change,
-                 coalesce(f.knowledge_density, 0.0) AS knowledge,
-                 CASE WHEN max_pr > 0 THEN toFloat(f.cc_pagerank) / max_pr ELSE 0.0 END AS pagerank,
-                 CASE WHEN max_bt > 0 THEN toFloat(f.cc_betweenness) / max_bt ELSE 0.0 END AS bridge
-
-            // Weighted fusion (default profile weights)
-            WITH (0.35 * structural + 0.25 * co_change + 0.15 * knowledge
-                  + 0.10 * pagerank + 0.15 * bridge) AS combined
-
-            RETURN avg(combined) AS avg_score
+            OPTIONAL MATCH (f)-[:IMPORTS]->(imported:File)
+            WITH f, count(DISTINCT imported) AS imported
+            OPTIONAL MATCH (importing:File)-[:IMPORTS]->(f)
+            WITH f, imported, count(DISTINCT importing) AS importing
+            RETURN f.path AS path, imported + importing AS neighbours,
+                   toFloat(f.cc_pagerank) AS pagerank,
+                   toFloat(coalesce(f.cc_betweenness, 0.0)) AS betweenness,
+                   toFloat(coalesce(f.churn_score, 0.0)) AS churn,
+                   toFloat(coalesce(f.knowledge_density, 0.0)) AS knowledge
             "#,
         )
-        .param("project_id", project_id);
+        .param("project_id", project_id.into());
 
         let mut result = self.graph.execute(q).await?;
-
-        if let Some(row) = result.next().await? {
-            let score: f64 = row.get("avg_score").unwrap_or(0.0);
-            Ok(score)
-        } else {
-            Ok(0.0)
+        let (mut files, mut neighbours) = (Vec::new(), std::collections::HashMap::new());
+        while let Some(row) = result.next().await? {
+            let path: String = row.get("path")?;
+            neighbours.insert(path.clone(), row.get::<i64>("neighbours")? as usize);
+            files.push(crate::graph::scores::Signals {
+                path,
+                pagerank: row.get("pagerank")?,
+                betweenness: row.get("betweenness")?,
+                churn: row.get("churn")?,
+                knowledge: row.get("knowledge")?,
+            });
         }
+        let of = |path: &str| neighbours.get(path).copied().unwrap_or(0);
+        Ok(crate::graph::scores::multi_signal(files, of))
     }
 }
 

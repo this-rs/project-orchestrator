@@ -238,12 +238,12 @@ impl GrantBook {
         })
     }
 
-    /// Remove every grant for this exact instance from the snapshot read
+    /// Remove every grant to this exact scope from the snapshot read
     /// under the writer lock, never from a list captured before an await.
-    pub(super) fn revoke_provider(&self, instance: &str, now: DateTime<Utc>) -> io::Result<()> {
+    pub(super) fn revoke_all(&self, scope: &GrantScope, now: DateTime<Utc>) -> io::Result<()> {
         self.writer()?.update(now, None, |grants| {
             let before = grants.len();
-            grants.retain(|g| !matches!(&g.scope, GrantScope::Provider(id) if id == instance));
+            grants.retain(|g| g.scope != *scope);
             before != grants.len()
         })?;
         Ok(())

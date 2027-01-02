@@ -935,7 +935,9 @@ mod tests {
         use crate::notes::models::EntityType;
         let store = MockGraphStore::new();
         let me = Uuid::new_v4();
-        let other = Uuid::new_v4();
+        let theirs = crate::test_helpers::test_project();
+        store.create_project(&theirs).await.unwrap();
+        let other = theirs.id;
         let f = "/f.rs";
 
         let local_deny = owned_note(&store, Some(me), SharingConsent::ExplicitDeny, f).await;

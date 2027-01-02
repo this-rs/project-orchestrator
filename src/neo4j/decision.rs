@@ -44,6 +44,15 @@ pub(crate) fn safe_entity_label(entity_type: &str) -> Result<&'static str> {
         })
 }
 
+/// What an entity is matched with: a relative path from a whole component on (`a.rs` is not the
+/// end of `data.rs`).
+fn matched_path(entity_id: &str, relative: bool) -> String {
+    match relative {
+        true => format!("/{entity_id}"),
+        false => entity_id.to_string(),
+    }
+}
+
 impl Neo4jClient {
     // ========================================================================
     // Decision operations
@@ -123,10 +132,7 @@ impl Neo4jClient {
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "Failed to create decision: Task {} not found in Neo4j",
-                task_id
-            );
+            anyhow::bail!(Missing::new("Task", task_id));
         }
         Ok(())
     }
@@ -204,10 +210,7 @@ impl Neo4jClient {
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
             match project_id {
-                Some(pid) => anyhow::bail!(
-                    "Failed to create decision: Project {} not found in Neo4j",
-                    pid
-                ),
+                Some(project) => anyhow::bail!(Missing::new("Project", project)),
                 None => anyhow::bail!("Failed to create decision: nothing was created"),
             }
         }
@@ -301,8 +304,8 @@ impl Neo4jClient {
     ///
     /// Finds decisions connected via:
     /// 1. Direct (Decision)-[:AFFECTS]->(entity) — if AFFECTS relations exist (P3)
-    /// 2. Indirect via task linkage — (Task)-[:INFORMED_BY]->(Decision)
-    ///    where the task's affected_files mention the entity path
+    /// 2. Indirect via task linkage — (Task)-[:INFORMED_BY]->(Decision): those of the task
+    ///    itself for a Task, those of the tasks whose affected_files mention the path for a File
     ///
     /// Returns up to `limit` decisions ordered by decided_at DESC.
     pub async fn get_decisions_for_entity(
@@ -340,11 +343,19 @@ impl Neo4jClient {
 
         // For affected_files (Path 2), also handle relative paths:
         // affected_files typically stores relative paths, so check both
-        // exact match and suffix match to cover all cases.
-        let affected_files_clause = if is_relative_file {
+        // exact match and suffix match to cover all cases. A relative one names a file
+        // of the project of its task.
+        let affected_files_clause = if entity_type == "Task" {
+            "WHERE t.id = $entity_id"
+        } else if is_relative_file {
             "WHERE $entity_id_raw IN t.affected_files\n               OR ANY(af IN t.affected_files WHERE af ENDS WITH $entity_id)"
         } else {
-            "WHERE $entity_id IN t.affected_files"
+            r#"WHERE $entity_id IN t.affected_files
+               OR (ANY(af IN t.affected_files WHERE $entity_id ENDS WITH '/' + af)
+                   AND EXISTS {
+                       MATCH (t)<-[:HAS_TASK]-(:Plan)<-[:HAS_PLAN]-(:Project)
+                             -[:CONTAINS]->(:File {path: $entity_id})
+                   })"#
         };
 
         let cypher = format!(
@@ -363,7 +374,7 @@ impl Neo4jClient {
             UNWIND all_decisions AS d
             WITH DISTINCT d
             RETURN d
-            ORDER BY d.decided_at DESC
+            ORDER BY d.decided_at DESC, d.id DESC
             LIMIT $limit
             "#,
             target_clause, affected_files_clause,
@@ -440,30 +451,14 @@ impl Neo4jClient {
         }
     }
 
-    /// Get all decisions with their linked task_id.
-    /// Used by the reindex command to rebuild MeiliSearch from Neo4j.
-    pub async fn get_all_decisions_with_task_id(&self) -> Result<Vec<(DecisionNode, Uuid)>> {
-        let q = query(
-            r#"
-            MATCH (t:Task)-[:INFORMED_BY]->(d:Decision)
-            RETURN d, t.id AS task_id
-            ORDER BY d.decided_at DESC
-            "#,
-        );
-
-        let mut result = self.graph.execute(q).await?;
+    pub async fn list_every_decision(&self) -> Result<Vec<DecisionNode>> {
+        let asked = query("MATCH (d:Decision) RETURN d ORDER BY d.decided_at DESC, d.id DESC");
+        let mut rows = self.graph.execute(asked).await?;
         let mut decisions = Vec::new();
-
-        while let Some(row) = result.next().await? {
+        while let Some(row) = rows.next().await? {
             let node: neo4rs::Node = row.get("d")?;
-            let task_id_str: String = row.get("task_id")?;
-            if let (Ok(decision), Ok(task_id)) =
-                (Self::node_to_decision(&node), task_id_str.parse::<Uuid>())
-            {
-                decisions.push((decision, task_id));
-            }
+            decisions.extend(Self::node_to_decision(&node).ok());
         }
-
         Ok(decisions)
     }
 
@@ -504,6 +499,8 @@ impl Neo4jClient {
         limit: usize,
         project_id: Option<&str>,
     ) -> Result<Vec<(DecisionNode, f64)>> {
+        self.capabilities()
+            .require("Neo4j", Capability::VectorSearch)?;
         let embedding_f64: Vec<f64> = query_embedding.iter().map(|&x| x as f64).collect();
 
         // When filtering by project, overfetch x3 then filter post-query
@@ -522,7 +519,7 @@ impl Neo4jClient {
             YIELD node AS d, score
             WHERE EXISTS {{ MATCH {DECISION_PROJECT_PATH} WHERE proj.id = $project_id }}
             RETURN d, score
-            ORDER BY score DESC
+            ORDER BY score DESC, d.id DESC
             LIMIT $limit
             "#
             )
@@ -531,7 +528,7 @@ impl Neo4jClient {
             CALL db.index.vector.queryNodes('decision_embedding', $fetch_limit, $embedding)
             YIELD node AS d, score
             RETURN d, score
-            ORDER BY score DESC
+            ORDER BY score DESC, d.id DESC
             "#
             .to_string()
         };
@@ -568,34 +565,24 @@ impl Neo4jClient {
         status_filter: Option<&str>,
     ) -> Result<Vec<DecisionNode>> {
         let status = status_filter.unwrap_or("accepted");
-        // entity_type ends up in a label position: only a known label may pass.
-        let entity_type = safe_entity_label(entity_type)?;
-
-        let cypher = if entity_type == "File" && !entity_id.starts_with('/') {
-            format!(
-                r#"
-                MATCH (d:Decision)-[:AFFECTS]->(e:{}) WHERE e.path ENDS WITH $entity_id
-                AND ($status IS NULL OR d.status = $status)
-                RETURN d
-                ORDER BY d.decided_at DESC
-                "#,
-                entity_type
-            )
-        } else {
-            let match_field = if entity_type == "File" { "path" } else { "id" };
-            format!(
-                r#"
-                MATCH (d:Decision)-[:AFFECTS]->(e:{} {{{}: $entity_id}})
-                WHERE ($status IS NULL OR d.status = $status)
-                RETURN d
-                ORDER BY d.decided_at DESC
-                "#,
-                entity_type, match_field
-            )
-        };
+        let kind = EntityType::from_str(entity_type)
+            .map_err(|e| anyhow::anyhow!("get_decisions_affecting: invalid entity_type: {e}"))?;
+        // What it is found by is the same as when it was linked: a commit has a hash, and no id.
+        let (label, key) = (kind.neo4j_label(), kind.match_property());
+        let relative = kind == EntityType::File && !entity_id.starts_with('/');
+        let entity_id = matched_path(entity_id, relative);
+        let is = if relative { "ENDS WITH" } else { "=" };
+        let cypher = format!(
+            r#"
+            MATCH (d:Decision)-[:AFFECTS]->(e:{label})
+            WHERE e.{key} {is} $entity_id AND d.status = $status
+            RETURN DISTINCT d
+            ORDER BY d.decided_at DESC, d.id DESC
+            "#
+        );
 
         let q = query(&cypher)
-            .param("entity_id", entity_id.to_string())
+            .param("entity_id", entity_id)
             .param("status", status.to_string());
 
         let mut result = self.graph.execute(q).await?;
@@ -674,8 +661,8 @@ impl Neo4jClient {
     /// `ENDS WITH` against the stored absolute path, preserving the previous
     /// behaviour for convenience.
     ///
-    /// Returns `Err` if `entity_type` is not a recognized variant, or if the
-    /// Decision and entity could not both be matched in the graph (previously
+    /// Returns `Err` if `entity_type` is not a recognized variant, and
+    /// [`Missing`] if the Decision or the entity is not in the graph (previously
     /// this case was a silent no-op which made the AFFECTS edge an
     /// unverifiable claim — see the R\* RFC `19b89465`).
     pub async fn add_decision_affects(
@@ -690,7 +677,8 @@ impl Neo4jClient {
         let label = etype.neo4j_label();
         let match_field = etype.match_property();
 
-        let cypher = if matches!(etype, EntityType::File) && !entity_id.starts_with('/') {
+        let relative = matches!(etype, EntityType::File) && !entity_id.starts_with('/');
+        let cypher = if relative {
             // Relative path: match against full absolute paths via ENDS WITH.
             format!(
                 r#"
@@ -717,17 +705,15 @@ impl Neo4jClient {
 
         let q = query(&cypher)
             .param("did", decision_id.to_string())
-            .param("eid", entity_id.to_string())
+            .param("eid", matched_path(entity_id, relative))
             .param("desc", impact_description.unwrap_or("").to_string());
 
         let mut result = self.graph.execute(q).await?;
         if result.next().await?.is_none() {
-            anyhow::bail!(
-                "add_decision_affects: no matching {} found for {} (the decision {} or the target entity does not exist in the graph)",
-                label,
-                entity_id,
-                decision_id,
-            );
+            anyhow::bail!(match self.get_decision(decision_id).await? {
+                Some(_) => Missing::new(label, entity_id),
+                None => Missing::new("Decision", decision_id),
+            });
         }
         Ok(())
     }
@@ -736,9 +722,9 @@ impl Neo4jClient {
     ///
     /// Symmetric to [`Self::add_decision_affects`]: `entity_type` accepts both
     /// MCP snake_case and Neo4j PascalCase forms, and the function returns
-    /// `Err` if `entity_type` is unknown or if no matching AFFECTS edge exists
-    /// (so callers can distinguish "nothing to remove" from "successfully
-    /// removed").
+    /// `Err` if `entity_type` is unknown, and [`Missing`] if no matching AFFECTS
+    /// edge exists (so callers can distinguish "nothing to remove" from
+    /// "successfully removed").
     pub async fn remove_decision_affects(
         &self,
         decision_id: Uuid,
@@ -750,7 +736,8 @@ impl Neo4jClient {
         let label = etype.neo4j_label();
         let match_field = etype.match_property();
 
-        let cypher = if matches!(etype, EntityType::File) && !entity_id.starts_with('/') {
+        let relative = matches!(etype, EntityType::File) && !entity_id.starts_with('/');
+        let cypher = if relative {
             format!(
                 r#"
                 MATCH (d:Decision {{id: $did}})-[r:AFFECTS]->(e:{label}) WHERE e.path ENDS WITH $eid
@@ -770,28 +757,16 @@ impl Neo4jClient {
 
         let q = query(&cypher)
             .param("did", decision_id.to_string())
-            .param("eid", entity_id.to_string());
+            .param("eid", matched_path(entity_id, relative));
 
         let mut result = self.graph.execute(q).await?;
-        match result.next().await? {
-            Some(row) => {
-                let removed: i64 = row.get("removed").unwrap_or(0);
-                if removed == 0 {
-                    anyhow::bail!(
-                        "remove_decision_affects: no AFFECTS edge from decision {} to {} {}",
-                        decision_id,
-                        label,
-                        entity_id,
-                    );
-                }
-                Ok(())
+        let removed = result.next().await?.map(|row| row.get::<i64>("removed"));
+        match removed.transpose()? {
+            Some(1..) => Ok(()),
+            _ => {
+                let link = format!("{decision_id} to {label} {entity_id}");
+                anyhow::bail!(Missing::new("AFFECTS link from decision", link))
             }
-            None => anyhow::bail!(
-                "remove_decision_affects: query returned no rows (decision {} or {} {} likely missing)",
-                decision_id,
-                label,
-                entity_id,
-            ),
         }
     }
 
@@ -803,8 +778,8 @@ impl Neo4jClient {
             r#"
             MATCH (d:Decision {id: $did})-[r:AFFECTS]->(e)
             RETURN labels(e)[0] AS entity_type,
-                   coalesce(e.path, e.id) AS entity_id,
-                   coalesce(e.name, e.path, e.id) AS entity_name,
+                   coalesce(e.path, e.id, e.hash) AS entity_id,
+                   coalesce(e.name, e.path, e.id, e.hash) AS entity_name,
                    r.impact_description AS impact_description
             ORDER BY entity_type, entity_id
             "#,
@@ -1174,10 +1149,7 @@ mod parent_existence_tests {
         let ghost_task = Uuid::new_v4();
         let d = dummy_decision(ghost_task);
         let err = db.create_decision(ghost_task, &d).await.unwrap_err();
-        assert!(
-            err.to_string().contains("not found in Neo4j"),
-            "unexpected error: {err}"
-        );
+        assert!(err.is::<Missing>(), "unexpected error: {err}");
     }
 
     /// A decision attached to no task is accepted and readable (PR4).

@@ -1,0 +1,18 @@
+name: Trunk
+description: >
+  Rust for WebAssembly, Trunk, and the wasm-bindgen that front/Cargo.toml pins: what the screens in
+  Leptos (front/) are built with. No Node, no npm.
+runs:
+  using: composite
+  steps:
+    # The one of front/rust-toolchain.toml, with its target: not that of the server.
+    - name: Install the toolchain of front/
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../../front
+      run: |
+        rustup toolchain install
+        rustc --version
+    - name: Install Trunk and wasm-bindgen
+      uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe # v2.87.27
+      with:
+        tool: trunk@0.21.14,wasm-bindgen@0.2.130

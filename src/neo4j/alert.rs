@@ -5,7 +5,7 @@ use crate::neo4j::traits::*;
 
 use super::client::Neo4jClient;
 use super::models::*;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use neo4rs::query;
 use uuid::Uuid;
@@ -26,7 +26,7 @@ impl Neo4jClient {
     /// This replaces an append-only `CREATE`, which had produced 1,355,752
     /// `git_drift` nodes for 1,591 distinct messages — 40% of all nodes in the
     /// graph — because the commit count was embedded in the message.
-    pub async fn create_alert_node(&self, alert: &AlertNode) -> Result<()> {
+    pub async fn create_alert_node(&self, alert: &AlertNode) -> Result<AlertNode> {
         let now = Utc::now();
         let dedup_key = if alert.dedup_key.is_empty() {
             AlertNode::make_dedup_key(&alert.alert_type, alert.project_id, &alert.message)
@@ -64,6 +64,7 @@ impl Neo4jClient {
             FOREACH (_ IN CASE WHEN p IS NOT NULL THEN [1] ELSE [] END |
                 MERGE (p)-[:HAS_ALERT]->(a)
             )
+            RETURN a
             "#,
         )
         .param("dedup_key", dedup_key)
@@ -81,8 +82,12 @@ impl Neo4jClient {
         .param("now", now.to_rfc3339())
         .param("sev_weight", alert.severity.weight());
 
-        self.graph.run(q).await?;
-        Ok(())
+        let mut kept = None;
+        let mut rows = self.graph.execute(q).await?;
+        while let Some(row) = rows.next().await? {
+            kept = Some(Self::parse_alert_row(&row, "a")?);
+        }
+        kept.context("an alert was raised, and none was kept")
     }
 
     /// List pending (unacknowledged) alerts, optionally filtered by project.
@@ -96,7 +101,7 @@ impl Neo4jClient {
             MATCH (a:Alert)
             WHERE a.acknowledged = false AND a.project_id = $project_id
             RETURN a
-            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC
+            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC, a.id DESC
             LIMIT $limit
             "#
         } else {
@@ -104,7 +109,7 @@ impl Neo4jClient {
             MATCH (a:Alert)
             WHERE a.acknowledged = false
             RETURN a
-            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC
+            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC, a.id DESC
             LIMIT $limit
             "#
         };
@@ -137,7 +142,8 @@ impl Neo4jClient {
             MATCH (a:Alert {id: $id})
             SET a.acknowledged = true,
                 a.acknowledged_by = $acknowledged_by,
-                a.acknowledged_at = $acknowledged_at
+                a.acknowledged_at = $acknowledged_at,
+                a.priority = 0.0
             "#,
         )
         .param("id", alert_id.to_string())
@@ -209,7 +215,7 @@ impl Neo4jClient {
             MATCH (a:Alert)
             {}
             RETURN a
-            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC
+            ORDER BY coalesce(a.priority, 0.0) DESC, coalesce(a.last_seen, a.created_at) DESC, a.id DESC
             SKIP $offset LIMIT $limit
             "#,
             scope

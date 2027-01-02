@@ -1,6 +1,6 @@
 //! Embedded frontend serving via rust-embed.
 //!
-//! When compiled with `--features embedded-frontend`, the React SPA's dist/
+//! When compiled with `--features embedded-frontend`, the application's dist/
 //! directory is baked into the binary at compile time. This module provides
 //! an Axum handler that serves those embedded assets with correct Content-Type
 //! and SPA fallback (index.html for unmatched routes).
@@ -8,8 +8,8 @@
 //! # Build requirements
 //!
 //! The `dist/` directory must exist at compile time (can be empty — a `.gitkeep`
-//! is sufficient). For a functional build, run `npm run build` in the frontend
-//! project first, then copy the output to `dist/` before `cargo build`.
+//! is sufficient). For a functional build, run `trunk build --release` in `front/`
+//! before `cargo build`. The resulting `dist/next` works without a React build.
 //!
 //! # Usage
 //!
@@ -36,6 +36,10 @@ use rust_embed::RustEmbed;
 #[folder = "dist/"]
 struct FrontendAssets;
 
+pub(crate) fn contains(path: &str) -> bool {
+    FrontendAssets::get(path).is_some()
+}
+
 /// Axum handler that serves embedded frontend assets.
 ///
 /// - If the requested path matches a file in dist/, serves it with the correct MIME type.
@@ -61,8 +65,9 @@ pub async fn serve_embedded(uri: Uri) -> impl IntoResponse {
         }
     }
 
-    // Fallback to index.html for SPA routing
-    match FrontendAssets::get("index.html") {
+    // Fallback to index.html for SPA routing: that of the screens in Leptos under `/next`.
+    let index = crate::api::screens::page_of(path);
+    match FrontendAssets::get(&index) {
         Some(file) => serve_file("index.html", &file.data),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -73,26 +78,15 @@ pub async fn serve_embedded(uri: Uri) -> impl IntoResponse {
     }
 }
 
-/// Build an HTTP response with the correct Content-Type and Cache-Control for the given file path.
-///
-/// - `assets/*` (Vite content-hashed files): cached forever (immutable).
-/// - Everything else (`index.html`, SPA fallback): never cached — ensures version
-///   updates are picked up immediately by WKWebView/browsers.
+/// Build an HTTP response with the Content-Type of the given file path. How long it is kept: [`crate::api::screens`].
 fn serve_file(path: &str, data: &[u8]) -> Response {
     let mime = mime_guess::from_path(path)
         .first_or_octet_stream()
         .to_string();
 
-    let cache_control = if path.starts_with("assets/") {
-        "public, max-age=31536000, immutable"
-    } else {
-        "no-cache, no-store, must-revalidate"
-    };
-
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, cache_control)
         .body(Body::from(data.to_vec()))
         .unwrap()
 }

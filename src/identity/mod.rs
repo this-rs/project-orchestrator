@@ -255,25 +255,9 @@ impl InstanceIdentity {
 
 /// Get the default storage path for identity files.
 ///
-/// Uses the platform-specific app config directory:
-/// - macOS: `~/Library/Application Support/project-orchestrator/identity.key`
-/// - Linux: `~/.config/project-orchestrator/identity.key`
-/// - Windows: `%APPDATA%\ProjectOrchestrator\identity.key`
-///
-/// Falls back to `~/.project-orchestrator/identity.key` if `dirs::config_dir()` is unavailable.
+/// In the directory of this PO ([`crate::app_dir`]).
 fn default_storage_path() -> PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        #[cfg(target_os = "windows")]
-        let app_dir = config_dir.join("ProjectOrchestrator");
-        #[cfg(not(target_os = "windows"))]
-        let app_dir = config_dir.join("project-orchestrator");
-        app_dir.join(IDENTITY_FILE)
-    } else {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".project-orchestrator")
-            .join(IDENTITY_FILE)
-    }
+    crate::app_dir::get().join(IDENTITY_FILE)
 }
 
 #[cfg(test)]

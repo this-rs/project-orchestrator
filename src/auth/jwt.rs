@@ -22,6 +22,12 @@ pub const SERVICE_ACCOUNT_EMAIL: &str = "runner@system.local";
 /// Marker value for `Claims::token_type` identifying MCP access tokens.
 pub const TOKEN_TYPE_MCP: &str = "mcp";
 
+/// What a tool can do with the token that a person gave it.
+pub const SCOPES: [&str; 2] = [SCOPE_READ, SCOPE_WRITE];
+pub const SCOPE_READ: &str = "mcp:read";
+pub const SCOPE_WRITE: &str = "mcp:write";
+pub const SCOPE_ALL: &str = "mcp:read mcp:write";
+
 /// JWT claims payload
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -115,6 +121,13 @@ impl Claims {
     /// revocation-checked against the McpToken store).
     pub fn is_mcp_token(&self) -> bool {
         self.token_type.as_deref() == Some(TOKEN_TYPE_MCP)
+    }
+
+    /// Whoever gave it to a tool did not let it change anything.
+    pub fn only_reads(&self) -> bool {
+        let scope = self.scope.as_deref().unwrap_or_default();
+        let writes = scope.split_whitespace().any(|word| word == SCOPE_WRITE);
+        self.is_mcp_token() && !writes
     }
 
     /// True for the token a chat session's MCP subprocess presents.

@@ -13,6 +13,7 @@ use crate::events::{CrudAction, CrudEvent, EntityType as EventEntityType, EventE
 use crate::meilisearch::indexes::NoteDocument;
 use crate::meilisearch::SearchStore;
 use crate::neo4j::GraphStore;
+use crate::protocol::{engine, rfc, ProtocolRun};
 
 #[allow(unused_imports)]
 use crate::utils::reciprocal_rank_fusion;
@@ -130,6 +131,71 @@ impl Default for SynapseConfig {
     }
 }
 
+/// A note that holds a secret is not written: whoever wrote it takes it out. Names what was seen, never the secret.
+#[derive(Debug, thiserror::Error)]
+#[error("Content contains secrets ({0}). Remove them before saving.")]
+pub struct HoldsSecrets(String);
+
+/// L3 scan (RFC Privacy §2.3). It cannot be turned off: no flag goes around it.
+fn holds_no_secret(content: &str) -> std::result::Result<(), HoldsSecrets> {
+    crate::episodes::anonymize::scan_for_l3(content)
+        .map_err(|seen| HoldsSecrets(seen.patterns.join(", ")))
+}
+
+/// In the tags of an RFC, the run that it goes through its life in (`protocol::rfc`).
+pub const RFC_RUN: &str = "rfc-run:";
+/// In the tags of an RFC, where it stands.
+pub const RFC_STATUS: &str = "rfc-status:";
+
+/// What the tags of an RFC say of one of the two.
+pub fn told<'a>(tags: &'a [String], of: &str) -> Option<&'a str> {
+    tags.iter().find_map(|tag| tag.strip_prefix(of))
+}
+
+/// What happened to a note, for those who follow its project; for all of them when it has none.
+fn of_project(note: Uuid, project: Option<Uuid>, action: CrudAction) -> CrudEvent {
+    let event = CrudEvent::new(EventEntityType::Note, action, note.to_string());
+    match project {
+        Some(project) => event.with_project_id(project.to_string()),
+        None => event,
+    }
+}
+
+fn event(note: &Note, action: CrudAction) -> CrudEvent {
+    of_project(note.id, note.project_id, action)
+}
+
+/// [`NoteManager::index`], for the tasks that outlive the manager's call.
+async fn index(store: &dyn GraphStore, search: &dyn SearchStore, note: &mut Note) -> Result<()> {
+    let project = match note.project_id {
+        Some(project) => store.get_project(project).await.ok().flatten(),
+        None => None,
+    };
+    match store.get_note_anchors(note.id).await {
+        Ok(anchors) => note.anchors = anchors,
+        // The note is written: it is searched by its words all the same.
+        Err(error) => {
+            tracing::warn!(note = %note.id, %error, "what a note is linked to could not be read");
+        }
+    }
+    let slug = project.map(|p| p.slug).unwrap_or_default();
+    let document = NoteDocument::of(note, slug, &note.anchors);
+    search.index_note(&document).await
+}
+
+/// Gives a note the vector of its words. It is written all the same when that fails: the next backfill embeds it.
+async fn embed(store: &dyn GraphStore, provider: &dyn EmbeddingProvider, id: Uuid, content: &str) {
+    let embedded = async {
+        let vector = provider.embed_text(content).await?;
+        store
+            .set_note_embedding(id, &vector, provider.model_name())
+            .await
+    };
+    if let Err(error) = embedded.await {
+        tracing::warn!(note = %id, %error, "a note could not be embedded");
+    }
+}
+
 /// Manager for Knowledge Notes operations
 pub struct NoteManager {
     neo4j: Arc<dyn GraphStore>,
@@ -201,34 +267,13 @@ impl NoteManager {
     /// or the embedding fails, the note is still created/updated successfully.
     /// Embedding errors are logged at warn level but never propagated.
     async fn embed_note(&self, note_id: Uuid, content: &str) {
-        let provider = match &self.embedding_provider {
-            Some(p) => p,
-            None => return,
-        };
-
-        match provider.embed_text(content).await {
-            Ok(embedding) => {
-                let model = provider.model_name().to_string();
-                if let Err(e) = self
-                    .neo4j
-                    .set_note_embedding(note_id, &embedding, &model)
-                    .await
-                {
-                    tracing::warn!(
-                        note_id = %note_id,
-                        error = %e,
-                        "Failed to store note embedding"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    note_id = %note_id,
-                    error = %e,
-                    "Failed to generate note embedding"
-                );
-            }
+        if let Some(provider) = &self.embedding_provider {
+            embed(self.neo4j.as_ref(), provider.as_ref(), note_id, content).await;
         }
+    }
+
+    fn auto_connect_synapses_enabled(&self) -> bool {
+        self.synapse_config.enabled && self.neo4j.capabilities().supports(Capability::VectorSearch)
     }
 
     /// Automatically create synapses between a note and its semantically similar neighbors.
@@ -244,7 +289,7 @@ impl NoteManager {
     fn spawn_auto_connect_synapses(&self, note_id: Uuid, content: &str, project_id: Option<Uuid>) {
         // Skip if no embedding provider or synapses disabled
         let provider = match &self.embedding_provider {
-            Some(p) if self.synapse_config.enabled => p.clone(),
+            Some(p) if self.auto_connect_synapses_enabled() => p.clone(),
             _ => return,
         };
 
@@ -348,6 +393,7 @@ impl NoteManager {
     /// to use anchor-based signals for better relevance ranking.
     fn spawn_auto_anchor(&self, note: &Note) {
         let neo4j = self.neo4j.clone();
+        let search = self.meilisearch.clone();
         let note_clone = note.clone();
 
         tokio::spawn(async move {
@@ -356,56 +402,46 @@ impl NoteManager {
             // returns relative — we need root_path to bridge the gap.
             let root_path = if let Some(pid) = note_clone.project_id {
                 match neo4j.get_project(pid).await {
-                    Ok(Some(proj)) => proj.root_path_opt().map(str::to_string),
+                    Ok(Some(project)) => project.expanded_root_path(),
                     _ => None,
                 }
             } else {
                 None
             };
 
-            match crate::skills::activation::auto_anchor_note(
-                &*neo4j,
+            let store = neo4j.as_ref();
+            let (id, project) = (note_clone.id, note_clone.project_id);
+            let anchored = crate::skills::activation::auto_anchor_note(
+                store,
                 &note_clone,
                 root_path.as_deref(),
-            )
-            .await
-            {
-                Ok(count) => {
-                    if count > 0 {
-                        tracing::debug!(
-                            note_id = %note_clone.id,
-                            anchors = count,
-                            "Auto-anchor: created file anchors from content"
-                        );
-                    } else if let Some(pid) = note_clone.project_id {
-                        // Content mentioned no file paths → fall back to semantic
-                        // anchoring against the note's embedding so "concept" notes
-                        // don't become graph orphans. The embedding was awaited
-                        // before this task was spawned, so it is available here.
-                        match neo4j.semantic_anchor_note(note_clone.id, pid, 0.7).await {
-                            Ok(n) if n > 0 => tracing::debug!(
-                                note_id = %note_clone.id,
-                                anchors = n,
-                                "Auto-anchor: created semantic anchors (content had no file paths)"
-                            ),
-                            Ok(_) => tracing::debug!(
-                                note_id = %note_clone.id,
-                                "Auto-anchor: no content or semantic anchor found"
-                            ),
-                            Err(e) => tracing::warn!(
-                                note_id = %note_clone.id,
-                                error = %e,
-                                "Auto-anchor: semantic fallback failed"
-                            ),
-                        }
-                    }
+            );
+            let anchored = match (anchored.await, project) {
+                // No file that the graph has is named in the content → fall back to semantic
+                // anchoring against the note's embedding so "concept" notes don't become graph
+                // orphans. The embedding was awaited before this task was spawned, so it is
+                // available here.
+                (Ok(0), Some(project)) => store.semantic_anchor_note(id, project, 0.7).await,
+                (anchored, _) => anchored,
+            };
+            let anchored = match anchored {
+                Ok(anchored) => anchored,
+                Err(error) => {
+                    tracing::warn!(note_id = %id, %error, "Auto-anchor: failed to anchor note");
+                    return;
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        note_id = %note_clone.id,
-                        error = %e,
-                        "Auto-anchor: failed to anchor note to files"
-                    );
+            };
+            tracing::debug!(note_id = %id, anchors = anchored, "Auto-anchor: done");
+            // The search knows a note by what it is linked to. Read again: it may have changed since.
+            if anchored > 0 {
+                let indexed = async {
+                    match store.get_note(id).await? {
+                        Some(mut note) => index(store, search.as_ref(), &mut note).await,
+                        None => Ok(()),
+                    }
+                };
+                if let Err(error) = indexed.await {
+                    tracing::warn!(note_id = %id, %error, "Auto-anchor: the search does not know it");
                 }
             }
         });
@@ -482,28 +518,30 @@ impl NoteManager {
             input.content
         };
 
-        // L3 scan: block persistence of secrets (RFC Privacy §2.3).
-        // This is non-disableable — no flag can bypass it.
-        if let Err(e) = crate::episodes::anonymize::scan_for_l3(&content) {
-            return Err(anyhow::anyhow!(
-                "Content contains secrets ({}). Remove them before saving.",
-                e.patterns.join(", ")
-            ));
-        }
+        holds_no_secret(&content)?;
 
+        let mut tags = input.tags.unwrap_or_default();
+        if input.note_type == NoteType::Rfc {
+            // Its run is not that of another; the lists of the RFCs that stand somewhere are read by the other tag.
+            tags.retain(|tag| !tag.starts_with(RFC_RUN));
+            if told(&tags, RFC_STATUS).is_none() {
+                tags.push(format!("{RFC_STATUS}draft"));
+            }
+        }
         let mut note = Note::new_full(
             input.project_id,
             input.note_type,
             input.importance.unwrap_or_default(),
             input.scope.unwrap_or(NoteScope::Project),
             content,
-            input.tags.unwrap_or_default(),
+            tags,
             created_by.to_string(),
         )
         .with_author(author_kind, created_by);
         if let Some(consent) = input.sharing_consent {
             note.sharing_consent = consent;
         }
+        note.assertion_rule = input.assertion_rule;
         note.valid_from = extras.valid_from;
         note.valid_until = extras.valid_until;
         note.revision = extras.revision;
@@ -522,10 +560,6 @@ impl NoteManager {
         // Store in Neo4j
         self.neo4j.create_note(&note).await?;
 
-        // Index in Meilisearch
-        let doc = self.note_to_document(&note, None).await?;
-        self.meilisearch.index_note(&doc).await?;
-
         // Add initial anchors if provided
         if let Some(anchors) = input.anchors {
             for anchor_req in anchors {
@@ -541,6 +575,16 @@ impl NoteManager {
             }
         }
 
+        if note.note_type == NoteType::Rfc {
+            // The RFC is written whatever happens here: its life can begin with its first step.
+            if let Err(error) = self.begin_life(&mut note).await {
+                tracing::warn!(rfc = %note.id, %error, "the life of an RFC did not begin");
+            }
+        }
+
+        // Index in Meilisearch, with what it is linked to: a note is searched by that too
+        self.index(&mut note).await?;
+
         // Generate embedding (best-effort, non-blocking for note creation)
         self.embed_note(note.id, &note.content).await;
 
@@ -550,108 +594,105 @@ impl NoteManager {
         // Auto-anchor to files mentioned in content (fire-and-forget)
         self.spawn_auto_anchor(&note);
 
-        // RFC auto-start: find rfc-lifecycle protocol and start a run
-        if note.note_type == NoteType::Rfc {
-            if let Some(project_id) = note.project_id {
-                match self.auto_start_rfc_lifecycle(&mut note, project_id).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            note_id = %note.id,
-                            error = %e,
-                            "RFC auto-start: failed to start rfc-lifecycle run"
-                        );
-                    }
-                }
-            } else {
-                tracing::debug!(
-                    note_id = %note.id,
-                    "RFC auto-start: skipped — note has no project_id"
-                );
-            }
-        }
-
-        let project_id_str = note.project_id.map(|id| id.to_string()).unwrap_or_default();
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Note,
-                CrudAction::Created,
-                note.id.to_string(),
-            )
-            .with_payload(serde_json::json!({"note_type": note.note_type.to_string()}))
-            .with_project_id(project_id_str.clone()),
-        );
-        // Graph event: new knowledge node
-        if !project_id_str.is_empty() {
-            self.emit_graph_event(
-                GraphEvent::node(
-                    GraphEventType::NodeCreated,
-                    GraphLayer::Knowledge,
-                    note.id.to_string(),
-                    &project_id_str,
-                )
-                .with_delta(serde_json::json!({
-                    "label": note.graph_label(),
-                    "note_type": note.note_type.to_string(),
-                    "importance": note.importance.to_string(),
-                })),
-            );
-        }
-
+        self.announce(&note);
         Ok(note)
     }
 
-    /// Auto-start an rfc-lifecycle protocol run for an RFC note.
-    ///
-    /// Looks up the `rfc-lifecycle` protocol in the note's project, starts a run,
-    /// and stores the run ID in the note's tags as `rfc-run:<uuid>`.
-    /// Non-fatal: if the protocol doesn't exist or the run can't be started,
-    /// the note is still created successfully.
-    async fn auto_start_rfc_lifecycle(&self, note: &mut Note, project_id: Uuid) -> Result<()> {
-        // Find the rfc-lifecycle protocol in this project
-        let (protocols, _) = self
-            .neo4j
-            .list_protocols(Some(project_id), None, 100, 0)
-            .await?;
-        let protocol = protocols.iter().find(|p| p.name == "rfc-lifecycle");
-
-        let protocol = match protocol {
-            Some(p) => p,
-            None => {
-                tracing::debug!(
-                    project_id = %project_id,
-                    "RFC auto-start: no rfc-lifecycle protocol found in project"
-                );
-                return Ok(());
+    /// Makes known notes that were written straight to the store, as an import does: the search finds them by their
+    /// words, those who follow their project hear of them, and they are embedded behind the answer. They are written
+    /// whatever happens here.
+    pub async fn introduce(&self, notes: Vec<Note>) {
+        for note in &notes {
+            if let Err(error) = self.index(&mut note.clone()).await {
+                tracing::warn!(note = %note.id, %error, "a note could not be given to the search");
             }
+            self.announce(note);
+        }
+        let Some(provider) = self.embedding_provider.clone() else {
+            return;
         };
+        let store = self.neo4j.clone();
+        tokio::spawn(async move {
+            for note in notes {
+                embed(store.as_ref(), provider.as_ref(), note.id, &note.content).await;
+            }
+        });
+    }
 
-        // Start the run
-        let run = crate::protocol::engine::start_run(
-            self.neo4j.as_ref(),
-            protocol.id,
-            None,
-            None,
-            Some("rfc-note-creation"),
-        )
-        .await?;
+    /// Those who follow the project of a new note hear of it.
+    fn announce(&self, note: &Note) {
+        let says = serde_json::json!({"note_type": note.note_type.to_string()});
+        self.emit(event(note, CrudAction::Created).with_payload(says));
+        self.show(note);
+    }
 
-        tracing::info!(
-            note_id = %note.id,
-            run_id = %run.id,
-            protocol_id = %protocol.id,
-            "RFC auto-start: started rfc-lifecycle run"
+    /// Those who look at the graph of its project see it appear. A note of every project is in none.
+    fn show(&self, note: &Note) {
+        let Some(project) = note.project_id else {
+            return;
+        };
+        let appears = GraphEvent::node(
+            GraphEventType::NodeCreated,
+            GraphLayer::Knowledge,
+            note.id.to_string(),
+            project.to_string(),
         );
+        self.emit_graph_event(appears.with_delta(serde_json::json!({
+            "label": note.graph_label(),
+            "note_type": note.note_type.to_string(),
+            "importance": note.importance.to_string(),
+        })));
+    }
 
-        // Add rfc-run tag to the note
-        let run_tag = format!("rfc-run:{}", run.id);
-        note.tags.push(run_tag);
+    /// Those who look at the graph of a project see a note leave it. `NodeDeleted`, not `NodeUpdated`: an update
+    /// makes a client redraw the node, so a removal reported that way left a ghost on screen.
+    fn hide(&self, note: Uuid, project: Uuid) {
+        let leaves = GraphEvent::node(
+            GraphEventType::NodeDeleted,
+            GraphLayer::Knowledge,
+            note.to_string(),
+            project.to_string(),
+        );
+        self.emit_graph_event(leaves.with_delta(serde_json::json!({"node_type": "note"})));
+    }
 
-        // Persist the updated tags
-        self.neo4j
-            .update_note(note.id, None, None, None, Some(note.tags.clone()), None)
+    /// Begins the life of an RFC, when its project has a protocol for it (`protocol::rfc`): a tag says which run it goes
+    /// through.
+    async fn begin_life(&self, note: &mut Note) -> Result<()> {
+        let Some(project) = note.project_id else {
+            return Ok(());
+        };
+        let store = self.neo4j.as_ref();
+        let Some(life) = rfc::lifecycle(store, project).await? else {
+            return Ok(());
+        };
+        let stands = told(&note.tags, RFC_STATUS);
+        let run = rfc::begin(store, &life, project, stands, "note-creation").await?;
+        let its_own = std::iter::once(format!("{RFC_RUN}{}", run.id));
+        let tags: Vec<String> = note.tags.iter().cloned().chain(its_own).collect();
+        let kept = Some(tags.clone());
+        store
+            .update_note(note.id, None, None, None, kept, None)
             .await?;
+        note.tags = tags;
+        Ok(())
+    }
 
+    /// Ends the life of an RFC that is gone: its run would wait for ever.
+    async fn end_life(&self, note: &Note) -> Result<()> {
+        let Some(run) = told(&note.tags, RFC_RUN).and_then(|run| run.parse().ok()) else {
+            return Ok(());
+        };
+        let store = self.neo4j.as_ref();
+        let run = store.get_protocol_run(run).await?;
+        let Some(run) = run.filter(ProtocolRun::is_active) else {
+            return Ok(());
+        };
+        let run = engine::cancel_run(store, run.id).await?;
+        let says = serde_json::json!({"protocol_id": run.protocol_id, "status": run.status});
+        let (what, action) = (EventEntityType::ProtocolRun, CrudAction::Updated);
+        let ended = CrudEvent::new(what, action, run.id.to_string());
+        self.emit(ended.with_payload(says).in_project(note.project_id));
         Ok(())
     }
 
@@ -672,17 +713,11 @@ impl NoteManager {
     pub async fn update_note(&self, id: Uuid, input: UpdateNoteRequest) -> Result<Option<Note>> {
         let content_changed = input.content.is_some();
 
-        // L3 scan on updated content: block persistence of secrets (RFC Privacy §2.3).
-        if let Some(ref content) = input.content {
-            if let Err(e) = crate::episodes::anonymize::scan_for_l3(content) {
-                return Err(anyhow::anyhow!(
-                    "Content contains secrets ({}). Remove them before saving.",
-                    e.patterns.join(", ")
-                ));
-            }
+        if let Some(content) = &input.content {
+            holds_no_secret(content)?;
         }
 
-        let updated = self
+        let mut updated = self
             .neo4j
             .update_note(
                 id,
@@ -695,9 +730,8 @@ impl NoteManager {
             .await?;
 
         // Update Meilisearch index
-        if let Some(ref note) = updated {
-            let doc = self.note_to_document(note, None).await?;
-            self.meilisearch.index_note(&doc).await?;
+        if let Some(note) = &mut updated {
+            self.index(note).await?;
 
             // Re-embed if content changed (best-effort)
             if content_changed {
@@ -712,7 +746,7 @@ impl NoteManager {
                 // synapse graph toward zero (breaking skill detection). Better to
                 // keep slightly-stale synapses than to wipe them irrecoverably;
                 // the SynapseReplenishCheck refreshes them from stored embeddings.
-                if self.synapse_config.enabled && self.embedding_provider.is_some() {
+                if self.auto_connect_synapses_enabled() && self.embedding_provider.is_some() {
                     if let Err(e) = self.neo4j.delete_synapses(id).await {
                         tracing::warn!(
                             note_id = %id,
@@ -727,23 +761,42 @@ impl NoteManager {
                 self.spawn_auto_anchor(note);
             }
 
-            self.emit(
-                CrudEvent::new(EventEntityType::Note, CrudAction::Updated, id.to_string())
-                    .with_project_id(note.project_id.map(|id| id.to_string()).unwrap_or_default()),
-            );
+            self.emit(event(note, CrudAction::Updated));
         }
 
         Ok(updated)
     }
 
+    /// Gives a note to a project, or to every one. It is then found in its new project, and in no other: what the
+    /// search knows of it follows, and so do those who look at either. `None` when there is no such note.
+    pub async fn rescope_note(&self, id: Uuid, project: Option<Uuid>) -> Result<Option<Note>> {
+        let Some(before) = self.neo4j.get_note(id).await? else {
+            return Ok(None);
+        };
+        self.neo4j.rescope_note(id, project).await?;
+        let mut note = Note {
+            project_id: project,
+            ..before.clone()
+        };
+        self.index(&mut note).await?;
+
+        // No project on the event: those who follow the one that it leaves have to hear of it as well.
+        let moved = CrudEvent::new(EventEntityType::Note, CrudAction::Updated, id.to_string());
+        self.emit(moved.with_payload(serde_json::json!({"project_id": project})));
+        if before.project_id != project {
+            if let Some(left) = before.project_id {
+                self.hide(id, left);
+            }
+            self.show(&note);
+        }
+        Ok(Some(note))
+    }
+
     /// Delete a note
     pub async fn delete_note(&self, id: Uuid) -> Result<bool> {
-        // Capture project_id before deletion for event emission
-        let project_id_str = if let Ok(Some(note)) = self.neo4j.get_note(id).await {
-            note.project_id.map(|pid| pid.to_string())
-        } else {
-            None
-        };
+        // What it was, for what is told of it once it is gone
+        let note = self.neo4j.get_note(id).await.ok().flatten();
+        let project_id = note.as_ref().and_then(|note| note.project_id);
 
         // Delete from Neo4j (DETACH DELETE also removes SYNAPSE relationships)
         let deleted = self.neo4j.delete_note(id).await?;
@@ -751,27 +804,17 @@ impl NoteManager {
         // Delete from Meilisearch
         if deleted {
             self.meilisearch.delete_note(&id.to_string()).await?;
-            let mut event =
-                CrudEvent::new(EventEntityType::Note, CrudAction::Deleted, id.to_string());
-            if let Some(ref pid) = project_id_str {
-                event = event.with_project_id(pid.clone());
-            }
-            self.emit(event);
+            self.emit(of_project(id, project_id, CrudAction::Deleted));
 
-            // Graph event: knowledge node removed (synapses implicitly removed by
-            // DETACH DELETE). `NodeDeleted`, not `NodeUpdated`: an update makes a
-            // client redraw the node, so a removal reported that way left a
-            // ghost on screen — the node was never taken away.
-            if let Some(pid) = project_id_str {
-                self.emit_graph_event(
-                    GraphEvent::node(
-                        GraphEventType::NodeDeleted,
-                        GraphLayer::Knowledge,
-                        id.to_string(),
-                        pid,
-                    )
-                    .with_delta(serde_json::json!({"node_type": "note"})),
-                );
+            // Its synapses go with it (DETACH DELETE).
+            if let Some(project) = project_id {
+                self.hide(id, project);
+            }
+
+            if let Some(rfc) = note.filter(|note| note.note_type == NoteType::Rfc) {
+                if let Err(error) = self.end_life(&rfc).await {
+                    tracing::warn!(rfc = %id, %error, "the life of an RFC that is gone did not end");
+                }
             }
         }
 
@@ -803,28 +846,21 @@ impl NoteManager {
     // Linking Operations
     // ========================================================================
 
-    /// Link a note to an entity
-    pub async fn link_note_to_entity(&self, note_id: Uuid, entity: &LinkNoteRequest) -> Result<()> {
-        self.neo4j
-            .link_note_to_entity(note_id, &entity.entity_type, &entity.entity_id, None, None)
-            .await?;
-        self.emit(
-            CrudEvent::new(EventEntityType::Note, CrudAction::Linked, note_id.to_string())
-                .with_payload(serde_json::json!({"entity_type": entity.entity_type.to_string(), "entity_id": &entity.entity_id})),
-        );
-        // Graph event: LINKED_TO edge created
-        if let Ok(Some(note)) = self.neo4j.get_note(note_id).await {
-            if let Some(pid) = note.project_id {
-                self.emit_graph_event(GraphEvent::edge(
-                    GraphEventType::EdgeCreated,
-                    GraphLayer::Knowledge,
-                    note_id.to_string(),
-                    &entity.entity_id,
-                    "LINKED_TO",
-                    pid.to_string(),
-                ));
-            }
+    /// Link a note to an entity, and say whether it is: neither the note nor the entity may be there.
+    pub async fn link_note_to_entity(
+        &self,
+        note_id: Uuid,
+        entity: &LinkNoteRequest,
+    ) -> Result<bool> {
+        let (kind, id) = (&entity.entity_type, &entity.entity_id);
+        let store = &self.neo4j;
+        if !store
+            .link_note_to_entity(note_id, kind, id, None, None)
+            .await?
+        {
+            return Ok(false);
         }
+        self.linked(note_id, kind, id, true).await?;
 
         // Event-driven propagation: when linking to high-level entities,
         // immediately propagate the note to their member files (fire-and-forget)
@@ -862,21 +898,39 @@ impl NoteManager {
             _ => {}
         }
 
-        Ok(())
+        Ok(true)
     }
 
-    /// Link a note to an entity with semantic hashes
-    pub async fn link_note_with_hashes(
+    /// A link that was drawn, or erased: the search knows the note by it, and those who follow it hear of it.
+    async fn linked(
         &self,
         note_id: Uuid,
-        entity_type: &EntityType,
-        entity_id: &str,
-        signature_hash: Option<&str>,
-        body_hash: Option<&str>,
+        kind: &EntityType,
+        entity: &str,
+        drawn: bool,
     ) -> Result<()> {
-        self.neo4j
-            .link_note_to_entity(note_id, entity_type, entity_id, signature_hash, body_hash)
-            .await
+        let (action, edge) = match drawn {
+            true => (CrudAction::Linked, GraphEventType::EdgeCreated),
+            false => (CrudAction::Unlinked, GraphEventType::EdgeRemoved),
+        };
+        let mut note = self.neo4j.get_note(note_id).await?;
+        if let Some(note) = &mut note {
+            self.index(note).await?;
+        }
+        let project = note.and_then(|n| n.project_id);
+        let says = serde_json::json!({"entity_type": kind.to_string(), "entity_id": entity});
+        self.emit(of_project(note_id, project, action).with_payload(says));
+        if let Some(project) = project {
+            self.emit_graph_event(GraphEvent::edge(
+                edge,
+                GraphLayer::Knowledge,
+                note_id.to_string(),
+                entity,
+                "LINKED_TO",
+                project.to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Unlink a note from an entity
@@ -889,30 +943,7 @@ impl NoteManager {
         self.neo4j
             .unlink_note_from_entity(note_id, entity_type, entity_id)
             .await?;
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Note,
-                CrudAction::Unlinked,
-                note_id.to_string(),
-            )
-            .with_payload(
-                serde_json::json!({"entity_type": entity_type.to_string(), "entity_id": entity_id}),
-            ),
-        );
-        // Graph event: LINKED_TO edge removed
-        if let Ok(Some(note)) = self.neo4j.get_note(note_id).await {
-            if let Some(pid) = note.project_id {
-                self.emit_graph_event(GraphEvent::edge(
-                    GraphEventType::EdgeRemoved,
-                    GraphLayer::Knowledge,
-                    note_id.to_string(),
-                    entity_id,
-                    "LINKED_TO",
-                    pid.to_string(),
-                ));
-            }
-        }
-        Ok(())
+        self.linked(note_id, entity_type, entity_id, false).await
     }
 
     /// Get all anchors for a note
@@ -926,29 +957,20 @@ impl NoteManager {
 
     /// Confirm a note is still valid
     pub async fn confirm_note(&self, note_id: Uuid, confirmed_by: &str) -> Result<Option<Note>> {
-        let note = self.neo4j.confirm_note(note_id, confirmed_by).await?;
+        let mut note = self.neo4j.confirm_note(note_id, confirmed_by).await?;
 
         // Update Meilisearch
-        if let Some(ref note) = note {
-            let doc = self.note_to_document(note, None).await?;
-            self.meilisearch.index_note(&doc).await?;
+        if let Some(note) = &mut note {
+            self.index(note).await?;
 
-            let project_id_str = note.project_id.map(|id| id.to_string()).unwrap_or_default();
-            self.emit(
-                CrudEvent::new(
-                    EventEntityType::Note,
-                    CrudAction::Updated,
-                    note_id.to_string(),
-                )
-                .with_payload(serde_json::json!({"confirmed_by": confirmed_by}))
-                .with_project_id(project_id_str.clone()),
-            );
+            let says = serde_json::json!({"confirmed_by": confirmed_by});
+            self.emit(event(note, CrudAction::Updated).with_payload(says));
             // Graph event: confirmation boosts energy by +0.3
-            if !project_id_str.is_empty() {
+            if let Some(project) = note.project_id {
                 self.emit_graph_event(GraphEvent::reinforcement(
                     note_id.to_string(),
                     0.3,
-                    &project_id_str,
+                    project.to_string(),
                 ));
             }
         }
@@ -963,16 +985,14 @@ impl NoteManager {
         reason: &str,
         invalidated_by: &str,
     ) -> Result<Option<Note>> {
-        let updated = self
+        let mut updated = self
             .neo4j
             .update_note(note_id, None, None, Some(NoteStatus::Obsolete), None, None)
             .await?;
 
         // Update Meilisearch
-        if updated.is_some() {
-            self.meilisearch
-                .update_note_status(&note_id.to_string(), "obsolete")
-                .await?;
+        if let Some(note) = &mut updated {
+            self.index(note).await?;
         }
 
         // Log the invalidation reason (could be stored as a change)
@@ -983,49 +1003,41 @@ impl NoteManager {
             reason
         );
 
-        if updated.is_some() {
-            self.emit(
-                CrudEvent::new(
-                    EventEntityType::Note,
-                    CrudAction::Updated,
-                    note_id.to_string(),
-                )
-                .with_payload(serde_json::json!({"status": "obsolete", "reason": reason})),
-            );
+        if let Some(note) = &updated {
+            let says = serde_json::json!({"status": "obsolete", "reason": reason});
+            self.emit(event(note, CrudAction::Updated).with_payload(says));
         }
 
         Ok(updated)
     }
 
-    /// Supersede an old note with a new one
+    /// Supersede an old note with a new one. It is of the same project, unless it says another: what was known in one
+    /// project does not become a rule of all of them for want of a word.
     pub async fn supersede_note(
         &self,
-        old_note_id: Uuid,
-        new_note_input: CreateNoteRequest,
+        old: &Note,
+        mut new_note_input: CreateNoteRequest,
         created_by: &str,
+        author_kind: crate::notes::NoteAuthorKind,
     ) -> Result<Note> {
         // Create the new note
-        let mut new_note = self.create_note(new_note_input, created_by).await?;
-        new_note.supersedes = Some(old_note_id);
+        new_note_input.project_id = new_note_input.project_id.or(old.project_id);
+        let mut new_note = self
+            .create_note_as(new_note_input, created_by, author_kind)
+            .await?;
+        new_note.supersedes = Some(old.id);
 
         // Mark the old note as superseded
-        self.neo4j.supersede_note(old_note_id, new_note.id).await?;
+        self.neo4j.supersede_note(old.id, new_note.id).await?;
 
         // Update old note in Meilisearch
         self.meilisearch
-            .update_note_status(&old_note_id.to_string(), "archived")
+            .update_note_status(&old.id.to_string(), "archived")
             .await?;
 
-        self.emit(
-            CrudEvent::new(
-                EventEntityType::Note,
-                CrudAction::Updated,
-                old_note_id.to_string(),
-            )
-            .with_payload(
-                serde_json::json!({"status": "archived", "superseded_by": new_note.id.to_string()}),
-            ),
-        );
+        let says =
+            serde_json::json!({"status": "archived", "superseded_by": new_note.id.to_string()});
+        self.emit(event(old, CrudAction::Updated).with_payload(says));
 
         Ok(new_note)
     }
@@ -1058,9 +1070,9 @@ impl NoteManager {
                 anyhow::bail!("valid_until must be after valid_from");
             }
         }
-        if self.neo4j.get_note(old_note_id).await?.is_none() {
+        let Some(old) = self.neo4j.get_note(old_note_id).await? else {
             anyhow::bail!("note {old_note_id} not found: nothing to revise");
-        }
+        };
         let extras = NoteExtras {
             valid_from,
             valid_until,
@@ -1080,12 +1092,7 @@ impl NoteManager {
             .update_note_status(&old_note_id.to_string(), "archived")
             .await?;
         self.emit(
-            CrudEvent::new(
-                EventEntityType::Note,
-                CrudAction::Updated,
-                old_note_id.to_string(),
-            )
-            .with_payload(serde_json::json!({
+            event(&old, CrudAction::Updated).with_payload(serde_json::json!({
                 "status": "archived",
                 "superseded_by": new_note.id.to_string(),
                 "revised_by": revised_by,
@@ -1769,70 +1776,10 @@ impl NoteManager {
     // Helper Functions
     // ========================================================================
 
-    /// Convert a Note to a NoteDocument for Meilisearch indexing
-    async fn note_to_document(
-        &self,
-        note: &Note,
-        project_slug: Option<&str>,
-    ) -> Result<NoteDocument> {
-        // Get project slug if not provided
-        let slug = if let Some(s) = project_slug {
-            s.to_string()
-        } else {
-            // Try to get from project (if project_id is present)
-            if let Some(pid) = note.project_id {
-                if let Ok(Some(project)) = self.neo4j.get_project(pid).await {
-                    project.slug
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new() // Global note, no project slug
-            }
-        };
-
-        // Get anchor entity IDs
-        let anchors = self
-            .neo4j
-            .get_note_anchors(note.id)
-            .await
-            .unwrap_or_default();
-        let anchor_entities: Vec<String> = anchors
-            .iter()
-            .map(|a| format!("{}:{}", a.entity_type, a.entity_id))
-            .collect();
-
-        Ok(NoteDocument {
-            id: note.id.to_string(),
-            project_id: note.project_id.map(|id| id.to_string()).unwrap_or_default(),
-            project_slug: slug,
-            note_type: note.note_type.to_string(),
-            status: note.status.to_string(),
-            importance: note.importance.to_string(),
-            scope_type: match &note.scope {
-                NoteScope::Workspace => "workspace".to_string(),
-                NoteScope::Project => "project".to_string(),
-                NoteScope::Module(_) => "module".to_string(),
-                NoteScope::File(_) => "file".to_string(),
-                NoteScope::Function(_) => "function".to_string(),
-                NoteScope::Struct(_) => "struct".to_string(),
-                NoteScope::Trait(_) => "trait".to_string(),
-            },
-            scope_path: match &note.scope {
-                NoteScope::Workspace | NoteScope::Project => String::new(),
-                NoteScope::Module(p) | NoteScope::File(p) => p.clone(),
-                NoteScope::Function(n) | NoteScope::Struct(n) | NoteScope::Trait(n) => n.clone(),
-            },
-            content: note.content.clone(),
-            tags: note.tags.clone(),
-            anchor_entities,
-            created_at: note.created_at.timestamp(),
-            created_by: note.created_by.clone(),
-            staleness_score: note.staleness_score,
-            author_kind: note.author_kind.as_str().to_string(),
-            human_confirmed: note.is_human_confirmed(),
-            memory_horizon: note.memory_horizon.to_string(),
-        })
+    /// Tells the search what a note is now: its words, its project, and what it is linked to, which the note then
+    /// carries.
+    async fn index(&self, note: &mut Note) -> Result<()> {
+        index(self.neo4j.as_ref(), self.meilisearch.as_ref(), note).await
     }
 
     // ========================================================================
@@ -2010,6 +1957,11 @@ impl NoteManager {
         cancel: Option<&std::sync::atomic::AtomicBool>,
         project_id: Option<Uuid>,
     ) -> Result<SynapseBackfillProgress> {
+        // Backfill creates cognitive edges. A backend can already supply note
+        // embeddings while its end-to-end activation is still unqualified.
+        self.neo4j
+            .capabilities()
+            .require("GraphStore", Capability::VectorSearch)?;
         let batch_size = if batch_size == 0 { 50 } else { batch_size };
         let max_neighbors = if max_neighbors == 0 {
             10
@@ -2795,7 +2747,7 @@ mod tests {
         let state = mock_app_state();
         let project = test_project();
         let project_id = project.id;
-        // Seed the project so note_to_document can resolve the slug
+        // Seed the project: the search knows a note by the slug of its project
         state.neo4j.create_project(&project).await.unwrap();
         let manager = NoteManager::new(state.neo4j.clone(), state.meili.clone());
         (manager, project_id)
@@ -3039,6 +2991,62 @@ mod tests {
         assert!(anchors.is_empty());
     }
 
+    /// What a note is linked to is searched as its words are, from the moment it is written; and it is searched in the
+    /// project that it is of now.
+    #[tokio::test]
+    async fn the_search_knows_what_a_note_is_linked_to_and_which_project_it_is_of() {
+        use crate::meilisearch::mock::MockSearchStore;
+        use crate::neo4j::mock::MockGraphStore;
+
+        let graph = Arc::new(MockGraphStore::new());
+        let search = Arc::new(MockSearchStore::new());
+        let here = test_project();
+        graph.create_project(&here).await.unwrap();
+        let mgr = NoteManager::new(graph, search.clone());
+        let known = || async {
+            let known = search.note_documents.read().await;
+            let [note] = &known[..] else {
+                panic!("one note, one document: {known:?}");
+            };
+            (note.project_slug.clone(), note.anchor_entities.join(" "))
+        };
+
+        let anchor = |path: &str| CreateAnchorRequest {
+            entity_type: EntityType::File,
+            entity_id: path.to_string(),
+            signature_hash: None,
+            body_hash: None,
+        };
+        let mut req = make_create_request(here.id, "One lock at a time");
+        req.anchors = Some(vec![anchor("src/lock.rs")]);
+        let note = mgr.create_note(req, "agent-1").await.unwrap();
+        assert_eq!(note.anchors.len(), 1, "it says what it is linked to");
+        assert_eq!(
+            known().await,
+            (here.slug.clone(), "file:src/lock.rs".into())
+        );
+
+        let other = LinkNoteRequest {
+            entity_type: EntityType::File,
+            entity_id: "src/wait.rs".to_string(),
+        };
+        assert!(mgr.link_note_to_entity(note.id, &other).await.unwrap());
+        assert_eq!(known().await.1, "file:src/lock.rs file:src/wait.rs");
+        mgr.unlink_note_from_entity(note.id, &EntityType::File, "src/lock.rs")
+            .await
+            .unwrap();
+        assert_eq!(known().await.1, "file:src/wait.rs");
+
+        let moved = mgr.rescope_note(note.id, None).await.unwrap().unwrap();
+        assert_eq!(moved.project_id, None);
+        assert_eq!(known().await, (String::new(), "file:src/wait.rs".into()));
+        assert!(mgr
+            .rescope_note(Uuid::new_v4(), None)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     // ====================================================================
     // Lifecycle
     // ====================================================================
@@ -3083,7 +3091,7 @@ mod tests {
 
         let new_req = make_create_request(pid, "New improved guideline");
         let new_note = mgr
-            .supersede_note(old_note.id, new_req, "agent-2")
+            .supersede_note(&old_note, new_req, "agent-2", NoteAuthorKind::Agent)
             .await
             .unwrap();
 
@@ -3524,7 +3532,7 @@ mod tests {
 
         let new_req = make_create_request(pid, "New improved guideline content");
         let new_note = mgr
-            .supersede_note(old_note.id, new_req, "agent-2")
+            .supersede_note(&old_note, new_req, "agent-2", NoteAuthorKind::Agent)
             .await
             .unwrap();
 
@@ -4202,6 +4210,23 @@ mod tests {
         mgr.link_note_to_entity(note.id, &link_req).await.unwrap();
         mgr.confirm_note(note.id, "agent-1").await.unwrap();
         mgr.delete_note(note.id).await.unwrap();
+    }
+
+    /// An assertion that loses its rule can never be verified: nothing says what to check.
+    #[tokio::test]
+    async fn an_assertion_keeps_the_rule_it_was_given() {
+        let (mgr, pid) = create_note_manager().await;
+        let rule = serde_json::json!({"check_type": "exists", "target": "file:src/lib.rs"});
+        let asked = CreateNoteRequest {
+            note_type: NoteType::Assertion,
+            assertion_rule: Some(serde_json::from_value(rule).unwrap()),
+            ..make_create_request(pid, "the library has a root")
+        };
+        let note = mgr.create_note(asked, "agent-1").await.unwrap();
+        let stored = mgr.get_note(note.id).await.unwrap().unwrap();
+        for note in [note, stored] {
+            assert_eq!(note.assertion_rule.unwrap().target, "file:src/lib.rs");
+        }
     }
 
     // ====================================================================

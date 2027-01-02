@@ -170,7 +170,7 @@ impl ReasoningTreeEngine {
         config: &ReasoningTreeConfig,
     ) -> Result<ReasoningTree> {
         // Check cache
-        if let Some(cached) = self.cache.get(request, project_id).await {
+        if let Some(cached) = self.cache.get(request, project_id, config).await {
             debug!("ReasoningTree cache hit for request: '{}'", request);
             return Ok(cached);
         }
@@ -190,7 +190,7 @@ impl ReasoningTreeEngine {
             let mut tree = ReasoningTree::new(request, project_id);
             tree.request_embedding = Some(embedding);
             tree.build_time_ms = Some(start.elapsed().as_millis() as u64);
-            self.cache.insert(tree.clone()).await;
+            self.cache.insert(tree.clone(), config).await;
             return Ok(tree);
         }
 
@@ -218,7 +218,7 @@ impl ReasoningTreeEngine {
         );
 
         // Cache the result
-        self.cache.insert(tree.clone()).await;
+        self.cache.insert(tree.clone(), config).await;
 
         Ok(tree)
     }
@@ -274,41 +274,35 @@ impl ReasoningTreeEngine {
 
         let mut seeds: Vec<SeedNode> = Vec::new();
 
-        // Process note results
-        if let Ok(notes) = note_results {
-            for (note, score) in notes {
-                if note.computed_energy() < 0.05 {
-                    continue; // Skip dead neurons
-                }
-
-                let label = truncate_content(&note.content, 100);
-                seeds.push(SeedNode {
-                    entity_type: EntitySource::Note,
-                    entity_id: note.id.to_string(),
-                    label,
-                    score,
-                    source: SeedSource::NoteVectorSearch,
-                });
+        // A base that does not answer is no base that knows nothing: the tree would be empty, and kept.
+        for (note, score) in note_results? {
+            if note.computed_energy() < 0.05 {
+                continue; // Skip dead neurons
             }
+
+            let label = truncate_content(&note.content, 100);
+            seeds.push(SeedNode {
+                entity_type: EntitySource::Note,
+                entity_id: note.id.to_string(),
+                label,
+                score,
+                source: SeedSource::NoteVectorSearch,
+            });
         }
-
-        // Process decision results
-        if let Ok(decisions) = decision_results {
-            for (decision, score) in decisions {
-                // Decisions no longer in force must not seed the reasoning
-                // shown to the agent (newer knowledge wins).
-                if !is_decision_in_force(&decision) {
-                    continue;
-                }
-                let label = truncate_content(&decision.description, 100);
-                seeds.push(SeedNode {
-                    entity_type: EntitySource::Decision,
-                    entity_id: decision.id.to_string(),
-                    label,
-                    score,
-                    source: SeedSource::DecisionVectorSearch,
-                });
+        for (decision, score) in decision_results? {
+            // Decisions no longer in force must not seed the reasoning
+            // shown to the agent (newer knowledge wins).
+            if !is_decision_in_force(&decision) {
+                continue;
             }
+            let label = truncate_content(&decision.description, 100);
+            seeds.push(SeedNode {
+                entity_type: EntitySource::Decision,
+                entity_id: decision.id.to_string(),
+                label,
+                score,
+                source: SeedSource::DecisionVectorSearch,
+            });
         }
 
         // Step 3: Fast-path skill matching (if project scoped)
@@ -328,7 +322,8 @@ impl ReasoningTreeEngine {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        seeds.truncate(config.max_seeds);
+        // What the question leads to counts in the size of the tree.
+        seeds.truncate(config.max_seeds.min(config.max_nodes));
 
         Ok((seeds, embedding))
     }

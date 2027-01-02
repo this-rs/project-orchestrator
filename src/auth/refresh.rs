@@ -14,7 +14,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use axum::http::HeaderValue;
+use axum::http::{header, HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 
 /// Cookie name for the refresh token.
@@ -42,41 +42,42 @@ pub fn hash_token(raw_token: &str) -> String {
 /// * `max_age_secs` - Cookie lifetime in seconds (matches refresh token expiry)
 /// * `is_secure` - Whether to add the `Secure` flag (true for HTTPS, false for localhost)
 pub fn build_refresh_cookie(raw_token: &str, max_age_secs: u64, is_secure: bool) -> HeaderValue {
-    let secure_flag = if is_secure { "; Secure" } else { "" };
-    let cookie = format!(
-        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
-        REFRESH_COOKIE_NAME, raw_token, max_age_secs, secure_flag
-    );
-    // HeaderValue::from_str can fail on non-ASCII, but our token is hex-only
+    cookie(REFRESH_COOKIE_NAME, raw_token, max_age_secs, is_secure)
+}
+
+/// A cookie that no script reads and that no other site sends. `value` is ASCII: hexadecimal, or base64 for addresses.
+pub fn cookie(name: &str, value: &str, max_age_secs: u64, is_secure: bool) -> HeaderValue {
+    let secure = if is_secure { "; Secure" } else { "" };
+    let cookie =
+        format!("{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{secure}");
     HeaderValue::from_str(&cookie).expect("cookie value is valid ASCII")
+}
+
+/// The cookie of that name that came with a request.
+pub fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
+    let sent = headers.get_all(header::COOKIE).into_iter();
+    let mut sent = sent.filter_map(|sent| sent.to_str().ok());
+    sent.find_map(|sent| value_of(sent, name))
+}
+
+fn value_of(sent: &str, name: &str) -> Option<String> {
+    let mut pairs = sent.split(';').filter_map(|pair| pair.split_once('='));
+    let mut values = pairs.by_ref().filter(|(it, _)| it.trim() == name);
+    values.find_map(|(_, value)| Some(value.trim().to_string()).filter(|it| !it.is_empty()))
 }
 
 /// Build a `Set-Cookie` header that clears (deletes) the refresh token cookie.
 ///
 /// Used by `POST /auth/logout` to remove the cookie from the browser.
 pub fn build_clear_cookie(is_secure: bool) -> HeaderValue {
-    let secure_flag = if is_secure { "; Secure" } else { "" };
-    let cookie = format!(
-        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
-        REFRESH_COOKIE_NAME, secure_flag
-    );
-    HeaderValue::from_str(&cookie).expect("cookie value is valid ASCII")
+    cookie(REFRESH_COOKIE_NAME, "", 0, is_secure)
 }
 
 /// Extract the refresh token from a `Cookie` header value.
 ///
 /// Parses the cookie string to find `refresh_token=<value>`.
 pub fn extract_refresh_token_from_cookie(cookie_header: &str) -> Option<String> {
-    for part in cookie_header.split(';') {
-        let trimmed = part.trim();
-        if let Some(value) = trimmed.strip_prefix(&format!("{}=", REFRESH_COOKIE_NAME)) {
-            let token = value.trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
-    }
-    None
+    value_of(cookie_header, REFRESH_COOKIE_NAME)
 }
 
 /// Determine whether the `Secure` flag should be set on cookies.
@@ -175,5 +176,26 @@ mod tests {
         assert!(should_set_secure(Some("https://ffs.dev")));
         assert!(!should_set_secure(Some("http://localhost:8080")));
         assert!(!should_set_secure(None));
+    }
+
+    #[test]
+    fn a_cookie_is_found_by_its_whole_name_wherever_it_is() {
+        let mut headers = HeaderMap::new();
+        for sent in [
+            "theme=dark; not_sign_in=1; sign_in=",
+            "refresh_token=r ; sign_in=v",
+        ] {
+            headers.append(header::COOKIE, sent.parse().unwrap());
+        }
+        assert_eq!(cookie_named(&headers, "sign_in").as_deref(), Some("v"));
+        assert_eq!(
+            cookie_named(&headers, "refresh_token").as_deref(),
+            Some("r")
+        );
+        assert_eq!(cookie_named(&headers, "sign"), None);
+        assert_eq!(
+            cookie("sign_in", "v", 600, true),
+            "sign_in=v; HttpOnly; SameSite=Lax; Path=/; Max-Age=600; Secure"
+        );
     }
 }

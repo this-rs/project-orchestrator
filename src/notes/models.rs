@@ -12,119 +12,8 @@ use std::fmt;
 use std::str::FromStr;
 use uuid::Uuid;
 
-// ============================================================================
-// Core Enums
-// ============================================================================
-
-/// Type of knowledge note
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteType {
-    /// A rule or best practice to follow
-    Guideline,
-    /// A trap or pitfall to avoid
-    Gotcha,
-    /// An established pattern in the codebase
-    Pattern,
-    /// Temporary context (expires quickly)
-    Context,
-    /// A useful tip or suggestion
-    Tip,
-    /// A general observation
-    Observation,
-    /// A verifiable rule/assertion about the code
-    Assertion,
-    /// A Request for Comments (RFC) — lifecycle managed by Protocol FSM
-    Rfc,
-}
-
-impl fmt::Display for NoteType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Guideline => write!(f, "guideline"),
-            Self::Gotcha => write!(f, "gotcha"),
-            Self::Pattern => write!(f, "pattern"),
-            Self::Context => write!(f, "context"),
-            Self::Tip => write!(f, "tip"),
-            Self::Observation => write!(f, "observation"),
-            Self::Assertion => write!(f, "assertion"),
-            Self::Rfc => write!(f, "rfc"),
-        }
-    }
-}
-
-impl FromStr for NoteType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "guideline" => Ok(Self::Guideline),
-            "gotcha" => Ok(Self::Gotcha),
-            "pattern" => Ok(Self::Pattern),
-            "context" => Ok(Self::Context),
-            "tip" => Ok(Self::Tip),
-            "observation" => Ok(Self::Observation),
-            "assertion" => Ok(Self::Assertion),
-            "rfc" => Ok(Self::Rfc),
-            _ => Err(format!("Unknown note type: {}", s)),
-        }
-    }
-}
-
-/// Lifecycle status of a note
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteStatus {
-    /// Note is valid and active
-    #[default]
-    Active,
-    /// Code changed, note needs human review
-    NeedsReview,
-    /// Note hasn't been confirmed for a long time
-    Stale,
-    /// Note has been invalidated (code deleted, etc.)
-    Obsolete,
-    /// Note archived with history preserved
-    Archived,
-}
-
-impl fmt::Display for NoteStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Active => write!(f, "active"),
-            Self::NeedsReview => write!(f, "needs_review"),
-            Self::Stale => write!(f, "stale"),
-            Self::Obsolete => write!(f, "obsolete"),
-            Self::Archived => write!(f, "archived"),
-        }
-    }
-}
-
-impl FromStr for NoteStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "active" => Ok(Self::Active),
-            "needs_review" => Ok(Self::NeedsReview),
-            "stale" => Ok(Self::Stale),
-            "obsolete" => Ok(Self::Obsolete),
-            "archived" => Ok(Self::Archived),
-            _ => Err(format!("Unknown note status: {}", s)),
-        }
-    }
-}
-
-/// Importance level of a note
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteImportance {
-    Low,
-    #[default]
-    Medium,
-    High,
-    Critical,
-}
+/// The words of a note are those that the screens read.
+pub use po_contract::notes::{MemoryHorizon, NoteImportance, NoteScope, NoteStatus, NoteType};
 
 // ============================================================================
 // Author provenance
@@ -199,101 +88,6 @@ impl std::str::FromStr for NoteAuthorKind {
             "agent" => Ok(Self::Agent),
             "system" => Ok(Self::System),
             _ => Err(format!("Unknown note author kind: {}", s)),
-        }
-    }
-}
-
-// ============================================================================
-// Memory Horizon (biomimicry: Elun SleepSystem consolidation)
-// ============================================================================
-
-/// Memory horizon for multi-scale note lifecycle.
-///
-/// Inspired by Elun's `SleepSystem` — consolidation via experience replay.
-/// Notes are born with a horizon that determines their lifecycle:
-/// - Ephemeral: short-lived, auto-archived after 48h without reactivation
-/// - Operational: working knowledge, promoted on activation
-/// - Consolidated: permanent knowledge, core of the knowledge base
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryHorizon {
-    /// Short-lived notes (no project, ad-hoc observations).
-    /// Auto-archived after 48h without reactivation.
-    Ephemeral,
-    /// Working knowledge (project-scoped, active during task execution).
-    /// Promoted to Consolidated on high activation or manual confirmation.
-    #[default]
-    Operational,
-    /// Permanent knowledge (guidelines, patterns, critical gotchas).
-    /// Core of the knowledge base, never auto-archived.
-    Consolidated,
-}
-
-impl std::fmt::Display for MemoryHorizon {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ephemeral => write!(f, "ephemeral"),
-            Self::Operational => write!(f, "operational"),
-            Self::Consolidated => write!(f, "consolidated"),
-        }
-    }
-}
-
-impl std::str::FromStr for MemoryHorizon {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "ephemeral" => Ok(Self::Ephemeral),
-            "operational" => Ok(Self::Operational),
-            "consolidated" => Ok(Self::Consolidated),
-            _ => Err(anyhow::anyhow!("Invalid memory horizon: {}", s)),
-        }
-    }
-}
-
-impl NoteImportance {
-    /// Get the numeric weight for scoring (0.0 - 1.0)
-    pub fn weight(&self) -> f64 {
-        match self {
-            Self::Low => 0.3,
-            Self::Medium => 0.5,
-            Self::High => 0.8,
-            Self::Critical => 1.0,
-        }
-    }
-
-    /// Get the staleness decay multiplier (lower = decays slower)
-    pub fn decay_factor(&self) -> f64 {
-        match self {
-            Self::Critical => 0.5,
-            Self::High => 0.7,
-            Self::Medium => 1.0,
-            Self::Low => 1.3,
-        }
-    }
-}
-
-impl fmt::Display for NoteImportance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Low => write!(f, "low"),
-            Self::Medium => write!(f, "medium"),
-            Self::High => write!(f, "high"),
-            Self::Critical => write!(f, "critical"),
-        }
-    }
-}
-
-impl FromStr for NoteImportance {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "critical" => Ok(Self::Critical),
-            _ => Err(format!("Unknown importance level: {}", s)),
         }
     }
 }
@@ -467,58 +261,6 @@ impl EntityType {
             Self::File => "path",
             Self::Commit => "hash",
             _ => "id",
-        }
-    }
-}
-
-// ============================================================================
-// Scope
-// ============================================================================
-
-/// Hierarchical scope for a note
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", content = "path", rename_all = "snake_case")]
-pub enum NoteScope {
-    /// Applies to an entire workspace (propagates to all projects)
-    Workspace,
-    /// Applies to the entire project
-    Project,
-    /// Applies to a specific module
-    Module(String),
-    /// Applies to a specific file
-    File(String),
-    /// Applies to a specific function
-    Function(String),
-    /// Applies to a specific struct
-    Struct(String),
-    /// Applies to a specific trait
-    Trait(String),
-}
-
-impl NoteScope {
-    /// Get the scope level (higher = more specific)
-    /// Lower numbers are broader scope (workspace = -1, project = 0)
-    pub fn specificity(&self) -> i8 {
-        match self {
-            Self::Workspace => -1, // Broadest scope
-            Self::Project => 0,
-            Self::Module(_) => 1,
-            Self::File(_) => 2,
-            Self::Function(_) | Self::Struct(_) | Self::Trait(_) => 3,
-        }
-    }
-}
-
-impl fmt::Display for NoteScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Workspace => write!(f, "workspace"),
-            Self::Project => write!(f, "project"),
-            Self::Module(path) => write!(f, "module:{}", path),
-            Self::File(path) => write!(f, "file:{}", path),
-            Self::Function(name) => write!(f, "function:{}", name),
-            Self::Struct(name) => write!(f, "struct:{}", name),
-            Self::Trait(name) => write!(f, "trait:{}", name),
         }
     }
 }
@@ -1084,9 +826,15 @@ impl Note {
     /// prod ranking.)
     /// Falls back to stored energy if last_activated is None.
     pub fn computed_energy(&self) -> f64 {
+        self.computed_energy_at(Utc::now())
+    }
+
+    /// [`Self::computed_energy`] at a given instant (same formula): what a read that must
+    /// answer the same twice evaluates at, instead of the wall clock.
+    pub fn computed_energy_at(&self, now: DateTime<Utc>) -> f64 {
         match self.last_activated {
             Some(last) => {
-                let days_idle = (Utc::now() - last).num_seconds() as f64 / 86400.0;
+                let days_idle = (now - last).num_seconds() as f64 / 86400.0;
                 if days_idle <= 0.0 {
                     self.energy
                 } else {
@@ -1398,14 +1146,7 @@ pub struct CreateAnchorRequest {
     pub body_hash: Option<String>,
 }
 
-/// Request to update a note
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UpdateNoteRequest {
-    pub content: Option<String>,
-    pub importance: Option<NoteImportance>,
-    pub status: Option<NoteStatus>,
-    pub tags: Option<Vec<String>>,
-}
+pub use po_contract::notes::NoteChanged as UpdateNoteRequest;
 
 /// Request to link a note to an entity
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1423,7 +1164,7 @@ pub struct NoteFilters {
     pub note_type: Option<Vec<NoteType>>,
     /// Filter by importance
     pub importance: Option<Vec<NoteImportance>>,
-    /// Filter by tags (any match)
+    /// Filter by tags: those that have them all
     pub tags: Option<Vec<String>>,
     /// Filter by scope type
     pub scope_type: Option<String>,

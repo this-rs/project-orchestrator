@@ -1,0 +1,117 @@
+name: T02 lot 1
+
+# Sélecteur des corpus T02 (lot 1 : port de lecture scopée des tâches). Il est SÉPARÉ de ci.yml
+# à dessein : il ne change aucune étape, aucun cache ni aucune matrice des autres voies (P02, C03,
+# les jobs de ci.yml), il n'existe que pour les fichiers T02, et il a son groupe de concurrence.
+#
+# La liste des corpus et leurs totaux exacts ne sont écrits que dans scripts/t02-selecteur.sh : ce
+# fichier ne fait que l'appeler, comme le fait un développeur en local.
+#
+# Aucune route n'est montée : le drapeau PO_THIS_MOUNT doit être absent (le script refuse sinon),
+# et aucun témoin de ce lot n'appelle create_router_with_plan_framework. La couche REST est un lot
+# séparé.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main, "integ/**", "consolidation/**"]
+    paths:
+      - src/api/this_task_descripteur.rs
+      - src/neo4j/task.rs
+      - src/neo4j/traits.rs
+      - src/neo4j/mod.rs
+      - src/neo4j/impl_graph_store.rs
+      - src/obrain/task.rs
+      - src/obrain/plan.rs
+      - tests/t02_*.rs
+      - tests/common/throwaway.rs
+      - scripts/t02-*.sh
+      - .github/workflows/t02-lot1.yml
+  workflow_dispatch:
+    inputs:
+      neo4j:
+        description: "Add the disposable Neo4j witness: a fresh docker container on a free local port, removed at the end"
+        type: boolean
+        default: false
+
+concurrency:
+  group: t02-lot1-${{ github.event_name == 'pull_request' && github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CACHE_VERSION: v2
+
+jobs:
+  corpora:
+    name: T02 Rust corpora (5)
+    runs-on: ubuntu-latest
+    # MESURÉ (run 46241620687, tête 411cba314) : le job a duré 44 min 32 s pour un
+    # plafond de 45 min, dont 43 min 57 s de COMPILATION à froid dans le seul corpus
+    # `port` (1,5 s de tests) et 2 à 5 s par corpus suivant. Le journal dit
+    # « No cache found. » : la clé `ci-obrain-*` de cette voie n'est jamais écrite
+    # (`save-if: false`, et aucun cache de ce nom n'existe), donc elle ne restaure
+    # rien. Relever le plafond ne corrige pas la cause : il retire le risque de
+    # rouge dû au bruit machine pendant qu'on mesure le cache séparément. Marge
+    # retenue : 60 min, soit ~35 % au-dessus du pire relevé.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      # Restores the obrain lane's dependency cache, never writes it (only main does).
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: The mount flag is absent
+        run: test -z "${PO_THIS_MOUNT:-}"
+
+      - name: Run the five T02 corpora
+        run: scripts/t02-selecteur.sh all
+
+  neo4j-jetable:
+    name: T02 disposable Neo4j witness
+    # Explicit only: never on a pull request, never in the cold run. The WITNESS owns its
+    # instance (`tests/common/throwaway.rs`): Docker picks a dynamic host port on loopback, a
+    # random label is read back by `docker inspect`, emptiness (nodes, relationships,
+    # constraints) is proved before any write, and the container is removed on drop. No
+    # password, no caller-supplied URI, no existing database named.
+    if: github.event_name == 'workflow_dispatch' && inputs.neo4j
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: Run the disposable Neo4j witness
+        # The frozen mirror, when the repository variable is set; empty falls back to
+        # the local image name inside the witness.
+        env:
+          PO_THROWAWAY_NEO4J_IMAGE: ${{ vars.T02_NEO4J_IMAGE }}
+        run: scripts/t02-selecteur.sh neo4j

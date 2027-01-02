@@ -92,19 +92,17 @@ impl AttentionSubject {
     }
 }
 
-impl CrudEvent {
-    /// Raw `attention_changed` event (before coalescing / enrichment).
-    pub fn attention_changed(subject: &AttentionSubject, reason: AttentionReason) -> Self {
-        CrudEvent::new(
-            EntityType::AttentionChanged,
-            CrudAction::Updated,
-            subject.id(),
-        )
-        .with_payload(serde_json::json!({
-            subject.id_key(): subject.id(),
-            "reasons": [reason.as_str()],
-        }))
-    }
+/// Raw `attention_changed` event (before coalescing / enrichment).
+pub fn attention_changed(subject: &AttentionSubject, reason: AttentionReason) -> CrudEvent {
+    CrudEvent::new(
+        EntityType::AttentionChanged,
+        CrudAction::Updated,
+        subject.id(),
+    )
+    .with_payload(serde_json::json!({
+        subject.id_key(): subject.id(),
+        "reasons": [reason.as_str()],
+    }))
 }
 
 /// Emit an `attention_changed` through `emitter` (fire-and-forget).
@@ -114,7 +112,7 @@ pub fn notify_attention(
     reason: AttentionReason,
 ) {
     if let Some(e) = emitter {
-        e.emit(CrudEvent::attention_changed(&subject, reason));
+        e.emit(attention_changed(&subject, reason));
     }
 }
 
@@ -379,7 +377,7 @@ mod tests {
 
     #[test]
     fn payload_never_contains_free_text() {
-        let ev = CrudEvent::attention_changed(
+        let ev = attention_changed(
             &AttentionSubject::Session("s1".into()),
             AttentionReason::PermissionRequest,
         );

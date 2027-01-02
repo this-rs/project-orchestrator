@@ -1,0 +1,119 @@
+"""Negative controls for the upgrade oracle. The browser and migration gates run separately."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from urllib.parse import parse_qs, urlparse
+
+from upgrade import check_anchors, check_pages, marker, partial_copy, stop_during_copy, v20_command
+
+
+class Interruption(unittest.TestCase):
+    def test_kill_the_child_only_after_it_has_written_to_the_staging_area(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = ("from pathlib import Path; import time; "
+                      "p=Path('.obrain.po-copy'); p.mkdir(); (p/'data').write_text('partial'); time.sleep(10)")
+            with subprocess.Popen([sys.executable, "-c", script], cwd=root) as process:
+                stop_during_copy(process, root)
+            self.assertEqual((partial_copy(root) / "data").read_text(), "partial")
+
+    def test_a_completed_copy_is_never_counted_as_an_interruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "obrain").mkdir()
+            (root / "obrain" / ".po-migration-done").touch()
+            with subprocess.Popen([sys.executable, "-c", "pass"]) as process:
+                with self.assertRaisesRegex(AssertionError, "did not observe"):
+                    stop_during_copy(process, root)
+                self.assertEqual(process.wait(), 0)
+
+
+class Anchors(unittest.TestCase):
+    def test_compare_target_type_id_and_multiplicity_independent_of_order(self):
+        task = dict(entity_type="task", entity_id="a")
+        plan = dict(entity_type="plan", entity_id="b")
+        wanted = [task, plan]
+        check_anchors(dict(id="n", anchors=[plan, dict(task, last_verified="later")]), wanted)
+        for wrong in ([], [task], [task, task], [plan, task, task],
+                      [task, dict(plan, entity_id="c")], [plan, dict(task, entity_type="plan")]):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(AssertionError, "wrong anchors"):
+                check_anchors(dict(id="n", anchors=wrong), wanted)
+
+
+class PreviousRelease(unittest.TestCase):
+    def test_v20_cannot_bind_on_the_host_or_use_a_host_database(self):
+        root, binary = Path("/tmp/fixture"), Path("/tmp/release/orchestrator")
+        with self.assertRaisesRegex(AssertionError, "private network"):
+            v20_command(root, binary, 15000, None)
+        cmd = v20_command(root, binary, 15000, "fixture-net")
+        self.assertEqual(cmd[cmd.index("--network") + 1], "fixture-net")
+        self.assertEqual(cmd[cmd.index("--publish") + 1], "127.0.0.1:15000:8080")
+        self.assertIn("NEO4J_URI=bolt://graph:7687", cmd)
+        self.assertIn("MEILISEARCH_URL=http://search:7700", cmd)
+        self.assertEqual(cmd[cmd.index("--entrypoint") + 1], str(binary))
+
+
+class Pages(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(id=str(n), project_id="fixture", content=str(n), status="active",
+                          tags=["upgrade"], note_type="tip" if n % 2 else "gotcha") for n in range(17)]
+        self.expected = {row["id"]: dict(row) for row in self.rows}
+        self.revisions = ["first"] * 3
+
+    def read(self, url):
+        query = parse_qs(urlparse(url).query)
+        start = int(query["offset"][0])
+        limit = int(query["limit"][0])
+        rows = [n for n in self.rows if n["note_type"] in query.get("note_type", ["tip", "gotcha"])]
+        return dict(total=len(rows), items=rows[start:start + limit], revision=self.revisions[start // limit])
+
+    def test_all_pages_and_filtered_pages(self):
+        for kind in ("", "tip"):
+            check_pages(self.read, self.expected, kind, True)
+
+    def test_equal_totals_and_duplicate_across_pages(self):
+        self.rows[7] = self.rows[6]
+        with self.assertRaisesRegex(AssertionError, "duplicated"):
+            check_pages(self.read, self.expected, "", True)
+
+    def test_content_changed_at_constant_total(self):
+        self.rows[11]["content"] = "stale"
+        with self.assertRaisesRegex(AssertionError, "changed"):
+            check_pages(self.read, self.expected, "", False)
+
+    def test_revision_changed_in_last_page(self):
+        self.revisions[-1] = "later"
+        with self.assertRaisesRegex(AssertionError, "mixed snapshots"):
+            check_pages(self.read, self.expected, "", True)
+
+    def test_missing_filtered_member(self):
+        self.rows[7]["note_type"] = "gotcha"
+        with self.assertRaisesRegex(AssertionError, "wrong total"):
+            check_pages(self.read, self.expected, "tip", True)
+
+
+class Return(unittest.TestCase):
+    def test_empty_graph_and_missing_index_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            data = dict(source="obrain", target="default", verified_at="now",
+                        nodes={"Note": 0}, relationships={"HAS": 1},
+                        given_to={"neo4j": "returned", "documents": 0})
+            file = Path(directory) / ".po-returned"
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "empty verification"):
+                marker(file.parent, False)
+            data["nodes"]["Note"] = 1
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "indexed documents"):
+                marker(file.parent, False)
+            data["given_to"]["documents"] = 10
+            file.write_text(json.dumps(data))
+            with self.assertRaisesRegex(AssertionError, "notes index"):
+                marker(file.parent, False)
+
+
+if __name__ == "__main__":
+    unittest.main()

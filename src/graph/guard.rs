@@ -169,6 +169,12 @@ impl Cooldown {
         }
     }
 
+    /// The clock of `key` restarts, for what runs whatever it says.
+    pub fn restart(&self, key: Uuid) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.insert(key, Instant::now());
+    }
+
     /// Whether `key` may run now; when true, the clock restarts.
     pub fn try_start(&self, key: Uuid) -> bool {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());

@@ -33,6 +33,16 @@ pub enum Standing {
     Retracted,
 }
 
+impl Standing {
+    pub fn name(self) -> &'static str {
+        match self {
+            Standing::Valid => "valid",
+            Standing::ToRevalidate => "to_revalidate",
+            Standing::Retracted => "retracted",
+        }
+    }
+}
+
 /// One recorded change to the network, with its cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalEntry {
@@ -95,14 +105,24 @@ impl Change {
     }
 }
 
+/// Why a change is refused, for what it asks: every store says it with this type. Any other error is a fault of the base.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RevisionError {
     #[error("unknown node {0}")]
     UnknownNode(Uuid),
+    #[error("premises not in the graph: {}", listed(.0))]
+    MissingPremises(Vec<Uuid>),
+    #[error("the conversation that concludes is not in the graph: {0}")]
+    MissingProducer(Uuid),
     #[error("node {0} already exists")]
     Duplicate(Uuid),
     #[error("a contradiction needs two different nodes")]
     SelfContradiction,
+}
+
+fn listed(ids: &[Uuid]) -> String {
+    let ids: Vec<String> = ids.iter().map(Uuid::to_string).collect();
+    ids.join(", ")
 }
 
 #[derive(Debug, Default)]

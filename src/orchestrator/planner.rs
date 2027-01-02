@@ -3,6 +3,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
+use crate::graph::impact::is_test;
 use crate::meilisearch::SearchStore;
 use crate::neo4j::models::{StepNode as StepNodeModel, StepStatus};
 use crate::neo4j::GraphStore;
@@ -977,11 +978,13 @@ impl ImplementationPlanner {
         dependents_map: &HashMap<String, Vec<String>>,
         community_peers_map: &HashMap<String, Vec<String>>,
         project_id: Uuid,
+        root: &str,
     ) -> Result<ModificationDag> {
         let _zone_files: HashSet<String> = zones.iter().map(|z| z.file_path.clone()).collect();
 
         // Fetch project percentiles once for GDS-based risk scoring (best-effort)
-        let percentiles = self.neo4j.get_project_percentiles(project_id).await.ok();
+        let percentiles = self.neo4j.get_project_percentiles(project_id, "file");
+        let percentiles = percentiles.await.ok();
 
         // Build nodes for all zone files
         let mut nodes: HashMap<String, DagNode> = HashMap::new();
@@ -1004,7 +1007,7 @@ impl ImplementationPlanner {
             let dependents_count = deps.len();
             let test_files: Vec<String> = deps
                 .iter()
-                .filter(|p| p.contains("test"))
+                .filter(|path| is_test(path, Some(root)))
                 .cloned()
                 .collect();
 
@@ -1276,17 +1279,20 @@ impl ImplementationPlanner {
         levels
     }
 
-    /// Generate a human-readable description for a phase based on its files.
-    fn generate_phase_description(files: &[String]) -> String {
+    /// Generate a human-readable description for a phase, from the names of its files in `root`, the directory of the
+    /// project: what is above says nothing of them.
+    fn generate_phase_description(files: &[String], root: &str) -> String {
+        let says =
+            |file: &String, word: &str| file.strip_prefix(root).unwrap_or(file).contains(word);
         if files.len() == 1 {
             let file = &files[0];
             let basename = file.rsplit('/').next().unwrap_or(file);
             format!("Modify {}", basename)
-        } else if files.iter().all(|f| f.contains("test")) {
+        } else if files.iter().all(|f| is_test(f, Some(root))) {
             "Update test files".to_string()
-        } else if files.iter().all(|f| f.contains("model")) {
+        } else if files.iter().all(|f| says(f, "model")) {
             "Update data models".to_string()
-        } else if files.iter().any(|f| f.contains("handler")) {
+        } else if files.iter().any(|f| says(f, "handler")) {
             "Update handlers and endpoints".to_string()
         } else {
             format!("Modify {} files in parallel", files.len())
@@ -1365,11 +1371,11 @@ impl ImplementationPlanner {
     /// Uses community-aware grouping: files from independent communities
     /// become separate parallel branches, while same-community or
     /// cross-dependent files are grouped together.
-    fn compute_phases(levels: &[Vec<String>], dag: &ModificationDag) -> Vec<Phase> {
+    fn compute_phases(levels: &[Vec<String>], dag: &ModificationDag, root: &str) -> Vec<Phase> {
         let mut phases = Vec::new();
 
         for (i, level) in levels.iter().enumerate() {
-            let description = Self::generate_phase_description(level);
+            let description = Self::generate_phase_description(level, root);
 
             if level.len() == 1 {
                 // Single node — sequential phase
@@ -1538,7 +1544,9 @@ impl ImplementationPlanner {
             project_id: Some(project_id),
         };
 
-        let plan_node = self.plan_manager.create_plan(create_req, "planner").await?;
+        let created = self.plan_manager.create_plan(create_req, "planner").await?;
+        let (plan_node, events) = created;
+        self.plan_manager.tell(events);
         let plan_id = plan_node.id;
 
         // Link to project
@@ -1571,7 +1579,8 @@ impl ImplementationPlanner {
                 estimated_minutes: None,
             };
 
-            let task_node = self.plan_manager.add_task(plan_id, task_req).await?;
+            let (task_node, events) = self.plan_manager.add_task(plan_id, task_req).await?;
+            self.plan_manager.tell(events);
 
             // Create steps — granularity adapts to scaffolding level
             let mut step_order = 0u32;
@@ -1594,7 +1603,8 @@ impl ImplementationPlanner {
                     execution_context: None,
                     persona: None,
                 };
-                self.plan_manager.add_step(task_node.id, &step).await?;
+                let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                self.plan_manager.tell([event]);
             } else if phase.parallel {
                 for branch in &phase.branches {
                     let step = StepNodeModel {
@@ -1609,7 +1619,8 @@ impl ImplementationPlanner {
                         execution_context: None,
                         persona: None,
                     };
-                    self.plan_manager.add_step(task_node.id, &step).await?;
+                    let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                    self.plan_manager.tell([event]);
                     step_order += 1;
                 }
             } else {
@@ -1637,7 +1648,8 @@ impl ImplementationPlanner {
                         execution_context: None,
                         persona: None,
                     };
-                    self.plan_manager.add_step(task_node.id, &step).await?;
+                    let event = self.plan_manager.add_step(task_node.id, &step).await?;
+                    self.plan_manager.tell([event]);
                     step_order += 1;
                 }
             }
@@ -1691,6 +1703,9 @@ impl ImplementationPlanner {
         let (dependents_map, _imports_map, community_peers_map) =
             self.expand_dependencies(&zones, request.project_id).await?;
 
+        let policy = self.neo4j.path_policy(request.project_id).await?;
+        let root = policy.stored_root();
+
         // Step 3: Build DAG (with GDS risk scoring)
         let dag = self
             .build_dag(
@@ -1698,6 +1713,7 @@ impl ImplementationPlanner {
                 &dependents_map,
                 &community_peers_map,
                 request.project_id,
+                root,
             )
             .await?;
 
@@ -1705,7 +1721,7 @@ impl ImplementationPlanner {
         let levels = Self::topological_sort(&dag);
 
         // Step 5: Compute phases
-        let phases = Self::compute_phases(&levels, &dag);
+        let phases = Self::compute_phases(&levels, &dag, root);
 
         // Step 6: Collect notes
         let notes = self.collect_notes(&dag).await;
@@ -2125,14 +2141,18 @@ mod tests {
         let (dependents_map, _, community_peers_map) =
             planner.expand_dependencies(&zones, pid).await.unwrap();
         let dag = planner
-            .build_dag(&zones, &dependents_map, &community_peers_map, pid)
+            .build_dag(&zones, &dependents_map, &community_peers_map, pid, "")
             .await
             .unwrap();
 
         assert_eq!(dag.nodes.len(), 3);
         // models.rs → handlers.rs (handlers imports models)
         // handlers.rs → routes.rs (routes imports handlers)
-        assert_eq!(dag.edges.len(), 2);
+        // models.rs → routes.rs (through handlers)
+        assert_eq!(dag.edges.len(), 3);
+        assert!(dag
+            .edges
+            .contains(&("src/models.rs".to_string(), "src/routes.rs".to_string())));
         assert!(dag
             .edges
             .contains(&("src/models.rs".to_string(), "src/handlers.rs".to_string())));
@@ -2155,7 +2175,7 @@ mod tests {
         let (dependents_map, _, community_peers_map) =
             planner.expand_dependencies(&zones, pid).await.unwrap();
         let dag = planner
-            .build_dag(&zones, &dependents_map, &community_peers_map, pid)
+            .build_dag(&zones, &dependents_map, &community_peers_map, pid, "")
             .await
             .unwrap();
 
@@ -2219,7 +2239,7 @@ mod tests {
         let (dependents_map, _, community_peers_map) =
             planner.expand_dependencies(&zones, pid).await.unwrap();
         let dag = planner
-            .build_dag(&zones, &dependents_map, &community_peers_map, pid)
+            .build_dag(&zones, &dependents_map, &community_peers_map, pid, "")
             .await
             .unwrap();
 
@@ -2328,7 +2348,7 @@ mod tests {
             edges: vec![("a.rs".to_string(), "b.rs".to_string())],
         };
         let levels = vec![vec!["a.rs".to_string()], vec!["b.rs".to_string()]];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
 
         assert_eq!(phases.len(), 2);
         assert!(!phases[0].parallel);
@@ -2367,7 +2387,7 @@ mod tests {
             vec!["a.rs".to_string()],
             vec!["b.rs".to_string(), "c.rs".to_string()],
         ];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
 
         assert_eq!(phases.len(), 2);
         assert!(!phases[0].parallel);
@@ -2436,7 +2456,7 @@ mod tests {
 
         // Compute phases — should produce parallel branches
         let levels = vec![level];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
         assert_eq!(phases.len(), 1);
         assert!(
             phases[0].parallel,
@@ -2491,7 +2511,7 @@ mod tests {
 
         // Compute phases — single group → not parallel
         let levels = vec![level];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
         assert_eq!(phases.len(), 1);
         assert!(
             !phases[0].parallel,
@@ -2541,7 +2561,7 @@ mod tests {
 
         // Compute phases — 3 groups → parallel with 3 branches
         let levels = vec![level];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
         assert_eq!(phases.len(), 1);
         assert!(
             phases[0].parallel,
@@ -2609,7 +2629,7 @@ mod tests {
 
         // Compute phases — single group → not parallel
         let levels = vec![level];
-        let phases = ImplementationPlanner::compute_phases(&levels, &dag);
+        let phases = ImplementationPlanner::compute_phases(&levels, &dag, "");
         assert_eq!(phases.len(), 1);
         assert!(
             !phases[0].parallel,
@@ -3059,7 +3079,7 @@ mod tests {
         let (dependents_map, _, community_peers_map) =
             planner.expand_dependencies(&zones, pid).await.unwrap();
         let dag = planner
-            .build_dag(&zones, &dependents_map, &community_peers_map, pid)
+            .build_dag(&zones, &dependents_map, &community_peers_map, pid, "")
             .await
             .unwrap();
 
@@ -3090,7 +3110,7 @@ mod tests {
         let (dependents_map, _, community_peers_map) =
             planner.expand_dependencies(&zones, pid).await.unwrap();
         let dag = planner
-            .build_dag(&zones, &dependents_map, &community_peers_map, pid)
+            .build_dag(&zones, &dependents_map, &community_peers_map, pid, "")
             .await
             .unwrap();
 

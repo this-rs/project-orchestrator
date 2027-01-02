@@ -1,0 +1,199 @@
+name: Le prochain PO pour un Mac
+
+# L'archive que l'on pose sur un Mac à côté du PO qui sert (scripts/launchd/po-next.sh) : Obrain, les écrans en Leptos,
+# les outils d'une session native. Ici plutôt que sur le Mac, qui n'a rien à compiler. Elle est posée, essayée, mise à
+# jour et enlevée avant d'être rendue. À la demande, par l'étiquette `po-next-mac` sur une PR.
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main, "consolidation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  # Celui de `ci.yml`.
+  NEO4J_VERSION: 5.26.31
+  NEO4J_URI: bolt://127.0.0.1:17687
+  MEILISEARCH_VERSION: v1.34.3
+  MEILISEARCH_URL: http://127.0.0.1:17700
+  MEILISEARCH_KEY: la-cle-de-l-autre-po
+
+jobs:
+  ecrans:
+    name: Les écrans
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'po-next-mac'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # La branche telle qu'elle est : ce qui a été compilé d'elle sert encore quand le tronc a bougé.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: ./.github/actions/trunk
+      - name: Compiler les écrans en Leptos
+        working-directory: front
+        run: trunk build --release --locked --dist "$RUNNER_TEMP/ecrans/next"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-ecrans
+          path: ${{ runner.temp }}/ecrans
+          retention-days: 7
+          if-no-files-found: error
+
+  # Un seul Mac pour tout : il en manque souvent, et trois travaux l'attendaient trois fois. Ce qui est compilé est gardé
+  # aussitôt, avant tout le reste : un réseau qui tombe à la fin, ou un script corrigé, ne fait pas recommencer une heure.
+  # Demandé aux deux réserves de GitHub, qui ne sont pas à court en même temps : la première qui répond rend l'archive, et
+  # l'autre la confirme sur son système.
+  archive:
+    name: L'archive, posée puis enlevée (${{ matrix.mac }})
+    needs: ecrans
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 180
+    steps:
+      # Avec l'histoire : le dépôt sert de projet à l'essai, et ses commits sont lus.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 200
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Ce qui a déjà été compilé
+        id: cles
+        run: |
+          echo "nexus=$(sed -n 's/^nexus-claude = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+          mkdir -p tout/bin
+      - id: serveur
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            tout/bin/orchestrator
+            tout/bin/mcp_server
+          key: po-next-serveur-${{ hashFiles('src/**', 'crates/**', 'vendor/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+      - id: outils
+        uses: actions/cache/restore@v6
+        with:
+          path: tout/bin/nexus-tools
+          key: po-next-outils-${{ steps.cles.outputs.nexus }}-${{ hashFiles('scripts/build-nexus-tools.sh') }}
+
+      - name: Compiler le serveur
+        if: steps.serveur.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release --locked --features obrain-backend --bin orchestrator --bin mcp_server
+          cp target/release/orchestrator target/release/mcp_server tout/bin/
+      - if: steps.serveur.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            tout/bin/orchestrator
+            tout/bin/mcp_server
+          key: ${{ steps.serveur.outputs.cache-primary-key }}
+
+      - name: Compiler les outils des sessions natives
+        if: steps.outils.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-nexus-tools.sh "$RUNNER_TEMP/nexus-tools" --target aarch64-apple-darwin --target-dir target/nexus-tools
+          cp "$RUNNER_TEMP/nexus-tools/bin/nexus-tools" tout/bin/
+      - if: steps.outils.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: tout/bin/nexus-tools
+          key: ${{ steps.outils.outputs.cache-primary-key }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: po-next-ecrans
+          path: tout/ecrans
+      - name: Assembler
+        env:
+          VERSION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          scripts/launchd/fabriquer-po-next.sh --assembler tout "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          cat po-next/version
+          tar czf po-next-mac.tar.gz po-next
+          ls -lh po-next-mac.tar.gz po-next/bin
+
+      # Celle que l'on peut prendre pendant qu'elle s'essaie, et chercher ce qui manque si l'essai échoue.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: po-next-mac-a-l-essai
+          path: ${{ runner.temp }}/po-next-mac.tar.gz
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+      # Ils jouent la base de l'autre PO. 17687 et 17700 ne sont les ports de rien qui serve.
+      - name: Un Neo4j
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://dist.neo4j.org/neo4j-community-$NEO4J_VERSION-unix.tar.gz" | tar xz
+          mv "neo4j-community-$NEO4J_VERSION" neo4j
+          # Un réglage dit deux fois est refusé, et celui-ci l'est déjà.
+          sed -i '' '/^server\.http\.enabled=/d' neo4j/conf/neo4j.conf
+          cat >> neo4j/conf/neo4j.conf <<'CONF'
+          dbms.security.auth_enabled=false
+          server.bolt.listen_address=127.0.0.1:17687
+          server.http.enabled=false
+          server.memory.heap.max_size=1g
+          server.memory.pagecache.size=256m
+          CONF
+          export JAVA_HOME="$JAVA_HOME_21_arm64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          neo4j/bin/neo4j start
+          for _ in $(seq 60); do
+            neo4j/bin/cypher-shell -a "$NEO4J_URI" 'RETURN 1' > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          tail -50 neo4j/logs/*.log; exit 1
+
+      - name: Un Meilisearch
+        run: |
+          mkdir -p "$RUNNER_TEMP/meilisearch"
+          cd "$RUNNER_TEMP/meilisearch"
+          if curl -fsSL -o meilisearch "https://github.com/meilisearch/meilisearch/releases/download/$MEILISEARCH_VERSION/meilisearch-macos-apple-silicon"; then
+            chmod +x meilisearch
+          else
+            brew install meilisearch
+            ln -sf "$(brew --prefix)/bin/meilisearch" meilisearch
+          fi
+          nohup ./meilisearch --no-analytics --http-addr 127.0.0.1:17700 --master-key "$MEILISEARCH_KEY" > meilisearch.log 2>&1 &
+          for _ in $(seq 30); do curl -sf "$MEILISEARCH_URL/health" > /dev/null && exit 0; sleep 1; done
+          tail -50 meilisearch.log; exit 1
+
+      - name: Poser, lire un projet, montrer une copie, mettre à jour, enlever
+        run: scripts/launchd/essai-po-next.sh "$RUNNER_TEMP/po-next-mac.tar.gz" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/neo4j"
+
+      - name: Ce qu'il a dit
+        if: failure()
+        run: tail -200 ~/.po-next/console.log ~/.Trash/po-next*/console.log 2> /dev/null || true
+
+      # Un réseau qui manque une minute ne perd pas l'archive.
+      - id: rendre
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: po-next-mac
+          path: ${{ runner.temp }}/po-next-mac.tar.gz
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      - if: steps.rendre.outcome == 'failure'
+        run: sleep 90
+      - if: steps.rendre.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: po-next-mac
+          path: ${{ runner.temp }}/po-next-mac.tar.gz
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error

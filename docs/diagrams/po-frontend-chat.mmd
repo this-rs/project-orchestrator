@@ -73,8 +73,8 @@ flowchart TD
         L5["⚓ couplage Claude Code"]
     end
 
-    BACKEND_WS["⚪ backend ws_chat_handler.rs<br/>/ws/chat/{id}?last_event=N"]
-    BACKEND_REST["⚪ backend chat_handlers.rs<br/>/api/chat/*"]
+    BACKEND_WS["⚪ backend modules/live/conversation.rs<br/>/ws/chat/{id}?last_event=N"]
+    BACKEND_REST["⚪ backend modules/chats/<br/>/api/chat/*"]
 
     subgraph transport["Transport — services/chatWebSocket.ts, wsAdapter.ts"]
         direction TB

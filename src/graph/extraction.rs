@@ -20,6 +20,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::models::{CodeEdge, CodeEdgeType, CodeGraph, CodeNode, CodeNodeType, FabricWeights};
+
+/// The edges in one order, whatever the store gave them in: the communities depend on it.
+fn sorted(mut edges: Vec<(String, String)>) -> Vec<(String, String)> {
+    edges.sort_unstable();
+    edges
+}
+
 /// Parse a qualified function ID of the form `"file_path:function_name:index"`
 /// into `(Some(file_path), function_name)`.
 ///
@@ -75,7 +82,7 @@ impl GraphExtractor {
         }
 
         // 2. Fetch all import edges in bulk
-        let edges = self.store.get_project_import_edges(project_id).await?;
+        let edges = sorted(self.store.get_project_import_edges(project_id).await?);
 
         for (source, target) in &edges {
             // Only add edges where both nodes exist (robustness)
@@ -92,7 +99,7 @@ impl GraphExtractor {
         }
 
         // 3. Fetch EXTENDS edges (class inheritance)
-        let extends_edges = self.store.get_project_extends_edges(project_id).await?;
+        let extends_edges = sorted(self.store.get_project_extends_edges(project_id).await?);
         for (source, target) in &extends_edges {
             if graph.get_index(source).is_some() && graph.get_index(target).is_some() {
                 graph.add_edge(
@@ -107,7 +114,7 @@ impl GraphExtractor {
         }
 
         // 4. Fetch IMPLEMENTS edges (interface/protocol implementation)
-        let implements_edges = self.store.get_project_implements_edges(project_id).await?;
+        let implements_edges = sorted(self.store.get_project_implements_edges(project_id).await?);
         for (source, target) in &implements_edges {
             if graph.get_index(source).is_some() && graph.get_index(target).is_some() {
                 graph.add_edge(
@@ -164,7 +171,7 @@ impl GraphExtractor {
         }
 
         // 2. Layer 1: IMPORTS edges (structural)
-        let import_edges = self.store.get_project_import_edges(project_id).await?;
+        let import_edges = sorted(self.store.get_project_import_edges(project_id).await?);
         for (source, target) in &import_edges {
             if graph.get_index(source).is_some() && graph.get_index(target).is_some() {
                 graph.add_edge(
@@ -228,6 +235,7 @@ impl GraphExtractor {
         // 4. Layer 3: EXTENDS (class inheritance, very strong coupling)
         match self.store.get_project_extends_edges(project_id).await {
             Ok(extends_edges) => {
+                let extends_edges = sorted(extends_edges);
                 for (source, target) in &extends_edges {
                     if graph.get_index(source).is_some() && graph.get_index(target).is_some() {
                         graph.add_edge(
@@ -250,6 +258,7 @@ impl GraphExtractor {
         // 5. Layer 4: IMPLEMENTS (interface implementation, strong coupling)
         match self.store.get_project_implements_edges(project_id).await {
             Ok(implements_edges) => {
+                let implements_edges = sorted(implements_edges);
                 for (source, target) in &implements_edges {
                     if graph.get_index(source).is_some() && graph.get_index(target).is_some() {
                         graph.add_edge(
@@ -311,7 +320,7 @@ impl GraphExtractor {
     /// (they have no edges and would be isolated nodes with no analytics value).
     pub async fn extract_function_graph(&self, project_id: Uuid) -> Result<CodeGraph> {
         // Fetch all call edges in bulk
-        let edges = self.store.get_project_call_edges(project_id).await?;
+        let edges = sorted(self.store.get_project_call_edges(project_id).await?);
 
         // Build the graph: nodes are discovered from edges
         let mut graph = CodeGraph::with_capacity(edges.len(), edges.len());

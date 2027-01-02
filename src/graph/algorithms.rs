@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::neo4j::models::CoChangePair;
+
 use super::models::{
     AnalysisProfile, AnalyticsConfig, CodeGraph, CodeHealthReport, CommunityInfo, ComponentInfo,
     ComputeAllResult, ComputeMode, DistributionSummary, GrailConfig, GrailStats, GraphAnalytics,
@@ -143,7 +145,8 @@ pub fn betweenness_centrality(graph: &CodeGraph) -> HashMap<String, f64> {
     let mut result = HashMap::with_capacity(g.node_count());
     for idx in g.node_indices() {
         let node = &g[idx];
-        let score = scores[idx.index()].unwrap_or(0.0);
+        // Summed in parallel: the last bits depend on who came first, and would rank equal nodes.
+        let score = (scores[idx.index()].unwrap_or(0.0) * 1e12).round() / 1e12;
         result.insert(node.id.clone(), score);
     }
     result
@@ -324,7 +327,9 @@ pub fn louvain_communities(
                 let insert_cost = w_to_target / m2 - resolution * ki * sigma_tot_target / (m2 * m2);
                 let gain = insert_cost - remove_cost;
 
-                if gain > best_gain {
+                // Of two equal gains, the lowest community: the map gives them in an order of its own.
+                let tie = gain == best_gain && best_comm != current_comm && target_comm < best_comm;
+                if gain > best_gain || tie {
                     best_gain = gain;
                     best_comm = target_comm;
                 }
@@ -380,7 +385,7 @@ pub fn louvain_communities(
             }
         })
         .collect();
-    communities.sort_by_key(|c| std::cmp::Reverse(c.size));
+    communities.sort_by_key(|c| (std::cmp::Reverse(c.size), c.id));
 
     // Calculate modularity
     let modularity = compute_modularity(&community, &adj, &node_strengths, total_weight);
@@ -799,7 +804,7 @@ pub fn connected_components(graph: &CodeGraph) -> (HashMap<String, u32>, Vec<Com
             members,
         })
         .collect();
-    components.sort_by_key(|c| std::cmp::Reverse(c.size));
+    components.sort_by_key(|c| (std::cmp::Reverse(c.size), c.id));
 
     (node_map, components)
 }
@@ -821,7 +826,7 @@ pub fn compute_health(
         .iter()
         .map(|(id, m)| (id.clone(), m.in_degree + m.out_degree))
         .collect();
-    degrees.sort_by_key(|(_, d)| std::cmp::Reverse(*d));
+    degrees.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let god_functions = if !degrees.is_empty() {
         let threshold_idx =
@@ -861,7 +866,9 @@ pub fn compute_health(
         .collect();
 
     // --- Coupling scores ---
-    let clustering_vals: Vec<f64> = metrics.values().map(|m| m.clustering_coefficient).collect();
+    let mut clustering_vals: Vec<f64> =
+        metrics.values().map(|m| m.clustering_coefficient).collect();
+    clustering_vals.sort_unstable_by(f64::total_cmp);
     let avg_coupling = if !clustering_vals.is_empty() {
         clustering_vals.iter().sum::<f64>() / clustering_vals.len() as f64
     } else {
@@ -1258,7 +1265,7 @@ pub fn structural_dna(
 
     // Select K anchor nodes (top-K PageRank)
     let mut scored: Vec<(&String, &f64)> = pagerank_scores.iter().collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
     let anchors: Vec<NodeIndex> = scored
         .iter()
         .take(k)
@@ -1308,14 +1315,12 @@ pub fn structural_dna(
             .filter(|d| *d < f64::MAX)
             .fold(0.0f64, f64::max);
 
-        if max_dist > 0.0 {
-            for dna in dna_map.values_mut() {
-                if dna[dim] < f64::MAX {
-                    dna[dim] /= max_dist;
-                } else {
-                    dna[dim] = 1.0; // unreachable nodes get max distance
-                }
-            }
+        for dna in dna_map.values_mut() {
+            dna[dim] = if dna[dim] == f64::MAX {
+                1.0 // unreachable nodes get max distance: all the others, from an anchor that nothing is linked to
+            } else {
+                dna[dim] / max_dist.max(1.0)
+            };
         }
     }
 
@@ -1450,8 +1455,10 @@ pub fn compute_structural_fingerprint(
     // Pre-compute co-change data
     let co_change_data = extract_co_change_data(graph);
 
-    for (node_id, node_idx) in &graph.id_to_index {
+    // In the order of the graph: files that have the same value are ranked by it.
+    for node_idx in &g.node_indices().collect::<Vec<_>>() {
         let node = &g[*node_idx];
+        let node_id = &node.id;
         if node.node_type != CodeNodeType::File {
             continue;
         }
@@ -1658,32 +1665,12 @@ pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
     let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
     let norm_a: f64 = a.iter().map(|x| x * x).sum::<f64>().sqrt();
     let norm_b: f64 = b.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if norm_a == 0.0 || norm_b == 0.0 {
+    let norms = norm_a * norm_b;
+    // Nothing is like a vector of zeros, nor like one that an older analysis wrote with the largest number there is.
+    if norms == 0.0 || !norms.is_finite() {
         return 0.0;
     }
-    dot / (norm_a * norm_b)
-}
-
-/// Find structural twins — nodes with most similar DNA vectors.
-pub fn find_structural_twins(
-    dna_map: &HashMap<String, Vec<f64>>,
-    target_id: &str,
-    top_n: usize,
-) -> Vec<(String, f64)> {
-    let target_dna = match dna_map.get(target_id) {
-        Some(dna) => dna,
-        None => return vec![],
-    };
-
-    let mut similarities: Vec<(String, f64)> = dna_map
-        .iter()
-        .filter(|(id, _)| id.as_str() != target_id)
-        .map(|(id, dna)| (id.clone(), cosine_similarity(target_dna, dna)))
-        .collect();
-
-    similarities.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    similarities.truncate(top_n);
-    similarities
+    dot / norms
 }
 
 // ============================================================================
@@ -1867,45 +1854,6 @@ pub fn compute_multi_signal_similarity(
     }
 }
 
-/// Find cross-project structural twins using multi-signal fusion.
-///
-/// Given a source file's signals and a collection of candidate files from other projects,
-/// computes fused similarity for each candidate and returns the top-N most similar.
-///
-/// This replaces the old DNA-only cosine approach which suffered from project-specific
-/// anchor bias (all similarities ≈ 0.999).
-pub fn find_cross_project_twins_multi_signal(
-    source: &FileSignals,
-    candidates: &[FileSignals],
-    top_n: usize,
-) -> Vec<super::models::FingerprintSimilarity> {
-    let mut results: Vec<super::models::FingerprintSimilarity> = candidates
-        .iter()
-        .filter(|c| c.path != source.path)
-        .map(|candidate| compute_multi_signal_similarity(source, candidate))
-        .collect();
-
-    results.sort_by(|a, b| {
-        b.similarity
-            .partial_cmp(&a.similarity)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results.truncate(top_n);
-    results
-}
-
-/// Find intra-project structural twins using multi-signal fusion.
-///
-/// Same as cross-project but operates within a single project's file set.
-/// Uses fingerprints instead of DNA to avoid the anchor-bias problem.
-pub fn find_structural_twins_multi_signal(
-    source: &FileSignals,
-    project_files: &[FileSignals],
-    top_n: usize,
-) -> Vec<super::models::FingerprintSimilarity> {
-    find_cross_project_twins_multi_signal(source, project_files, top_n)
-}
-
 // ============================================================================
 // Structural DNA — K-means Clustering
 // ============================================================================
@@ -1929,7 +1877,8 @@ pub fn cluster_dna_vectors(
         return vec![];
     }
 
-    let paths: Vec<&String> = dna_map.keys().collect();
+    let mut paths: Vec<&String> = dna_map.keys().collect();
+    paths.sort_unstable();
     let vectors: Vec<&Vec<f64>> = paths.iter().map(|p| &dna_map[*p]).collect();
     let n = vectors.len();
     let dim = vectors[0].len();
@@ -2068,7 +2017,7 @@ pub fn cluster_dna_vectors(
     }
 
     // Sort by cluster size descending
-    clusters.sort_by(|a, b| b.members.len().cmp(&a.members.len()));
+    clusters.sort_by_key(|c| (std::cmp::Reverse(c.members.len()), c.id));
 
     clusters
 }
@@ -2768,8 +2717,8 @@ where
 /// Simulate removing a node from the graph and measure impact.
 ///
 /// Computes WCC before and after removal. Orphaned nodes are those
-/// that were in the same component as the target but end up in a
-/// singleton component after removal.
+/// that only the target was linked to: a node that was alone before is not
+/// one of them.
 ///
 /// Returns `StressTestResult` with resilience_score = 1.0 - (orphans / total).
 pub fn stress_test_node_removal(
@@ -2804,7 +2753,7 @@ pub fn stress_test_node_removal(
     // - components_after (number of WCC excluding target)
     // - orphaned_nodes (singleton components created by removal)
     let target_ug = petgraph::graph::NodeIndex::<u32>::new(target_idx.index());
-    let mut component_sizes: Vec<usize> = Vec::new();
+    let (mut components_after, mut orphaned_nodes) = (0usize, 0usize);
     let mut visited = vec![false; undirected.node_count()];
     visited[target_ug.index()] = true; // mark target as visited so we skip it
 
@@ -2826,11 +2775,11 @@ pub fn stress_test_node_removal(
                 }
             }
         }
-        component_sizes.push(size);
+        components_after += 1;
+        let was_linked = undirected.neighbors(start).any(|n| n == target_ug);
+        orphaned_nodes += usize::from(size == 1 && was_linked);
     }
 
-    let components_after = component_sizes.len();
-    let orphaned_nodes = component_sizes.iter().filter(|&&s| s == 1).count();
     let blast_radius = components_after.saturating_sub(components_before);
 
     let resilience_score = if total_nodes > 1 {
@@ -2852,99 +2801,72 @@ pub fn stress_test_node_removal(
     })
 }
 
-/// Find bridge edges using Tarjan's algorithm.
+/// The links that alone hold two parts of the graph together (Tarjan): `(from, to)` as the link goes, in order.
 ///
-/// A bridge is an edge whose removal increases the number of connected components.
-/// Uses DFS with discovery time and low-link values.
-///
-/// Returns Vec<(source_id, target_id)> for all bridges in the graph.
+/// By hand and not by recursion: a chain of imports would go through the stack of the thread, and the whole server with
+/// it.
 pub fn find_bridges(graph: &CodeGraph) -> Vec<(String, String)> {
     let g = &graph.graph;
-    let n = g.node_count();
-    if n == 0 {
-        return vec![];
+    let count = g.node_count();
+    let mut around: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (from, to) in g.edge_indices().filter_map(|edge| g.edge_endpoints(edge)) {
+        around[from.index()].push(to.index());
+        around[to.index()].push(from.index());
+    }
+    for neighbours in &mut around {
+        neighbours.sort_unstable();
+        neighbours.dedup();
     }
 
-    let mut disc = vec![0u32; n];
-    let mut low = vec![0u32; n];
-    let mut visited = vec![false; n];
-    let mut timer: u32 = 1;
-    let mut bridges: Vec<(NodeIndex, NodeIndex)> = Vec::new();
-
-    // Build undirected adjacency (merge both directions)
-    let mut adj: Vec<Vec<NodeIndex>> = vec![Vec::new(); n];
-    for edge_idx in g.edge_indices() {
-        if let Some((s, t)) = g.edge_endpoints(edge_idx) {
-            adj[s.index()].push(t);
-            adj[t.index()].push(s);
+    // When each node was met, from 1, and the first of those that it leads back to.
+    let (mut met, mut back) = (vec![0usize; count], vec![0usize; count]);
+    let mut time = 0;
+    let mut bridges = Vec::new();
+    for start in 0..count {
+        if met[start] != 0 {
+            continue;
         }
-    }
-    // Deduplicate adjacency lists
-    for neighbors in &mut adj {
-        neighbors.sort_by_key(|n| n.index());
-        neighbors.dedup();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dfs_bridge(
-        u: NodeIndex,
-        parent: Option<NodeIndex>,
-        adj: &[Vec<NodeIndex>],
-        disc: &mut [u32],
-        low: &mut [u32],
-        visited: &mut [bool],
-        timer: &mut u32,
-        bridges: &mut Vec<(NodeIndex, NodeIndex)>,
-    ) {
-        visited[u.index()] = true;
-        disc[u.index()] = *timer;
-        low[u.index()] = *timer;
-        *timer += 1;
-
-        for &v in &adj[u.index()] {
-            if Some(v) == parent {
+        time += 1;
+        (met[start], back[start]) = (time, time);
+        // A node, the one that it was met from, and the next of its neighbours to look at.
+        let mut path = vec![(start, None, 0)];
+        while let Some((node, from, next)) = path.last_mut() {
+            let (node, from) = (*node, *from);
+            if let Some(&to) = around[node].get(*next) {
+                *next += 1;
+                if met[to] == 0 {
+                    time += 1;
+                    (met[to], back[to]) = (time, time);
+                    path.push((to, Some(node), 0));
+                } else if from != Some(to) {
+                    back[node] = back[node].min(met[to]);
+                }
                 continue;
             }
-            if visited[v.index()] {
-                low[u.index()] = low[u.index()].min(disc[v.index()]);
-            } else {
-                dfs_bridge(v, Some(u), adj, disc, low, visited, timer, bridges);
-                low[u.index()] = low[u.index()].min(low[v.index()]);
-                if low[v.index()] > disc[u.index()] {
-                    bridges.push((u, v));
+            path.pop();
+            if let Some(from) = from {
+                back[from] = back[from].min(back[node]);
+                if back[node] > met[from] {
+                    let (a, b) = (NodeIndex::new(from), NodeIndex::new(node));
+                    let (a, b) = if g.contains_edge(a, b) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    bridges.push((g[a].id.clone(), g[b].id.clone()));
                 }
             }
         }
     }
-
-    // Run DFS from each unvisited node (handles disconnected graphs)
-    for node in g.node_indices() {
-        if !visited[node.index()] {
-            dfs_bridge(
-                node,
-                None,
-                &adj,
-                &mut disc,
-                &mut low,
-                &mut visited,
-                &mut timer,
-                &mut bridges,
-            );
-        }
-    }
-
-    // Convert to ID strings
+    bridges.sort_unstable();
     bridges
-        .into_iter()
-        .map(|(u, v)| (g[u].id.clone(), g[v].id.clone()))
-        .collect()
 }
 
-/// Simulate cascade removal: iteratively remove orphaned dependents.
+/// Simulate cascade removal: iteratively remove what nothing leads to any more.
 ///
 /// Starting from the target node, removes it, then finds all nodes
-/// whose incoming dependencies are ALL in the removed set, removes them too,
-/// repeating until no new orphans are found or max_iterations is reached.
+/// that only removed ones lead to (the files that they alone import), removes
+/// them too, repeating until there is none or max_iterations is reached.
 ///
 /// Returns blast_radius (total removed) and cascade_depth.
 pub fn stress_test_cascade(
@@ -2996,9 +2918,11 @@ pub fn stress_test_cascade(
         0.0
     };
 
-    // Compute WCC before
+    // Compute WCC before and after: a node that is gone is a component of its own, which is not counted.
     let undirected = build_undirected(g, |_, _| false);
     let components_before = petgraph::algo::connected_components(&undirected);
+    let left = build_undirected(g, |s, t| removed.contains(&s) || removed.contains(&t));
+    let components_after = petgraph::algo::connected_components(&left) - removed.len();
 
     Some(super::models::StressTestResult {
         target: target_id.to_string(),
@@ -3008,30 +2932,32 @@ pub fn stress_test_cascade(
         blast_radius,
         cascade_depth,
         components_before,
-        components_after: 0, // Not trivially computed for cascade
+        components_after,
         critical_edges: vec![],
     })
 }
 
 /// Simulate removing an edge from the graph and measure impact.
 ///
-/// Checks if the edge is a bridge (increases WCC count by 1).
+/// Checks if the edge is a bridge (increases WCC count by 1). `None` when nothing links the two.
 pub fn stress_test_edge_removal(
     graph: &CodeGraph,
     from_id: &str,
     to_id: &str,
 ) -> Option<super::models::StressTestResult> {
     let g = &graph.graph;
-    let _from_idx = graph.id_to_index.get(from_id)?;
-    let _to_idx = graph.id_to_index.get(to_id)?;
+    let from_idx = *graph.id_to_index.get(from_id)?;
+    let to_idx = *graph.id_to_index.get(to_id)?;
+    // To lose a link that is not there would be to lose nothing: it is told apart.
+    if !g.contains_edge(from_idx, to_idx) && !g.contains_edge(to_idx, from_idx) {
+        return None;
+    }
 
     // Build undirected and count components before
     let undirected_before = build_undirected(g, |_, _| false);
     let components_before = petgraph::algo::connected_components(&undirected_before);
 
     // Build undirected WITHOUT the target edge
-    let from_idx = *_from_idx;
-    let to_idx = *_to_idx;
     let undirected_after = build_undirected(g, |s, t| {
         (s == from_idx && t == to_idx) || (s == to_idx && t == from_idx)
     });
@@ -3147,7 +3073,7 @@ pub fn compute_context_cards(
                 }
             })
             .collect();
-        co_changers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        co_changers.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         co_changers.truncate(5);
         let cc_co_changers_top5: Vec<String> = co_changers.into_iter().map(|(p, _)| p).collect();
 
@@ -3671,6 +3597,19 @@ pub fn suggest_missing_links(
             }
         })
         .collect()
+}
+
+/// How much two files change together, from 0 to 1, both ways: ten times is as much as it gets, as in the graph of the
+/// fabric.
+pub fn co_change_weights(pairs: &[CoChangePair]) -> HashMap<(String, String), f64> {
+    let mut weights = HashMap::with_capacity(pairs.len() * 2);
+    for pair in pairs {
+        let (a, b) = (pair.file_a.clone(), pair.file_b.clone());
+        let weight = (pair.count as f64 / 10.0).min(1.0);
+        weights.insert((b.clone(), a.clone()), weight);
+        weights.insert((a, b), weight);
+    }
+    weights
 }
 
 /// Extract co-change weights from CoChanged edges in the graph.
@@ -5640,61 +5579,43 @@ mod tests {
     }
 
     #[test]
+    fn test_structural_dna_of_a_graph_where_some_are_alone() {
+        // Two that nothing is linked to are anchors, and the chain is far from them.
+        let mut g = make_chain_graph(3);
+        for alone in ["alone_1", "alone_2"] {
+            g.add_node(CodeNode {
+                id: alone.to_string(),
+                node_type: CodeNodeType::File,
+                path: None,
+                name: alone.to_string(),
+                project_id: None,
+            });
+        }
+        let ranks = g.graph.node_weights().map(|node| (node.id.clone(), 1.0));
+        let dna = structural_dna(&g, &ranks.collect(), 5).unwrap();
+        // Anchors, by name: alone_1, alone_2, node_0, node_1, node_2.
+        assert_eq!(dna["alone_1"], [0.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(dna["node_0"], [1.0, 1.0, 0.0, 1.0, 1.0]);
+        assert_eq!(dna["node_1"], [1.0, 1.0, 0.5, 0.0, 0.5]);
+        // The two ends of the chain have a neighbour in common: a link that is told.
+        let missing = suggest_missing_links(&g, &HashMap::new(), Some(&dna), 5, 0.0);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].plausibility.is_finite());
+    }
+
+    #[test]
+    fn test_cosine_similarity_of_what_an_older_analysis_wrote() {
+        let written = [f64::MAX, 0.5];
+        assert_eq!(cosine_similarity(&written, &written), 0.0);
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    }
+
+    #[test]
     fn test_structural_dna_no_pagerank_scores() {
         let g = make_chain_graph(3);
         let pr = HashMap::new(); // empty PageRank
         let result = structural_dna(&g, &pr, 2);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_find_structural_twins_basic() {
-        // Use a chain graph where middle nodes have similar structural positions
-        let g = make_chain_graph(7);
-        let config = AnalyticsConfig::default();
-        let pr = pagerank(&g, &config);
-        let dna = structural_dna(&g, &pr, 2).unwrap();
-
-        // Ask for twins of node_3 (center of chain)
-        let twins = find_structural_twins(&dna, "node_3", 3);
-        assert_eq!(twins.len(), 3);
-
-        // All results should have valid similarity scores in [0, 1]
-        for (_, sim) in &twins {
-            assert!(
-                *sim >= 0.0 && *sim <= 1.0,
-                "Similarity out of range: {}",
-                sim
-            );
-        }
-
-        // Results should be sorted descending by similarity
-        for i in 0..twins.len() - 1 {
-            assert!(twins[i].1 >= twins[i + 1].1);
-        }
-    }
-
-    #[test]
-    fn test_find_structural_twins_nonexistent_target() {
-        let dna: HashMap<String, Vec<f64>> = HashMap::new();
-        let twins = find_structural_twins(&dna, "nonexistent", 5);
-        assert!(twins.is_empty());
-    }
-
-    #[test]
-    fn test_find_structural_twins_top_n_truncation() {
-        let g = make_star_graph(10);
-        let config = AnalyticsConfig::default();
-        let pr = pagerank(&g, &config);
-        let dna = structural_dna(&g, &pr, 2).unwrap();
-
-        let twins = find_structural_twins(&dna, "leaf_0", 3);
-        assert_eq!(twins.len(), 3);
-
-        // Results should be sorted by similarity desc
-        for i in 0..twins.len() - 1 {
-            assert!(twins[i].1 >= twins[i + 1].1);
-        }
     }
 
     // ========================================================================
@@ -5914,126 +5835,6 @@ mod tests {
             "Without fingerprint but with matching WL + name + size: ~0.5, got {}",
             result.similarity
         );
-    }
-
-    #[test]
-    fn test_find_cross_project_twins_multi_signal_ordering() {
-        let source = FileSignals {
-            path: "project-a/src/handlers.rs".to_string(),
-            fingerprint: vec![
-                0.8, 0.3, 0.7, 0.1, 0.9, 0.2, 0.4, 0.6, 0.3, 0.2, 0.5, 0.1, 0.8, 0.2, 0.6, 0.4, 0.7,
-            ],
-            wl_hash: Some(100),
-            function_count: 10,
-        };
-
-        let candidates = vec![
-            FileSignals {
-                path: "project-b/src/handlers.rs".to_string(), // Same name, same WL, similar FP
-                fingerprint: vec![
-                    0.78, 0.32, 0.68, 0.12, 0.88, 0.22, 0.38, 0.58, 0.28, 0.22, 0.48, 0.12, 0.78,
-                    0.22, 0.58, 0.42, 0.68,
-                ],
-                wl_hash: Some(100),
-                function_count: 12,
-            },
-            FileSignals {
-                path: "project-c/src/models.rs".to_string(), // Different name, different WL
-                fingerprint: vec![
-                    0.1, 0.9, 0.2, 0.8, 0.1, 0.7, 0.3, 0.5, 0.8, 0.6, 0.2, 0.9, 0.1, 0.7, 0.3, 0.8,
-                    0.2,
-                ],
-                wl_hash: Some(200),
-                function_count: 25,
-            },
-            FileSignals {
-                path: "project-d/src/routes.rs".to_string(), // Different name, same WL hash
-                fingerprint: vec![
-                    0.75, 0.35, 0.65, 0.15, 0.85, 0.25, 0.35, 0.55, 0.35, 0.25, 0.45, 0.15, 0.75,
-                    0.25, 0.55, 0.45, 0.65,
-                ],
-                wl_hash: Some(100),
-                function_count: 11,
-            },
-        ];
-
-        let results = find_cross_project_twins_multi_signal(&source, &candidates, 10);
-        assert_eq!(results.len(), 3);
-
-        // Should be sorted by similarity descending
-        for i in 0..results.len() - 1 {
-            assert!(
-                results[i].similarity >= results[i + 1].similarity,
-                "Results should be sorted: {} >= {}",
-                results[i].similarity,
-                results[i + 1].similarity
-            );
-        }
-
-        // project-b/handlers.rs should be #1 (same name + same WL + similar FP)
-        assert!(
-            results[0].target.contains("handlers"),
-            "Best match should be handlers.rs, got: {}",
-            results[0].target
-        );
-        // project-c/models.rs should be last (different everything)
-        assert!(
-            results[2].target.contains("models"),
-            "Worst match should be models.rs, got: {}",
-            results[2].target
-        );
-    }
-
-    #[test]
-    fn test_find_cross_project_twins_multi_signal_top_n() {
-        let source = FileSignals {
-            path: "src/main.rs".to_string(),
-            fingerprint: vec![0.5; 17],
-            wl_hash: Some(1),
-            function_count: 5,
-        };
-
-        let candidates: Vec<FileSignals> = (0..20)
-            .map(|i| FileSignals {
-                path: format!("project-{i}/src/file_{i}.rs"),
-                fingerprint: vec![0.5 + (i as f64) * 0.01; 17],
-                wl_hash: Some(i as u64),
-                function_count: 5 + i,
-            })
-            .collect();
-
-        let results = find_cross_project_twins_multi_signal(&source, &candidates, 5);
-        assert_eq!(results.len(), 5, "Should truncate to top_n=5");
-    }
-
-    #[test]
-    fn test_find_cross_project_twins_skips_self() {
-        let source = FileSignals {
-            path: "src/main.rs".to_string(),
-            fingerprint: vec![0.5; 17],
-            wl_hash: Some(1),
-            function_count: 5,
-        };
-
-        // Include the source path in candidates
-        let candidates = vec![
-            FileSignals {
-                path: "src/main.rs".to_string(), // Same path → should be skipped
-                fingerprint: vec![0.5; 17],
-                wl_hash: Some(1),
-                function_count: 5,
-            },
-            FileSignals {
-                path: "src/other.rs".to_string(),
-                fingerprint: vec![0.4; 17],
-                wl_hash: Some(2),
-                function_count: 3,
-            },
-        ];
-
-        let results = find_cross_project_twins_multi_signal(&source, &candidates, 10);
-        assert_eq!(results.len(), 1, "Should skip self-match");
-        assert_eq!(results[0].target, "src/other.rs");
     }
 
     #[test]
@@ -6696,6 +6497,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_co_change_weights_go_both_ways_and_stop_at_one() {
+        let pair = |a: &str, b: &str, count| CoChangePair {
+            file_a: a.to_string(),
+            file_b: b.to_string(),
+            count,
+            last_at: None,
+        };
+        let weights = co_change_weights(&[pair("a", "b", 4), pair("b", "c", 25)]);
+        let of = |a: &str, b: &str| weights.get(&(a.to_string(), b.to_string())).copied();
+        assert_eq!((of("a", "b"), of("b", "a")), (Some(0.4), Some(0.4)));
+        assert_eq!((of("c", "b"), of("a", "c")), (Some(1.0), None));
+    }
+
     // ========================================================================
     // Stress Testing (Plan 5) tests
     // ========================================================================
@@ -6814,6 +6629,23 @@ mod tests {
     }
 
     #[test]
+    fn test_stress_node_removal_leaves_alone_who_was_alone() {
+        let mut g = make_chain_stress();
+        for alone in ["alone_1", "alone_2"] {
+            g.add_node(CodeNode {
+                id: alone.to_string(),
+                node_type: CodeNodeType::File,
+                path: None,
+                name: alone.to_string(),
+                project_id: None,
+            });
+        }
+        let result = stress_test_node_removal(&g, "alone_2").unwrap();
+        assert_eq!(result.orphaned_nodes, 0, "nothing was linked to it");
+        assert_eq!(result.resilience_score, 1.0);
+    }
+
+    #[test]
     fn test_stress_node_removal_unknown() {
         let g = make_chain_stress();
         assert!(stress_test_node_removal(&g, "nonexistent").is_none());
@@ -6843,6 +6675,33 @@ mod tests {
         let bridges = find_bridges(&g);
         // In a chain, every edge is a bridge
         assert_eq!(bridges.len(), 3, "Chain of 4 should have 3 bridges");
+    }
+
+    /// The thread that a request is served on has two megabytes of stack.
+    #[test]
+    fn test_find_bridges_follows_a_chain_of_any_length() {
+        let mut g = CodeGraph::new();
+        let id = |n: usize| format!("{n:06}");
+        for n in 0..100_000 {
+            g.add_node(CodeNode {
+                id: id(n),
+                node_type: CodeNodeType::File,
+                path: None,
+                name: id(n),
+                project_id: None,
+            });
+        }
+        // Each is imported by the next one: a bridge goes as the import does.
+        for n in 1..100_000 {
+            let import = CodeEdge {
+                edge_type: CodeEdgeType::Imports,
+                weight: 1.0,
+            };
+            g.add_edge(&id(n), &id(n - 1), import);
+        }
+        let bridges = find_bridges(&g);
+        assert_eq!(bridges.len(), 99_999);
+        assert_eq!(bridges[0], (id(1), id(0)));
     }
 
     #[test]
@@ -6927,6 +6786,7 @@ mod tests {
         let result = stress_test_cascade(&g, "center", 10).unwrap();
         // center removed → all leaves lose incoming → all removed
         assert_eq!(result.blast_radius, 4); // center + 3 leaves
+        assert_eq!((result.components_before, result.components_after), (1, 0));
     }
 
     #[test]
@@ -6936,6 +6796,7 @@ mod tests {
         // Removing a leaf shouldn't cascade
         assert_eq!(result.blast_radius, 1); // only the leaf itself
         assert_eq!(result.cascade_depth, 0);
+        assert_eq!((result.components_before, result.components_after), (1, 1));
     }
 
     #[test]
@@ -7021,6 +6882,14 @@ mod tests {
     fn test_stress_edge_removal_unknown() {
         let g = make_chain_stress();
         assert!(stress_test_edge_removal(&g, "A", "nonexistent").is_none());
+        assert!(
+            stress_test_edge_removal(&g, "A", "C").is_none(),
+            "nothing links them"
+        );
+        assert!(
+            stress_test_edge_removal(&g, "C", "B").is_some(),
+            "either way"
+        );
     }
 
     // ========================================================================

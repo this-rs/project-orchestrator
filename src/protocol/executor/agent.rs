@@ -15,7 +15,7 @@
 use crate::neo4j::traits::*;
 
 use super::system::SystemExecutor;
-use super::{ExecutionResult, Executor};
+use super::{ExecutionResult, Executor, Keeper};
 use crate::chat::manager::ChatManager;
 use crate::chat::types::{ChatEvent, ChatRequest};
 use crate::neo4j::traits::GraphStore;
@@ -44,27 +44,16 @@ pub struct AgentExecutor {
 
 impl AgentExecutor {
     /// Create a new AgentExecutor with ChatManager for LLM execution.
-    pub fn new(chat_manager: Option<Arc<ChatManager>>, cancel: CancellationToken) -> Self {
+    pub fn new(
+        chat_manager: Option<Arc<ChatManager>>,
+        cancel: CancellationToken,
+        keeper: Arc<dyn Keeper>,
+    ) -> Self {
         Self {
-            system: SystemExecutor::new(),
+            system: SystemExecutor::new(keeper),
             chat_manager,
             cancel,
         }
-    }
-
-    /// Create a stub AgentExecutor without ChatManager (for tests / V1 compat).
-    pub fn new_stub() -> Self {
-        Self {
-            system: SystemExecutor::new(),
-            chat_manager: None,
-            cancel: CancellationToken::new(),
-        }
-    }
-}
-
-impl Default for AgentExecutor {
-    fn default() -> Self {
-        Self::new_stub()
     }
 }
 
@@ -666,6 +655,7 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+    use crate::protocol::executor::test_keeper::Asked;
 
     #[test]
     fn test_is_mcp_style() {
@@ -1025,18 +1015,6 @@ mod tests {
     }
 
     #[test]
-    fn test_agent_executor_stub_creation() {
-        let executor = AgentExecutor::new_stub();
-        assert!(executor.chat_manager.is_none());
-    }
-
-    #[test]
-    fn test_agent_executor_default() {
-        let executor = AgentExecutor::default();
-        assert!(executor.chat_manager.is_none());
-    }
-
-    #[test]
     fn test_is_mcp_style_edge_cases() {
         // Parentheses but no tool name pattern — still matches since we just check for ( and )
         assert!(is_mcp_style("()"));
@@ -1069,7 +1047,7 @@ mod tests {
             app.meili.clone(),
             config,
         ));
-        let executor = AgentExecutor::new(Some(manager), CancellationToken::new());
+        let executor = AgentExecutor::new(Some(manager), CancellationToken::new(), Asked::keeper());
 
         let protocol_id = uuid::Uuid::new_v4();
         let state_id = uuid::Uuid::new_v4();

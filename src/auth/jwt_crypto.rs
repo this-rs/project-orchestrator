@@ -1,7 +1,7 @@
 //! HMAC-only crypto provider for `jsonwebtoken`.
 //!
 //! Every JWT this backend signs or verifies is HS256 (session, vault, MCP, OAuth client id and
-//! consent tokens: see `jwt.rs`, `oauth_server.rs`). The crate's `rust_crypto` feature compiles
+//! consent tokens: see `jwt.rs`, `modules::remote_tools`). The crate's `rust_crypto` feature compiles
 //! every algorithm instead (ECDSA, RSA, Ed25519) and drags in `elliptic-curve` and `crypto-bigint
 //! 0.5.5` (RUSTSEC-2026-0387) and `rsa` (RUSTSEC-2023-0071) for code that never runs here.
 //!

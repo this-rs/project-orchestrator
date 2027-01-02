@@ -20,10 +20,16 @@ pub(crate) fn floor_char_boundary(s: &str, index: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// What these add up to, from zero. The sum of nothing is `-0.0` in Rust: an answer would say it as it is, and a screen
+/// would show a cost of « -0,00 $ ».
+pub(crate) fn total(values: impl IntoIterator<Item = f64>) -> f64 {
+    values.into_iter().fold(0.0, |total, value| total + value)
+}
+
 /// The instant of a date given as text, as Cypher's `datetime()` reads it, for the
 /// stores that have no Cypher: RFC 3339; without an offset it is UTC; a date alone is
 /// midnight. The other spellings Cypher accepts (a week, an ordinal day…) are an error.
-#[cfg(any(test, feature = "mock-store"))]
+#[cfg(any(test, feature = "mock-store", feature = "obrain-backend"))]
 pub(crate) fn parse_cypher_datetime(text: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     let text = text.trim();
@@ -94,6 +100,12 @@ mod tests {
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
+
+    #[test]
+    fn nothing_adds_up_to_zero_and_not_to_minus_zero() {
+        assert_eq!(total([]).to_string(), "0");
+        assert_eq!(total([1.5, 2.0]), 3.5);
+    }
 
     // -- Reciprocal Rank Fusion --------------------------------------------
 

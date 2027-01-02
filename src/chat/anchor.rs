@@ -359,6 +359,24 @@ pub struct BackfillReport {
     pub skipped_by_rule: usize,
 }
 
+impl BackfillReport {
+    /// Counts what became of one session. What is no refusal of a rule stops the sweep.
+    pub fn count(&mut self, outcome: anyhow::Result<AnchorChange>) -> anyhow::Result<()> {
+        let counted = match outcome {
+            Ok(change) if change.created => &mut self.created,
+            Ok(_) => &mut self.already_present,
+            Err(e) => match e.downcast_ref::<AnchorError>() {
+                Some(AnchorError::AlreadyAnchored { .. }) => &mut self.already_present,
+                Some(AnchorError::SessionNotFound(_)) => &mut self.skipped_unresolved,
+                Some(_) => &mut self.skipped_by_rule,
+                None => return Err(e),
+            },
+        };
+        *counted += 1;
+        Ok(())
+    }
+}
+
 /// Canonical id of a `function` target: the file path and the name, never a line.
 pub fn function_target_id(file_path: &str, name: &str) -> String {
     format!("{file_path}::{name}")

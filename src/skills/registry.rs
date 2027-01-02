@@ -7,7 +7,7 @@
 //! # Architecture
 //!
 //! - **Local registry**: stored in Neo4j, same instance
-//! - **Remote registry**: another PO instance accessed via HTTP (see `registry_handlers`)
+//! - **Remote registry**: another PO instance accessed via HTTP (see `modules/registry.rs`)
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 

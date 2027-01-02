@@ -383,13 +383,14 @@ impl VaultService {
         Ok(self.grants.active(now)?)
     }
 
-    pub(crate) fn revoke_provider_grants(
+    /// Takes back all that was granted to `scope`: to an engine, or to a project, that is no more.
+    pub(crate) fn revoke_all(
         &self,
-        instance: &str,
+        scope: &GrantScope,
         now: DateTime<Utc>,
     ) -> Result<(), ServiceError> {
         self.usable()?;
-        Ok(self.grants.revoke_provider(instance, now)?)
+        Ok(self.grants.revoke_all(scope, now)?)
     }
 
     /// Acquire before validating the unlock proof. Never wait for another

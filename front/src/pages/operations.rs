@@ -1,0 +1,279 @@
+//! Workspace operations. Project-bound reads start only after membership
+//! is known. A different project owns a different reading and its retries.
+use gloo_net::http::Method;
+use leptos::prelude::*;
+use leptos_router::hooks::use_query_map;
+use po_contract::{
+    events::EntityType,
+    operations as op,
+    plans::PlanSeen,
+    workspaces::{ProjectProfile, ProjectSeen},
+};
+use serde::de::DeserializeOwned;
+
+use super::plans::{Done, how_far, of_it};
+use crate::address::keep;
+use crate::api::{self, encoded};
+use crate::live;
+use crate::nav::Concept;
+use crate::reading::{Answer, Reading, reading};
+use crate::shell::{Here, listed};
+use crate::tr;
+use crate::ui::{
+    Choice, Empty, More, Page, RelativeTime, Row, Rows, RowsToCome, Section, Select, Status,
+    TryAgain, use_notices,
+};
+
+fn load<T>(at: String, events: &'static [EntityType]) -> Reading<T>
+where
+    T: Clone + DeserializeOwned + PartialEq + Send + Sync + 'static,
+{
+    let events_for = live::using();
+    reading(move || {
+        for what in events {
+            events_for.follow(what.clone());
+        }
+        let at = at.clone();
+        async move { api::get(&at).await }
+    })
+}
+
+pub(super) fn show<T: Clone + Send + Sync + 'static>(
+    read: Reading<T>,
+    render: impl Fn(T) -> AnyView + Send + 'static,
+) -> impl IntoView {
+    move || match read.get() {
+        Answer::Waiting => view! { <RowsToCome rows=3 /> }.into_any(),
+        Answer::Failed(why) => {
+            let again = Callback::new(move |()| read.again());
+            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
+        }
+        Answer::Ready(data) => render(data),
+    }
+}
+
+pub(super) fn rows<T: Send + 'static, V: IntoView + 'static>(
+    items: Vec<T>,
+    draw: impl Fn(T) -> V + Send + 'static,
+) -> AnyView {
+    if items.is_empty() {
+        return view! { <Empty title=tr!("front.catalog.empty") /> }.into_any();
+    }
+    view! {<Rows>{items.into_iter().map(draw).collect_view()}</Rows>}.into_any()
+}
+
+fn refresh<T: Clone + Send + Sync + 'static>(read: Reading<T>) -> impl IntoView {
+    view! { <button class="vw-bouton" type="button" on:click=move |_| read.again()>{tr!("front.chat.refresh")}</button> }
+}
+
+#[component]
+pub fn Trajectory() -> impl IntoView {
+    let here = Here::using();
+    let plans = listed::<PlanSeen>("/api/plans", 50, EntityType::Plan, Vec::new);
+    let done = how_far("plan", move || plans.ids());
+    let show = move || match plans.state.get() {
+        Answer::Waiting => view! {<RowsToCome rows=5 />}.into_any(),
+        Answer::Failed(why) => {
+            let again = Callback::new(move |()| plans.again());
+            view! { <TryAgain title=tr!("ui.errorState.title") why=why again=again /> }.into_any()
+        }
+        Answer::Ready(pages) => {
+            let mut plans = pages.items;
+            plans.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.id)));
+            rows(plans, move |plan| {
+                let id = plan.id;
+                let when = plan.created_at.timestamp_millis();
+                view! {
+                    <Row title=plan.title href=here.one(Concept::Plans,id) says=plan.status.word()
+                        trailing=ViewFnOnce::from(move ||view!{ <RelativeTime ms=when /> })
+                        facts=ViewFnOnce::from(move ||view!{ <Done of=of_it(done,id) /> }) />
+                }
+            })
+        }
+    };
+    view! {<Page title=Concept::Trajectory.name()>{show}<Show when=move || plans.ids().len() < plans.total().unwrap_or_default()><More list=plans /></Show></Page>}
+}
+
+/// For a bookmarked project, neither an unknown slug nor an empty workspace
+/// may turn a scoped operation into an operation on the first project.
+fn scope(all: &[ProjectSeen], wanted: &str) -> Option<ProjectSeen> {
+    if wanted.is_empty() {
+        all.first()
+    } else {
+        all.iter().find(|it| it.slug == wanted)
+    }
+    .cloned()
+}
+
+fn project_page(page: Concept, render: fn(ProjectSeen) -> AnyView) -> impl IntoView {
+    let here = Here::using();
+    let picked = RwSignal::new(
+        use_query_map()
+            .get_untracked()
+            .get("project")
+            .unwrap_or_default(),
+    );
+    keep([("project", picked)]);
+    let body = show(here.projects, move |mut all| {
+        if page == Concept::Deployments {
+            all.retain(|p| p.profile == ProjectProfile::Software);
+        }
+        if all.is_empty() {
+            return view! { <Empty title=tr!("projects.list.emptyTitle") /> }.into_any();
+        }
+        let choices = all
+            .iter()
+            .map(|p| Choice::new(&p.slug, &p.name))
+            .collect::<Vec<_>>();
+        let current = scope(&all, &picked.get_untracked());
+        if let Some(first) = current.filter(|_| picked.get_untracked().is_empty()) {
+            picked.set(first.slug);
+        }
+        let content = move || match scope(&all, &picked.get()) {
+            Some(project) => render(project),
+            None => view! { <Empty title=tr!("front.catalog.unavailable") /> }.into_any(),
+        };
+        view! {
+            <Select choices=choices value=picked label=tr!("forms.field.project") titled=true />
+            {content}
+        }
+        .into_any()
+    });
+    view! { <Page title=page.name()>{body}</Page> }
+}
+
+fn on(enabled: bool) -> String {
+    if enabled {
+        tr!("front.ops.enabled")
+    } else {
+        tr!("front.ops.disabled")
+    }
+}
+
+/// Re-read the server after a command. Do not infer success from the click.
+fn switch<T: Clone + Send + Sync + 'static>(
+    read: Reading<T>,
+    base: String,
+    enabled: bool,
+) -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let notices = use_notices();
+    let action = if enabled { "disable" } else { "enable" };
+    let label = if enabled {
+        tr!("front.ops.disable")
+    } else {
+        tr!("front.ops.enable")
+    };
+    let clicked = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        let at = format!("{base}/{action}");
+        leptos::task::spawn_local(async move {
+            let result = api::change(Method::POST, &at, None::<&()>).await;
+            if busy.is_disposed() {
+                return;
+            }
+            busy.set(false);
+            if let Err(why) = result {
+                notices.failed(why.said());
+            }
+            read.again();
+        });
+    };
+    view! { <button class="vw-bouton" type="button" disabled=busy on:click=clicked>{label}</button> }
+}
+
+#[component]
+pub fn Sharing() -> impl IntoView {
+    project_page(Concept::Sharing, |p| {
+        let at = format!("/api/projects/{}/sharing", encoded(&p.slug));
+        let read = load::<op::Sharing>(at, &[EntityType::Project]);
+        let body = show(read, move |sharing| {
+            let status = format!("{} · {}", on(sharing.enabled), sharing.policy.mode);
+            let name = p.name.clone();
+            view! { <Rows><Row title=name says=status /></Rows> }.into_any()
+        });
+        view! {{refresh(read)} {body}}.into_any()
+    })
+}
+
+#[component]
+pub fn NeuralRouting() -> impl IntoView {
+    let read = load::<op::Routing>("/api/neural-routing/status".into(), &[EntityType::Project]);
+    let body = show(read, move |config| {
+        let enabled = config.enabled;
+        let status = format!("{} · {}", config.mode, on(enabled));
+        view! {<Rows>
+            <Row title=status says=tr!("front.ops.global") facts=ViewFnOnce::from(move ||view!{
+                {config.cpu_guard_paused.then(||tr!("front.ops.paused"))}
+                {switch(read,"/api/neural-routing".into(),enabled)}
+            }) />
+            <Row title=tr!("front.ops.collecting") says=on(config.collecting) />
+        </Rows>}
+        .into_any()
+    });
+    view! { <Page title=Concept::NeuralRouting.name() action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
+}
+
+#[component]
+pub fn McpFederation() -> impl IntoView {
+    let read =
+        load::<Vec<op::Server>>("/api/mcp-federation/servers".into(), &[EntityType::Project]);
+    let body = show(read, |all| {
+        rows(all, |server| {
+            let info = format!(
+                "{} · {} · {} {}",
+                server.transport_type,
+                server.status,
+                server.tool_count,
+                tr!("front.ops.tools")
+            );
+            view! { <Row title=server.display_name says=info /> }
+        })
+    });
+    view! { <Page title=Concept::McpFederation.name() says=tr!("front.ops.global") action=ViewFnOnce::from(move ||refresh(read))>{body}</Page> }
+}
+
+fn job(name: String, kind: &str) -> impl IntoView {
+    let read = load::<op::Job>(
+        format!("/api/admin/backfill-{kind}/status"),
+        &[EntityType::Project],
+    );
+    let body = show(read, move |it| {
+        let progress = it.progress.map(|p| {
+            format!(
+                "{}/{} · {} {}",
+                p.processed,
+                p.total,
+                p.errors,
+                tr!("front.ops.errors")
+            )
+        });
+        view!{<Rows><Row title=it.status says=it.error.unwrap_or_default() facts=ViewFnOnce::from(move ||view!{ {progress} }) /></Rows>}.into_any()
+    });
+    view! {<Section title=name action=ViewFnOnce::from(move ||refresh(read))>{body}</Section>}
+}
+
+#[component]
+pub fn Admin() -> impl IntoView {
+    use super::project::{Sync, Watch};
+    let here = Here::using();
+    let list = show(here.projects, move |projects| {
+        rows(projects, move |p| {
+            let slug = StoredValue::new(p.slug.clone());
+            let again = Callback::new(move |()| here.projects.again());
+            let its = p.slug.clone();
+            let href = Signal::derive(move || super::projects::page_of(&here.slug.read(), &its));
+            view! { <Row title=p.name href=href facts=ViewFnOnce::from(move ||view!{
+                {(p.profile==ProjectProfile::Software).then(||view!{<Watch project=p.id /><Sync slug=slug on_done=again />})}
+            }) /> }
+        })
+    });
+    view! { <Page title=Concept::Admin.name()>
+        <Section title=Concept::Projects.name()>{list}</Section>
+        {job("Embeddings".into(),"embeddings")}
+        {job(tr!("intelDashboard.stats.synapses"),"synapses")}
+    </Page> }
+}

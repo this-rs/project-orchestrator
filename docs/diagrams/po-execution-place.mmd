@@ -1,5 +1,5 @@
 %% name: po-execution-place
-%% covers: backend:src/api/execution_place_handlers.rs backend:src/chat/place_confirmation.rs backend:src/runner/ephemeral_worktree.rs backend:src/neo4j/execution_place.rs
+%% covers: backend:src/delegation/place.rs backend:src/chat/place_confirmation.rs backend:src/runner/ephemeral_worktree.rs backend:src/neo4j/execution_place.rs
 %% verified: 53ec3118
 %% ---
 %% PROUVE : « exécute dans X » (plan 09c88ffe, tâche T5) — une tâche déléguée qui écrit dans un
@@ -7,9 +7,9 @@
 %%   X résolu par PO, confirmation par une PERSONNE seulement, journal append-only, nettoyage sans perte.
 %% ---
 %% SOURCES LUES :
-%%   src/api/handlers.rs                 — delegate_task (execution_place), PreparedDelegation, launch_delegation
-%%   src/api/execution_place_handlers.rs — request_placement, confirm_execution_place, reject_execution_place,
-%%                                         get_execution_place, list_execution_place_events, LaunchedPlace
+%%   src/delegation/mod.rs               — delegate (execution_place), PreparedDelegation, launch_delegation
+%%   src/delegation/place.rs             — request_placement, confirm, reject, one, waiting_for, history,
+%%                                         LaunchedPlace ; src/modules/delegations.rs (les routes)
 %%   src/chat/place_confirmation.rs      — person_in_front, PlacementBook (request, confirm, reject, discard)
 %%   src/runner/ephemeral_worktree.rs    — plan, create, EphemeralWorktree::release, KeepReason
 %%   src/neo4j/execution_place.rs        — create_execution_place_event, list_execution_place_events

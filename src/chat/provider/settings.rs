@@ -1718,6 +1718,13 @@ pub fn consent_holds(consent: &ConsentRecord, instance: &InstanceRecord) -> bool
         && consent.host_key_fingerprint == instance.host_key_fingerprint()
 }
 
+/// Whether a chat may send its content to this instance: nobody is asked for it (`auto_consent`, B30), or one of the
+/// `consents` of its scope holds. What the list shows, what is chosen and what is opened all read it here.
+pub fn is_allowed(instance: &InstanceRecord, consents: &[ConsentRecord]) -> bool {
+    let given = |consent: &ConsentRecord| consent_holds(consent, instance);
+    instance.auto_consent || consents.iter().any(given)
+}
+
 /// A consent row as the API answers it: `valid` is false when the instance's
 /// origin is no longer the one consented to.
 #[derive(Debug, Clone, Serialize, PartialEq)]

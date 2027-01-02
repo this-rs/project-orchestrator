@@ -138,6 +138,7 @@ pub fn classify_events(e: &EventsEntity) -> Classification {
         | EventsEntity::Component
         | EventsEntity::ProtocolRun
         | EventsEntity::Episode
+        | EventsEntity::Document
         | EventsEntity::DayPlan => Excluded(LATER),
         EventsEntity::FeatureGraph | EventsEntity::TopologyRule => Excluded(CODE_INTEL),
         EventsEntity::Runner
@@ -211,7 +212,8 @@ mod tests {
             .collect()
     }
 
-    const EVENTS_ALL: [EventsEntity; 33] = [
+    const EVENTS_ALL: [EventsEntity; 34] = [
+        EventsEntity::Document,
         EventsEntity::Project,
         EventsEntity::Plan,
         EventsEntity::Task,
@@ -284,7 +286,7 @@ mod tests {
 
     #[test]
     fn events_entity_type_is_fully_classified() {
-        let source = include_str!("../events/types.rs");
+        let source = include_str!("../../crates/po-contract/src/events.rs");
         let in_source = variants_in(source, "EntityType");
         let listed: Vec<String> = EVENTS_ALL.iter().map(|e| format!("{e:?}")).collect();
         for name in &in_source {
@@ -369,11 +371,12 @@ mod tests {
         assert_eq!(s.backing.events_entity, Some(EventsEntity::Note));
         assert_eq!(s.backing.notes_entity, Some(NotesEntity::Note));
         assert_eq!(s.backing.note_type, Some(NoteType::Rfc));
-        assert!(
-            !variants_in(include_str!("../events/types.rs"), "EntityType")
-                .iter()
-                .any(|v| v == "Rfc")
-        );
+        assert!(!variants_in(
+            include_str!("../../crates/po-contract/src/events.rs"),
+            "EntityType"
+        )
+        .iter()
+        .any(|v| v == "Rfc"));
         assert!(
             !variants_in(include_str!("../notes/models.rs"), "EntityType")
                 .iter()

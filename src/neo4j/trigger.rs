@@ -2,7 +2,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use super::client::Neo4jClient;
+use super::client::{still_there, Neo4jClient};
 use crate::runner::{
     PlanContent, SignalReservation, Trigger, TriggerAuthor, TriggerFiring, TriggerType,
 };
@@ -91,7 +91,7 @@ impl Neo4jClient {
             r#"
             MATCH (t:Trigger {plan_id: $plan_id})
             RETURN t
-            ORDER BY t.created_at DESC
+            ORDER BY t.created_at DESC, t.id DESC
             "#,
         )
         .param("plan_id", plan_id.to_string());
@@ -104,38 +104,31 @@ impl Neo4jClient {
         Ok(triggers)
     }
 
-    /// The trigger of a row of a list; `None` when it was deleted while the list was read. The
-    /// server can then give its node without any property: it is gone, and the others are not.
+    /// The trigger of a row of a list; `None` when it was deleted while the list was read.
     fn trigger_of_row(node: &neo4rs::Node) -> Result<Option<Trigger>> {
-        if node.keys().is_empty() {
-            return Ok(None);
-        }
-        Self::node_to_trigger(node).map(Some)
+        still_there(node)
+            .then(|| Self::node_to_trigger(node))
+            .transpose()
     }
 
     /// List all triggers, optionally filtered by type.
     pub async fn list_all_triggers_impl(&self, trigger_type: Option<&str>) -> Result<Vec<Trigger>> {
         let cypher = if trigger_type.is_some() {
-            "MATCH (t:Trigger) WHERE t.trigger_type = $trigger_type RETURN t ORDER BY t.created_at DESC"
+            "MATCH (t:Trigger) WHERE t.trigger_type = $trigger_type RETURN t ORDER BY t.created_at DESC, t.id DESC"
         } else {
-            "MATCH (t:Trigger) RETURN t ORDER BY t.created_at DESC"
+            "MATCH (t:Trigger) RETURN t ORDER BY t.created_at DESC, t.id DESC"
         };
 
-        // Read-only scan over every Trigger: replayed on a transient error
-        // (e.g. Transaction.Outdated under a concurrent delete).
-        self.read_retrying(cypher, || async move {
-            let mut q = query(cypher);
-            if let Some(tt) = trigger_type {
-                q = q.param("trigger_type", tt.to_string());
-            }
-            let mut result = self.graph.execute(q).await?;
-            let mut triggers = Vec::new();
-            while let Some(row) = result.next().await? {
-                triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
-            }
-            Ok(triggers)
-        })
-        .await
+        let mut q = query(cypher);
+        if let Some(tt) = trigger_type {
+            q = q.param("trigger_type", tt.to_string());
+        }
+        let mut result = self.graph.execute(q).await?;
+        let mut triggers = Vec::new();
+        while let Some(row) = result.next().await? {
+            triggers.extend(Self::trigger_of_row(&row.get("t")?)?);
+        }
+        Ok(triggers)
     }
 
     /// Disable a trigger; `reason` when the system does it (`""` stored for
@@ -372,7 +365,7 @@ impl Neo4jClient {
             r#"
             MATCH (f:TriggerFiring {trigger_id: $trigger_id})
             RETURN f
-            ORDER BY f.fired_at DESC
+            ORDER BY f.fired_at DESC, f.id DESC
             LIMIT $limit
             "#,
         )

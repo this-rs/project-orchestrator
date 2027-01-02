@@ -1,0 +1,21 @@
+# `trunk build --release` puts the screens where the server looks for them, next to the React ones (`dist/next/`);
+# `trunk serve` shows them on http://127.0.0.1:6601/next/ in front of a server on port 6600. No npm, no Node.
+[build]
+target = "index.html"
+dist = "../dist/next"
+public_url = "/next/"
+filehash = true
+
+[serve]
+address = "127.0.0.1"
+port = 6601
+
+[[proxy]]
+backend = "http://127.0.0.1:6600/api/"
+
+[[proxy]]
+backend = "http://127.0.0.1:6600/auth/"
+
+[[proxy]]
+backend = "ws://127.0.0.1:6600/ws/"
+ws = true

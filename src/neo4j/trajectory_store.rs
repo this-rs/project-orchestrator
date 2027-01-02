@@ -481,14 +481,13 @@ impl TrajectoryStore for Neo4jTrajectoryStore {
             cypher_params.push(("max_steps".into(), serde_json::json!(max_s as i64)));
         }
 
-        let limit = filter.limit.unwrap_or(50).min(200);
-        let offset = filter.offset.unwrap_or(0);
+        let (offset, limit) = filter.page();
 
         let cypher = format!(
             "MATCH (t:Trajectory)
              WHERE {}
              RETURN t
-             ORDER BY t.created_at DESC
+             ORDER BY t.created_at DESC, t.id DESC
              SKIP $offset LIMIT $limit",
             conditions.join(" AND ")
         );
@@ -543,7 +542,7 @@ impl TrajectoryStore for Neo4jTrajectoryStore {
              YIELD node AS t, score
              WHERE score >= $min_similarity
              RETURN t, score
-             ORDER BY score DESC",
+             ORDER BY score DESC, t.id DESC",
         )
         .param("top_k", top_k as i64)
         .param("embedding", query_embedding.to_vec())
@@ -616,20 +615,7 @@ impl TrajectoryStore for Neo4jTrajectoryStore {
                 },
             })
         } else {
-            Ok(TrajectoryStats {
-                total_count: 0,
-                avg_reward: 0.0,
-                avg_step_count: 0.0,
-                avg_duration_ms: 0.0,
-                reward_distribution: RewardDistribution {
-                    min: 0.0,
-                    max: 0.0,
-                    p25: 0.0,
-                    p50: 0.0,
-                    p75: 0.0,
-                    p90: 0.0,
-                },
-            })
+            Ok(TrajectoryStats::default())
         }
     }
 
@@ -854,15 +840,14 @@ impl TrajectoryStore for Neo4jTrajectoryStore {
         let q = query(
             "MATCH (t:Trajectory {id: $id})
              OPTIONAL MATCH (t)-[:CONTAINS]->(tn:TrajectoryNode)
-             OPTIONAL MATCH (tn)-[:USED_TOOL]->(tool:ToolNode)
-             OPTIONAL MATCH (tn)-[:TOUCHED_ENTITY]->(touched:TouchedNode)
-             DETACH DELETE t, tn
-             WITH tool, touched
-             WHERE tool IS NOT NULL AND NOT EXISTS { MATCH ()-[:USED_TOOL]->(tool) }
-             DETACH DELETE tool
-             WITH touched
-             WHERE touched IS NOT NULL AND NOT EXISTS { MATCH ()-[:TOUCHED_ENTITY]->(touched) }
-             DETACH DELETE touched
+             OPTIONAL MATCH (tn)-[:USED_TOOL|TOUCHED_ENTITY]->(met)
+             WITH t, collect(DISTINCT tn) AS decisions, collect(DISTINCT met) AS met
+             FOREACH (decision IN decisions | DETACH DELETE decision)
+             DETACH DELETE t
+             WITH [one IN met WHERE NOT EXISTS {
+                 MATCH ()-[:USED_TOOL|TOUCHED_ENTITY]->(one)
+             }] AS alone
+             FOREACH (one IN alone | DELETE one)
              RETURN true AS deleted",
         )
         .param("id", id.to_string());

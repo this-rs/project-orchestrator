@@ -11,133 +11,48 @@ use crate::neo4j::traits::*;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::str::FromStr;
 use uuid::Uuid;
 
 use crate::neo4j::models::DecisionNode;
 use crate::neurons::activation::ActivatedNote;
 
-// ============================================================================
-// Enums
-// ============================================================================
+pub use po_contract::skills::{SkillStatus, TriggerType};
 
-/// Lifecycle status of a Skill.
-///
-/// Skills follow an autonomous lifecycle driven by usage patterns:
-/// - Emerging → Active: after 2+ successful hook activations
-/// - Active → Dormant: after 30+ days of inactivity or energy < 0.1
-/// - Dormant → Archived: after 90+ days without reactivation
-/// - Imported: created from an external SkillPackage, in probation
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum SkillStatus {
-    /// Newly detected by Louvain, needs validation through usage
-    #[default]
-    Emerging,
-    /// Proven useful, actively matched by hooks
-    Active,
-    /// Inactive for 30+ days or low energy, excluded from hook matching
-    Dormant,
-    /// Dead skill (90+ days inactive), data preserved but not matched
-    Archived,
-    /// Created from an imported SkillPackage, in probation period
-    Imported,
+/// Which skills a list holds, the most alive first. Those that are of every project are always among them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkillsWanted<'a> {
+    /// Those of these projects.
+    pub projects: &'a [Uuid],
+    pub status: Option<SkillStatus>,
+    /// What the name, the description or a tag has to hold, whatever the case. Empty: anything.
+    pub words: &'a str,
+    /// By status first, in the order of [`SkillStatus::ALL`].
+    pub by_status: bool,
 }
 
-impl fmt::Display for SkillStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Emerging => write!(f, "emerging"),
-            Self::Active => write!(f, "active"),
-            Self::Dormant => write!(f, "dormant"),
-            Self::Archived => write!(f, "archived"),
-            Self::Imported => write!(f, "imported"),
-        }
+impl SkillsWanted<'_> {
+    /// Whether this one is of the list.
+    pub fn holds(&self, skill: &SkillNode) -> bool {
+        let words = self.words.to_lowercase();
+        let said = |text: &str| text.to_lowercase().contains(&words);
+        skill
+            .project_id
+            .is_none_or(|id| self.projects.contains(&id))
+            && self.status.is_none_or(|status| skill.status == status)
+            && (words.is_empty()
+                || said(&skill.name)
+                || said(&skill.description)
+                || skill.tags.iter().any(|tag| said(tag)))
     }
-}
 
-impl FromStr for SkillStatus {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "emerging" => Ok(Self::Emerging),
-            "active" => Ok(Self::Active),
-            "dormant" => Ok(Self::Dormant),
-            "archived" => Ok(Self::Archived),
-            "imported" => Ok(Self::Imported),
-            _ => Err(format!("Unknown skill status: {}", s)),
-        }
-    }
-}
-
-impl SkillStatus {
-    /// Returns true if transitioning from `self` to `to` is a valid lifecycle transition.
-    ///
-    /// Valid transitions:
-    /// - Emerging → Active, Dormant, Archived
-    /// - Active → Dormant, Archived
-    /// - Dormant → Active, Archived
-    /// - Archived → (terminal state, no outgoing transitions)
-    /// - Imported → Active, Archived
-    /// - Same status → always valid (no-op)
-    pub fn can_transition_to(self, to: Self) -> bool {
-        if self == to {
-            return true;
-        }
-        matches!(
-            (self, to),
-            (Self::Emerging, Self::Active)
-                | (Self::Emerging, Self::Dormant)
-                | (Self::Emerging, Self::Archived)
-                | (Self::Active, Self::Dormant)
-                | (Self::Active, Self::Archived)
-                | (Self::Dormant, Self::Active)
-                | (Self::Dormant, Self::Archived)
-                | (Self::Imported, Self::Active)
-                | (Self::Imported, Self::Archived)
-        )
-    }
-}
-
-/// Type of trigger pattern for matching tool inputs to skills.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum TriggerType {
-    /// Regular expression pattern (e.g., `neo4j|cypher|UNWIND`)
-    Regex,
-    /// File glob pattern (e.g., `src/neo4j/**`)
-    FileGlob,
-    /// Semantic vector centroid (embedding cosine similarity)
-    Semantic,
-    /// MCP mega-tool action pattern (e.g., `note`, `note:create`, `task:create`)
-    /// Matches against the extracted MCP pattern via prefix check.
-    McpAction,
-}
-
-impl fmt::Display for TriggerType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Regex => write!(f, "regex"),
-            Self::FileGlob => write!(f, "file_glob"),
-            Self::Semantic => write!(f, "semantic"),
-            Self::McpAction => write!(f, "mcp_action"),
-        }
-    }
-}
-
-impl FromStr for TriggerType {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().replace("_", "").as_str() {
-            "regex" => Ok(Self::Regex),
-            "fileglob" | "glob" => Ok(Self::FileGlob),
-            "semantic" => Ok(Self::Semantic),
-            "mcpaction" | "mcp" => Ok(Self::McpAction),
-            _ => Err(format!("Unknown trigger type: {}", s)),
-        }
+    /// Which of two comes first.
+    pub fn order(&self, a: &SkillNode, b: &SkillNode) -> std::cmp::Ordering {
+        let stands = |skill: &SkillNode| self.by_status.then(|| skill.status.rank());
+        let by_status = stands(a).cmp(&stands(b));
+        by_status
+            .then_with(|| b.energy.total_cmp(&a.energy))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
     }
 }
 
@@ -485,72 +400,6 @@ pub struct HookActivateResponse {
     pub contextual_note_count: usize,
 }
 
-/// Session context response for SessionStart hook
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionContextResponse {
-    /// Active skills for this project
-    pub active_skills: Vec<SkillSummary>,
-    /// Currently active plan (if any)
-    pub current_plan: Option<PlanSummary>,
-    /// Currently active task (if any)
-    pub current_task: Option<TaskSummary>,
-    /// Critical notes for this project
-    pub critical_notes: Vec<NoteSummary>,
-}
-
-/// Compact skill summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub description: String,
-    pub note_count: i64,
-    pub energy: f64,
-    pub activation_count: i64,
-    pub last_activated: Option<DateTime<Utc>>,
-}
-
-impl From<&SkillNode> for SkillSummary {
-    fn from(skill: &SkillNode) -> Self {
-        Self {
-            id: skill.id,
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            note_count: skill.note_count,
-            energy: skill.energy,
-            activation_count: skill.activation_count,
-            last_activated: skill.last_activated,
-        }
-    }
-}
-
-/// Compact plan summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PlanSummary {
-    pub id: Uuid,
-    pub title: String,
-    pub status: String,
-    pub completed_tasks: i64,
-    pub total_tasks: i64,
-}
-
-/// Compact task summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskSummary {
-    pub id: Uuid,
-    pub title: String,
-    pub status: String,
-}
-
-/// Compact note summary for session context
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NoteSummary {
-    pub id: Uuid,
-    pub content: String,
-    pub note_type: String,
-    pub importance: String,
-}
-
 // ============================================================================
 // Detection result types
 // ============================================================================
@@ -632,6 +481,8 @@ impl DetectionResult {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
     #[allow(unused_imports)]
     use crate::neo4j::traits::*;
@@ -994,25 +845,6 @@ mod tests {
         assert_eq!(deserialized.trigger_patterns.len(), 2);
         assert_eq!(deserialized.activation_count, 42);
         assert_eq!(deserialized.note_count, 6);
-    }
-
-    // --- SkillSummary tests ---
-
-    #[test]
-    fn test_skill_summary_from_node() {
-        let skill = SkillNode::new_full(
-            Some(Uuid::new_v4()),
-            "Test Skill",
-            "Description",
-            0.7,
-            0.5,
-            vec![],
-        );
-        let summary = SkillSummary::from(&skill);
-
-        assert_eq!(summary.id, skill.id);
-        assert_eq!(summary.name, "Test Skill");
-        assert!((summary.energy - 0.7).abs() < f64::EPSILON);
     }
 
     // --- DetectionResult tests ---

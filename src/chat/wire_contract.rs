@@ -9,7 +9,7 @@
 //!
 //! Three families of frames:
 //! - server events: every [`ChatEvent`] variant, serialized by serde;
-//! - client messages: every [`WsChatClientMessage`] variant (it is only
+//! - client messages: every [`Asks`] variant (it is only
 //!   `Deserialize`, so the examples are JSON literals checked by parsing);
 //! - control frames: the `json!` frames the WS handler builds by hand, which
 //!   are not `ChatEvent`s. Those are static copies — nothing ties them to the
@@ -20,12 +20,12 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use crate::api::ws_chat_handler::WsChatClientMessage;
 use crate::chat::effort::{EffortLevel, EffortSource};
 use crate::chat::message_attachments::MessageAttachment;
 use crate::chat::types::{
     BackgroundTaskInfo, BackgroundTaskKind, BackgroundTool, ChatEvent, PendingQueueEntry,
 };
+use crate::modules::live::{auth_ok, Asks};
 use crate::refs::wire::{RefResolution, RefStatus, ScopeLabel};
 use crate::refs::{EntityRef, RefKind};
 use serde_json::{json, Value};
@@ -96,7 +96,7 @@ const EXPECTED_SERVER_TAGS: [&str; 42] = [
     "workflow",
 ];
 
-/// Every `WsChatClientMessage` tag the examples must cover.
+/// Every `Asks` tag the examples must cover.
 const EXPECTED_CLIENT_TAGS: [&str; 9] = [
     "cancel_tools",
     "input_response",
@@ -167,17 +167,17 @@ fn variant_tag(e: &ChatEvent) -> &'static str {
 
 /// Wire tag of a client message variant. No `_` arm, same reason as
 /// [`variant_tag`]: a new variant needs examples in [`client_examples`].
-fn client_tag(m: &WsChatClientMessage) -> &'static str {
+fn client_tag(m: &Asks) -> &'static str {
     match m {
-        WsChatClientMessage::UserMessage { .. } => "user_message",
-        WsChatClientMessage::QueueOp { .. } => "queue_op",
-        WsChatClientMessage::Interrupt => "interrupt",
-        WsChatClientMessage::PermissionResponse { .. } => "permission_response",
-        WsChatClientMessage::InputResponse { .. } => "input_response",
-        WsChatClientMessage::SetPermissionMode { .. } => "set_permission_mode",
-        WsChatClientMessage::SetModel { .. } => "set_model",
-        WsChatClientMessage::SetAutoContinue { .. } => "set_auto_continue",
-        WsChatClientMessage::CancelTools => "cancel_tools",
+        Asks::UserMessage { .. } => "user_message",
+        Asks::QueueOp { .. } => "queue_op",
+        Asks::Interrupt => "interrupt",
+        Asks::PermissionResponse { .. } => "permission_response",
+        Asks::InputResponse { .. } => "input_response",
+        Asks::SetPermissionMode { .. } => "set_permission_mode",
+        Asks::SetModel { .. } => "set_model",
+        Asks::SetAutoContinue { .. } => "set_auto_continue",
+        Asks::CancelTools => "cancel_tools",
     }
 }
 
@@ -890,7 +890,7 @@ struct ClientExample {
     minimal: Value,
 }
 
-/// `full` and `minimal` examples of every `WsChatClientMessage` variant, in
+/// `full` and `minimal` examples of every `Asks` variant, in
 /// the order of the enum definition.
 ///
 /// `queue_op` flattens `chat::pending_queue::QueueOp` (tagged by `op`): its
@@ -996,11 +996,11 @@ impl ControlFrame {
 /// Static copies of the control frames sent to the client.
 fn control_frames() -> Vec<ControlFrame> {
     vec![
-        // api::ws_auth::send_auth_ok (called by wait_ready_then_auth_ok)
+        // modules::live::auth_ok
         // `features` is absent on a server that predates (or has switched off) refs_v1.
         ControlFrame {
             tag: "auth_ok",
-            source: "api::ws_auth::auth_ok_frame",
+            source: "modules::live::auth_ok",
             full: json!({
                 "type": "auth_ok",
                 "user": {
@@ -1019,10 +1019,10 @@ fn control_frames() -> Vec<ControlFrame> {
                 }
             }),
         },
-        // api::ws_chat_handler::handle_ws_chat_loop — mid-stream join snapshot
+        // chat::event_stream::catch_up — mid-stream join snapshot
         ControlFrame::same(
             "partial_text",
-            "api::ws_chat_handler::handle_ws_chat_loop",
+            "chat::event_stream::catch_up",
             json!({
                 "type": "partial_text",
                 "content": "I will start by reading the upload",
@@ -1030,22 +1030,22 @@ fn control_frames() -> Vec<ControlFrame> {
                 "replaying": true
             }),
         ),
-        // api::ws_chat_handler::handle_ws_chat_loop — end of replay + snapshot
+        // chat::event_stream::catch_up — end of replay + snapshot
         ControlFrame::same(
             "replay_complete",
-            "api::ws_chat_handler::handle_ws_chat_loop",
+            "chat::event_stream::catch_up",
             json!({ "type": "replay_complete" }),
         ),
-        // api::ws_chat_handler::handle_ws_chat_loop — broadcast receiver lagged
+        // modules::live::conversation::talks — the client is too slow
         ControlFrame::same(
             "events_lagged",
-            "api::ws_chat_handler::handle_ws_chat_loop",
+            "modules::live::conversation::talks",
             json!({ "type": "events_lagged", "skipped": 12 }),
         ),
-        // api::ws_chat_handler::handle_ws_chat_loop — broadcast closed (idle cleanup)
+        // modules::live::conversation::talks — its program has stopped
         ControlFrame::same(
             "session_dormant",
-            "api::ws_chat_handler::handle_ws_chat_loop",
+            "modules::live::conversation::talks",
             json!({
                 "type": "session_dormant",
                 "message": "CLI session cleaned up (idle timeout). Will resume on next message."
@@ -1054,10 +1054,9 @@ fn control_frames() -> Vec<ControlFrame> {
     ]
 }
 
-/// Fields the WS handler ADDS to a serialized `ChatEvent` before sending it.
+/// Fields that the socket ADDS to a serialized `ChatEvent` before sending it.
 ///
-/// api::ws_chat_handler::handle_ws_chat_loop: live events get `seq: 0`
-/// (`send_chat_event!`), replayed events get their stored `seq` and
+/// chat::event_stream: live events get `seq: 0`, replayed events get their stored `seq` and
 /// `replaying: true`. Both carry `created_at` (`live_frame` / `replayed_frame`):
 /// seconds since the epoch, milliseconds as the fraction — the time stored for a
 /// replayed event, the forwarding time for a live one. The events of the
@@ -1179,7 +1178,7 @@ fn control_frames_doc() -> Value {
 
     let (envelope_full, envelope_minimal) = event_envelope();
     let mut envelope = contract_entry("event_envelope", envelope_full, envelope_minimal);
-    envelope["source"] = json!("api::ws_chat_handler::handle_ws_chat_loop");
+    envelope["source"] = json!("chat::event_stream");
 
     json!({
         "contract_version": CONTRACT_VERSION,
@@ -1346,7 +1345,7 @@ fn client_examples_parse_as_their_variant() {
                 "`{}` ({label}): wrong `type`",
                 example.tag
             );
-            let parsed: WsChatClientMessage = serde_json::from_value(frame.clone())
+            let parsed: Asks = serde_json::from_value(frame.clone())
                 .unwrap_or_else(|e| panic!("`{}` ({label}) does not parse: {e}", example.tag));
             assert_eq!(
                 client_tag(&parsed),
@@ -1377,7 +1376,7 @@ fn client_minimal_examples_hold_only_required_fields() {
         for name in minimal.keys() {
             let mut without = minimal.clone();
             without.remove(name);
-            let parsed = serde_json::from_value::<WsChatClientMessage>(Value::Object(without));
+            let parsed = serde_json::from_value::<Asks>(Value::Object(without));
             assert!(
                 parsed.is_err(),
                 "`{}`: field `{name}` is in the minimal example but the message parses without it",
@@ -1506,12 +1505,6 @@ fn auth_ok_examples_are_what_the_server_builds() {
         .into_iter()
         .find(|f| f.tag == "auth_ok")
         .expect("auth_ok example");
-    assert_eq!(
-        crate::api::ws_auth::auth_ok_frame(&claims, Some(&["refs_v1"])),
-        frame.full
-    );
-    assert_eq!(
-        crate::api::ws_auth::auth_ok_frame(&claims, None),
-        frame.minimal
-    );
+    assert_eq!(auth_ok(&claims, Some(&["refs_v1"])), frame.full);
+    assert_eq!(auth_ok(&claims, None), frame.minimal);
 }

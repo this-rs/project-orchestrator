@@ -19,7 +19,8 @@ use crate::neo4j::traits::GraphStore;
 use crate::protocol::engine;
 use crate::protocol::executor::agent::AgentExecutor;
 use crate::protocol::executor::system::SystemExecutor;
-use crate::protocol::executor::Executor;
+use crate::protocol::executor::{Executor, FAILED};
+use crate::protocol::hooks::Driver;
 use crate::protocol::{ProtocolCategory, ProtocolRun, RunStatus, StateType};
 use anyhow::{bail, Context, Result};
 use std::sync::Arc;
@@ -53,7 +54,7 @@ const MAX_RETRIES: u32 = 3;
 /// - `store` — shared GraphStore for persistence
 /// - `run_id` — the protocol run to drive
 /// - `cancel` — cancellation token for graceful shutdown
-/// - `emitter` — event emitter for CRUD notifications
+/// - `driver` — who hears of the run, and who does what its actions ask for
 /// - `chat_manager` — optional ChatManager for LLM-driven business protocols.
 ///   When None, business protocol states that require LLM will use stub behavior.
 ///
@@ -63,9 +64,15 @@ pub async fn run_protocol(
     store: Arc<dyn GraphStore>,
     run_id: Uuid,
     cancel: CancellationToken,
-    emitter: Arc<dyn EventEmitter>,
+    driver: Driver,
     chat_manager: Option<Arc<ChatManager>>,
 ) -> Result<ProtocolRun> {
+    let Driver {
+        events: emitter,
+        keeper,
+    } = driver;
+    // The actions that were not done, on the way to the end.
+    let mut failures = Vec::new();
     // 1. Load run + protocol
     let mut run = store
         .get_protocol_run(run_id)
@@ -93,8 +100,10 @@ pub async fn run_protocol(
 
     // 3. Select executor based on protocol category
     let executor: Box<dyn Executor> = match protocol.protocol_category {
-        ProtocolCategory::System => Box::new(SystemExecutor::new()),
-        ProtocolCategory::Business => Box::new(AgentExecutor::new(chat_manager, cancel.clone())),
+        ProtocolCategory::System => Box::new(SystemExecutor::new(keeper)),
+        ProtocolCategory::Business => {
+            Box::new(AgentExecutor::new(chat_manager, cancel.clone(), keeper))
+        }
     };
 
     info!(
@@ -258,6 +267,8 @@ pub async fn run_protocol(
                     notes = ?exec_result.notes,
                     "ProtocolRunner: firing transition"
                 );
+                let not_done = exec_result.notes.iter().filter(|n| n.starts_with(FAILED));
+                failures.extend(not_done.map(|why| format!("{}: {why}", current_state.name)));
 
                 // Fire the transition
                 let transition_result =
@@ -308,8 +319,12 @@ pub async fn run_protocol(
         }
     }
 
-    // 5. Return final run state
-    let final_run = store.get_protocol_run(run_id).await?.unwrap_or(run);
+    // 5. Return final run state. One that went to its end without all that it asked for says what lacks.
+    let mut final_run = store.get_protocol_run(run_id).await?.unwrap_or(run);
+    if !failures.is_empty() && final_run.error.is_none() {
+        final_run.error = Some(failures.join("\n"));
+        store.update_protocol_run(&mut final_run).await?;
+    }
 
     info!(
         run_id = %run_id,

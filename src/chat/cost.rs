@@ -304,6 +304,18 @@ mod tests {
         assert_eq!(u.by_turn[1].seq, 9);
         assert_eq!(u.by_turn[1].model.as_deref(), Some("deepseek-v4-pro"));
         assert!((u.cache_hit_ratio.unwrap() - 3800.0 / 8000.0).abs() < 1e-12);
+        // What the screens read of it.
+        let seen: po_contract::conversations::UsageSeen =
+            serde_json::from_value(serde_json::to_value(&u).unwrap()).unwrap();
+        assert_eq!((seen.turns, seen.turns_with_usage), (3, 2));
+        assert_eq!(
+            (seen.input_tokens, seen.output_tokens),
+            (Some(4200), Some(150))
+        );
+        assert_eq!(
+            (seen.cache_read_tokens, seen.cache_hit_ratio),
+            (Some(3800), Some(0.475))
+        );
         let none = session_usage(std::iter::empty());
         assert_eq!(
             (none.turns, none.input_tokens, none.cache_hit_ratio),

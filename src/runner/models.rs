@@ -620,6 +620,32 @@ pub enum RunnerEvent {
     },
 }
 
+impl RunnerEvent {
+    /// The run that it is about.
+    pub fn run_id(&self) -> Uuid {
+        match self {
+            Self::PlanStarted { run_id, .. }
+            | Self::WaveStarted { run_id, .. }
+            | Self::TaskStarted { run_id, .. }
+            | Self::TaskCompleted { run_id, .. }
+            | Self::TaskCostCapExceeded { run_id, .. }
+            | Self::TaskFailed { run_id, .. }
+            | Self::TaskTimeout { run_id, .. }
+            | Self::WaveCompleted { run_id, .. }
+            | Self::PlanCompleted { run_id, .. }
+            | Self::TaskCompletedWithoutSteps { run_id, .. }
+            | Self::CwdMismatch { run_id, .. }
+            | Self::TaskSpawningTimeout { run_id, .. }
+            | Self::TaskProviderRefused { run_id, .. }
+            | Self::TaskProviderFallback { run_id, .. }
+            | Self::RunnerError { run_id, .. }
+            | Self::BudgetExceeded { run_id, .. }
+            | Self::WorktreeRecovery { run_id, .. }
+            | Self::LifecycleTransition { run_id, .. } => *run_id,
+        }
+    }
+}
+
 // ============================================================================
 // TriggerSource — tracks how a run was initiated
 // ============================================================================

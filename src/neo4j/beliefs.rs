@@ -10,6 +10,7 @@ use neo4rs::query;
 use uuid::Uuid;
 
 use crate::neo4j::client::Neo4jClient;
+use crate::notes::beliefs::{link_between, CodeLink};
 use crate::notes::models::{AssertionResult, Note, NoteStatus};
 
 /// Le label et la propriété qui porte le nom du nœud.
@@ -39,6 +40,17 @@ fn target_of(kind: &str) -> Option<Target> {
     Some(Target { label, name_prop })
 }
 
+/// La clause qui reconnaît `alias` par son nom : un chemin relatif désigne les fichiers dont il est la fin.
+fn is_named(alias: &str, target: &Target, param: &str) -> String {
+    let prop = target.name_prop;
+    match target.label {
+        "File" => format!(
+            "({alias}.{prop} = ${param} OR (NOT ${param} STARTS WITH '/' AND {alias}.{prop} ENDS WITH '/' + ${param}))"
+        ),
+        _ => format!("{alias}.{prop} = ${param}"),
+    }
+}
+
 /// La clause qui borne `alias` au projet demandé, ou ne borne rien quand il n'y en a pas.
 ///
 /// Sans elle, `Function.name` est ambigu par nature : deux projets peuvent avoir une
@@ -55,9 +67,6 @@ fn within_project(alias: &str, target: &Target) -> String {
     format!("($project IS NULL OR {alias}.project_id = $project)")
 }
 
-/// Les relations qu'une assertion peut interroger. Liste fermée : `edge` est interpolé.
-const LINK_EDGES: &[&str] = &["CALLS", "IMPLEMENTS_TRAIT", "DEPENDS_ON", "IMPORTS"];
-
 impl Neo4jClient {
     /// See [`crate::neo4j::AnalyticsStore::entity_exists`].
     pub async fn entity_exists(
@@ -70,9 +79,9 @@ impl Neo4jClient {
             return Ok(None);
         };
         let statement = format!(
-            "MATCH (n:{label}) WHERE n.{prop} = $name AND {scope} RETURN count(n) > 0 AS ok",
+            "MATCH (n:{label}) WHERE {named} AND {scope} RETURN count(n) > 0 AS ok",
             label = target.label,
-            prop = target.name_prop,
+            named = is_named("n", &target, "name"),
             scope = within_project("n", &target)
         );
         let mut rows = self
@@ -99,25 +108,31 @@ impl Neo4jClient {
         to_name: &str,
         project_id: Option<Uuid>,
     ) -> Result<Option<bool>> {
-        if !LINK_EDGES.contains(&edge) {
-            // Une relation inconnue n'est pas une réfutation : c'est une question qu'on ne
-            // sait pas poser au graphe. Lever une erreur ici ferait échouer TOUTE la passe
-            // de re-vérification à cause d'une seule assertion mal écrite — une croyance
-            // fautive rendrait muettes toutes les autres. `None` = « je ne sais pas ».
+        // Une relation inconnue n'est pas une réfutation : c'est une question qu'on ne
+        // sait pas poser au graphe. Lever une erreur ici ferait échouer TOUTE la passe
+        // de re-vérification à cause d'une seule assertion mal écrite — une croyance
+        // fautive rendrait muettes toutes les autres. `None` = « je ne sais pas ».
+        let Some(link) = link_between(edge, from_kind, to_kind) else {
             return Ok(None);
-        }
+        };
         let (Some(from), Some(to)) = (target_of(from_kind), target_of(to_kind)) else {
             return Ok(None);
         };
+        let linked = match link {
+            CodeLink::Edge(edge) => format!("EXISTS {{ (a)-[:{edge}]->(b) }}"),
+            CodeLink::Implementation => "(EXISTS { (a)-[:IMPLEMENTS]->(b) } OR \
+                 EXISTS { (a)<-[:IMPLEMENTS_FOR]-(:Impl)-[:IMPLEMENTS_TRAIT]->(b) })"
+                .to_string(),
+        };
         let statement = format!(
-            "MATCH (a:{from_label})-[r:{edge}]->(b:{to_label}) \
-             WHERE a.{from_prop} = $from AND b.{to_prop} = $to \
-               AND {from_scope} AND {to_scope} \
-             RETURN count(r) > 0 AS ok",
+            "MATCH (a:{from_label}), (b:{to_label}) \
+             WHERE {from_named} AND {to_named} \
+               AND {from_scope} AND {to_scope} AND {linked} \
+             RETURN count(*) > 0 AS ok",
             from_label = from.label,
             to_label = to.label,
-            from_prop = from.name_prop,
-            to_prop = to.name_prop,
+            from_named = is_named("a", &from, "from"),
+            to_named = is_named("b", &to, "to"),
             from_scope = within_project("a", &from),
             to_scope = within_project("b", &to)
         );
@@ -183,7 +198,7 @@ impl Neo4jClient {
                             AND n.assertion_rule_json <> 'null') \
                         OR n.note_type = 'assertion' \
                      RETURN n \
-                     ORDER BY coalesce(n.last_checked_at, n.created_at) ASC LIMIT $limit",
+                     ORDER BY coalesce(n.last_checked_at, n.created_at) ASC, n.id ASC LIMIT $limit",
                 )
                 .param("limit", limit as i64),
             )

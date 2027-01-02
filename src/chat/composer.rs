@@ -43,7 +43,7 @@ use crate::neo4j::traits::*;
 use super::prompt::TOOL_REFERENCE;
 use super::prompt_sections::{
     adapt_subagent_vocabulary, assemble_sections, assemble_sections_weighted, child_section,
-    extract_tool_reference, subagent_takeover_section, SECTION_ISO_SCENE,
+    extract_tool_reference, subagent_takeover_section, SECTION_ISO_SCENE, SECTION_SCENES,
 };
 use super::routing::{HeuristicRouter, RoutingContext, RoutingDecisionRecord, RoutingProvider};
 use super::stages::status_injection::ProtocolRunStatus;
@@ -128,6 +128,29 @@ impl PromptAudience {
 // FsmPromptComposer — the central prompt assembly engine
 // ============================================================================
 
+/// What the interface that shows a conversation draws of an ```iso-scene block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scenes {
+    /// Nobody sees them.
+    #[default]
+    None,
+    /// The React screens: stations, and one object.
+    Stations,
+    /// The screens in Leptos: also what a thing is made of, and a plan as it goes.
+    Structures,
+}
+
+impl Scenes {
+    /// What the agent is told of them.
+    fn section(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Stations => Some(SECTION_ISO_SCENE),
+            Self::Structures => Some(SECTION_SCENES),
+        }
+    }
+}
+
 /// Inputs for prompt composition, gathered before calling `compose()`.
 ///
 /// All async data fetching happens outside the composer — it receives
@@ -170,10 +193,10 @@ pub struct ComposerInput<'a> {
     /// `refs_v1` is on: teach the agent to cite entities as `#kind:uuid`.
     /// Off (the default) the prompt is unchanged byte for byte.
     pub cite_refs: bool,
-    /// The interface draws ```iso-scene blocks for this conversation
-    /// ([`PromptAudience::displays_scenes`]): teach the agent to write one
-    /// ([`SECTION_ISO_SCENE`]). Off (the default) the prompt is unchanged byte for byte.
-    pub iso_scene: bool,
+    /// What the interface draws of an ```iso-scene block in this conversation
+    /// ([`PromptAudience::displays_scenes`]): what the agent is taught of it. With none
+    /// (the default) the prompt is unchanged byte for byte.
+    pub scenes: Scenes,
     /// Who the prompt is for: the engine's sub-agent words, the frame of a child of a
     /// conversation. The default (root session, Claude Code) changes nothing.
     pub audience: PromptAudience,
@@ -411,9 +434,7 @@ impl FsmPromptComposer {
             parts.push(&cite_owned);
         }
 
-        if input.iso_scene {
-            parts.push(SECTION_ISO_SCENE);
-        }
+        parts.extend(input.scenes.section());
 
         let fsm_owned;
         if !fsm_section.is_empty() {
@@ -1155,21 +1176,24 @@ mod tests {
             user_message: "explique l'architecture",
             ..Default::default()
         };
-        let on = ComposerInput {
-            iso_scene: true,
-            ..off.clone()
-        };
-        let (before, after) = (
-            FsmPromptComposer::compose(&off),
-            FsmPromptComposer::compose(&on),
-        );
+        let before = FsmPromptComposer::compose(&off);
         assert!(!before.contains("```iso-scene"), "off: no scene section");
-        assert!(after.contains(SECTION_ISO_SCENE), "on: the section is in");
-        assert_eq!(
-            after.replacen(&format!("\n\n---\n\n{SECTION_ISO_SCENE}"), "", 1),
-            before,
-            "on = off + the section, nothing else moved"
-        );
+        for (scenes, section) in [
+            (Scenes::Stations, SECTION_ISO_SCENE),
+            (Scenes::Structures, SECTION_SCENES),
+        ] {
+            let on = ComposerInput {
+                scenes,
+                ..off.clone()
+            };
+            let after = FsmPromptComposer::compose(&on);
+            assert!(after.contains(section), "on: the section is in");
+            assert_eq!(
+                after.replacen(&format!("\n\n---\n\n{section}"), "", 1),
+                before,
+                "on = off + the section, nothing else moved"
+            );
+        }
     }
 
     #[test]

@@ -72,7 +72,8 @@ pub(crate) fn chat_session_update_clauses(
         c.push(format!("s.message_count = {}", v));
     }
     if let Some(v) = total_cost_usd.filter(|v| v.is_finite()) {
-        c.push(format!("s.total_cost_usd = {}", v));
+        // `{:?}` keeps the point of a whole number: without it Neo4j stores an integer, and no cost is read.
+        c.push(format!("s.total_cost_usd = {v:?}"));
     }
     if has_conversation_id {
         c.push("s.conversation_id = $conversation_id".to_string());
@@ -309,7 +310,7 @@ impl Neo4jClient {
                     r#"
                     MATCH (s:ChatSession {{project_slug: $slug}})
                     WHERE true{detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -332,7 +333,7 @@ impl Neo4jClient {
                     MATCH (s:ChatSession)
                     WHERE (s.workspace_slug = $ws
                        OR (s.project_slug IS NOT NULL AND s.project_slug IN ws_project_slugs)){detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -357,7 +358,7 @@ impl Neo4jClient {
                     r#"
                     MATCH (s:ChatSession)
                     WHERE true{detached_filter}
-                    RETURN s ORDER BY s.updated_at DESC
+                    RETURN s ORDER BY s.updated_at DESC, s.id DESC
                     SKIP $offset LIMIT $limit
                     "#,
                 ))
@@ -1030,7 +1031,7 @@ impl Neo4jClient {
                      YIELD node AS e, score \
                      WHERE e.project_id = $pid AND (e)-[:EPISODE_OF]->(:ChatSession) \
                      RETURN e.payload AS payload, score \
-                     ORDER BY score DESC LIMIT $limit",
+                     ORDER BY score DESC, e.id DESC LIMIT $limit",
                 )
                 .param("k", k)
                 .param("embedding", embedding.to_vec())
@@ -1785,7 +1786,7 @@ impl Neo4jClient {
             .execute(
                 query(
                     "MATCH (e:SessionEpisode {project_id: $pid})-[:EPISODE_OF]->(:ChatSession) \
-                     RETURN e.payload AS payload ORDER BY e.collected_at DESC LIMIT $limit",
+                     RETURN e.payload AS payload ORDER BY e.collected_at DESC, e.id DESC LIMIT $limit",
                 )
                 .param("pid", project_id.to_string())
                 .param("limit", limit as i64),
@@ -1819,7 +1820,7 @@ impl Neo4jClient {
                    AND s.spawned_by IS NOT NULL
                    AND s.spawned_by <> ''
                    AND s.spawned_by CONTAINS $parent_id)
-            RETURN s ORDER BY s.created_at ASC
+            RETURN s ORDER BY s.created_at ASC, s.id ASC
             "#,
         )
         .param("parent_id", parent_id.to_string());
@@ -1831,6 +1832,34 @@ impl Neo4jClient {
             sessions.push(Self::parse_chat_session_node(&node)?);
         }
         Ok(sessions)
+    }
+
+    /// How many children each of these has, by the same rule: the edge, else what the session says of itself.
+    pub async fn count_session_children(&self, parents: &[Uuid]) -> Result<HashMap<Uuid, usize>> {
+        let mut many = HashMap::new();
+        if parents.is_empty() {
+            return Ok(many);
+        }
+        let ids: Vec<String> = parents.iter().map(Uuid::to_string).collect();
+        let by_edge = "UNWIND $ids AS id
+             MATCH (p:ChatSession {id: id})<-[:SPAWNED_BY]-(s:ChatSession)
+             RETURN id, count(DISTINCT s) AS many";
+        let by_word = "MATCH (s:ChatSession)
+             WHERE s.spawned_by IS NOT NULL AND s.spawned_by <> ''
+               AND NOT EXISTS { (s)-[:SPAWNED_BY]->(:ChatSession) }
+             UNWIND $ids AS id
+             WITH s, id WHERE s.spawned_by CONTAINS id
+             MATCH (:ChatSession {id: id})
+             RETURN id, count(DISTINCT s) AS many";
+        for asked in [by_edge, by_word] {
+            let asked = query(asked).param("ids", ids.clone());
+            let mut rows = self.graph.execute(asked).await?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get("id")?;
+                *many.entry(id.parse()?).or_insert(0) += row.get::<i64>("many")? as usize;
+            }
+        }
+        Ok(many)
     }
 
     // ========================================================================
@@ -1993,7 +2022,7 @@ impl Neo4jClient {
                    CASE WHEN size(rels) > 0 THEN rels[size(rels)-1].task_id ELSE null END AS task_id,
                    depth,
                    child.created_at AS created_at
-            ORDER BY depth ASC, child.created_at ASC
+            ORDER BY depth ASC, child.created_at ASC, child.id ASC
             "#,
         )
         .param("id", session_id.to_string());
@@ -2049,7 +2078,7 @@ impl Neo4jClient {
             MATCH path = (s:ChatSession {id: $id})-[:SPAWNED_BY*0..10]->(root:ChatSession)
             WHERE NOT (root)-[:SPAWNED_BY]->()
             RETURN root.id AS root_id
-            ORDER BY length(path) DESC
+            ORDER BY length(path) DESC, root.id DESC
             LIMIT 1
             "#,
         )
@@ -2081,7 +2110,7 @@ impl Neo4jClient {
                    r.type AS spawn_type,
                    r.task_id AS task_id,
                    child.created_at AS created_at
-            ORDER BY child.created_at ASC
+            ORDER BY child.created_at ASC, child.id ASC
             "#,
         )
         .param("run_id", run_id.to_string());
@@ -2134,7 +2163,7 @@ impl Neo4jClient {
                    s.model AS model,
                    s.spawned_by AS spawned_by_json,
                    s.created_at AS created_at
-            ORDER BY s.created_at ASC
+            ORDER BY s.created_at ASC, s.id ASC
             "#,
         )
         .param("run_id", run_id.to_string());
@@ -2317,6 +2346,82 @@ impl Neo4jClient {
         Ok(())
     }
 
+    /// Store ONE attributed `user_message`: the record AND its provenance in the SAME
+    /// `CREATE` of the `HAS_EVENT` edge. One statement, so a stop never leaves the
+    /// acknowledged line without its provenance. The two properties are private to the
+    /// node: `parse_chat_event_node` reads named fields only, so no reader of the trace
+    /// sees them.
+    pub async fn store_attributed_chat_event(
+        &self,
+        session_id: Uuid,
+        event: crate::chat::provenance::AttributedChatEvent,
+    ) -> Result<()> {
+        let record = &event.record;
+        let q = query(
+            "MATCH (s:ChatSession {id: $session_id})
+             CREATE (s)-[:HAS_EVENT]->(e:ChatEvent {
+                 id: $id,
+                 session_id: $session_id,
+                 seq: $seq,
+                 event_type: $event_type,
+                 data: $data,
+                 created_at: $created_at,
+                 provenance_actor: $actor,
+                 provenance_visible_text: $visible_text
+             })",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", record.id.to_string())
+        .param("seq", record.seq)
+        .param("event_type", record.event_type.clone())
+        .param("data", record.data.clone())
+        .param("created_at", record.created_at.to_rfc3339())
+        .param("actor", event.provenance.actor.to_string())
+        .param("visible_text", event.visible_text.clone());
+        self.graph.run(q).await?;
+        Ok(())
+    }
+
+    /// The private provenance of one event, scoped to `(session, event)`. `None` for an
+    /// unknown pair or a line stored without one (the history). Two lines of the pair are
+    /// ambiguous and refused; a partial or invalid stored value is refused by the shared
+    /// decoding (`decode_stored_provenance`), never read as an absence.
+    pub async fn get_chat_event_provenance(
+        &self,
+        session_id: Uuid,
+        event_id: Uuid,
+    ) -> Result<Option<crate::chat::provenance::StoredProvenance>> {
+        use crate::chat::provenance::{decode_stored_provenance, RawProp};
+        let q = query(
+            "MATCH (:ChatSession {id: $session_id})-[:HAS_EVENT]->(e:ChatEvent {id: $id})
+             RETURN e.event_type AS event_type,
+                    e.provenance_actor AS actor,
+                    e.provenance_visible_text AS visible_text",
+        )
+        .param("session_id", session_id.to_string())
+        .param("id", event_id.to_string());
+        let mut result = self.graph.execute(q).await?;
+        let mut rows = Vec::new();
+        while let Some(row) = result.next().await? {
+            rows.push(row);
+        }
+        let row = match rows.as_slice() {
+            [] => return Ok(None),
+            [row] => row,
+            _ => anyhow::bail!(
+                "{} lines carry the event id {event_id} in session {session_id}: ambiguous, refused",
+                rows.len()
+            ),
+        };
+        let brut = |cle: &str| match row.get::<Option<String>>(cle) {
+            Ok(None) => RawProp::Absent,
+            Ok(Some(s)) => RawProp::Text(s),
+            Err(_) => RawProp::NotText,
+        };
+        let event_type: String = row.get("event_type")?;
+        decode_stored_provenance(&event_type, brut("actor"), brut("visible_text"))
+    }
+
     /// Get chat events for a session after a given sequence number (for replay)
     pub async fn get_chat_events(
         &self,
@@ -2367,6 +2472,11 @@ impl Neo4jClient {
         )
         .param("ids", ids);
 
+        self.chat_events_of(q).await
+    }
+
+    /// The events that `q` finds, each as (`id`, `session_id`, `seq`, `event_type`, `data`, `created_at`).
+    async fn chat_events_of(&self, q: neo4rs::Query) -> Result<Vec<ChatEventRecord>> {
         let mut result = self.graph.execute(q).await?;
         let mut events = Vec::new();
         while let Some(row) = result.next().await? {
@@ -2383,6 +2493,19 @@ impl Neo4jClient {
             });
         }
         Ok(events)
+    }
+
+    /// What each turn of a session ended with, in order. By the index on the session and the rank.
+    pub async fn get_turn_results(&self, session_id: Uuid) -> Result<Vec<ChatEventRecord>> {
+        let q = query(
+            "MATCH (e:ChatEvent)
+             WHERE e.session_id = $session_id AND e.seq >= 0 AND e.event_type = 'result'
+             RETURN e.id AS id, e.session_id AS session_id, e.seq AS seq,
+                    e.event_type AS event_type, e.created_at AS created_at, e.data AS data
+             ORDER BY e.seq ASC",
+        )
+        .param("session_id", session_id.to_string());
+        self.chat_events_of(q).await
     }
 
     /// Get chat events with offset-based pagination (for REST/MCP).
@@ -2566,7 +2689,8 @@ impl Neo4jClient {
             }
         }
 
-        // For symbol types (Function, Struct, Trait, Enum): match on name
+        // For symbol types (Function, Struct, Trait, Enum): match on name, one symbol per
+        // name, of the project of the session when it has one.
         let symbol_types: &[(&str, &str, Vec<String>)] = &[
             ("Function", "name", functions),
             ("Struct", "name", structs),
@@ -2584,9 +2708,14 @@ impl Neo4jClient {
                 r#"
                 MATCH (s:ChatSession {{id: $session_id}})
                 UNWIND $ids AS sym_name
-                MATCH (e:{} {{name: sym_name}})
-                WITH s, e
-                LIMIT 1
+                CALL {{
+                    WITH s, sym_name
+                    MATCH (e:{} {{name: sym_name}})
+                    OPTIONAL MATCH (p:Project {{id: e.project_id}})-[:HAS_CHAT_SESSION]->(s)
+                    RETURN e
+                    ORDER BY p IS NOT NULL DESC, e.id
+                    LIMIT 1
+                }}
                 MERGE (s)-[r:DISCUSSED]->(e)
                 ON CREATE SET r.mention_count = 1,
                              r.first_mentioned_at = datetime(),
@@ -2685,24 +2814,14 @@ impl Neo4jClient {
                    WHEN e:Enum THEN e.file_path
                    ELSE null
               END AS file_path
-            ORDER BY r.mention_count DESC
+            ORDER BY r.mention_count DESC, COALESCE(e.id, e.path) DESC
             "#
         } else {
             r#"
             MATCH (s:ChatSession {id: $session_id})-[r:DISCUSSED]->(e)
             RETURN
-              CASE
-                WHEN e:File THEN 'File'
-                WHEN e:Function THEN 'Function'
-                WHEN e:Struct THEN 'Struct'
-                WHEN e:Trait THEN 'Trait'
-                WHEN e:Enum THEN 'Enum'
-                ELSE 'Unknown'
-              END AS entity_type,
-              CASE
-                WHEN e:File THEN e.path
-                ELSE e.name
-              END AS entity_id,
+              labels(e)[0] AS entity_type,
+              coalesce(e.path, e.name, e.id) AS entity_id,
               r.mention_count AS mention_count,
               toString(r.last_mentioned_at) AS last_mentioned_at,
               CASE WHEN e:Function THEN e.file_path
@@ -2711,7 +2830,7 @@ impl Neo4jClient {
                    WHEN e:Enum THEN e.file_path
                    ELSE null
               END AS file_path
-            ORDER BY r.mention_count DESC
+            ORDER BY r.mention_count DESC, COALESCE(e.id, e.path) DESC
             "#
         };
 
@@ -2746,14 +2865,14 @@ impl Neo4jClient {
         let q = query(
             r#"
             MATCH (p:Project {id: $project_id})-[:HAS_CHAT_SESSION]->(s:ChatSession)
-            WITH s ORDER BY s.created_at DESC LIMIT $max_sessions
+            WITH s ORDER BY s.created_at DESC, s.id DESC LIMIT $max_sessions
             MATCH (s)-[:DISCUSSED]->(f:File)
             WITH DISTINCT f
-            MATCH (f)-[cc:CO_CHANGED]->(f2:File)
+            MATCH (f)-[cc:CO_CHANGED]-(f2:File)
             WHERE cc.count >= 2
             AND NOT f2 = f
             WITH f2.path AS path, max(cc.count) AS count, max(toString(cc.last_at)) AS last_at
-            ORDER BY count DESC
+            ORDER BY count DESC, path DESC
             LIMIT $max_results
             RETURN path, count, last_at
             "#,
@@ -2784,7 +2903,7 @@ impl Neo4jClient {
     ///
     /// Returns `(sessions_processed, entities_found, relations_created)`.
     pub async fn backfill_discussed(&self) -> Result<(usize, usize, usize)> {
-        use crate::chat::entity_extractor;
+        use crate::chat::entity_extractor::entities_of_messages;
         use tracing::{debug, info};
 
         const BATCH_SIZE: usize = 100;
@@ -2801,7 +2920,7 @@ impl Neo4jClient {
                 WHERE e.event_type IN ['user_message', 'assistant_text']
                 WITH s, collect(e.data) AS messages
                 RETURN s.id AS session_id, messages
-                ORDER BY s.created_at ASC
+                ORDER BY s.created_at ASC, s.id ASC
                 SKIP $offset
                 LIMIT $limit
                 "#,
@@ -2821,40 +2940,7 @@ impl Neo4jClient {
 
                 let messages: Vec<String> = row.get("messages").unwrap_or_default();
 
-                // Extract entities from all messages in this session
-                let mut all_entities: Vec<(String, String)> = Vec::new();
-                let mut seen = std::collections::HashSet::new();
-
-                for msg_data in &messages {
-                    // Parse message JSON to get content
-                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(msg_data) {
-                        let content = data
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default();
-
-                        if content.len() < 5 {
-                            continue;
-                        }
-
-                        let entities = entity_extractor::extract_entities(content);
-                        for e in entities {
-                            let label = match e.entity_type {
-                                entity_extractor::EntityType::File => "File",
-                                entity_extractor::EntityType::Function => "Function",
-                                entity_extractor::EntityType::Struct => "Struct",
-                                entity_extractor::EntityType::Trait => "Trait",
-                                entity_extractor::EntityType::Enum => "Enum",
-                                entity_extractor::EntityType::Symbol => "Function",
-                            };
-                            let key = (label.to_string(), e.identifier.clone());
-                            if seen.insert(key.clone()) {
-                                all_entities.push(key);
-                            }
-                        }
-                    }
-                }
-
+                let all_entities = entities_of_messages(&messages);
                 total_entities += all_entities.len();
 
                 if !all_entities.is_empty() {
@@ -2907,7 +2993,8 @@ impl Neo4jClient {
     /// Get chat sessions with DISCUSSED relations for the graph visualization.
     /// Only returns sessions that have at least 1 DISCUSSED relation.
     /// Ordered by most recent, limited to `limit` sessions.
-    /// For each session, returns top 10 discussed entities by mention_count.
+    /// For each session, returns top 10 discussed entities by mention_count, each under the
+    /// id of its node in the graph (a file: its path).
     pub async fn get_chat_graph_data(
         &self,
         project_id: Uuid,
@@ -2928,7 +3015,7 @@ impl Neo4jClient {
                     cs.total_cost_usd AS total_cost_usd,
                     toString(cs.created_at) AS created_at,
                     [(cs)-[:SPAWNED_BY]->(p:ChatSession) | p.id][0] AS parent_id
-             ORDER BY cs.updated_at DESC
+             ORDER BY cs.updated_at DESC, cs.id DESC
              LIMIT $lim",
         )
         .param("pid", pid.clone())
@@ -2970,7 +3057,7 @@ impl Neo4jClient {
              UNWIND family AS s
              WITH DISTINCT s
              RETURN s.id AS id,
-                    coalesce(s.title, 'Sans titre') AS title,
+                    coalesce(s.title, 'Untitled') AS title,
                     s.model AS model,
                     coalesce(s.message_count, 0) AS message_count,
                     coalesce(s.total_cost_usd, 0.0) AS total_cost_usd,
@@ -3012,11 +3099,11 @@ impl Neo4jClient {
              WHERE cs.id IN $session_ids
              WITH cs, d, target,
                   labels(target) AS target_labels
-             ORDER BY d.mention_count DESC
+             ORDER BY d.mention_count DESC, COALESCE(target.id, target.path, target.name) DESC
              WITH cs,
                   collect({
                     entity_type: target_labels[0],
-                    entity_id: COALESCE(target.path, target.name, target.id),
+                    entity_id: COALESCE(target.path, target.id, target.name),
                     mention_count: d.mention_count
                   })[..10] AS top_discussed
              UNWIND top_discussed AS disc
@@ -3079,103 +3166,8 @@ impl Neo4jClient {
 
     /// Get all plans, tasks, and RFCs linked to a session (via both AgentExecution and ASSOCIATED_WITH).
     pub async fn get_session_links(&self, session_id: Uuid) -> Result<LinkedSessionInfo> {
-        let q = query(
-            r#"
-            MATCH (s:ChatSession {id: $session_id})
-
-            // Path A: runner tasks via AgentExecution
-            OPTIONAL MATCH (ae:AgentExecution {session_id: $session_id})-[:EXECUTES]->(t_runner:Task)
-            OPTIONAL MATCH (p_runner:Plan)-[:HAS_TASK]->(t_runner)
-
-            // Path B: ASSOCIATED_WITH tasks
-            OPTIONAL MATCH (s)-[aw_t:ASSOCIATED_WITH]->(t_assoc:Task)
-            OPTIONAL MATCH (p_assoc:Plan)-[:HAS_TASK]->(t_assoc)
-
-            // Path C: ASSOCIATED_WITH plans
-            OPTIONAL MATCH (s)-[aw_p:ASSOCIATED_WITH]->(p_direct:Plan)
-
-            WITH collect(DISTINCT {id: t_runner.id, title: t_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: t_assoc.id, title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
-                 collect(DISTINCT {id: p_runner.id, title: p_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_assoc.id, title: p_assoc.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_direct.id, title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
-
-            WITH [t IN raw_tasks WHERE t.id IS NOT NULL | t] AS tasks,
-                 [p IN raw_plans WHERE p.id IS NOT NULL | p] AS plans
-
-            // Get RFCs for these plans
-            UNWIND CASE WHEN size(plans) = 0 THEN [null] ELSE plans END AS plan_item
-            OPTIONAL MATCH (rfc:Note {note_type: 'rfc'})-[:LINKED_TO]->(pn:Plan)
-            WHERE plan_item IS NOT NULL AND pn.id = plan_item.id
-
-            WITH tasks, plans,
-                 collect(DISTINCT {id: rfc.id, content: rfc.content}) AS raw_rfcs
-
-            RETURN tasks,
-                   plans,
-                   [r IN raw_rfcs WHERE r.id IS NOT NULL | r] AS rfcs
-            "#,
-        )
-        .param("session_id", session_id.to_string());
-
-        let mut result = self.graph.execute(q).await?;
-        let mut info = LinkedSessionInfo::default();
-
-        if let Some(row) = result.next().await? {
-            // Parse tasks (`parse_linked_tasks`: a task without title is kept).
-            if let Ok(tasks_val) = row.get::<serde_json::Value>("tasks") {
-                info.linked_tasks = parse_linked_tasks(&tasks_val);
-            }
-            // Parse plans
-            if let Ok(plans_val) = row.get::<serde_json::Value>("plans") {
-                if let Some(arr) = plans_val.as_array() {
-                    for p in arr {
-                        if let (Some(id_str), Some(title)) = (
-                            p.get("id").and_then(|v| v.as_str()),
-                            p.get("title").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let source = p
-                                    .get("source")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("manual")
-                                    .to_string();
-                                info.linked_plans.push(LinkedPlanInfo {
-                                    id,
-                                    title: title.to_string(),
-                                    source,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            // Parse RFCs
-            if let Ok(rfcs_val) = row.get::<serde_json::Value>("rfcs") {
-                if let Some(arr) = rfcs_val.as_array() {
-                    for r in arr {
-                        if let (Some(id_str), Some(content)) = (
-                            r.get("id").and_then(|v| v.as_str()),
-                            r.get("content").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let title = content
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("RFC")
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(100)
-                                    .collect::<String>();
-                                info.linked_rfcs.push(LinkedRfcInfo { id, title });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(info)
+        let mut links = self.get_session_links_batch(&[session_id]).await?;
+        Ok(links.remove(&session_id).unwrap_or_default())
     }
 
     /// Get all sessions linked to a plan (via runner execution, direct ASSOCIATED_WITH, or task association).
@@ -3202,7 +3194,7 @@ impl Neo4jClient {
 
             MATCH (s:ChatSession {id: sid})
             RETURN s, source
-            ORDER BY s.created_at DESC
+            ORDER BY s.created_at DESC, s.id DESC
             "#,
         )
         .param("plan_id", plan_id.to_string());
@@ -3247,7 +3239,7 @@ impl Neo4jClient {
 
             MATCH (s:ChatSession {id: sid})
             RETURN s, source
-            ORDER BY s.created_at DESC
+            ORDER BY s.created_at DESC, s.id DESC
             "#,
         )
         .param("task_id", task_id.to_string());
@@ -3300,11 +3292,11 @@ impl Neo4jClient {
             OPTIONAL MATCH (s)-[aw_p:ASSOCIATED_WITH]->(p_direct:Plan)
 
             WITH sid,
-                 collect(DISTINCT {id: t_runner.id, title: t_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: t_assoc.id, title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
-                 collect(DISTINCT {id: p_runner.id, title: p_runner.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_assoc.id, title: p_assoc.title, source: 'runner'}) +
-                 collect(DISTINCT {id: p_direct.id, title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
+                 collect(DISTINCT {way: 0, id: t_runner.id, at: toString(t_runner.created_at), title: t_runner.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 1, id: t_assoc.id, at: toString(t_assoc.created_at), title: t_assoc.title, source: COALESCE(aw_t.source, 'manual')}) AS raw_tasks,
+                 collect(DISTINCT {way: 0, id: p_runner.id, at: toString(p_runner.created_at), title: p_runner.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 1, id: p_assoc.id, at: toString(p_assoc.created_at), title: p_assoc.title, source: 'runner'}) +
+                 collect(DISTINCT {way: 2, id: p_direct.id, at: toString(p_direct.created_at), title: p_direct.title, source: COALESCE(aw_p.source, 'manual')}) AS raw_plans
 
             WITH sid,
                  [t IN raw_tasks WHERE t.id IS NOT NULL | t] AS tasks,
@@ -3316,7 +3308,7 @@ impl Neo4jClient {
             WHERE plan_item IS NOT NULL AND pn.id = plan_item.id
 
             WITH sid, tasks, plans,
-                 collect(DISTINCT {id: rfc.id, content: rfc.content}) AS raw_rfcs
+                 collect(DISTINCT {id: rfc.id, at: toString(rfc.created_at), content: rfc.content}) AS raw_rfcs
 
             RETURN sid,
                    tasks,
@@ -3336,84 +3328,11 @@ impl Neo4jClient {
                 Err(_) => continue,
             };
 
-            let mut info = LinkedSessionInfo::default();
-
-            // Parse tasks: the same contract as `get_session_links` (`parse_linked_tasks`).
-            if let Ok(tasks_val) = row.get::<serde_json::Value>("tasks") {
-                info.linked_tasks = parse_linked_tasks(&tasks_val);
-            }
-            // Parse plans
-            if let Ok(plans_val) = row.get::<serde_json::Value>("plans") {
-                if let Some(arr) = plans_val.as_array() {
-                    for p in arr {
-                        if let (Some(id_str), Some(title)) = (
-                            p.get("id").and_then(|v| v.as_str()),
-                            p.get("title").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let source = p
-                                    .get("source")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("manual")
-                                    .to_string();
-                                info.linked_plans.push(LinkedPlanInfo {
-                                    id,
-                                    title: title.to_string(),
-                                    source,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            // Parse RFCs
-            if let Ok(rfcs_val) = row.get::<serde_json::Value>("rfcs") {
-                if let Some(arr) = rfcs_val.as_array() {
-                    for r in arr {
-                        if let (Some(id_str), Some(content)) = (
-                            r.get("id").and_then(|v| v.as_str()),
-                            r.get("content").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(id) = id_str.parse::<Uuid>() {
-                                let title = content
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("RFC")
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(100)
-                                    .collect::<String>();
-                                info.linked_rfcs.push(LinkedRfcInfo { id, title });
-                            }
-                        }
-                    }
-                }
-            }
-
+            let read = |name: &str| row.get::<serde_json::Value>(name).unwrap_or_default();
+            let info = links_of(&read("tasks"), &read("plans"), &read("rfcs"));
             map.insert(sid, info);
         }
         Ok(map)
-    }
-
-    /// Get the plan_id for a task (via HAS_TASK relation).
-    pub async fn get_task_plan_id(&self, task_id: Uuid) -> Result<Option<Uuid>> {
-        let q = query(
-            r#"
-            MATCH (p:Plan)-[:HAS_TASK]->(t:Task {id: $task_id})
-            RETURN p.id AS plan_id
-            LIMIT 1
-            "#,
-        )
-        .param("task_id", task_id.to_string());
-
-        let mut result = self.graph.execute(q).await?;
-        if let Some(row) = result.next().await? {
-            let pid_str: String = row.get("plan_id")?;
-            Ok(pid_str.parse::<Uuid>().ok())
-        } else {
-            Ok(None)
-        }
     }
 }
 
@@ -3872,19 +3791,8 @@ impl Neo4jClient {
                 report.skipped_unresolved += 1;
                 continue;
             };
-            match self
-                .apply_anchor_op(session_id, AnchorOp::Add(backfill_new_anchor(project)))
-                .await
-            {
-                Ok(c) if c.created => report.created += 1,
-                Ok(_) => report.already_present += 1,
-                Err(e) => match e.downcast_ref::<AnchorError>() {
-                    Some(AnchorError::AlreadyAnchored { .. }) => report.already_present += 1,
-                    Some(AnchorError::SessionNotFound(_)) => report.skipped_unresolved += 1,
-                    Some(_) => report.skipped_by_rule += 1,
-                    None => return Err(e),
-                },
-            }
+            let anchor = AnchorOp::Add(backfill_new_anchor(project));
+            report.count(self.apply_anchor_op(session_id, anchor).await)?;
         }
         Ok(report)
     }
@@ -4023,6 +3931,8 @@ mod injection_tests {
             assert!(c.contains(p), "{c}");
         }
         assert!(!c.contains('\''), "no string literal expected: {c}");
+        let whole = chat_session_update_clauses(false, false, None, Some(5.0), false, false);
+        assert_eq!(whole[1], "s.total_cost_usd = 5.0");
         let nan = chat_session_update_clauses(false, false, None, Some(f64::NAN), false, false);
         assert_eq!(nan, vec!["s.updated_at = datetime()".to_string()]);
     }
@@ -4230,56 +4140,107 @@ mod agent_identity_neo4j {
     }
 }
 
-/// The linked tasks of a `get_session_links` / `get_session_links_batch` row: one entry
-/// per link (a task linked by two paths comes twice, with each source). A task's title is
-/// optional (`TaskNode::title`): a task without one is kept with an empty title, never
-/// dropped — both reads answer the same, and the objective reminder shows it by its
-/// description. An entry without a parsable id is skipped.
-pub(crate) fn parse_linked_tasks(tasks_val: &serde_json::Value) -> Vec<LinkedTaskInfo> {
-    let Some(arr) = tasks_val.as_array() else {
-        return vec![];
-    };
-    arr.iter()
-        .filter_map(|t| {
-            let id = t.get("id")?.as_str()?.parse::<Uuid>().ok()?;
-            Some(LinkedTaskInfo {
-                id,
-                title: t
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                source: t
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("manual")
-                    .to_string(),
+/// What a session is linked to, from a row of `get_session_links_batch`.
+///
+/// Neo4j collects in no order, and an order is what these lists are read by: the last one is the one
+/// that a conversation works on now. In each, those that the runner gave come first, then those that
+/// somebody associated; within each, the oldest first. It is the order of the other store.
+///
+/// One entry per link: a task linked by two paths comes twice, with each source. A task's title is
+/// optional (`TaskNode::title`): one without it is kept with an empty title, never dropped, and the
+/// objective reminder shows it by its description. An entry without a parsable id is skipped.
+fn links_of(
+    tasks: &serde_json::Value,
+    plans: &serde_json::Value,
+    rfcs: &serde_json::Value,
+) -> LinkedSessionInfo {
+    fn said<'a>(it: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+        it.get(name)?.as_str()
+    }
+    fn in_order(all: &serde_json::Value) -> Vec<(Uuid, &serde_json::Value)> {
+        let all = all.as_array().into_iter().flatten();
+        let mut all: Vec<_> = all
+            .filter_map(|it| {
+                let at = said(it, "at").and_then(|at| parse_ts(at).ok());
+                let way = it.get("way").and_then(serde_json::Value::as_i64);
+                let id = said(it, "id")?.parse::<Uuid>().ok()?;
+                Some(((way, at, id, said(it, "source")), it))
             })
-        })
-        .collect()
+            .collect();
+        all.sort_by_key(|(key, _)| *key);
+        all.into_iter().map(|(key, it)| (key.2, it)).collect()
+    }
+    let source = |it: &serde_json::Value| said(it, "source").unwrap_or("manual").to_string();
+    LinkedSessionInfo {
+        linked_tasks: in_order(tasks)
+            .into_iter()
+            .map(|(id, it)| LinkedTaskInfo {
+                id,
+                title: said(it, "title").unwrap_or_default().to_string(),
+                source: source(it),
+            })
+            .collect(),
+        linked_plans: in_order(plans)
+            .into_iter()
+            .filter_map(|(id, it)| {
+                Some(LinkedPlanInfo {
+                    id,
+                    title: said(it, "title")?.to_string(),
+                    source: source(it),
+                })
+            })
+            .collect(),
+        linked_rfcs: in_order(rfcs)
+            .into_iter()
+            .filter_map(|(id, it)| Some(LinkedRfcInfo::of_note(id, said(it, "content")?)))
+            .collect(),
+    }
 }
 
 #[cfg(test)]
-mod linked_tasks_parse_tests {
+mod links_tests {
     use super::*;
+    use serde_json::{json, Value};
 
-    /// Both reads keep a task without title (empty title) and one entry per link.
+    /// A task without a title is kept, and each link is an entry.
     #[test]
     fn a_task_without_title_is_kept_and_each_link_is_an_entry() {
-        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let rows = serde_json::json!([
-            {"id": a.to_string(), "title": "Titled", "source": "runner"},
-            {"id": a.to_string(), "title": "Titled", "source": "auto"},
-            {"id": b.to_string(), "title": null, "source": "auto"},
-            {"id": "not-a-uuid", "title": "x"},
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let tasks = json!([
+            {"way": 1, "id": a.to_string(), "title": "Titled", "source": "auto"},
+            {"way": 0, "id": a.to_string(), "title": "Titled", "source": "runner"},
+            {"way": 1, "id": b.to_string(), "title": null, "source": "auto"},
+            {"way": 0, "id": "not-a-uuid", "title": "x"},
         ]);
-        let tasks = parse_linked_tasks(&rows);
-        assert_eq!(tasks.len(), 3, "{tasks:?}");
-        assert_eq!(tasks[2].id, b);
-        assert_eq!(tasks[2].title, "");
-        assert_eq!(
-            (tasks[0].source.as_str(), tasks[1].source.as_str()),
-            ("runner", "auto")
-        );
+        let tasks = links_of(&tasks, &Value::Null, &Value::Null).linked_tasks;
+        let seen = tasks.iter().map(|it| (it.id, &*it.title, &*it.source));
+        let expected = [
+            (a, "Titled", "runner"),
+            (a, "Titled", "auto"),
+            (b, "", "auto"),
+        ];
+        assert!(seen.eq(expected), "{tasks:?}");
+    }
+
+    /// Neo4j gives them in any order; the dates are not compared as texts: `.5Z` is after `Z`.
+    #[test]
+    fn what_a_session_is_linked_to_comes_the_oldest_first() {
+        let id = |n: u128| Uuid::from_u128(n).to_string();
+        let plans = json!([
+            {"way": 2, "id": id(1), "at": "2026-01-01T00:00:00Z", "title": "direct", "source": "manual"},
+            {"way": 1, "id": id(2), "at": "2026-03-01T00:00:00.5Z", "title": "late", "source": "runner"},
+            {"way": 1, "id": id(9), "at": "2026-03-01T00:00:00Z", "title": "soon", "source": "runner"},
+            {"way": 1, "id": id(8), "at": "2026-03-01T00:00:00Z", "title": "first", "source": "runner"},
+            {"way": 1, "id": id(7), "title": null},
+        ]);
+        let rfcs = json!([
+            {"id": id(4), "at": "2026-02-01T00:00:00Z", "content": "# Two"},
+            {"id": id(5), "at": "2026-01-01T00:00:00Z", "content": "# One"},
+        ]);
+        let links = links_of(&Value::Null, &plans, &rfcs);
+        let titles: Vec<&str> = links.linked_plans.iter().map(|it| &*it.title).collect();
+        assert_eq!(titles, ["first", "soon", "late", "direct"]);
+        let titles: Vec<&str> = links.linked_rfcs.iter().map(|it| &*it.title).collect();
+        assert_eq!(titles, ["One", "Two"]);
     }
 }

@@ -24,7 +24,7 @@ use crate::orchestrator::context::ContextBuilder;
 use crate::runner::models::{
     RunnerConfig, SignalReservation, Trigger, TriggerFiring, TriggerSource,
 };
-use crate::runner::runner::{PlanRunner, StartResult};
+use crate::runner::runner::{PlanRunner, RunRefused, StartResult};
 use crate::runner::trigger::{effective_cooldown_secs, TriggerEngine};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -182,7 +182,10 @@ impl PlanRunStarter for NoPlanRunner {
 /// re-resolves a `.` in the background, where a transient graph error would
 /// leave it without a project. A trigger has no caller to name a directory,
 /// so a plan without a project, or whose project has no existing `root_path`,
-/// cannot run: an error, never the server's own working directory.
+/// cannot run: [`RunRefused::Unfit`], never the server's own working directory.
+///
+/// A caller that names neither (`cwd` `.`, no project) is answered the same way:
+/// `modules/plan_runs.rs`.
 pub async fn resolve_run_location(
     graph: &dyn GraphStore,
     plan_id: Uuid,
@@ -200,40 +203,42 @@ pub async fn resolve_run_location(
             // Several projects and no main one: picking one would run the plan
             // in a directory nobody chose.
             slugs => {
-                return Err(anyhow!(
-                    "Plan {} belongs to {} projects ({}) and has no main project: a triggered \
-                     run cannot choose where to execute",
+                return Err(unfit(format!(
+                    "Plan {} belongs to {} projects ({}) and has no main project: a run cannot \
+                     choose where to execute",
                     plan_id,
                     slugs.len(),
                     slugs.join(", ")
-                ))
+                )))
             }
         },
     }
     .ok_or_else(|| {
-        anyhow!(
-            "Plan {} has no project: a triggered run needs one to know where to execute",
-            plan_id
-        )
+        unfit(format!(
+            "Plan {plan_id} has no project: a run needs one to know where to execute"
+        ))
     })?;
 
     if project.root_path.is_empty() {
-        return Err(anyhow!(
-            "Project '{}' of plan {} has no root_path: a triggered run has no directory to execute in",
-            project.slug,
-            plan_id
-        ));
+        return Err(unfit(format!(
+            "Project '{}' of plan {} has no root_path: a run has no directory to execute in",
+            project.slug, plan_id
+        )));
     }
     let root = expand_home(&project.root_path);
     if !std::path::Path::new(&root).is_dir() {
-        return Err(anyhow!(
+        return Err(unfit(format!(
             "root_path '{}' of project '{}' is not a directory",
-            project.root_path,
-            project.slug
-        ));
+            project.root_path, project.slug
+        )));
     }
 
     Ok((root, Some(project.slug)))
+}
+
+/// Nothing went wrong: the plan is not one that can run.
+fn unfit(why: String) -> anyhow::Error {
+    RunRefused::Unfit(why).into()
 }
 
 /// `~` at the start of a path → `$HOME` (as the runner's cwd resolution does).

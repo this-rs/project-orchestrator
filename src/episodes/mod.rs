@@ -10,6 +10,7 @@
 use crate::neo4j::traits::*;
 
 pub mod anonymize;
+pub mod artifact;
 pub mod artifact_comparison;
 pub mod collector;
 pub mod distill;

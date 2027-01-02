@@ -473,7 +473,7 @@ pub struct EpisodicCost {
 ///
 /// This is the milestone deliverable — answers "what does episodic add?"
 pub fn produce_m2_report(
-    enriched: &crate::api::episode_handlers::EnrichedArtifact,
+    enriched: &crate::episodes::artifact::EnrichedArtifact,
     the_source: &crate::episodes::artifact_comparison::DistilledArtifactV1,
     evaluation: &EpisodicEvaluationReport,
 ) -> M2ComparativeReport {

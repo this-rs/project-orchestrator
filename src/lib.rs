@@ -14,10 +14,13 @@ use crate::neo4j::traits::*;
 
 pub mod analytics;
 pub mod api;
+pub mod app_dir;
 pub mod architecture;
 pub mod auth;
 pub mod boot;
 pub mod chat;
+pub mod cockpit;
+pub(crate) mod delegation;
 pub mod documents;
 pub mod embeddings;
 pub mod episodes;
@@ -42,9 +45,13 @@ pub mod logging;
 pub mod mcp;
 pub mod mcp_federation;
 pub mod meilisearch;
+pub mod modules;
 pub mod neo4j;
 pub mod neurons;
 pub mod notes;
+/// The obrain storage backend — only with the `obrain-backend` feature.
+#[cfg(feature = "obrain-backend")]
+pub mod obrain;
 pub mod orchestrator;
 pub mod parser;
 pub mod pipeline;
@@ -153,6 +160,7 @@ pub mod setup_claude;
 pub mod sharing;
 pub mod single_instance;
 pub mod skills;
+pub mod stop;
 pub mod storage;
 pub mod tool_digest;
 pub mod transport;
@@ -238,6 +246,9 @@ pub struct YamlConfig {
     /// Storage backend selection (optional — which adapter builds the stores).
     #[serde(default)]
     pub storage: StorageYamlConfig,
+    /// Event transport section (optional — which transport carries chat events).
+    #[serde(default)]
+    pub events: EventsYamlConfig,
     /// Log file section (optional — persistent, rotated, secret-masked traces).
     #[serde(default)]
     pub log: logging::LogYamlConfig,
@@ -265,6 +276,78 @@ pub struct StorageYamlConfig {
     /// Which storage backend builds the stores. Absent ⇒
     /// [`crate::storage::DEFAULT_BACKEND`].
     pub backend: Option<String>,
+    /// Directory of the obrain base, for `backend: obrain`. No default: the
+    /// `obrain` backend refuses to start without it rather than guess a
+    /// location (a guessed path is how a test binary once opened a live base).
+    pub obrain_path: Option<String>,
+    /// Whether the `obrain` backend may CREATE its base when the directory holds
+    /// none. Absent or false: an absent or empty directory is refused, so that a
+    /// typo in `obrain_path` cannot become a new empty base.
+    pub obrain_create: Option<bool>,
+    /// Startup migration of the storage backend (optional — how PO switches
+    /// from the source backend to a requested target).
+    pub migration: MigrationYamlConfig,
+}
+
+/// Startup storage-migration configuration. Each flag has an environment
+/// variable that wins over the YAML; a set but unreadable value is a named boot
+/// error ([`strict_env_flag_over`]);
+/// see [`crate::storage::migrate`] for what each one guards.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct MigrationYamlConfig {
+    /// Stay on the source backend even if a target is requested: the rollback.
+    /// Priority: env var (STORAGE_MIGRATION_ROLLBACK) > YAML > false.
+    pub rollback: Option<bool>,
+    /// Run the migration against a disposable COPY of the source, never the
+    /// source itself. Priority: env var (STORAGE_MIGRATION_DISPOSABLE) > YAML
+    /// > false.
+    pub disposable: Option<bool>,
+    /// The source backend whose data must be carried over to the requested
+    /// target: `"default"` to `obrain`, or `"obrain"` back to `default`. Unset =
+    /// no migration: the requested backend is built as is. The source == target
+    /// verification is NOT configurable: it always gates the switch.
+    /// Priority: env var (STORAGE_MIGRATION_FROM) > YAML > unset.
+    pub from: Option<String>,
+}
+
+/// Resolved startup-migration configuration (see [`MigrationYamlConfig`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageMigrationConfig {
+    /// Stay on the source backend: the rollback demanded by configuration.
+    pub rollback: bool,
+    /// Migrate a disposable copy, never the source.
+    pub disposable: bool,
+    /// The source backend to migrate from; `None` = no migration.
+    pub from: Option<String>,
+}
+
+impl Default for StorageMigrationConfig {
+    /// The defaults when nothing is configured: no rollback, no disposable
+    /// copy, no migration.
+    fn default() -> Self {
+        Self {
+            rollback: false,
+            disposable: false,
+            from: None,
+        }
+    }
+}
+
+/// Event transport selection.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct EventsYamlConfig {
+    /// Which transport carries chat events between instances. Absent => the
+    /// default (`nats`): [`crate::events::chat_transport::DEFAULT_TRANSPORT`].
+    pub transport: Option<String>,
+    /// Journal file path for the `journal` transport. Absent => the default:
+    /// [`crate::events::chat_transport::DEFAULT_JOURNAL_PATH`].
+    pub journal_path: Option<String>,
+    /// Journal retention bound for the `journal` transport: how many chat
+    /// events the journal keeps before truncating the oldest. Absent =>
+    /// [`crate::events::chat_transport::DEFAULT_MAX_EVENTS`].
+    pub max_events: Option<usize>,
 }
 
 /// MCP Federation configuration section.
@@ -699,6 +782,51 @@ pub(crate) fn env_flag_over(env: Option<&str>, yaml: Option<bool>) -> Option<boo
     env.and_then(parse_env_flag).or(yaml)
 }
 
+/// A flag whose environment variable `name` wins over the YAML, STRICTLY: set
+/// but unreadable (not one of the [`parse_env_flag`] spellings) is a named boot
+/// error instead of a silent fallback to the YAML. For flags whose silent loss
+/// is dangerous (the migration rollback).
+pub(crate) fn strict_env_flag_over(name: &str, yaml: Option<bool>) -> Result<Option<bool>> {
+    match std::env::var(name) {
+        Err(_) => Ok(yaml),
+        // Present but EMPTY (`X=${X:-}` of a compose file) is absent, not an
+        // error: it says nothing. A non-empty unreadable value stays an error.
+        Ok(raw) if raw.trim().is_empty() => Ok(yaml),
+        Ok(raw) => match parse_env_flag(&raw) {
+            Some(v) => Ok(Some(v)),
+            None => anyhow::bail!(
+                "invalid {name}={raw:?}: accepted values: true/false, 1/0, yes/no, on/off"
+            ),
+        },
+    }
+}
+
+/// Resolve the journal retention bound for the `journal` chat transport.
+///
+/// Priority: `EVENTS_MAX_EVENTS` (strict — a set-but-unparseable, negative, or
+/// zero value fails the boot and names the value) > YAML `events.max_events` >
+/// [`crate::events::chat_transport::DEFAULT_MAX_EVENTS`]. The env var is the
+/// only source that can carry a value `usize` cannot represent (a negative or a
+/// non-numeric string), so it is validated here instead of being silently
+/// dropped; the YAML value is typed `Option<usize>` and its zero/negative cases
+/// are rejected at boot in [`start_server`] (negative fails serde first).
+fn resolve_events_max_events(yaml_max: Option<usize>) -> anyhow::Result<usize> {
+    const ACCEPTED: &str = "accepted values: a whole number >= 1 (e.g. 100000)";
+    let raw = match std::env::var("EVENTS_MAX_EVENTS") {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Ok(yaml_max.unwrap_or(crate::events::chat_transport::DEFAULT_MAX_EVENTS));
+        }
+    };
+    let parsed = raw.trim().parse::<usize>().map_err(|_| {
+        anyhow::anyhow!("invalid EVENTS_MAX_EVENTS={raw:?}: not a positive integer ({ACCEPTED})")
+    })?;
+    if parsed == 0 {
+        anyhow::bail!("invalid EVENTS_MAX_EVENTS={raw:?}: must be at least 1 ({ACCEPTED})");
+    }
+    Ok(parsed)
+}
+
 /// The startup warning for a configured Obscura executable (`OBSCURA_BIN` / `chat.obscura_path`)
 /// that is not absolute: such a path is ignored (the server runs executables by absolute path
 /// only, a relative one would name a file of a session's project), and without this trace the
@@ -978,9 +1106,9 @@ impl AuthConfig {
         }
     }
 
-    /// Returns true if password authentication is available (root account configured).
+    /// Whether one signs in with a password: somebody has one, or is let to choose one.
     pub fn has_password_auth(&self) -> bool {
-        self.root_account.is_some()
+        self.root_account.is_some() || self.allow_registration
     }
 
     /// Returns true if OIDC authentication is available (explicit or legacy Google).
@@ -1226,6 +1354,38 @@ pub struct Config {
     /// Priority: env var (STORAGE_BACKEND) > YAML (storage.backend) > default.
     pub storage_backend: String,
 
+    /// Directory of the obrain base, read only by the `obrain` storage backend.
+    /// Priority: env var (STORAGE_OBRAIN_PATH) > YAML (storage.obrain_path) >
+    /// None, in which case that backend refuses to start. Stored unexpanded.
+    pub storage_obrain_path: Option<String>,
+
+    /// Startup storage-migration configuration (rollback / disposable copy /
+    /// per-type verification). See [`crate::storage::migrate`].
+    pub storage_migration: StorageMigrationConfig,
+
+    /// Answer reads, and nothing else (`serve --read-only`): writes are refused, and nothing runs on its own. For a
+    /// second PO beside the one that works, on a copy of its base: it must not start its plans a second time.
+    pub read_only: bool,
+
+    /// Whether the obrain backend may create its base. Priority: env var
+    /// (STORAGE_OBRAIN_CREATE=true|1) > YAML (storage.obrain_create) > false.
+    pub storage_obrain_create: bool,
+
+    /// Chat transport selection: which transport carries chat events between
+    /// instances. Priority: env var (EVENTS_TRANSPORT) > YAML (events.transport)
+    /// > default ("nats").
+    pub events_transport: String,
+
+    /// Journal file path for the `journal` chat transport. Priority: env var
+    /// (EVENTS_JOURNAL_PATH) > YAML (events.journal_path) > default.
+    pub events_journal_path: Option<String>,
+
+    /// Journal retention bound for the `journal` chat transport: how many chat
+    /// events the journal keeps before truncating the oldest. Priority: env var
+    /// (EVENTS_MAX_EVENTS) > YAML (events.max_events) > default
+    /// ([`crate::events::chat_transport::DEFAULT_MAX_EVENTS`]).
+    pub events_max_events: usize,
+
     /// Persistent log file (dir, level, retention). Priority: env > YAML `log:` > defaults.
     pub log: logging::LogSettings,
 
@@ -1252,6 +1412,36 @@ impl Config {
         let (yaml, resolved_path) = Self::load_yaml_with_path(yaml_path)?;
 
         // 2. Build Config with env var overrides
+
+        // Journal retention bound: the env var is strict (a set-but-unparseable,
+        // negative, or zero value fails the boot naming the value), else YAML,
+        // else the default. Resolved here so `from_yaml_and_env` returns an Err
+        // instead of silently dropping a bad `EVENTS_MAX_EVENTS`.
+        let events_max_events = resolve_events_max_events(yaml.events.max_events)?;
+
+        // Startup migration flags (env var > YAML > defaults: no rollback, no
+        // disposable copy, no source). The env vars are STRICT: a set but
+        // unreadable value (`STORAGE_MIGRATION_ROLLBACK=ture`) fails the boot by
+        // name — a rollback silently ignored would switch the backend anyway.
+        let storage_migration = StorageMigrationConfig {
+            rollback: strict_env_flag_over(
+                "STORAGE_MIGRATION_ROLLBACK",
+                yaml.storage.migration.rollback,
+            )?
+            .unwrap_or(false),
+            disposable: strict_env_flag_over(
+                "STORAGE_MIGRATION_DISPOSABLE",
+                yaml.storage.migration.disposable,
+            )?
+            .unwrap_or(false),
+            from: std::env::var("STORAGE_MIGRATION_FROM")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or(yaml.storage.migration.from.clone())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        };
+
         Ok(Self {
             setup_completed: yaml.setup_completed,
             neo4j_uri: std::env::var("NEO4J_URI").unwrap_or(yaml.neo4j.uri),
@@ -1375,6 +1565,27 @@ impl Config {
                     .backend
                     .unwrap_or_else(|| crate::storage::DEFAULT_BACKEND.to_string())
             }),
+            // Obrain base directory (env var > YAML > None ⇒ the obrain backend refuses)
+            storage_obrain_path: std::env::var("STORAGE_OBRAIN_PATH")
+                .ok()
+                .or(yaml.storage.obrain_path),
+            // Startup migration flags (env var > YAML > defaults). Rollback and
+            // disposable default to false; the per-type verification gate to true.
+            storage_migration,
+            read_only: false,
+            storage_obrain_create: match std::env::var("STORAGE_OBRAIN_CREATE") {
+                Ok(v) => v == "true" || v == "1",
+                Err(_) => yaml.storage.obrain_create.unwrap_or(false),
+            },
+            events_transport: std::env::var("EVENTS_TRANSPORT").unwrap_or_else(|_| {
+                yaml.events
+                    .transport
+                    .unwrap_or_else(|| crate::events::chat_transport::DEFAULT_TRANSPORT.to_string())
+            }),
+            events_journal_path: std::env::var("EVENTS_JOURNAL_PATH")
+                .ok()
+                .or(yaml.events.journal_path),
+            events_max_events,
             // Neural routing config (env var overrides > YAML > defaults)
             neural_routing: {
                 let mut nr = yaml.neural_routing;
@@ -1408,7 +1619,7 @@ impl Config {
     ///
     /// Search order when `yaml_path` is `None`:
     /// 1. `./config.yaml` (current working directory)
-    /// 2. Platform-specific app config dir:
+    /// 2. The directory of this PO ([`app_dir`]):
     ///    - macOS: `~/Library/Application Support/project-orchestrator/config.yaml`
     ///    - Linux: `~/.config/project-orchestrator/config.yaml`
     ///    - Windows: `%APPDATA%/ProjectOrchestrator/config.yaml`
@@ -1433,12 +1644,8 @@ impl Config {
         // to the platform dir, so it must take priority over CWD.
         let mut candidates: Vec<std::path::PathBuf> = vec![];
 
-        // 1. Platform-specific app config directory (same as desktop app)
-        if let Some(config_dir) = dirs::config_dir() {
-            #[cfg(target_os = "windows")]
-            let app_dir = config_dir.join("ProjectOrchestrator");
-            #[cfg(not(target_os = "windows"))]
-            let app_dir = config_dir.join("project-orchestrator");
+        // 1. The directory of this PO: the platform's (the one of the desktop app), or `PO_APP_DIR`
+        if let Some(app_dir) = app_dir::find() {
             candidates.push(app_dir.join("config.yaml"));
         }
 
@@ -1510,8 +1717,10 @@ pub struct AppState {
 
 impl AppState {
     /// Create new application state with all services initialized
-    pub async fn new(config: Config) -> Result<Self> {
+    pub async fn new(mut config: Config) -> Result<Self> {
         let backend = crate::storage::StorageBackend::from_config(&config).await?;
+        // What `/health` says, and it is the one that is served.
+        config.storage_backend = backend.name.to_string();
 
         let parser = Arc::new(parser::CodeParser::new()?);
 
@@ -1790,6 +1999,8 @@ impl EngineRouter {
 /// How [`start_engine`] exposes the engine.
 #[derive(Default)]
 pub struct EngineOptions {
+    /// Serve only the Trunk application from dist/next, even with a mixed package.
+    pub leptos_only: bool,
     /// Interface of the HTTP listener on `server_port`. `None` opens no socket
     /// at all: the engine is then reachable only through [`Self::publish`].
     pub listen: Option<std::net::IpAddr>,
@@ -1798,21 +2009,33 @@ pub struct EngineOptions {
     pub instance_lock: Option<std::path::PathBuf>,
     /// Receives the router once the engine is ready to serve.
     pub publish: Option<tokio::sync::watch::Sender<Option<EngineRouter>>>,
+    /// Asks the engine to stop: what is under way ends, and the base is closed. Without it, it lasts as long as the process.
+    pub stop: Option<futures::future::BoxFuture<'static, ()>>,
 }
 
 /// Start the HTTP server: the explicit entry point (`orchestrator serve`).
 ///
-/// Binds `server.bind_addr` on `server.port`, exactly as before.
-pub async fn start_server(config: Config) -> Result<()> {
-    let listen = Some(config.server_bind_addr);
-    start_engine(
-        config,
-        EngineOptions {
-            listen,
-            ..Default::default()
-        },
-    )
-    .await
+/// Binds `server.bind_addr` on `server.port`, and serves until `stop` resolves.
+pub async fn start_server(
+    config: Config,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    start_server_with_ui(config, stop, false).await
+}
+
+/// As [`start_server`], optionally restricting all browser entry points to Leptos.
+pub async fn start_server_with_ui(
+    config: Config,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+    leptos_only: bool,
+) -> Result<()> {
+    let options = EngineOptions {
+        leptos_only,
+        listen: Some(config.server_bind_addr),
+        stop: Some(Box::pin(stop)),
+        ..Default::default()
+    };
+    start_engine(config, options).await
 }
 
 /// Keep an engine that has no listener alive: its background tasks run on the
@@ -1838,15 +2061,26 @@ fn listener_from(
     })
 }
 
-async fn hold_without_listener() -> Result<()> {
+async fn hold_without_listener(stop: impl std::future::Future<Output = ()>) {
     tracing::info!("No HTTP listener: the engine is served in-process only");
-    std::future::pending::<()>().await;
-    Ok(())
+    stop.await;
+}
+
+/// How long the base has to close. What was written is safe without that, and who supervises this process would kill it.
+const CLOSING: std::time::Duration = std::time::Duration::from_secs(4);
+
+async fn close(store: &dyn neo4j::GraphStore) {
+    match tokio::time::timeout(CLOSING, store.close()).await {
+        Ok(Ok(())) => tracing::info!("Stopped"),
+        Ok(Err(error)) => tracing::warn!(%error, "Stopped, and the base was not closed"),
+        Err(_) => tracing::warn!("Stopped, and the base was not closed in time"),
+    }
 }
 
 /// Start the engine, with or without an HTTP listener ([`EngineOptions`]).
-pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<()> {
-    use std::net::SocketAddr;
+pub async fn start_engine(mut config: Config, mut options: EngineOptions) -> Result<()> {
+    let never = || Box::pin(std::future::pending()) as futures::future::BoxFuture<'static, ()>;
+    let stop = options.stop.take().unwrap_or_else(never);
 
     // First of all: lift the soft RLIMIT_NOFILE (a launchd job inherits 256),
     // before anything opens a socket or a file. Never fatal, never silent.
@@ -1859,6 +2093,14 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         fd_guard::log_meter_at_startup();
         report
     };
+
+    // A read-only engine answers, and does nothing of its own: what would start is skipped below, by name.
+    let read_only = config.read_only;
+    const READ_ONLY: &str = "read-only server";
+    if read_only {
+        // It hears nothing of the other instances, and tells them nothing.
+        config.nats_url = None;
+    }
 
     // Held until this function returns, which an engine never does while it
     // serves: a second engine on the same data fails here, before any effect.
@@ -1873,13 +2115,18 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // This avoids connecting to Neo4j/MeiliSearch (which are likely not
     // configured yet) and lets the frontend show the setup wizard.
     // ────────────────────────────────────────────────────────────────────
+    if options.leptos_only && !api::screens::has_file(&config.frontend_path, "next/index.html") {
+        anyhow::bail!(
+            "--leptos-only requires a built next/index.html in the frontend distribution"
+        );
+    }
     if !config.setup_completed {
         tracing::info!(
             "Setup not completed — starting minimal setup-only server on port {}",
             config.server_port
         );
         boot::tracker().finish();
-        return start_setup_server(config.server_port, options).await;
+        return start_setup_server(&config, options, stop).await;
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -1907,7 +2154,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // refused.
     let (listener, addr) = match options.listen {
         Some(ip) => {
-            let addr = SocketAddr::new(ip, config.server_port);
+            let addr = std::net::SocketAddr::new(ip, config.server_port);
             (
                 Some(bind_engine_listener(boot, addr, config.server_port).await?),
                 Some(addr),
@@ -1969,6 +2216,22 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         .ingress
         .validate()
         .map_err(|e| anyhow::anyhow!("Invalid ingress config: {e}"))?;
+    // Fail-fast: reject an unknown events.transport before any expensive init.
+    let transport_kind = events::chat_transport::select_transport(&config.events_transport)
+        .map_err(|e| anyhow::anyhow!("Invalid events config: {e}"))?;
+    // Fail-fast: reject an absurd journal retention (0, or a negative number that
+    // could not even be parsed into `usize`) before any expensive init, naming the
+    // value and the accepted values instead of failing late inside
+    // `JournalTransport::open`. The env var was already validated strictly at
+    // config load; this catches a YAML `events.max_events: 0` (a negative YAML
+    // value fails serde before it ever reaches a `Config`).
+    if config.events_max_events == 0 {
+        anyhow::bail!(
+            "invalid events.max_events={}: must be a whole number >= 1 \
+             (accepted values: a whole number >= 1, e.g. 100000)",
+            config.events_max_events
+        );
+    }
     if config.ingress.enabled {
         tracing::info!(
             max_body_bytes = config.ingress.max_body_bytes,
@@ -1988,9 +2251,13 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         tracing::info!("Remote MCP transport disabled (opt-in) — /mcp routes not mounted");
     }
 
-    // Initialize application state
-    tracing::info!("Connecting to Neo4j at {}...", config.neo4j_uri);
-    tracing::info!("Connecting to Meilisearch at {}...", config.meilisearch_url);
+    // Initialize application state. Only the default backend actually connects
+    // to Neo4j/Meilisearch here; the in-memory and obrain backends touch neither
+    // (each says so itself), so the "Connecting…" lines would lie for them.
+    if config.storage_backend == crate::storage::DEFAULT_BACKEND {
+        tracing::info!("Connecting to Neo4j at {}...", config.neo4j_uri);
+        tracing::info!("Connecting to Meilisearch at {}...", config.meilisearch_url);
+    }
 
     boot.start("databases");
     let state = AppState::new(config.clone()).await.inspect_err(|e| {
@@ -2047,6 +2314,18 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // Same for graph events (events.graph): cross-instance graph mutations.
     event_bus.start_graph_nats_bridge();
 
+    // Build the chat transport selected above. The `nats` kind reuses the CRUD
+    // NATS emitter (current behaviour); `journal` and `memory` are single-
+    // instance transports that make the choice explicit and decouple chat from
+    // the CRUD event bus.
+    let chat_transport: Option<Arc<dyn events::ChatTransport>> =
+        events::chat_transport::build_chat_transport(
+            transport_kind,
+            nats_emitter.clone(),
+            config.events_journal_path.as_deref(),
+            config.events_max_events,
+        )?;
+
     // Extract neural_router, trajectory_collector, trajectory_store
     // and mcp_registry before state is moved into Orchestrator
     let neural_router = state.neural_router.clone();
@@ -2071,7 +2350,11 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         let mut w = orchestrator::FileWatcher::new(orchestrator.clone());
 
         // Only auto-register projects that have watch_enabled=true (default for existing projects)
-        match orchestrator.neo4j().list_projects().await {
+        let watched = match read_only {
+            true => Ok(Vec::new()),
+            false => orchestrator.neo4j().list_projects().await,
+        };
+        match watched {
             Ok(projects) => {
                 let mut registered = 0usize;
                 let mut skipped = 0usize;
@@ -2342,7 +2625,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             .with_segment_store(Arc::new(neo4j::segment::Neo4jSegmentStore::new(
                 orchestrator.neo4j_arc(),
             )));
-    api::routing_handlers::set_routing_store(Some(cognitive_store.clone()));
 
     // Desktop (in-process client, no HTTP listener): the engine is "native". Its private
     // MCP channel is bound here, before the chat manager that is told about it, and
@@ -2444,6 +2726,10 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         // Native sessions resume after a restart: their transcripts live on disk (P14).
         .with_native_transcripts(chat::provider::transcripts::default_root())
         .with_event_emitter(event_bus.clone())
+        .with_leptos_screens(
+            api::screens::Mode::detect(&config.frontend_path, options.leptos_only)
+                == api::screens::Mode::Leptos,
+        )
         .with_vault(vault.clone())
         // A default chat goes to Claude Code only when its CLI is on this machine (B2).
         .detecting_claude_cli();
@@ -2478,8 +2764,8 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             // The gate READS the quota registry the router and the sessions share.
             .with_quota(quota_registry.clone()),
         ));
-        if let Some(ref nats) = nats_emitter {
-            cm = cm.with_nats(nats.clone());
+        if let Some(ref transport) = chat_transport {
+            cm = cm.with_nats(transport.clone());
         }
         if let Some(ref tc) = *trajectory_collector.read().unwrap() {
             cm = cm.with_trajectory_collector(tc.clone());
@@ -2497,22 +2783,17 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         cm.load_deferred_tools().await;
         // Native sessions run their `Agent` calls as child sessions through the manager (P18).
         cm.enable_subagents();
-        // The learning side: the per-turn router, the runner's routing handle, and the
-        // store the routing routes (settings, decisions, shadow report) read.
+        // The learning side: the per-turn router and the runner's routing handle.
         chat::provider::cognitive::wiring::wire_learning(&cm);
-        if let Some(store) = cm
-            .cognitive_routing()
-            .and_then(|routing| routing.store.clone())
-        {
-            api::routing_handlers::set_routing_store(Some(store));
+        if !read_only {
+            cm.start_cleanup_task();
+            // A session whose segment is Done (its mission is over) leaves the live set (SEG-1).
+            cm.start_done_release_task();
+            cm.start_dead_cli_watchdog();
+            // A turn waiting on a tool result that will never come (issue #1056): nothing else
+            // ends it — the stop watchdog needs a stop, the dead-CLI one needs a dead process.
+            cm.start_lost_tool_result_watchdog();
         }
-        cm.start_cleanup_task();
-        // A session whose segment is Done (its mission is over) leaves the live set (SEG-1).
-        cm.start_done_release_task();
-        cm.start_dead_cli_watchdog();
-        // A turn waiting on a tool result that will never come (issue #1056): nothing else
-        // ends it — the stop watchdog needs a stop, the dead-CLI one needs a dead process.
-        cm.start_lost_tool_result_watchdog();
         tracing::info!("Chat manager initialized");
         boot.done("chat");
         Some(cm)
@@ -2523,14 +2804,21 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // and updates it if the config is stale (e.g., was SSE mode from an older version).
     // Only when Claude Code is on this machine: without it, ~/.claude is left alone (M1).
     boot.start("claude_mcp");
-    {
+    // The CLI the server is set to use, else the one on the machine: for the chat too, whether or not this PO is written
+    // in Claude Code's configuration.
+    chat::cli_version::set_configured_cli_path(config.chat_claude_cli_path.clone());
+    if read_only {
+        boot.skip("claude_mcp", READ_ONLY);
+    } else if app_dir::is_beside() {
+        // Claude Code has one `project-orchestrator` entry, that of the first PO. The sessions of this one get theirs
+        // from their private channel.
+        boot.skip("claude_mcp", "a second PO beside the first (PO_APP_DIR)");
+    } else {
         let setup_config = setup_claude::SetupConfig {
             mcp_server_path: chat::ChatConfig::detect_mcp_server_path_public(),
             server_port: config.server_port,
             jwt_secret: config.auth_config.as_ref().map(|a| a.jwt_secret.clone()),
         };
-        // The CLI the server is set to use, else the one on the machine.
-        chat::cli_version::set_configured_cli_path(config.chat_claude_cli_path.clone());
         let cli = chat::cli_version::locate_claude_cli(config.chat_claude_cli_path.as_deref());
         let setup = match dirs::home_dir() {
             Some(home) => setup_claude::setup_claude_code_at_boot(&setup_config, &home, cli),
@@ -2563,21 +2851,6 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         }
     }
 
-    // Create WS ticket store (in-memory, for WKWebView cookie workaround)
-    let ws_ticket_store = Arc::new(api::ws_auth::WsTicketStore::new());
-
-    // Spawn periodic cleanup of expired WS tickets (every 60s)
-    {
-        let store = ws_ticket_store.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                store.cleanup_expired().await;
-            }
-        });
-    }
-
     // Wrap watcher in Arc<RwLock<>> and spawn the event-driven bridge.
     // The bridge listens to Project CRUD events and auto-registers/unregisters
     // projects on the watcher, regardless of the entry point (API, MCP, NATS).
@@ -2589,15 +2862,20 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     );
 
     // Recover orphaned protocol runs from previous server instance
-    let protocol_emitter: Option<Arc<dyn events::EventEmitter>> =
-        Some(event_bus.clone() as Arc<dyn events::EventEmitter>);
+    let driver = Some(crate::protocol::hooks::Driver {
+        events: event_bus.clone(),
+        keeper: orchestrator.clone(),
+    });
     boot.start("protocol_recovery");
-    match crate::protocol::hooks::recover_orphaned_runs(
-        orchestrator.neo4j_arc(),
-        protocol_emitter.clone(),
-    )
-    .await
-    {
+    let recovered = match read_only {
+        true => Ok(0),
+        false => {
+            crate::protocol::hooks::recover_orphaned_runs(orchestrator.neo4j_arc(), driver.clone())
+                .await
+        }
+    };
+    match recovered {
+        Ok(_) if read_only => boot.skip("protocol_recovery", READ_ONLY),
         Ok(count) => {
             if count > 0 {
                 tracing::info!("Protocol recovery: marked {count} orphaned run(s) as failed");
@@ -2614,11 +2892,13 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Spawn the protocol scheduler (hourly evaluation of scheduled protocols)
-    let protocol_emitter_for_reconcile = protocol_emitter.clone();
-    crate::protocol::hooks::spawn_protocol_scheduler(orchestrator.neo4j_arc(), protocol_emitter);
+    let driver_for_reconcile = driver.clone();
+    if !read_only {
+        crate::protocol::hooks::spawn_protocol_scheduler(orchestrator.neo4j_arc(), driver);
+    }
 
     // Name, once per protocol, every protocol whose `schedule` the scheduler ignores.
-    {
+    if !read_only {
         let store = orchestrator.neo4j_arc();
         tokio::spawn(async move {
             crate::protocol::hooks::unrecognized_schedules(&*store).await;
@@ -2628,7 +2908,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // Plan runner: resume what can be resumed, then reconcile. Reconciliation closes
     // every `running` PlanRun / AgentExecution this process does not drive (boot, then
     // every RECONCILE_INTERVAL), so a "running" state is always a real one.
-    {
+    if read_only {
+        boot.skip("runs", READ_ONLY);
+    } else {
         let graph = orchestrator.neo4j_arc();
         // The plan runner decides each attempt through the same router, with the
         // candidates of the chat manager. Installed once for the process.
@@ -2658,7 +2940,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
                 .with_routing(routing_handle.clone()),
             )
         });
-        let protocol_emitter = protocol_emitter_for_reconcile;
+        let driver = driver_for_reconcile;
         boot.start("runs");
         tokio::spawn(async move {
             const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -2695,7 +2977,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
                 runner::reconcile_stale_runs(&*graph, RECONCILE_GRACE_SECS).await;
                 if let Err(e) = crate::protocol::hooks::recover_orphaned_runs_older_than(
                     graph.clone(),
-                    protocol_emitter.clone(),
+                    driver.clone(),
                     crate::protocol::hooks::ORPHAN_RUN_MAX_AGE_SECS,
                 )
                 .await
@@ -2710,6 +2992,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // vault lets the providers read their keys. The startup never waits for a person.
     boot.start("chat_turns");
     match chat_manager.as_ref() {
+        _ if read_only => boot.skip("chat_turns", READ_ONLY),
         None => boot.skip("chat_turns", "no chat manager"),
         Some(cm) => match cm.scan_interrupted_turns().await {
             Err(e) => boot.fail("chat_turns", e),
@@ -2743,7 +3026,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // Boot trigger providers (Schedule + Event) for automatic plan execution
     boot.start("triggers");
-    if let Some(cm) = chat_manager.as_ref() {
+    if read_only {
+        boot.skip("triggers", READ_ONLY);
+    } else if let Some(cm) = chat_manager.as_ref() {
         use runner::TriggerProvider; // for setup() method
         let graph = orchestrator.neo4j_arc();
         let engine = Arc::new(runner::TriggerEngine::new(graph.clone()));
@@ -2804,7 +3089,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // Boot HeartbeatEngine — background daemon for periodic health checks.
     // Runs independently of chat sessions (like ScheduleProvider).
-    {
+    if read_only {
+        boot.skip("migrations", READ_ONLY);
+    } else {
         use heartbeat::checks::belief_revision::BeliefRevisionCheck;
         use heartbeat::checks::{
             architecture_drift::ArchitectureDriftCheck, consolidation::ConsolidationCheck,
@@ -2908,26 +3195,8 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         });
     }
 
-    // Pre-build OIDC client once (avoids fetching discovery document on every request)
-    let oidc_client = if let Some(ref auth_cfg) = config.auth_config {
-        match auth::oidc::OidcClient::from_auth_config(auth_cfg).await {
-            Ok(client) => {
-                tracing::info!(
-                    provider = %client.provider_name,
-                    provider_key = %client.provider_key,
-                    "OIDC client initialized at startup"
-                );
-                Some(std::sync::Arc::new(client))
-            }
-            Err(e) => {
-                // Not fatal — server can run without OIDC (password auth, Google legacy, etc.)
-                tracing::warn!("OIDC client initialization failed (auth will be unavailable): {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    // It is asked nothing yet: the start does not wait for the provider.
+    let oidc_client = auth::oidc::OidcClient::of(config.auth_config.as_ref());
 
     // Subscribe to the event bus BEFORE creating ServerState (the bus lives independently)
     let reactor_receiver = event_bus.subscribe();
@@ -2938,7 +3207,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         watcher,
         chat_manager,
         event_bus,
-        nats_emitter,
+        nats_emitter: chat_transport,
         auth_config: config.auth_config.clone(),
         serve_frontend: config.serve_frontend,
         frontend_path: config.frontend_path.clone(),
@@ -2947,7 +3216,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         public_url: config.public_url.clone(),
         remote_mcp: config.remote_mcp.clone(),
         ingress: Arc::new(ingress::IngressRuntime::new(config.ingress.clone())),
-        ws_ticket_store,
+        tickets: Default::default(),
         registry_remote_url: config.registry_remote_url.clone(),
         neural_router: neural_router.clone(),
         trajectory_collector: std::sync::RwLock::new(trajectory_collector.read().unwrap().clone()),
@@ -2979,7 +3248,9 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
 
     // ── EventReactor: build, register built-in reactions, and spawn ──
     boot.start("reactor");
-    {
+    if read_only {
+        boot.skip("reactor", READ_ONLY);
+    } else {
         let builder = events::ReactorBuilder::new(
             reactor_receiver,
             server_state.clone() as Arc<dyn std::any::Any + Send + Sync>,
@@ -2995,8 +3266,33 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
         boot::tracker().done("reactor");
     }
 
-    // Seed builtin lifecycle hooks
+    // Obrain reads the names of the code, and what is searched, when someone first needs them. PO asks first, so that
+    // nobody waits for it.
     {
+        let orch = server_state.orchestrator.clone();
+        tokio::spawn(async move {
+            if let Err(e) = orch.neo4j().get_function_caller_count("", None).await {
+                tracing::warn!("The names of the code were not read at startup: {e:#}");
+            }
+            let search = orch.meili();
+            for stats in [
+                search.get_code_stats().await,
+                search.get_notes_stats().await,
+            ] {
+                if let Err(e) = stats {
+                    tracing::warn!("What is searched was not read at startup: {e:#}");
+                }
+            }
+            if let Some(messages) = search.messages() {
+                if let Err(e) = messages.count_conversation_messages("").await {
+                    tracing::warn!("The messages were not read at startup: {e:#}");
+                }
+            }
+        });
+    }
+
+    // Seed builtin lifecycle hooks
+    if !read_only {
         let orch = server_state.orchestrator.clone();
         tokio::spawn(async move {
             match orch.neo4j().list_lifecycle_hooks(None).await {
@@ -3033,173 +3329,19 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     }
 
     // Bootstrap MCP federated servers from Neo4j (non-blocking)
-    {
-        let registry = mcp_registry.clone();
-        let orch = server_state.orchestrator.clone();
-        tokio::spawn(async move {
-            match orch.neo4j().list_all_mcp_servers().await {
-                Ok(servers) if servers.is_empty() => {
-                    tracing::debug!("MCP federation: no saved servers to restore");
-                }
-                Ok(servers) => {
-                    // Deduplicate by server_id (multiple projects may reference the same server)
-                    let mut seen = std::collections::HashSet::new();
-                    let unique_servers: Vec<_> = servers
-                        .into_iter()
-                        .filter(|s| seen.insert(s.server_id.clone()))
-                        .collect();
-
-                    tracing::info!(
-                        "MCP federation: restoring {} saved server(s)...",
-                        unique_servers.len()
-                    );
-
-                    let mut connected = 0usize;
-                    let mut failed = 0usize;
-
-                    for server in &unique_servers {
-                        // Env vars / headers saved with the server (secrets included).
-                        let secrets: serde_json::Value = server
-                            .transport_secrets
-                            .as_deref()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or_default();
-                        let saved_map = |key: &str| -> std::collections::HashMap<String, String> {
-                            secrets
-                                .get(key)
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or_default()
-                        };
-                        // Rebuild McpTransport from stored fields
-                        let transport = match server.transport_type.as_str() {
-                            "stdio" => {
-                                let Some(ref command) = server.transport_command else {
-                                    tracing::warn!(
-                                        "MCP federation: skipping '{}' — stdio server missing command",
-                                        server.server_id
-                                    );
-                                    failed += 1;
-                                    continue;
-                                };
-                                let args: Vec<String> = server
-                                    .transport_args
-                                    .as_deref()
-                                    .and_then(|a| serde_json::from_str(a).ok())
-                                    .unwrap_or_default();
-                                mcp_federation::McpTransport::Stdio {
-                                    command: command.clone(),
-                                    args,
-                                    env: saved_map("env"),
-                                }
-                            }
-                            "sse" => {
-                                let Some(ref url) = server.transport_url else {
-                                    tracing::warn!(
-                                        "MCP federation: skipping '{}' — SSE server missing URL",
-                                        server.server_id
-                                    );
-                                    failed += 1;
-                                    continue;
-                                };
-                                mcp_federation::McpTransport::Sse {
-                                    url: url.clone(),
-                                    headers: saved_map("headers"),
-                                }
-                            }
-                            "streamable_http" => {
-                                let Some(ref url) = server.transport_url else {
-                                    tracing::warn!(
-                                        "MCP federation: skipping '{}' — HTTP server missing URL",
-                                        server.server_id
-                                    );
-                                    failed += 1;
-                                    continue;
-                                };
-                                mcp_federation::McpTransport::StreamableHttp {
-                                    url: url.clone(),
-                                    headers: saved_map("headers"),
-                                }
-                            }
-                            other => {
-                                tracing::warn!(
-                                    "MCP federation: skipping '{}' — unknown transport type '{}'",
-                                    server.server_id,
-                                    other
-                                );
-                                failed += 1;
-                                continue;
-                            }
-                        };
-
-                        let config = mcp_federation::McpTransportConfig {
-                            server_id: server.server_id.clone(),
-                            display_name: Some(server.display_name.clone()),
-                            transport,
-                        };
-
-                        // A few attempts with a growing pause: at boot the network, the
-                        // package runner or the PATH may not be ready on the first try.
-                        let mut attempt = 0u32;
-                        let outcome = loop {
-                            let res = tokio::time::timeout(
-                                std::time::Duration::from_secs(30),
-                                registry.write().await.connect(config.clone()),
-                            )
-                            .await;
-                            if matches!(res, Ok(Ok(_))) || attempt >= 2 {
-                                break res;
-                            }
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_secs(10 * attempt as u64))
-                                .await;
-                        };
-                        match outcome {
-                            Ok(Ok(_summary)) => {
-                                tracing::info!("MCP federation: restored '{}'", server.server_id);
-                                connected += 1;
-                            }
-                            Ok(Err(e)) => {
-                                tracing::warn!(
-                                    "MCP federation: failed to restore '{}': {}",
-                                    server.server_id,
-                                    e
-                                );
-                                // Update status in Neo4j to reflect the failure
-                                let _ = orch
-                                    .neo4j()
-                                    .update_mcp_server_status(server.id, "disconnected")
-                                    .await;
-                                failed += 1;
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    "MCP federation: timeout restoring '{}' (30s)",
-                                    server.server_id
-                                );
-                                let _ = orch
-                                    .neo4j()
-                                    .update_mcp_server_status(server.id, "disconnected")
-                                    .await;
-                                failed += 1;
-                            }
-                        }
-                    }
-
-                    tracing::info!(
-                        "MCP federation bootstrap: {} connected, {} failed",
-                        connected,
-                        failed
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("MCP federation: failed to load saved servers: {}", e);
-                }
-            }
-        });
+    if !read_only {
+        let store = server_state.orchestrator.neo4j_arc();
+        tokio::spawn(mcp_federation::saved::restore(mcp_registry.clone(), store));
     }
 
     // Create router
-    let app = api::create_router(server_state);
+    if read_only {
+        // Until the process ends.
+        std::mem::forget(storage::migrate::process_gate().enter());
+        tracing::warn!("Read-only server: writes are refused, and nothing runs on its own");
+    }
+    let store = server_state.orchestrator.neo4j_arc();
+    let app = api::routes::create_router_for_ui(server_state, options.leptos_only);
 
     if let Some(warning) = addr
         .as_ref()
@@ -3224,7 +3366,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     // chat default of `true` is about the desktop updater), and even then it
     // only stages the new binary on disk for standalone deployments — the
     // running process is never restarted automatically.
-    let _ = update::service::start_global(config.chat_auto_update_app == Some(true));
+    let _ = update::service::start_global(config.chat_auto_update_app == Some(true) && !read_only);
 
     // Desktop: serve the private MCP channel over this engine's router. Its handshake is
     // the session's signed token with auth ON, a minted token with auth OFF; both are
@@ -3263,14 +3405,16 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
     let (Some(listener), Some(addr)) = (listener, addr) else {
         boot.skip("listening", "no HTTP listener (in-process engine)");
         boot.finish();
-        return hold_without_listener().await;
+        hold_without_listener(stop).await;
+        close(store.as_ref()).await;
+        return Ok(());
     };
     boot.start("listening");
     tracing::info!("Server listening on {}", addr);
     boot.done("listening");
     boot.finish();
     #[cfg(unix)]
-    {
+    let (listener, app) = {
         use axum::serve::ListenerExt;
         // Cap on simultaneous inbound connections, with a clean 503 beyond it
         // (see `fd_guard`), and the fd usage watch (warns at 80 %).
@@ -3285,8 +3429,7 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             fd_guard::ENV_CONN_STATS
         );
         fd_guard::install_global(tracker.clone());
-        let _fd_monitor =
-            fd_guard::spawn_fd_monitor(std::time::Duration::from_secs(60), tracker.clone());
+        fd_guard::spawn_fd_monitor(std::time::Duration::from_secs(60), tracker.clone());
         // `tap_io` (a no-op) gives the listener the `Connected<SocketAddr>`
         // impl that `ConnectInfo<SocketAddr>` needs.
         // Quota-loopback connections serve short requests only (see `fd_guard`).
@@ -3295,19 +3438,10 @@ pub async fn start_engine(mut config: Config, options: EngineOptions) -> Result<
             fd_guard::quota_guard,
         ));
         let listener = fd_guard::GuardedListener::new(listener, tracker).tap_io(|_| {});
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
-    }
-    #[cfg(not(unix))]
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-
+        (listener, app)
+    };
+    listener::serve_until(listener, app, stop).await?;
+    close(store.as_ref()).await;
     Ok(())
 }
 
@@ -3347,18 +3481,21 @@ async fn bind_engine_listener(
     }
 }
 
-/// Start a minimal server for the setup wizard.
-///
-/// Serves `/health`, `/api/setup-status`, `/auth/providers`, and optionally
-/// the frontend SPA (when `SERVE_FRONTEND=true` and `FRONTEND_PATH` are set).
-/// No database connections are required — it's a lightweight Axum server
-/// that lets the Tauri frontend display the setup wizard.
-///
-/// Without frontend serving, `http://localhost:{port}/` returns 404 (white page).
-/// The Tauri desktop app sets `SERVE_FRONTEND=true` + `FRONTEND_PATH` in the
-/// `setup` callback, so the SPA loads and the React `SetupGuard` redirects to `/setup`.
-async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
-    let engine = EngineRouter::setup_only();
+/// Serve only the public status routes and the selected frontend before
+/// configuration. No store, authentication flow or write routes are available.
+async fn start_setup_server(
+    config: &Config,
+    options: EngineOptions,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    let port = config.server_port;
+    let mut engine = EngineRouter::setup_only();
+    engine.router = api::routes::attach_frontend(
+        engine.router,
+        config.serve_frontend,
+        &config.frontend_path,
+        options.leptos_only,
+    );
     let app = engine.router.clone();
     // Bind before publishing, as the configured engine does: "published" then
     // means "listening" whenever a listener was asked for.
@@ -3378,9 +3515,10 @@ async fn start_setup_server(port: u16, options: EngineOptions) -> Result<()> {
         publish.send_replace(Some(EngineRouter { control, ..engine }));
     }
     let Some(listener) = listener else {
-        return hold_without_listener().await;
+        hold_without_listener(stop).await;
+        return Ok(());
     };
-    axum::serve(listener, app).await?;
+    listener::serve_until(listener, app, stop).await?;
 
     Ok(())
 }
@@ -3390,7 +3528,6 @@ fn setup_router() -> axum::Router {
     use axum::routing::get;
     use serde::Serialize;
     use tower_http::cors::{Any, CorsLayer};
-    use tower_http::services::{ServeDir, ServeFile};
 
     #[derive(Serialize)]
     struct HealthResp {
@@ -3434,35 +3571,11 @@ fn setup_router() -> axum::Router {
         .allow_headers(Any)
         .allow_origin(Any);
 
-    let app = axum::Router::new()
+    axum::Router::new()
         .route("/health", get(health))
         .route("/api/setup-status", get(setup_status))
         .route("/auth/providers", get(auth_providers))
-        .layer(cors);
-
-    // Serve frontend SPA if enabled (Tauri desktop sets SERVE_FRONTEND=true).
-    // This is critical: without it, http://localhost:{port}/ returns 404 → white page.
-    // With it, the React app loads, SetupGuard checks /api/setup-status, and
-    // redirects to /setup (the setup wizard).
-    let serve_frontend = std::env::var("SERVE_FRONTEND")
-        .map(|v| v == "true" || v == "1")
-        .unwrap_or(false);
-    let frontend_path = std::env::var("FRONTEND_PATH").unwrap_or_else(|_| "./dist".to_string());
-
-    if serve_frontend && std::path::Path::new(&frontend_path).exists() {
-        tracing::info!("Setup server: serving frontend SPA from {}", frontend_path);
-        let index_path = format!("{}/index.html", frontend_path);
-        let serve_dir = ServeDir::new(&frontend_path).fallback(ServeFile::new(index_path));
-        app.fallback_service(serve_dir)
-    } else {
-        if serve_frontend {
-            tracing::warn!(
-                "SERVE_FRONTEND=true but frontend path does not exist: {}",
-                frontend_path
-            );
-        }
-        app
-    }
+        .layer(cors)
 }
 
 // ============================================================================
@@ -3587,6 +3700,18 @@ mod anonymous_warning_tests {
     }
 }
 
+/// A configuration read the way the boot reads it, under the lock of the
+/// tests that set configuration env vars (`config_tests::ENV_LOCK`): without
+/// it, a parallel test setting `STORAGE_MIGRATION_ROLLBACK=ture` fails this
+/// read at random.
+#[cfg(test)]
+pub(crate) fn config_for_test(file: &std::path::Path) -> Config {
+    let _env = config_tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Config::from_yaml_and_env(Some(file)).unwrap()
+}
+
 #[cfg(test)]
 mod config_tests {
     use super::*;
@@ -3602,7 +3727,7 @@ mod config_tests {
     /// `test_explicit_config_path_bypasses_auto_detect` reads it back fails the
     /// latter with `left: 7777, right: 1111`. Poison-tolerant on purpose: a
     /// panicking test must not turn every later one into a spurious failure.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_yaml_config_loading() {
@@ -4075,6 +4200,40 @@ server:
     // ========================================================================
     // New auth config format tests
     // ========================================================================
+
+    /// The journal retention env var is strict: a set-but-absurd value (0,
+    /// negative, non-numeric) fails the boot naming the value and the accepted
+    /// values, instead of being silently dropped onto the YAML/default.
+    #[test]
+    fn test_events_max_events_resolution_is_strict() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("EVENTS_MAX_EVENTS");
+
+        // Unset: the YAML value wins, else the default.
+        assert_eq!(
+            resolve_events_max_events(None).unwrap(),
+            crate::events::chat_transport::DEFAULT_MAX_EVENTS
+        );
+        assert_eq!(resolve_events_max_events(Some(42)).unwrap(), 42);
+
+        // A valid env var overrides the YAML.
+        std::env::set_var("EVENTS_MAX_EVENTS", "7");
+        assert_eq!(resolve_events_max_events(Some(42)).unwrap(), 7);
+
+        // Absurd values fail, naming the value and the accepted values.
+        for bad in ["0", "-5", "abc", "1.5"] {
+            std::env::set_var("EVENTS_MAX_EVENTS", bad);
+            let msg = resolve_events_max_events(Some(42)).unwrap_err().to_string();
+            assert!(
+                msg.contains("EVENTS_MAX_EVENTS"),
+                "var name missing: {msg:?}"
+            );
+            assert!(msg.contains(bad), "value {bad:?} missing: {msg:?}");
+            assert!(msg.contains(">= 1"), "accepted values missing: {msg:?}");
+        }
+
+        std::env::remove_var("EVENTS_MAX_EVENTS");
+    }
 
     #[test]
     fn test_new_auth_format_root_account_only() {
@@ -4569,6 +4728,79 @@ chat:
         std::env::remove_var("CHAT_AUTO_UPDATE_CLI");
     }
 
+    #[test]
+    fn storage_migration_flags_resolve_env_over_yaml_over_defaults() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("STORAGE_MIGRATION_ROLLBACK");
+        std::env::remove_var("STORAGE_MIGRATION_DISPOSABLE");
+        std::env::remove_var("STORAGE_MIGRATION_FROM");
+
+        // Defaults when nothing is configured: no rollback, no disposable, no source.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("config.yaml");
+        std::fs::write(&file_path, "storage:\n  backend: obrain\n").unwrap();
+        let config = Config::from_yaml_and_env(Some(&file_path)).unwrap();
+        assert!(!config.storage_migration.rollback);
+        assert!(!config.storage_migration.disposable);
+        assert_eq!(config.storage_migration.from, None);
+
+        // YAML wins over the defaults.
+        std::fs::write(
+            &file_path,
+            "storage:\n  backend: obrain\n  migration:\n    rollback: true\n    \
+             disposable: true\n    from: default\n",
+        )
+        .unwrap();
+        let config = Config::from_yaml_and_env(Some(&file_path)).unwrap();
+        assert!(config.storage_migration.rollback);
+        assert!(config.storage_migration.disposable);
+        assert_eq!(config.storage_migration.from.as_deref(), Some("default"));
+
+        // Environment wins over YAML.
+        std::env::set_var("STORAGE_MIGRATION_ROLLBACK", "false");
+        std::env::set_var("STORAGE_MIGRATION_DISPOSABLE", "false");
+        std::env::set_var("STORAGE_MIGRATION_FROM", "");
+        let config = Config::from_yaml_and_env(Some(&file_path)).unwrap();
+        assert!(!config.storage_migration.rollback);
+        assert!(!config.storage_migration.disposable);
+        assert_eq!(
+            config.storage_migration.from.as_deref(),
+            Some("default"),
+            "an empty env value is unset: the YAML decides"
+        );
+
+        // An unreadable flag is a named boot error, never a silent fallback to
+        // the YAML (here: rollback: true would be silently kept or lost).
+        std::env::set_var("STORAGE_MIGRATION_ROLLBACK", "ture");
+        let err = Config::from_yaml_and_env(Some(&file_path))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("STORAGE_MIGRATION_ROLLBACK") && err.contains("ture"),
+            "{err}"
+        );
+        // Present but EMPTY (`${X:-}` in a compose file) is absent: the YAML
+        // (rollback: true) decides, nothing fails.
+        std::env::set_var("STORAGE_MIGRATION_ROLLBACK", "");
+        std::env::set_var("STORAGE_MIGRATION_DISPOSABLE", "  ");
+        let config = Config::from_yaml_and_env(Some(&file_path)).unwrap();
+        assert!(
+            config.storage_migration.rollback,
+            "empty = absent: the YAML wins"
+        );
+        assert!(config.storage_migration.disposable);
+        std::env::set_var("STORAGE_MIGRATION_ROLLBACK", "false");
+        std::env::set_var("STORAGE_MIGRATION_DISPOSABLE", "oui");
+        let err = Config::from_yaml_and_env(Some(&file_path))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("STORAGE_MIGRATION_DISPOSABLE"), "{err}");
+
+        std::env::remove_var("STORAGE_MIGRATION_ROLLBACK");
+        std::env::remove_var("STORAGE_MIGRATION_DISPOSABLE");
+        std::env::remove_var("STORAGE_MIGRATION_FROM");
+    }
+
     /// A duplicate instance must die on the port BEFORE any initialization.
     ///
     /// Regression for the night launchd's KeepAlive relaunched the service 443
@@ -4584,15 +4816,15 @@ chat:
         let holder = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let port = holder.local_addr().unwrap().port();
 
-        let mut config =
-            Config::from_yaml_and_env(Some(Path::new("/nonexistent/po-bind-first.yaml"))).unwrap();
+        let mut config = crate::config_for_test(Path::new("/nonexistent/po-bind-first.yaml"));
         // Set explicitly rather than through YAML/env: other tests in this
         // module mutate the environment concurrently.
         config.setup_completed = true;
         config.server_port = port;
         config.neo4j_uri = "bolt://127.0.0.1:1".to_string();
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), start_server(config))
+        let serving = start_server(config, std::future::pending());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
             .await
             .expect("a taken port must fail fast, not wait on initialization");
         let err = outcome
@@ -4622,7 +4854,8 @@ chat:
         config.server_port = port;
         config.neo4j_uri = "bolt://127.0.0.1:1".to_string();
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), start_server(config))
+        let serving = start_server(config, std::future::pending());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
             .await
             .expect("a taken port must fail fast, not wait on initialization");
         let error = outcome.expect_err("a taken port must be an error");
@@ -4639,6 +4872,7 @@ chat:
     /// silently replaced by defaults (which would look like a first run).
     #[test]
     fn from_yaml_and_env_errors_on_malformed_yaml() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("config.yaml");
         std::fs::write(&file_path, "setup_completed: [oops\n").unwrap();
@@ -5100,6 +5334,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
 
@@ -5126,6 +5361,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx2),
+                ..Default::default()
             },
         )
         .await
@@ -5140,15 +5376,18 @@ mod engine_exposure_tests {
     }
 
     #[tokio::test]
-    async fn on_listens_on_the_chosen_interface_and_still_publishes_the_router() {
+    async fn on_listens_on_the_chosen_interface_until_it_is_asked_to_stop() {
         let port = free_port();
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let (stop, asked) = tokio::sync::oneshot::channel::<()>();
         let engine = tokio::spawn(start_engine(
             setup_config(port),
             EngineOptions {
                 listen: Some("127.0.0.1".parse().unwrap()),
                 instance_lock: None,
                 publish: Some(tx),
+                stop: Some(Box::pin(async { asked.await.unwrap() })),
+                ..Default::default()
             },
         ));
         let engine_router = published(rx).await;
@@ -5170,7 +5409,11 @@ mod engine_exposure_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(ok, "ON must listen on 127.0.0.1:{port}");
-        engine.abort();
+
+        stop.send(()).unwrap();
+        let ended = tokio::time::timeout(listener::GRACE, engine).await;
+        ended.expect("it stops").unwrap().unwrap();
+        assert!(refuses(port).await);
     }
 
     #[tokio::test]
@@ -5188,6 +5431,7 @@ mod engine_exposure_tests {
                     listen: Some("127.0.0.1".parse().unwrap()),
                     instance_lock: None,
                     publish: Some(tx),
+                    ..Default::default()
                 },
             ),
         )
@@ -5234,6 +5478,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
         let router = published(rx).await;
@@ -5284,6 +5529,7 @@ mod engine_exposure_tests {
                 listen: None,
                 instance_lock: Some(dir.path().join("engine.lock")),
                 publish: Some(tx),
+                ..Default::default()
             },
         ));
         let router = published(rx).await;

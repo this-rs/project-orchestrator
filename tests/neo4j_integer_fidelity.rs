@@ -880,7 +880,7 @@ async fn a_negative_stored_impl_position_is_read_as_zero() {
                 "CREATE (t:Trait {name: $trait})
                  CREATE (s:Struct {name: $type})
                  CREATE (i:Impl {file_path: $path, line_start: -1, line_end: -1,
-                                 trait_name: $trait})
+                                 for_type: $type, trait_name: $trait})
                  CREATE (i)-[:IMPLEMENTS_TRAIT]->(t)
                  CREATE (i)-[:IMPLEMENTS_FOR]->(s)",
             )

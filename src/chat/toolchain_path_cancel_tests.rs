@@ -4,9 +4,10 @@
 //! This is cancellation at a real await, NOT an invented inversion of Tokio FIFO.
 
 use super::ChatManager;
+use crate::api::routes::create_router;
 use crate::chat::process_env::LaunchSnapshot;
-use axum::extract::State;
-use axum::Json;
+use crate::test_helpers::{answers, asks};
+use axum::http::StatusCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Poll;
@@ -127,7 +128,7 @@ async fn witness(case: &str) {
         drop(updating);
         let snapshot = LaunchSnapshot::capture();
         assert_eq!(held.process_path.as_deref(), Some(path_a.as_str()));
-        // The real GET handler takes env_config.read(): release BEFORE calling it.
+        // The real GET route takes env_config.read(): release BEFORE calling it.
         drop(held);
         snapshot
     } else {
@@ -136,11 +137,12 @@ async fn witness(case: &str) {
         updating.await;
         LaunchSnapshot::capture()
     };
-    let Json(response) = crate::api::chat_handlers::get_chat_config(State(server))
-        .await
-        .expect("the real GET handler works after unlocking, without HTTP");
+    let read = asks("", "GET", "/api/chat/config", None);
+    let (status, response) = answers(&create_router(server), read).await;
+    assert_eq!(status, StatusCode::OK, "the real route, after unlocking");
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
     let expected = if cancel { &path_a } else { &path_b };
-    assert_eq!(response.process_path.as_deref(), Some(expected.as_str()));
+    assert_eq!(response["process_path"], expected.as_str());
     let facts = serde_json::json!({
         "case": case,
         "stage": "after-owned-future-resolution",
@@ -154,7 +156,7 @@ async fn witness(case: &str) {
         "generation_while_locked": while_locked.generation,
         "after_snapshot_path": after.process_path,
         "after_generation": after.generation,
-        "get_handler_path": response.process_path,
+        "get_handler_path": response["process_path"],
         "setter_polled_once_to_pending": true,
         "owned_future_dropped_while_lock_held": cancel,
         "same_future_completed_after_unlock": !cancel,

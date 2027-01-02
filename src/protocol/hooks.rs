@@ -24,9 +24,9 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use crate::chat::manager::ChatManager;
 use crate::events::EventEmitter;
 use crate::neo4j::traits::GraphStore;
+use crate::protocol::executor::Keeper;
 
 #[allow(unused_imports)]
 use crate::protocol::engine;
@@ -53,25 +53,20 @@ pub fn cancel_active_runner(run_id: Uuid) {
     }
 }
 
-/// Spawn a protocol runner task for the given run.
-///
-/// Registers the run in `ACTIVE_RUNNERS` and spawns a tokio task
-/// that drives the FSM to completion via `runner::run_protocol()`.
-///
-/// When `chat_manager` is provided, business protocols can spawn Claude
-/// agent sessions for LLM-driven state execution. Without it, business
-/// states that require LLM will use stub/auto-advance behavior.
-pub fn spawn_protocol_runner(
-    store: Arc<dyn GraphStore>,
-    run_id: Uuid,
-    emitter: Arc<dyn EventEmitter>,
-    chat_manager: Option<Arc<ChatManager>>,
-) {
+/// What drives the runs that start by themselves: who hears of them, and who does what their actions ask for.
+#[derive(Clone)]
+pub struct Driver {
+    pub events: Arc<dyn EventEmitter>,
+    pub keeper: Arc<dyn Keeper>,
+}
+
+/// Drives a run to its end, apart: it is in `ACTIVE_RUNNERS` as long as it goes. A state of a business protocol that
+/// asks for a model goes on without one.
+pub fn spawn_protocol_runner(store: Arc<dyn GraphStore>, run_id: Uuid, driver: Driver) {
     let cancel = CancellationToken::new();
     ACTIVE_RUNNERS.insert(run_id, cancel.clone());
     tokio::spawn(async move {
-        let result =
-            super::runner::run_protocol(store, run_id, cancel, emitter, chat_manager).await;
+        let result = super::runner::run_protocol(store, run_id, cancel, driver, None).await;
         ACTIVE_RUNNERS.remove(&run_id);
         match &result {
             Ok(run) => tracing::info!(run_id = %run_id, "Protocol run completed: {:?}", run.status),
@@ -100,12 +95,11 @@ pub fn spawn_event_triggered_protocols(
     store: Arc<dyn GraphStore>,
     project_id: Uuid,
     event: &str,
-    emitter: Option<Arc<dyn EventEmitter>>,
+    driver: Option<Driver>,
 ) {
     let event = event.to_string();
     tokio::spawn(async move {
-        if let Err(e) =
-            trigger_protocols_for_event(store.clone(), project_id, &event, emitter).await
+        if let Err(e) = trigger_protocols_for_event(store.clone(), project_id, &event, driver).await
         {
             tracing::warn!(
                 %project_id,
@@ -121,7 +115,7 @@ async fn trigger_protocols_for_event(
     store: Arc<dyn GraphStore>,
     project_id: Uuid,
     event: &str,
-    emitter: Option<Arc<dyn EventEmitter>>,
+    driver: Option<Driver>,
 ) -> anyhow::Result<()> {
     // List all protocols for the project (reasonable upper bound — few protocols per project)
     let (protocols, _) = store.list_protocols(Some(project_id), None, 100, 0).await?;
@@ -185,8 +179,8 @@ async fn trigger_protocols_for_event(
                 }
 
                 // 6. Spawn the protocol runner to drive the FSM
-                if let Some(ref emitter) = emitter {
-                    spawn_protocol_runner(store.clone(), run.id, emitter.clone(), None);
+                if let Some(driver) = &driver {
+                    spawn_protocol_runner(store.clone(), run.id, driver.clone());
                 }
 
                 triggered_count += 1;
@@ -272,15 +266,15 @@ async fn all_running_runs(
 /// At boot `ACTIVE_RUNNERS` is empty, so every run still `running` has no runner by
 /// construction: it is recovered whatever its age (see
 /// [`recover_orphaned_runs_older_than`] for the periodic variant, which keeps a
-/// threshold). Runner-managed runs are re-spawned when an emitter is available;
+/// threshold). Runner-managed runs are re-spawned when something drives them;
 /// the others are marked `Failed` ("Recovered: server restarted during execution").
 ///
 /// Call once at server startup, before spawning the scheduler.
 pub async fn recover_orphaned_runs(
     store: Arc<dyn GraphStore>,
-    emitter: Option<Arc<dyn EventEmitter>>,
+    driver: Option<Driver>,
 ) -> anyhow::Result<u32> {
-    recover_orphaned_runs_older_than(store, emitter, 0).await
+    recover_orphaned_runs_older_than(store, driver, 0).await
 }
 
 /// Recover `running` protocol runs with no live runner in this process whose last
@@ -292,7 +286,7 @@ pub async fn recover_orphaned_runs(
 /// sweep goes on. Projects, protocols and runs are walked page by page.
 pub async fn recover_orphaned_runs_older_than(
     store: Arc<dyn GraphStore>,
-    emitter: Option<Arc<dyn EventEmitter>>,
+    driver: Option<Driver>,
     min_age_secs: i64,
 ) -> anyhow::Result<u32> {
     let projects = store.list_projects().await?;
@@ -334,23 +328,21 @@ pub async fn recover_orphaned_runs_older_than(
                     continue;
                 }
 
-                if run.runner_managed && emitter.is_some() {
-                    if let Some(ref emitter) = emitter {
-                        tracing::info!(
-                            run_id = %run.id,
-                            protocol_id = %protocol.id,
-                            protocol_name = %protocol.name,
-                            age_secs,
-                            "Re-spawning runner for orphaned runner-managed run"
-                        );
-                        spawn_protocol_runner(store.clone(), run.id, emitter.clone(), None);
-                        total_recovered += 1;
-                    }
+                if let Some(driver) = driver.as_ref().filter(|_| run.runner_managed) {
+                    tracing::info!(
+                        run_id = %run.id,
+                        protocol_id = %protocol.id,
+                        protocol_name = %protocol.name,
+                        age_secs,
+                        "Re-spawning runner for orphaned runner-managed run"
+                    );
+                    spawn_protocol_runner(store.clone(), run.id, driver.clone());
+                    total_recovered += 1;
                     continue;
                 }
 
                 let message = if run.runner_managed {
-                    "Recovered: server restarted (no emitter for re-spawn)"
+                    "Recovered: server restarted, and nothing drives the runs"
                 } else {
                     "Recovered: server restarted during execution"
                 };
@@ -560,10 +552,7 @@ fn schedule_interval_secs(schedule: &str) -> Option<i64> {
 /// - `store` — shared GraphStore for querying protocols and starting runs
 ///
 /// This task runs for the lifetime of the server and never returns.
-pub fn spawn_protocol_scheduler(
-    store: Arc<dyn GraphStore>,
-    emitter: Option<Arc<dyn EventEmitter>>,
-) {
+pub fn spawn_protocol_scheduler(store: Arc<dyn GraphStore>, driver: Option<Driver>) {
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(SCHEDULER_INTERVAL_SECS));
@@ -580,7 +569,7 @@ pub fn spawn_protocol_scheduler(
             // 1. Recover orphaned runs (same logic as startup, now periodic)
             if let Err(e) = recover_orphaned_runs_older_than(
                 store.clone(),
-                emitter.clone(),
+                driver.clone(),
                 ORPHAN_RUN_MAX_AGE_SECS,
             )
             .await
@@ -594,7 +583,7 @@ pub fn spawn_protocol_scheduler(
             }
 
             // 3. Evaluate scheduled protocols and start new runs
-            if let Err(e) = run_scheduled_protocols(store.clone(), emitter.clone()).await {
+            if let Err(e) = run_scheduled_protocols(store.clone(), driver.clone()).await {
                 tracing::warn!("Protocol scheduler: scheduled trigger failed: {}", e);
             }
 
@@ -611,7 +600,7 @@ pub fn spawn_protocol_scheduler(
 /// Core logic: find all scheduled protocols across all projects and trigger them.
 async fn run_scheduled_protocols(
     store: Arc<dyn GraphStore>,
-    emitter: Option<Arc<dyn EventEmitter>>,
+    driver: Option<Driver>,
 ) -> anyhow::Result<()> {
     let projects = store.list_projects().await?;
     let now = chrono::Utc::now();
@@ -677,8 +666,8 @@ async fn run_scheduled_protocols(
                     }
 
                     // Spawn the protocol runner to drive the FSM
-                    if let Some(ref emitter) = emitter {
-                        spawn_protocol_runner(store.clone(), run.id, emitter.clone(), None);
+                    if let Some(driver) = &driver {
+                        spawn_protocol_runner(store.clone(), run.id, driver.clone());
                     }
 
                     total_triggered += 1;

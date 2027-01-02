@@ -683,6 +683,34 @@ pub async fn head_sha(cwd: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// What was committed since `base`, the last one first, and the files it changes.
+///
+/// Nothing when the base is unknown, or no longer an ancestor that git finds: the
+/// commits that a repository already had are nobody's work of now.
+pub async fn made_since(cwd: &str, base: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let Some(base) = base.filter(|base| !base.is_empty()) else {
+        return Default::default();
+    };
+    let range = format!("{base}..HEAD");
+    let lines = async |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .arg(&range)
+            .current_dir(cwd)
+            .output()
+            .await;
+        let output = output.ok().filter(|it| it.status.success());
+        let said = output.map(|it| String::from_utf8_lossy(&it.stdout).into_owned());
+        let said = said.unwrap_or_default();
+        let lines = said.lines().filter(|line| !line.is_empty());
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    (
+        lines(&["log", "--format=%H"]).await,
+        lines(&["diff", "--name-only"]).await,
+    )
+}
+
 /// Get the current branch name.
 pub async fn current_branch(cwd: &str) -> Result<String> {
     let output = Command::new("git")
@@ -1198,6 +1226,48 @@ branch refs/heads/feature
         let branch = current_branch(&cwd).await;
         assert!(branch.is_ok());
         assert!(!branch.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_task_made_is_what_came_after_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let git = |args: &[&str]| {
+            let set = [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ];
+            let git = std::process::Command::new("git")
+                .args(set)
+                .args(args)
+                .current_dir(dir.path())
+                .output();
+            assert!(git.unwrap().status.success(), "{args:?}");
+        };
+        let writes = |name: &str| {
+            std::fs::write(dir.path().join(name), name).unwrap();
+            git(&["add", name]);
+            git(&["commit", "-q", "-m", name]);
+        };
+        git(&["init", "-q"]);
+        writes("before.txt");
+        writes("before-too.txt");
+        let base = head_sha(&cwd).await.unwrap();
+        let nothing = (Vec::<String>::new(), Vec::<String>::new());
+        assert_eq!(made_since(&cwd, Some(&base)).await, nothing);
+
+        writes("one.txt");
+        writes("two.txt");
+        let last = head_sha(&cwd).await.unwrap();
+        let (commits, files) = made_since(&cwd, Some(&base)).await;
+        assert_eq!((commits.len(), &commits[0]), (2, &last));
+        assert_eq!(files, ["one.txt", "two.txt"]);
+        assert_eq!(made_since(&cwd, None).await, nothing);
+        assert_eq!(made_since(&cwd, Some("0123abcd")).await, nothing);
     }
 
     #[tokio::test]

@@ -1,0 +1,62 @@
+name: Stabilité des suites Obrain
+
+# Porte G11 (docs/migration/GATES.md). Toutes les suites d'Obrain, plusieurs fois de suite : un test qui échoue une
+# seule fois fait échouer le job, et le résumé dit lequel, et combien de fois. Cela prend des heures : seulement à la
+# demande, en posant l'étiquette `boucle-obrain` sur une PR.
+on:
+  pull_request:
+    types: [labeled]
+    branches: ["consolidation/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CACHE_VERSION: v2
+  PASSAGES: 20
+
+jobs:
+  boucle:
+    name: Suites Obrain en boucle
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'boucle-obrain'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+
+      - uses: ./.github/actions/test-profile
+
+      - uses: ./.github/actions/pinned-toolchain-only
+
+      - name: Cache cargo registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-obrain-${{ env.CACHE_VERSION }}"
+          save-if: false
+          cache-workspace-crates: false
+
+      - name: Jouer les suites
+        run: |
+          set -o pipefail
+          scripts/boucle-obrain.sh "$PASSAGES" "$RUNNER_TEMP/boucle" | tee "$RUNNER_TEMP/boucle.txt"
+
+      - name: Publier le compte
+        if: always()
+        run: |
+          printf '```\n%s\n```\n' "$(cat "$RUNNER_TEMP/boucle.txt")" >> "$GITHUB_STEP_SUMMARY"
+          # Ce que dit chaque test qui a échoué, au plus près de sa cause.
+          grep -hE -A6 "^thread .* panicked" "$RUNNER_TEMP"/boucle/*.log | head -400 || true
+
+      - name: Garder les journaux des échecs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: boucle-obrain
+          path: ${{ runner.temp }}/boucle
+          retention-days: 7
+          if-no-files-found: ignore

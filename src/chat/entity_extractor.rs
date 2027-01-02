@@ -161,6 +161,37 @@ const NOISE_WORDS: &[&str] = &[
     "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str",
 ];
 
+/// The entities that these messages mention, each once, as `(label, identifier)`: what
+/// `GraphStore::add_discussed` takes. A message is the JSON of a chat event.
+pub fn entities_of_messages(messages: &[String]) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut entities = Vec::new();
+    for message in messages {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(message) else {
+            continue;
+        };
+        let content = message.get("content").and_then(|v| v.as_str());
+        // Too short to name anything.
+        let Some(content) = content.filter(|c| c.len() >= 5) else {
+            continue;
+        };
+        for entity in extract_entities(content) {
+            let label = match entity.entity_type {
+                EntityType::File => "File",
+                EntityType::Function | EntityType::Symbol => "Function",
+                EntityType::Struct => "Struct",
+                EntityType::Trait => "Trait",
+                EntityType::Enum => "Enum",
+            };
+            let entity = (label.to_string(), entity.identifier);
+            if seen.insert(entity.clone()) {
+                entities.push(entity);
+            }
+        }
+    }
+    entities
+}
+
 /// Extract code entity references from a chat message.
 ///
 /// Uses three strategies:

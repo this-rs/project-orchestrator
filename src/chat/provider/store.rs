@@ -9,8 +9,8 @@ use crate::neo4j::traits::*;
 use anyhow::Result;
 
 use super::settings::{
-    consent_scope, ConsentRecord, InstanceRecord, ModelAlias, RoleAssignments, ALIASES_KEY,
-    CONSENT_PREFIX, GLOBAL, INSTANCE_PREFIX, ROLES_KEY,
+    consent_scope, ConsentRecord, InstanceRecord, ModelAlias, ModelPolicy, RoleAssignments,
+    ALIASES_KEY, CONSENT_PREFIX, GLOBAL, INSTANCE_PREFIX, POLICY_KEY, ROLES_KEY,
 };
 use crate::neo4j::GraphStore;
 
@@ -71,4 +71,10 @@ pub async fn roles(graph: &dyn GraphStore, scope: &str) -> Result<RoleAssignment
         .await?
         .and_then(|v| decode(&v))
         .unwrap_or_default())
+}
+
+/// The policy that picks a model by what there is to do; absent = `off`.
+pub async fn policy(graph: &dyn GraphStore) -> Result<ModelPolicy> {
+    let stored = graph.get_llm_setting(GLOBAL, POLICY_KEY).await?;
+    Ok(stored.and_then(|v| decode(&v)).unwrap_or_default())
 }

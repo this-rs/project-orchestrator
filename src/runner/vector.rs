@@ -911,6 +911,8 @@ mod tests {
             completed_tasks: vec![],
             failed_tasks: vec![],
             retry_counts: std::collections::HashMap::new(),
+            failures: std::collections::HashMap::new(),
+            stopped_because: None,
             git_branch: String::new(),
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),

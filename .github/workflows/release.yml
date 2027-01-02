@@ -72,6 +72,20 @@ jobs:
           echo "Version in bundle:"
           grep -o '"0\.[0-9]\.[0-9]"' dist/assets/*.js | head -5 || true
 
+      # The screens in Leptos (front/ of this repository), next to the React ones: whatever takes
+      # frontend-dist (the full binaries, the desktop app, the Docker image) has both.
+      - uses: actions/checkout@v7
+        with:
+          path: po
+
+      - uses: ./po/.github/actions/trunk
+
+      - name: Build the screens in Leptos
+        working-directory: po/front
+        run: |
+          trunk build --release --locked --dist "$GITHUB_WORKSPACE/dist/next"
+          ls -la "$GITHUB_WORKSPACE/dist/next"
+
       - name: Upload frontend dist
         uses: actions/upload-artifact@v7
         with:

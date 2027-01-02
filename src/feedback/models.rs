@@ -13,52 +13,8 @@ use uuid::Uuid;
 // Feedback Target
 // ============================================================================
 
-/// What entity the feedback targets.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum FeedbackTarget {
-    /// A knowledge note (gotcha, guideline, pattern, etc.)
-    Note,
-    /// An architectural decision
-    Decision,
-    /// A plan
-    Plan,
-    /// A task within a plan
-    Task,
-    /// A commit
-    Commit,
-    /// A reasoning tree path
-    ReasoningPath,
-}
-
-impl std::fmt::Display for FeedbackTarget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Note => write!(f, "note"),
-            Self::Decision => write!(f, "decision"),
-            Self::Plan => write!(f, "plan"),
-            Self::Task => write!(f, "task"),
-            Self::Commit => write!(f, "commit"),
-            Self::ReasoningPath => write!(f, "reasoning_path"),
-        }
-    }
-}
-
-impl std::str::FromStr for FeedbackTarget {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "note" => Ok(Self::Note),
-            "decision" => Ok(Self::Decision),
-            "plan" => Ok(Self::Plan),
-            "task" => Ok(Self::Task),
-            "commit" => Ok(Self::Commit),
-            "reasoning_path" => Ok(Self::ReasoningPath),
-            _ => Err(format!("Unknown feedback target: {}", s)),
-        }
-    }
-}
+// Shared with the screens: `crates/po-contract`.
+pub use po_contract::feedback::{CreateFeedbackRequest, FeedbackTarget};
 
 // ============================================================================
 // Explicit Feedback
@@ -235,52 +191,34 @@ impl ImplicitSignal {
 // API Request/Response DTOs
 // ============================================================================
 
-/// Request body for POST /api/feedback
-#[derive(Debug, Deserialize)]
-pub struct CreateFeedbackRequest {
-    /// Target entity type
-    pub target_type: FeedbackTarget,
-    /// Target entity UUID
-    pub target_id: Uuid,
-    /// Score in [-1.0, +1.0]
-    pub score: f64,
-    /// Optional comment
-    #[serde(default)]
-    pub comment: Option<String>,
-    /// Optional project context
-    #[serde(default)]
-    pub project_id: Option<Uuid>,
-    /// Optional session context
-    #[serde(default)]
-    pub session_id: Option<Uuid>,
-}
-
-/// Query params for GET /api/feedback/stats
-#[derive(Debug, Deserialize)]
+/// What the feedback that is asked for is about: all of it when it says nothing.
+#[derive(Debug, Default, Deserialize)]
 pub struct FeedbackStatsQuery {
     /// Filter by target type
     #[serde(default)]
-    pub target_type: Option<String>,
+    pub target_type: Option<FeedbackTarget>,
     /// Filter by target ID
     #[serde(default)]
     pub target_id: Option<Uuid>,
     /// Filter by project
     #[serde(default)]
     pub project_id: Option<Uuid>,
+}
+
+impl FeedbackStatsQuery {
+    pub fn wants(&self, said: &ExplicitFeedback) -> bool {
+        let kind = self.target_type.as_ref();
+        kind.is_none_or(|kind| said.target_type == *kind)
+            && self.target_id.is_none_or(|id| said.target_id == id)
+            && self.project_id.is_none_or(|id| said.project_id == Some(id))
+    }
 }
 
 /// Query params for GET /api/feedback
 #[derive(Debug, Deserialize)]
 pub struct ListFeedbackQuery {
-    /// Filter by target type
-    #[serde(default)]
-    pub target_type: Option<String>,
-    /// Filter by target ID
-    #[serde(default)]
-    pub target_id: Option<Uuid>,
-    /// Filter by project
-    #[serde(default)]
-    pub project_id: Option<Uuid>,
+    #[serde(flatten)]
+    pub about: FeedbackStatsQuery,
     /// Max results (default 50)
     #[serde(default = "default_limit")]
     pub limit: usize,

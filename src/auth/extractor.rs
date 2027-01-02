@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;
 
-use crate::api::handlers::{AppError, OrchestratorState};
+use crate::api::handlers::AppError;
 use crate::auth::jwt::Claims;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
@@ -56,13 +56,10 @@ impl AuthUser {
     }
 }
 
-impl FromRequestParts<OrchestratorState> for AuthUser {
+impl<S: Sync> FromRequestParts<S> for AuthUser {
     type Rejection = AppError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        _state: &OrchestratorState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         let claims = parts.extensions.get::<Claims>().ok_or_else(|| {
             AppError::Unauthorized("Authentication required — no claims in request".to_string())
         })?;

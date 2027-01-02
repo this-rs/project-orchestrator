@@ -129,11 +129,11 @@ async fn probe_addr(addr: SocketAddr) -> PortOwner {
 /// so does any service that happens to expose a `version` and a `build`. Taking
 /// one of those for an orchestrator is the worst possible mistake here — the
 /// duplicate would exit 0 (nothing restarts it) while a stranger holds the port,
-/// so nobody serves. The SHAPE is required instead, as `VersionResponse` and
-/// `VersionBuild` define it (`src/api/handlers.rs`): `version` a non-empty
-/// string, `build` an object carrying at least one of the build markers. Only
-/// one of the two markers is required, not both, so that a peer running an older
-/// or newer build than this binary is still recognised.
+/// so nobody serves. The SHAPE is required instead, as the server answers it
+/// (`src/modules/server.rs`): `version` a non-empty string, `build` an object
+/// carrying at least one of the build markers. Only one of the two markers is
+/// required, not both, so that a peer running an older or newer build than this
+/// binary is still recognised.
 fn classify(response: &[u8]) -> PortOwner {
     let text = String::from_utf8_lossy(response);
     let status_ok = text

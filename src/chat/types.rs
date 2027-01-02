@@ -1831,6 +1831,10 @@ pub struct EffectiveCapabilities {
     pub images: EffectiveCapability,
 }
 
+fn is_none_of_them(many: &usize) -> bool {
+    *many == 0
+}
+
 /// Chat session metadata (persisted in Neo4j)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
@@ -1893,6 +1897,9 @@ pub struct ChatSession {
     /// Origin of the session (runner, sub-conversation, or null for normal)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spawned_by: Option<serde_json::Value>,
+    /// So many conversations were opened from this one. Left off when there is none, and where nobody counted them.
+    #[serde(default, skip_serializing_if = "is_none_of_them")]
+    pub children: usize,
     /// Plans linked to this session (via ASSOCIATED_WITH or AgentExecution)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_plans: Vec<ChatLinkedPlan>,
@@ -2161,6 +2168,19 @@ pub struct MessageSearchResult {
     pub hits: Vec<MessageSearchHit>,
     /// Best (highest) score among hits
     pub best_score: f64,
+}
+
+impl MessageSearchResult {
+    /// The best first, then the one that spoke last. Always the same order: they come out of a map.
+    pub fn rank(results: &mut [Self]) {
+        let last = |r: &Self| r.hits.iter().map(|hit| hit.created_at).max();
+        results.sort_by(|a, b| {
+            b.best_score
+                .total_cmp(&a.best_score)
+                .then_with(|| last(b).cmp(&last(a)))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
+    }
 }
 
 /// Truncate text to a maximum length (in characters, not bytes),
@@ -3573,6 +3593,7 @@ mod tests {
             permission_mode: None,
             add_dirs: None,
             spawned_by: None,
+            children: 0,
             linked_plans: Vec::new(),
             linked_tasks: Vec::new(),
             linked_rfcs: Vec::new(),
@@ -3710,6 +3731,25 @@ mod tests {
     }
 
     #[test]
+    fn conversations_found_alike_are_ranked_by_their_last_message() {
+        let found = |id: &str, score: f64, spoke: i64| {
+            let hit = serde_json::json!({"message_id": id, "role": "user", "content_snippet": "", "turn_index": 0,
+                "created_at": spoke, "score": score});
+            let found = serde_json::json!({"session_id": id, "conversation_id": id, "hits": [hit], "best_score": score});
+            serde_json::from_value::<MessageSearchResult>(found).unwrap()
+        };
+        let found = [("d", 0.5, 1), ("b", 0.5, 3), ("a", 0.9, 1), ("c", 0.5, 1)]
+            .map(|(id, score, spoke)| found(id, score, spoke));
+        for turn in 0..found.len() {
+            let mut results = found.to_vec();
+            results.rotate_left(turn);
+            MessageSearchResult::rank(&mut results);
+            let ids: Vec<_> = results.iter().map(|r| &*r.session_id).collect();
+            assert_eq!(ids, ["a", "b", "c", "d"]);
+        }
+    }
+
+    #[test]
     fn test_message_search_result_minimal_fields() {
         let result = MessageSearchResult {
             session_id: "sess-1".into(),
@@ -3805,6 +3845,7 @@ mod tests {
             permission_mode: None,
             add_dirs: Some(vec!["/dir/a".into(), "/dir/b".into()]),
             spawned_by: None,
+            children: 0,
             linked_plans: Vec::new(),
             linked_tasks: Vec::new(),
             linked_rfcs: Vec::new(),

@@ -181,7 +181,7 @@ pub(crate) struct StepBudget {
     pub session_id: String,
     pub budget: Duration,
     pub events_tx: broadcast::Sender<ChatEvent>,
-    pub nats: Option<Arc<crate::events::NatsEmitter>>,
+    pub nats: Option<Arc<dyn crate::events::ChatTransport>>,
 }
 
 impl StepBudget {
@@ -330,7 +330,7 @@ pub(crate) struct PostStreamHandler {
     pub session_uuid: Option<Uuid>,
     pub active_sessions: Arc<RwLock<HashMap<String, ActiveSession>>>,
     pub events_tx: broadcast::Sender<ChatEvent>,
-    pub nats: Option<Arc<crate::events::NatsEmitter>>,
+    pub chat_transport: Option<Arc<dyn crate::events::ChatTransport>>,
     pub next_seq: Arc<AtomicI64>,
     pub interrupt_flag: Arc<AtomicBool>,
     pub interrupt_token: CancellationToken,
@@ -348,8 +348,8 @@ impl PostStreamHandler {
     /// Emit a ChatEvent to local broadcast + NATS (if configured).
     fn emit_chat(&self, event: ChatEvent) {
         let _ = self.events_tx.send(event.clone());
-        if let Some(ref nats) = self.nats {
-            nats.publish_chat_event(&self.session_id, event);
+        if let Some(ref transport) = self.chat_transport {
+            transport.publish_chat_event(&self.session_id, event);
         }
     }
 
@@ -2272,7 +2272,7 @@ mod integration_tests {
             session_uuid: Some(Uuid::new_v4()),
             active_sessions,
             events_tx,
-            nats: None,
+            chat_transport: None,
             next_seq: Arc::new(AtomicI64::new(0)),
             interrupt_flag: Arc::new(AtomicBool::new(false)),
             interrupt_token: CancellationToken::new(),
@@ -2290,8 +2290,8 @@ mod integration_tests {
         }
     }
 
-    /// Link `tasks` to `session` the way `get_session_links` reads them (the mock's
-    /// `create_associated_with` is a no-op: the links are seeded explicitly).
+    /// Link `tasks` to `session` the way `get_session_links` reads them, whether the store knows them
+    /// or not.
     async fn link_tasks(graph: &MockGraphStore, session: Uuid, tasks: &[Uuid]) {
         use crate::neo4j::models::{LinkedSessionInfo, LinkedTaskInfo};
         let mut links = graph.session_links.write().await;

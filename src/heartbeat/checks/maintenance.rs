@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use serde_json::json;
 use tracing::{debug, info, warn};
 
+use crate::cockpit::alerts::raise;
 use crate::heartbeat::{HeartbeatCheck, HeartbeatContext};
 use crate::notes::NoteManager;
 use crate::skills::maintenance::SkillMaintenanceConfig;
@@ -206,22 +208,12 @@ impl HeartbeatCheck for MaintenanceCheck {
                             "project-stagnating",
                         );
 
-                        if let Err(e) = ctx.graph.create_alert(&alert).await {
+                        let says = json!({"project": project.name});
+                        let bus = ctx.emitter.as_deref();
+                        if let Err(e) = raise(&*ctx.graph, bus, &alert, says).await {
                             warn!(
                                 "MaintenanceCheck: failed to create stagnation alert for '{}': {}",
                                 project.name, e
-                            );
-                        }
-
-                        if let Some(ref emitter) = ctx.emitter {
-                            emitter.emit_created(
-                                crate::events::EntityType::Alert,
-                                &alert.id.to_string(),
-                                serde_json::json!({
-                                    "alert_type": "stagnation",
-                                    "project": project.name,
-                                }),
-                                Some(project.id.to_string()),
                             );
                         }
                     }

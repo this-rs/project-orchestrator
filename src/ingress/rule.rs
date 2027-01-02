@@ -3,7 +3,7 @@
 //!
 //! Le secret n'est JAMAIS dans la configuration : la règle porte une référence
 //! `secret_ref: "vault:<nom>"`, résolue dans le coffre au moment de la réception
-//! (grant de portée `Provider("trigger:<id>")`, voir `api::vault_handlers`). Une clé
+//! (grant de portée `Provider("trigger:<id>")`, voir `modules::vault`). Une clé
 //! `secret` en clair est refusée à la création et ignorée à la réception.
 #[allow(unused_imports)]
 use crate::neo4j::traits::*;

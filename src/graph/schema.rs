@@ -60,6 +60,14 @@ pub const CAUSAL_ANCHORS: &[&str] = &[
     "TrajectoryNode",
 ];
 
+/// How many steps a walk tells.
+pub const CAUSAL_STEPS: usize = 200;
+
+/// How far a walk goes, of what is asked for.
+pub fn causal_depth(asked: u32) -> u32 {
+    asked.clamp(1, 4)
+}
+
 /// One way a relationship is used: which label it leaves and which it reaches. The volume
 /// lives in [`SchemaCatalog::volumes`], per TYPE, because per-pair counts are not exact in
 /// any source the graph offers.
@@ -75,9 +83,10 @@ pub struct RelationShape {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaCatalog {
     pub labels: Vec<String>,
-    /// The relationship types the graph declares, from `db.relationshipTypes()` — **exact**,
-    /// unlike the shapes: `apoc.meta.schema` reads statistics and does not see an edge
-    /// written a second ago (measured: a fresh `KNOWS` was absent from its report).
+    /// The relationship types that some edge has, from `db.relationshipTypes()` less those that
+    /// only an index declares — **exact**, unlike the shapes: `apoc.meta.schema` reads statistics
+    /// and does not see an edge written a second ago (measured: a fresh `KNOWS` was absent from
+    /// its report).
     pub types: Vec<String>,
     pub edges: Vec<RelationShape>,
     /// Edges per type, from the count store. A type absent from this map has an unknown

@@ -62,6 +62,13 @@ jobs:
           --manifest-path ./Cargo.toml
           check advisories bans licenses sources
 
+      # The screens in Leptos: their own workspace, their own lock, the same rules.
+      - name: Run cargo-deny on front/
+        run: >-
+          cargo-deny --log-level warn --config ./deny.toml
+          --manifest-path ./front/Cargo.toml --locked
+          check advisories bans licenses sources
+
   cargo-audit:
     name: cargo-audit
     runs-on: ubuntu-latest

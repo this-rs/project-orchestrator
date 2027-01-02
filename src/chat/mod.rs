@@ -36,6 +36,7 @@ pub(crate) mod cancelled_parents;
 pub mod cost;
 pub mod deferred_tools;
 pub mod delegation_limits;
+pub(crate) mod discussed;
 pub mod effort;
 #[cfg(test)]
 mod effort_tests;
@@ -68,6 +69,7 @@ pub mod posture;
 pub mod process_env;
 pub mod prompt;
 pub mod prompt_sections;
+pub mod provenance;
 pub mod provider;
 #[cfg(test)]
 mod refs_wiring_tests;

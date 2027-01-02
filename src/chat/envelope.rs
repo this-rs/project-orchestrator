@@ -140,6 +140,10 @@ impl Drop for OpeningTicket {
 /// mode nothing is a boundary and the header is the best available hint.
 pub const SESSION_ID_HEADER: &str = "x-session-id";
 
+/// Says that a request comes through the tools, so from a model, whoever's token it carries. Both clients of the tools
+/// set it (`crate::mcp`). It takes rights away and gives none, so nothing signs it.
+pub const THROUGH_TOOLS_HEADER: &str = "x-through-tools";
+
 /// Why a spawn was refused. Every variant maps to HTTP 403 with a stable code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnvelopeError {
